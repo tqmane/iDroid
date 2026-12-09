@@ -23,10 +23,12 @@ import java.util.zip.ZipFile;
  * the root at every boot, so that they are always of the package's build: the speaker's
  * driver (guest/audio, scripts/build-audio.sh), the app installer's daemon (guest/installer,
  * scripts/build-installer.sh), and preinstalled Irisin (assets/irisin/var/jb, built from
- * tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs.
+ * tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs and in-place registry /
+ * launchd repairs across APK upgrades.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
+    private static final String REFRESH_STAMP = "refresh-v1\n";
 
     private GuestFiles() { }
 
@@ -39,7 +41,7 @@ final class GuestFiles {
             mkdir0755(new File(root, "private/var/mobile/Documents"));
             mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
         }
-        if (hasInstaller || hasIrisin) ensureJobs(c, root, hasInstaller, hasIrisin);
+        ensureSystemState(c, root, hasInstaller, hasIrisin);
     }
 
     private static void mkdir0755(File dir) {
@@ -55,30 +57,49 @@ final class GuestFiles {
     }
 
     /**
-     * Ensures iDroid's own launchd jobs (and Irisin's on-demand daemon when bundled) are
-     * present in launchd's job cache (`fwprep job`).
+     * Ensures an existing unpacked root has up-to-date IOKit registry.bin, pruned launchd.plist,
+     * disabled.plist, and iDroid/Irisin launchd jobs (`fwprep refresh`) so upgrading the APK
+     * never requires re-downloading firmware.
      */
-    private static void ensureJobs(Context c, File root, boolean wantInstaller, boolean wantIrisin) {
+    private static void ensureSystemState(Context c, File root, boolean wantInstaller, boolean wantIrisin) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
+        if (!cache.exists()) return;
+        File stamp = new File(root, "System/Library/Caches/idroid/.refresh-stamp");
         try {
+            boolean stamped = stamp.exists() && REFRESH_STAMP.equals(new String(readAll(stamp), StandardCharsets.UTF_8));
             byte[] all = readAll(cache);
             String text = new String(all, StandardCharsets.ISO_8859_1);
             boolean okInstaller = !wantInstaller || text.contains("dev.idroid.installd");
             boolean okIrisin = !wantIrisin || text.contains("wiki.qaq.irisind");
-            if (okInstaller && okIrisin) return;
+            if (stamped && okInstaller && okIrisin) return;
+
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
-                Log.w(TAG, "no fwprep in this build: cannot update launchd jobs");
+                Log.w(TAG, "no fwprep in this build: cannot refresh root");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            File fwDir = new File(c.getFilesDir(), "firmware");
+            Process p = new ProcessBuilder(
+                    fwprep.getPath(), "refresh",
+                    "-root", root.getPath(),
+                    "-firmware", fwDir.getPath())
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-refresh.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroy();
+                return;
+            }
+            if (p.exitValue() != 0) {
+                Log.w(TAG, "fwprep refresh failed (files/fwprep-refresh.log)");
+                return;
+            }
+            mkdir0755(stamp.getParentFile());
+            try (OutputStream out = new FileOutputStream(stamp)) {
+                out.write(REFRESH_STAMP.getBytes(StandardCharsets.UTF_8));
+            }
         } catch (IOException e) {
-            Log.w(TAG, "cannot update launchd jobs", e);
+            Log.w(TAG, "cannot refresh guest system state", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

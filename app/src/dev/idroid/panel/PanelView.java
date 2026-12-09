@@ -37,7 +37,7 @@ import java.nio.ByteBuffer;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
-    /** The panel's shape until the first frame says otherwise (iPhone14,7). */
+    /** The panel's shape until the first frame says otherwise (iPhone14,7 / iPad14,1). */
     private static final float DEFAULT_ASPECT = (float) DeviceConfig.PANEL_WIDTH / DeviceConfig.PANEL_HEIGHT;
     private static final int MAX_FINGERS = 5;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
@@ -231,9 +231,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return now - lastFrameAt >= QUIET_MS || now - firstFrameAt >= MOVING_MS;
     }
 
-    /** iOS is there with its Home Screen (or should be by now). Holds lock. */
+    /** iOS is there with its Home Screen (or should be by now, once at least one frame exists). Holds lock. */
     private boolean up(long now) {
-        return connected && (ready || now - connectedAt >= READY_AT_LATEST_MS);
+        if (!connected) return false;
+        if (ready) return true;
+        return now - connectedAt >= READY_AT_LATEST_MS && (frame != null || DisplayLink.frames() + linkFrames > 0);
     }
 
     /** iosShown without moving anything on. Holds lock. */

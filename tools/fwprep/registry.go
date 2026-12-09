@@ -263,9 +263,6 @@ func addedForProfile(prof deviceProfile) map[string][]kv {
 		"sep": {{"sepfw-loaded", vData(u32(1))}},
 		"chosen": {
 			{"display-scale", vData(u32(prof.displayScale))},
-			{"chip-id", vData(u32(0x8110))},
-			{"board-id", vData(u32(prof.boardID))},
-			{"unique-chip-id", vData(u64(0x001A2B3C4D5E6F70))},
 			{"certificate-production-status", vData(u32(1))},
 			{"certificate-security-mode", vData(u32(1))},
 			{"effective-production-status-ap", vData(u32(0))},
@@ -279,6 +276,22 @@ func addedForProfile(prof deviceProfile) map[string][]kv {
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
 // object storage).
 var removed = map[string]bool{"xART": true}
+
+// Unemulated DeviceTree subtrees removed after conversion:
+//   - wlan / baseband: no Wi-Fi chip or cellular modem is emulated; leaving them makes launchd
+//     and telephony wait on drivers that never answer.
+//   - dispext0 / dcpext / dcpext-expert / dart-dcpext / dart-dispext0 / dp-audio1: iPad trees
+//     declare an external DisplayPort display pipe with no IOMobileFramebufferShim attached.
+var droppedDTNodes = []string{
+	"wlan",
+	"baseband",
+	"dispext0",
+	"dcpext",
+	"dcpext-expert",
+	"dart-dcpext",
+	"dart-dispext0",
+	"dp-audio1",
+}
 
 func u32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 func u64(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
@@ -345,6 +358,68 @@ func volumeUUID(bsd string) string {
 	h := fnv.New32a()
 	h.Write([]byte(bsd))
 	return fmt.Sprintf("D27A%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+}
+
+func findRegNode(n *regNode, name string) *regNode {
+	if n.name == name {
+		return n
+	}
+	for _, c := range n.children {
+		if r := findRegNode(c, name); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
+func dropRegNode(n *regNode, name string) {
+	kept := n.children[:0]
+	for _, c := range n.children {
+		if c.name != name {
+			kept = append(kept, c)
+		}
+	}
+	n.children = kept
+	for _, c := range n.children {
+		dropRegNode(c, name)
+	}
+}
+
+// sanitizeDeviceTree normalizes the IODeviceTree subtree for single-Data-volume, single-display
+// execution under ikernel across both iPhone (d27ap) and iPad (j310ap) device trees.
+func sanitizeDeviceTree(tree *regNode) {
+	// One Data volume holds everything here: without the separate User volume (and the
+	// sessions restore binds to it) the tree must not announce the split layout, or
+	// usermanagerd refuses to boot with no user sessions.
+	if fs := findRegNode(tree, "filesystems"); fs != nil {
+		fs.props.del("e-apfs")
+	}
+	// iPad DeviceTree sets multiuser-sessions=1 on product (Shared iPad), which routes
+	// usermanagerd / SpringBoard down multi-user session setup instead of single-user boot.
+	if prod := findRegNode(tree, "product"); prod != nil {
+		prod.props.del("multiuser-sessions")
+	}
+	// Keep chosen's non-placeholder chip-id / board-id / unique-chip-id zeroed as in the raw
+	// DeviceTree (fills apply only to root placeholders).
+	if chosen := findRegNode(tree, "chosen"); chosen != nil {
+		if _, i := chosen.props.get("chip-id"); i >= 0 {
+			chosen.props.set("chip-id", vData(make([]byte, 4)))
+		}
+		if _, i := chosen.props.get("board-id"); i >= 0 {
+			chosen.props.set("board-id", vData(make([]byte, 4)))
+		}
+		if _, i := chosen.props.get("unique-chip-id"); i >= 0 {
+			chosen.props.set("unique-chip-id", vData(make([]byte, 8)))
+		}
+	}
+	// iPad DeviceTree carries a 1024x600 placeholder display-timing-info on disp0 (absent on
+	// iPhone) that conflicts with IOMobileFramebufferShim's panel dimensions.
+	if disp0 := findRegNode(tree, "disp0"); disp0 != nil {
+		disp0.props.del("display-timing-info")
+	}
+	for _, name := range droppedDTNodes {
+		dropRegNode(tree, name)
+	}
 }
 
 func buildRegistry(dt *dtNode) *regNode {
@@ -441,48 +516,11 @@ func buildRegistry(dt *dtNode) *regNode {
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
-	var find func(n *regNode, name string) *regNode
-	find = func(n *regNode, name string) *regNode {
-		if n.name == name {
-			return n
-		}
-		for _, c := range n.children {
-			if r := find(c, name); r != nil {
-				return r
-			}
-		}
-		return nil
-	}
-	// One Data volume holds everything here: without the separate User volume (and the
-	// sessions restore binds to it) the tree must not announce the split layout, or
-	// usermanagerd refuses to boot with no user sessions.
-	if fs := find(tree, "filesystems"); fs != nil {
-		fs.props.del("e-apfs")
-	}
-	var drop func(n *regNode, name string)
-	drop = func(n *regNode, name string) {
-		kept := n.children[:0]
-		for _, c := range n.children {
-			if c.name != name {
-				kept = append(kept, c)
-			}
-		}
-		n.children = kept
-		for _, c := range n.children {
-			drop(c, name)
-		}
-	}
-	// No Wi-Fi chip is emulated: with the tree's wlan node launchd loads wifid, which then
-	// never gets as far as serving its clients, and they wait for it forever. Without the
-	// node the job is not loaded and lookups of its services fail at once.
-	drop(tree, "wlan")
-	// No modem either: without the baseband node launchd loads CommCenter's non-cellular
-	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
-	// for a baseband that never boots.
-	drop(tree, "baseband")
+	sanitizeDeviceTree(tree)
+
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := find(tree, "disp0"); disp0 != nil {
+	if disp0 := findRegNode(tree, "disp0"); disp0 != nil {
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
@@ -561,6 +599,204 @@ func (s *ser) value(v value, last bool) {
 	}
 }
 
+func serializeRegistry(root *regNode) []byte {
+	s := &ser{out: []byte{0xd3, 0, 0, 0}}
+	s.value(nodeValue(root), true)
+	return s.out
+}
+
+func deserializeValue(b []byte, off int) (value, int, error) {
+	if off+4 > len(b) {
+		return nil, 0, fmt.Errorf("short OSSerializeBinary")
+	}
+	w := le.Uint32(b[off:])
+	off += 4
+	kind := w & 0x7F000000
+	n := int(w & 0x00FFFFFF)
+	switch kind {
+	case sString:
+		pad := (n + 3) &^ 3
+		if off+pad > len(b) {
+			return nil, 0, fmt.Errorf("short OSString")
+		}
+		s := vStr(string(b[off : off+n]))
+		return s, off + pad, nil
+	case sData:
+		pad := (n + 3) &^ 3
+		if off+pad > len(b) {
+			return nil, 0, fmt.Errorf("short OSData")
+		}
+		cp := make([]byte, n)
+		copy(cp, b[off:off+n])
+		return vData(cp), off + pad, nil
+	case sNumber:
+		if off+8 > len(b) {
+			return nil, 0, fmt.Errorf("short OSNumber")
+		}
+		v := le.Uint64(b[off:])
+		off += 8
+		if n == 32 {
+			return vU32(v), off, nil
+		}
+		return vNum(v), off, nil
+	case sBool:
+		return vBool(n != 0), off, nil
+	case sArray:
+		arr := make(vArray, 0, n)
+		for i := 0; i < n; i++ {
+			elem, next, err := deserializeValue(b, off)
+			if err != nil {
+				return nil, 0, err
+			}
+			arr = append(arr, elem)
+			off = next
+		}
+		return arr, off, nil
+	case sDict:
+		dict := make(vDict, 0, n)
+		for i := 0; i < n; i++ {
+			if off+4 > len(b) {
+				return nil, 0, fmt.Errorf("short OSDictionary key")
+			}
+			kw := le.Uint32(b[off:])
+			off += 4
+			if kw&0x7F000000 != sSymbol {
+				return nil, 0, fmt.Errorf("expected OSSymbol key, got %#x", kw)
+			}
+			kn := int(kw & 0x00FFFFFF)
+			kpad := (kn + 3) &^ 3
+			if off+kpad > len(b) {
+				return nil, 0, fmt.Errorf("short OSSymbol")
+			}
+			key := cstr(b[off : off+kn])
+			off += kpad
+			val, next, err := deserializeValue(b, off)
+			if err != nil {
+				return nil, 0, err
+			}
+			dict = append(dict, kv{key, val})
+			off = next
+		}
+		return dict, off, nil
+	default:
+		return nil, 0, fmt.Errorf("unsupported OSSerializeBinary tag %#x", w)
+	}
+}
+
+func valueToRegNode(v value) (*regNode, error) {
+	d, ok := v.(vDict)
+	if !ok {
+		return nil, fmt.Errorf("registry node is %T, want vDict", v)
+	}
+	strField := func(k string) (string, error) {
+		raw, idx := d.get(k)
+		if idx < 0 {
+			return "", fmt.Errorf("missing %s", k)
+		}
+		s, ok := raw.(vStr)
+		if !ok {
+			return "", fmt.Errorf("%s is %T", k, raw)
+		}
+		return string(s), nil
+	}
+	numField := func(k string) (uint64, error) {
+		raw, idx := d.get(k)
+		if idx < 0 {
+			return 0, fmt.Errorf("missing %s", k)
+		}
+		n, ok := raw.(vNum)
+		if !ok {
+			return 0, fmt.Errorf("%s is %T", k, raw)
+		}
+		return uint64(n), nil
+	}
+	name, err := strField("name")
+	if err != nil {
+		return nil, err
+	}
+	cls, err := strField("class")
+	if err != nil {
+		return nil, err
+	}
+	id, err := numField("id")
+	if err != nil {
+		return nil, err
+	}
+	planes, err := numField("planes")
+	if err != nil {
+		return nil, err
+	}
+	var chain []string
+	if rawChain, idx := d.get("chain"); idx >= 0 {
+		if arr, ok := rawChain.(vArray); ok {
+			for _, item := range arr {
+				if s, ok := item.(vStr); ok {
+					chain = append(chain, string(s))
+				}
+			}
+		}
+	}
+	var props vDict
+	if rawProps, idx := d.get("props"); idx >= 0 {
+		if pd, ok := rawProps.(vDict); ok {
+			props = pd
+		}
+	}
+	var children []*regNode
+	if rawKids, idx := d.get("children"); idx >= 0 {
+		if arr, ok := rawKids.(vArray); ok {
+			for _, item := range arr {
+				c, err := valueToRegNode(item)
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, c)
+			}
+		}
+	}
+	return &regNode{name: name, class: cls, chain: chain, id: id, planes: planes, props: props, children: children}, nil
+}
+
+func deserializeRegistry(b []byte) (*regNode, error) {
+	if len(b) < 8 || !bytes.Equal(b[:4], []byte{0xd3, 0, 0, 0}) {
+		return nil, fmt.Errorf("not an OSSerializeBinary registry")
+	}
+	val, _, err := deserializeValue(b, 4)
+	if err != nil {
+		return nil, err
+	}
+	return valueToRegNode(val)
+}
+
+// sanitizeRegistryFile upgrades an existing registry.bin in place when the original
+// DeviceTree.*.im4p is no longer on disk.
+func sanitizeRegistryFile(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	root, err := deserializeRegistry(b)
+	if err != nil {
+		return err
+	}
+	if tree := findRegNode(root, "device-tree"); tree != nil {
+		sanitizeDeviceTree(tree)
+	}
+	return writeAtomic(path, serializeRegistry(root), 0o644)
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func nodeValue(n *regNode) value {
 	var children vArray
 	for _, c := range n.children {
@@ -573,7 +809,7 @@ func nodeValue(n *regNode) value {
 		{"id", vNum(n.id)}, {"planes", vNum(n.planes)}, {"props", n.props}, {"children", children}}
 }
 
-// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
+// makeRegistry turns the device's DeviceTree (an IM4P, or its payload) into registry.bin.
 func makeRegistry(devicetree, out string) error {
 	b, err := os.ReadFile(devicetree)
 	if err != nil {
@@ -588,9 +824,7 @@ func makeRegistry(devicetree, out string) error {
 	if err != nil {
 		return err
 	}
-	s := &ser{out: []byte{0xd3, 0, 0, 0}}
-	s.value(nodeValue(buildRegistry(dt)), true)
-	return os.WriteFile(out, s.out, 0o644)
+	return writeAtomic(out, serializeRegistry(buildRegistry(dt)), 0o644)
 }
 
 func registryCmd(args []string) error {

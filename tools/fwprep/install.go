@@ -122,6 +122,55 @@ func install(args []string) error {
 	return nil
 }
 
+// refreshRoot repairs an already-unpacked root in place after an APK upgrade: regenerates
+// registry.bin from DeviceTree.*.im4p (or sanitizes the existing registry.bin if firmware/
+// was removed), removes any legacy /Applications/irisin.app symlink, re-prunes launchd.plist
+// from launchd.plist.orig, updates iDroid/Irisin launchd jobs, and refreshes disabled.plist.
+func refreshRoot(root, firmware string) error {
+	reg := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
+	rebuilt := false
+	if firmware != "" {
+		if members, err := resolveFirmwareMembers(firmware); err == nil {
+			if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
+				return err
+			}
+			if err := makeRegistry(filepath.Join(firmware, members.deviceTree), reg); err != nil {
+				return fmt.Errorf("registry: %w", err)
+			}
+			rebuilt = true
+		}
+	}
+	if !rebuilt {
+		if _, err := os.Stat(reg); err == nil {
+			if err := sanitizeRegistryFile(reg); err != nil {
+				return fmt.Errorf("sanitize registry: %w", err)
+			}
+		}
+	}
+	irisinLink := filepath.Join(root, "Applications/irisin.app")
+	if fi, err := os.Lstat(irisinLink); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		os.Remove(irisinLink)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		return err
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		return err
+	}
+	return disableDaemons(filepath.Join(root, "private/var/db/com.apple.xpc.launchd"))
+}
+
+func refreshCmd(args []string) error {
+	fl := flag.NewFlagSet("refresh", flag.ExitOnError)
+	root := fl.String("root", "", "the root")
+	firmware := fl.String("firmware", "", "optional directory of the downloaded members")
+	fl.Parse(args)
+	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	return refreshRoot(*root, *firmware)
+}
+
 func step(name string) { fmt.Println("step", name) }
 
 func progressBytes(files, bytes int64) { fmt.Printf("progress %d %d\n", bytes, files) }

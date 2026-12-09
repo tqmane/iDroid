@@ -9,6 +9,8 @@
 //	                                                         (data.go; scripts/prepare-data.sh)
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
+//	fwprep refresh -root DIR [-firmware DIR]                 in-place upgrade repair of registry &
+//	                                                         launchd cache without re-unpacking
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //
 // Progress goes to stdout, one line at a time, for the app to show:
@@ -44,6 +46,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "refresh":
+		err = refreshCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -62,6 +66,7 @@ func usage() {
        fwprep cache [-from SRC | -patch-only] DIR
        fwprep registry DEVICETREE OUT.bin
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR`)
+       fwprep job -root DIR
+       fwprep refresh -root DIR [-firmware DIR]`)
 	os.Exit(2)
 }

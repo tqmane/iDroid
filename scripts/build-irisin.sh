@@ -15,6 +15,48 @@ if [ ! -d "$IRISIN_SRC/.git" ]; then
     git clone --depth 1 --branch "$IRISIN_REF" "$IRISIN_URL" "$IRISIN_SRC"
 fi
 
+# On iOS 27 under ikernel, LaunchServices registers unsigned apps from MCMAppContainer
+# (/private/var/containers/Bundle/Application/<UUID>/irisin.app) while irisind runs from
+# /var/jb/usr/libexec/irisind. Teach DaemonLink to detect the rootless daemon directly and
+# PeerAuthenticator to accept the root-owned container-registered Irisin app binary (after
+# kernel audit_token entitlement verification has already succeeded).
+python3 - "$IRISIN_SRC" << 'PY'
+import os, sys
+
+src = sys.argv[1]
+
+daemon_link = os.path.join(src, "Packages/IrisinKit/Sources/IrisinClient/DaemonLink.swift")
+with open(daemon_link, "r", encoding="utf-8") as f:
+    text = f.read()
+needle = "    public static func daemonIsInstalled(besideBundleAt bundle: URL) -> Bool {\n"
+patch = (
+    needle
+    + '        if access("/var/jb/usr/libexec/irisind", F_OK) == 0 || access("/private/var/jb/usr/libexec/irisind", F_OK) == 0 {\n'
+    + "            return true\n"
+    + "        }\n"
+)
+if 'access("/var/jb/usr/libexec/irisind", F_OK)' not in text:
+    assert needle in text, f"{daemon_link}: expected daemonIsInstalled signature not found"
+    text = text.replace(needle, patch, 1)
+    with open(daemon_link, "w", encoding="utf-8") as f:
+        f.write(text)
+
+peer_auth = os.path.join(src, "IrisinDaemon/PeerAuthenticator.swift")
+with open(peer_auth, "r", encoding="utf-8") as f:
+    text = f.read()
+needle = "        if clientPaths.contains(clientPath), isTrustedExecutable(clientPath) {\n"
+patch = (
+    '        let isContainerApp = clientPath.hasPrefix("/private/var/containers/Bundle/Application/")\n'
+    '            && clientPath.hasSuffix("/irisin.app/irisin")\n'
+    "        if clientPaths.contains(clientPath) || isContainerApp, isTrustedExecutable(clientPath) {\n"
+)
+if "isContainerApp" not in text:
+    assert needle in text, f"{peer_auth}: expected clientPaths check not found"
+    text = text.replace(needle, patch, 1)
+    with open(peer_auth, "w", encoding="utf-8") as f:
+        f.write(text)
+PY
+
 make -C "$IRISIN_SRC" compile \
     CONFIGURATION=Release \
     DERIVED_DATA="$DERIVED_DATA" \

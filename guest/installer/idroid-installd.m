@@ -1,6 +1,6 @@
 // The app installer: puts the apps the Android side unpacked from IPA files into iOS,
-// and ensures preinstalled bootstrap apps (Irisin under /private/var/jb) are registered
-// with LaunchServices on boot.
+// and registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) into an
+// MCMAppContainer asynchronously after SpringBoard's Home Screen is already up.
 //
 // The app (app/src/.../Installer.java) unpacks an IPA's Payload/ into the inbox,
 // /private/var/mobile/Media/iDroidInbox/NAME (as NAME.part, renamed when whole), then writes
@@ -17,8 +17,9 @@
 // decrypt them.
 //
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
-// Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
-// to end its boot animation. The app removes the file before it boots iOS.
+// Apple logo boot screen gone): it writes kHomeReady immediately on
+// com.apple.springboard.finishedstartup, which the app watches (HomeReady.java) to end its
+// boot animation. The app removes the file before it boots iOS.
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -26,8 +27,8 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <notify.h>
+#include <pthread.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 @interface LSApplicationWorkspace : NSObject
@@ -48,18 +49,10 @@ extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRe
                             CFStringRef alertMessage, CFStringRef defaultButtonTitle)
     __asm__("_CFUserNotificationDisplayNotice");
 
-typedef void* SpawnActions;
-extern int spawnActionsInit(SpawnActions* actions) __asm__("_posix_spawn_file_actions_init");
-extern int spawnActionsDestroy(SpawnActions* actions) __asm__("_posix_spawn_file_actions_destroy");
-extern int spawnActionsAddOpen(SpawnActions* actions, int fd, const char* path, int oflag, mode_t mode)
-    __asm__("_posix_spawn_file_actions_addopen");
-extern int spawnProcess(pid_t* pid, const char* path, const SpawnActions* actions,
-                        const void* attrp, char* const argv[], char* const envp[])
-    __asm__("_posix_spawn");
-
 static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void ensureMobileDir(const char* path) {
   struct stat st;
@@ -70,67 +63,106 @@ static void ensureMobileDir(const char* path) {
   if (mkdir(path, 0755) == 0) lchown(path, 501, 501);
 }
 
-// Registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) when bundled in the
-// root. Runs irisin-install's rebuildIconCache first; if LaunchServices still does not list
-// wiki.qaq.irisin, exposes /Applications/irisin.app as a symlink to the rootless bundle (so
-// realpath keeps /private/var/jb/Applications/irisin.app/irisin for irisind's PeerAuthenticator)
-// and rebuilds the system app database.
-static void ensureIrisin(void) {
-  static const char kIrisinApp[] = "/private/var/jb/Applications/irisin.app";
-  static const char kIrisinInfo[] = "/private/var/jb/Applications/irisin.app/Info.plist";
-  static const char kIrisinHelper[] = "/private/var/jb/usr/libexec/irisin-install";
-  if (access(kIrisinInfo, R_OK) != 0) return;
+static void removeStaleIrisinSymlink(void) {
+  struct stat st;
+  if (lstat("/Applications/irisin.app", &st) == 0 && S_ISLNK(st.st_mode)) {
+    unlink("/Applications/irisin.app");
+  }
+}
 
+static void fixRootOwnedBundlePermissions(NSString* rootPath) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  lchown(rootPath.fileSystemRepresentation, 0, 0);
+  chmod(rootPath.fileSystemRepresentation, 0755);
+  for (NSString* rel in [fm enumeratorAtPath:rootPath]) {
+    NSString* full = [rootPath stringByAppendingPathComponent:rel];
+    const char* cpath = full.fileSystemRepresentation;
+    struct stat st;
+    if (lstat(cpath, &st) != 0) continue;
+    lchown(cpath, 0, 0);
+    if (!S_ISLNK(st.st_mode)) chmod(cpath, 0755);
+  }
+}
+
+static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
+  BOOL existed = NO;
+  return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
+}
+
+// Registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) into an
+// MCMAppContainer so iOS 27's installd/lsd exposes it on the Home Screen while keeping the
+// full /private/var/jb rootless bootstrap intact for irisind. Runs only in the background
+// after kHomeReady is already written so it never delays boot or the Home Screen transition.
+static void ensureIrisin(void) {
+  NSString* srcApp = @"/private/var/jb/Applications/irisin.app";
+  NSString* srcExe = [srcApp stringByAppendingPathComponent:@"irisin"];
+  if (access([srcApp stringByAppendingPathComponent:@"Info.plist"].fileSystemRepresentation, R_OK) != 0) return;
+
+  pthread_mutex_lock(&g_install_lock);
+  removeStaleIrisinSymlink();
   ensureMobileDir("/private/var/mobile");
   ensureMobileDir("/private/var/mobile/Documents");
   ensureMobileDir("/private/var/mobile/Documents/wiki.qaq.irisin");
 
+  NSError* err = nil;
+  NSURL* bundle = container(@"MCMAppContainer", @"wiki.qaq.irisin", &err);
+  if (!bundle || !container(@"MCMAppDataContainer", @"wiki.qaq.irisin", &err)) {
+    NSLog(@"Irisin container unavailable: %@", err.localizedDescription);
+    pthread_mutex_unlock(&g_install_lock);
+    return;
+  }
+
+  NSString* dstApp = [bundle.path stringByAppendingPathComponent:@"irisin.app"];
+  NSString* dstExe = [dstApp stringByAppendingPathComponent:@"irisin"];
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  if ([ws applicationIsInstalled:@"wiki.qaq.irisin"]) return;
-
-  if (access(kIrisinHelper, X_OK) == 0) {
-    static const char kJobFile[] = "/private/var/tmp/irisin-rebuild.json";
-    static const char kJobJson[] = "{\"rebuildIconCache\":{}}\n";
-    int jfd = open(kJobFile, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (jfd >= 0) {
-      (void)write(jfd, kJobJson, sizeof kJobJson - 1);
-      close(jfd);
-      SpawnActions fa = NULL;
-      if (spawnActionsInit(&fa) == 0) {
-        spawnActionsAddOpen(&fa, STDIN_FILENO, kJobFile, O_RDONLY, 0);
-        spawnActionsAddOpen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        char* const argv[] = {(char*)kIrisinHelper, NULL};
-        char* const envp[] = {(char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                              (char*)"DISABLE_TWEAKS=1", NULL};
-        pid_t pid = 0;
-        if (spawnProcess(&pid, kIrisinHelper, &fa, NULL, argv, envp) == 0 && pid > 0) {
-          int status = 0;
-          (void)waitpid(pid, &status, 0);
-        }
-        spawnActionsDestroy(&fa);
-      }
-      unlink(kJobFile);
-    }
+  NSData* srcBytes = [NSData dataWithContentsOfFile:srcExe];
+  NSData* dstBytes = [NSData dataWithContentsOfFile:dstExe];
+  struct stat exeSt;
+  bool upToDate = srcBytes != nil && dstBytes != nil && [srcBytes isEqualToData:dstBytes]
+      && stat(dstExe.fileSystemRepresentation, &exeSt) == 0
+      && exeSt.st_uid == 0 && (exeSt.st_mode & S_IXUSR) != 0 && (exeSt.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+  if (upToDate && [ws applicationIsInstalled:@"wiki.qaq.irisin"]) {
+    pthread_mutex_unlock(&g_install_lock);
+    return;
   }
 
-  if (![ws applicationIsInstalled:@"wiki.qaq.irisin"]) {
-    struct stat st;
-    if (lstat("/Applications/irisin.app", &st) != 0) {
-      (void)symlink(kIrisinApp, "/Applications/irisin.app");
-    }
-    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSString* staged = [bundle.path stringByAppendingPathComponent:@"irisin.app.new"];
+  [fm removeItemAtPath:staged error:nil];
+  if (![fm copyItemAtPath:srcApp toPath:staged error:&err]) {
+    NSLog(@"Irisin bundle copy failed: %@", err.localizedDescription);
+    pthread_mutex_unlock(&g_install_lock);
+    return;
   }
-  NSLog(@"Irisin registration checked (installed=%d)", [ws applicationIsInstalled:@"wiki.qaq.irisin"]);
+  lchown(bundle.path.fileSystemRepresentation, 0, 0);
+  chmod(bundle.path.fileSystemRepresentation, 0755);
+  fixRootOwnedBundlePermissions(staged);
+
+  for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
+    if ([old.pathExtension isEqualToString:@"app"])
+      [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
+  }
+  if (![fm moveItemAtPath:staged toPath:dstApp error:&err]) {
+    [fm removeItemAtPath:staged error:nil];
+    NSLog(@"Irisin bundle commit failed: %@", err.localizedDescription);
+    pthread_mutex_unlock(&g_install_lock);
+    return;
+  }
+
+  NSDate* t0 = [NSDate date];
+  [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+  NSLog(@"Irisin registered in %.1f s (installed=%d)", -t0.timeIntervalSinceNow,
+        [ws applicationIsInstalled:@"wiki.qaq.irisin"]);
+  pthread_mutex_unlock(&g_install_lock);
 }
 
-// kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
-// appear by its name).
+// kHomeReady once SpringBoard says it has finished starting (written whole immediately so the
+// Android panel fades out the boot animation without waiting on background app registration).
 static void watchHome(void) {
   static int token;
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
     (void)t;
-    ensureIrisin();
     mkdir("/private/var/idroid", 0755);
     char part[sizeof kHomeReady + 5];
     snprintf(part, sizeof part, "%s.part", kHomeReady);
@@ -141,6 +173,11 @@ static void watchHome(void) {
       NSLog(@"%s: %s", kHomeReady, strerror(errno));
     else
       NSLog(@"the Home Screen is up");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      @autoreleasepool {
+        ensureIrisin();
+      }
+    });
   });
 }
 
@@ -186,11 +223,6 @@ static NSString* executableProblem(NSString* path) {
   return nil;
 }
 
-static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
-  BOOL existed = NO;
-  return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
-}
-
 // Installs the entry (a directory with Payload/X.app). Returns why not, or nil when it did.
 static NSString* installEntry(NSString* entry, NSString** name) {
   NSFileManager* fm = NSFileManager.defaultManager;
@@ -212,20 +244,27 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   chmod(app.fileSystemRepresentation, 0755);
   for (NSString* rel in [fm enumeratorAtPath:app]) chmod([app stringByAppendingPathComponent:rel].fileSystemRepresentation, 0755);
 
+  pthread_mutex_lock(&g_install_lock);
   NSError* err = nil;
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
-  if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
+  if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err)) {
+    pthread_mutex_unlock(&g_install_lock);
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
+  }
   for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil])  // an update: its data stays
     if ([old.pathExtension isEqualToString:@"app"]) [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
-  if (![fm moveItemAtPath:app toPath:[bundle.path stringByAppendingPathComponent:apps[0]] error:&err])
+  if (![fm moveItemAtPath:app toPath:[bundle.path stringByAppendingPathComponent:apps[0]] error:&err]) {
+    pthread_mutex_unlock(&g_install_lock);
     return err.localizedDescription;
+  }
 
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   NSDate* t0 = [NSDate date];
   [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
   NSLog(@"%@ installed, LaunchServices rebuilt in %.1f s", bundleID, -t0.timeIntervalSinceNow);
-  return [ws applicationIsInstalled:bundleID] ? nil : @"LaunchServices did not register it.";
+  BOOL installed = [ws applicationIsInstalled:bundleID];
+  pthread_mutex_unlock(&g_install_lock);
+  return installed ? nil : @"LaunchServices did not register it.";
 }
 
 // Installs every whole entry of the inbox, oldest first (names start with the time).
@@ -245,9 +284,16 @@ static void scan(void) {
 
 int main(void) {
   @autoreleasepool {
+    removeStaleIrisinSymlink();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
-    ensureIrisin();
+    if (access(kHomeReady, F_OK) == 0) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+          ensureIrisin();
+        }
+      });
+    }
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
     struct stat st;

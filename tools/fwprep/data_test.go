@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -178,6 +179,14 @@ func TestPruneLaunchdCache(t *testing.T) {
 				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
 				"MachServices": map[string]any{"com.apple.duetactivityscheduler": true},
 			},
+			"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist": map[string]any{
+				"Label":     "com.apple.fairplayd.A2",
+				"KeepAlive": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.studentd.plist": map[string]any{
+				"Label":     "com.apple.studentd",
+				"RunAtLoad": true,
+			},
 			"/System/Library/LaunchDaemons/com.apple.mobile.installd.plist": map[string]any{
 				"Label":        "com.apple.mobile.installd",
 				"Program":      "/usr/libexec/installd",
@@ -231,8 +240,14 @@ func TestPruneLaunchdCache(t *testing.T) {
 		t.Fatalf("core SpringBoard modified: %#v", sb)
 	}
 
-	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.dasd.plist"]; ok {
-		t.Fatalf("dasd was not removed from LaunchDaemons")
+	for _, removedKey := range []string{
+		"/System/Library/LaunchDaemons/com.apple.dasd.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
+		"/System/Library/LaunchDaemons/com.apple.studentd.plist",
+	} {
+		if _, ok := lds[removedKey]; ok {
+			t.Fatalf("%s was not removed from LaunchDaemons", removedKey)
+		}
 	}
 
 	inst := lds["/System/Library/LaunchDaemons/com.apple.mobile.installd.plist"].(map[string]any)
@@ -258,5 +273,156 @@ func TestPruneLaunchdCache(t *testing.T) {
 	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("re-prune from .orig: %v", err)
+	}
+}
+
+func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
+	// Synthetic iPad (J310AP) DeviceTree containing all iPad-specific quirks:
+	// product.multiuser-sessions=1, disp0.display-timing-info=[1024x600], dispext0/dcpext/...,
+	// filesystems.e-apfs, and chosen non-placeholder chip-id/board-id/unique-chip-id.
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("iPad14,1\x00")},
+			{name: "target-sub-type", value: []byte("J310AP\x00")},
+			{name: "compatible", value: []byte("J310AP\x00iPad14,1\x00AppleARM\x00")},
+			{name: "serial-number", placeholder: true},
+		},
+		children: []*dtNode{
+			{
+				props: []dtProp{
+					{name: "name", value: []byte("chosen\x00")},
+					{name: "chip-id", value: make([]byte, 4)},
+					{name: "board-id", value: make([]byte, 4)},
+					{name: "unique-chip-id", value: make([]byte, 8)},
+				},
+			},
+			{
+				props: []dtProp{
+					{name: "name", value: []byte("product\x00")},
+					{name: "multiuser-sessions", value: u32(1)},
+				},
+			},
+			{
+				props: []dtProp{
+					{name: "name", value: []byte("filesystems\x00")},
+					{name: "e-apfs", value: []byte{1}},
+				},
+			},
+			{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{
+						props: []dtProp{
+							{name: "name", value: []byte("disp0\x00")},
+							{name: "device_type", value: []byte("display-subsystem\x00")},
+							{name: "display-timing-info", value: make([]byte, 32)},
+						},
+					},
+					{props: []dtProp{{name: "name", value: []byte("dispext0\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dcpext\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dcpext-expert\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dart-dcpext\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dart-dispext0\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dp-audio1\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("wlan\x00")}}},
+				},
+			},
+		},
+	}
+
+	reg := buildRegistry(dt)
+	bin1 := serializeRegistry(reg)
+
+	// Verify exact OSSerializeBinary round-trip bijection.
+	roundTrip, err := deserializeRegistry(bin1)
+	if err != nil {
+		t.Fatalf("deserializeRegistry: %v", err)
+	}
+	bin2 := serializeRegistry(roundTrip)
+	if !bytes.Equal(bin1, bin2) {
+		t.Fatalf("OSSerializeBinary round-trip mismatch (%d vs %d bytes)", len(bin1), len(bin2))
+	}
+
+	tree := findRegNode(roundTrip, "device-tree")
+	if tree == nil {
+		t.Fatal("missing device-tree node")
+	}
+	if prod := findRegNode(tree, "product"); prod == nil {
+		t.Fatal("missing product")
+	} else if _, i := prod.props.get("multiuser-sessions"); i >= 0 {
+		t.Fatal("product still has multiuser-sessions")
+	}
+	if disp0 := findRegNode(tree, "disp0"); disp0 == nil {
+		t.Fatal("missing disp0")
+	} else if _, i := disp0.props.get("display-timing-info"); i >= 0 {
+		t.Fatal("disp0 still has display-timing-info")
+	}
+	for _, dropped := range droppedDTNodes {
+		if findRegNode(tree, dropped) != nil {
+			t.Fatalf("unemulated node %s was not dropped", dropped)
+		}
+	}
+	if chosen := findRegNode(tree, "chosen"); chosen == nil {
+		t.Fatal("missing chosen")
+	} else {
+		if v, _ := chosen.props.get("display-scale"); !bytes.Equal([]byte(v.(vData)), u32(2)) {
+			t.Fatalf("iPad display-scale = %x, want 2", v)
+		}
+		if v, _ := chosen.props.get("chip-id"); !bytes.Equal([]byte(v.(vData)), make([]byte, 4)) {
+			t.Fatalf("chosen chip-id = %x, want 0", v)
+		}
+	}
+
+	// Simulate an older root without firmware/ left on disk (dirty registry.bin + legacy
+	// /Applications/irisin.app symlink) and verify refreshRoot repairs it in place.
+	root := t.TempDir()
+	regPath := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
+	if err := os.MkdirAll(filepath.Dir(regPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Inject dirty properties back into roundTrip and write to regPath.
+	findRegNode(tree, "product").props.set("multiuser-sessions", vData(u32(1)))
+	findRegNode(tree, "disp0").props.set("display-timing-info", vData(make([]byte, 32)))
+	findRegNode(tree, "chosen").props.set("chip-id", vData(u32(0x8110)))
+	armIO := findRegNode(tree, "arm-io")
+	armIO.children = append(armIO.children, &regNode{name: "dispext0", class: "IOService", chain: base, planes: 2, id: 999})
+	if err := os.WriteFile(regPath, serializeRegistry(roundTrip), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "Applications"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/private/var/jb/Applications/irisin.app", filepath.Join(root, "Applications/irisin.app")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshRoot(root, ""); err != nil {
+		t.Fatalf("refreshRoot: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "Applications/irisin.app")); !os.IsNotExist(err) {
+		t.Fatalf("legacy /Applications/irisin.app symlink still exists: %v", err)
+	}
+	repairedBytes, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := deserializeRegistry(repairedBytes)
+	if err != nil {
+		t.Fatalf("deserialize repaired: %v", err)
+	}
+	rtree := findRegNode(repaired, "device-tree")
+	if _, i := findRegNode(rtree, "product").props.get("multiuser-sessions"); i >= 0 {
+		t.Fatal("repaired registry still has multiuser-sessions")
+	}
+	if _, i := findRegNode(rtree, "disp0").props.get("display-timing-info"); i >= 0 {
+		t.Fatal("repaired registry still has display-timing-info")
+	}
+	if findRegNode(rtree, "dispext0") != nil {
+		t.Fatal("repaired registry still has dispext0")
+	}
+	if v, _ := findRegNode(rtree, "chosen").props.get("chip-id"); !bytes.Equal([]byte(v.(vData)), make([]byte, 4)) {
+		t.Fatalf("repaired chosen chip-id = %x, want 0", v)
 	}
 }

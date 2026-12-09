@@ -54,11 +54,8 @@ static float g_alpha = 0;                     // how much the layer shows (Java'
 static int64_t g_frames;                      // frames the host has sent, all told
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
-static int g_on_screen;                       // a live frame of this client's is the layer's buffer
-static int g_retained_on_screen;              // last known buffer re-attached after returning from background
+static int g_on_screen;                       // a frame of this client's is the layer's buffer
 static uint32_t g_on_screen_seq;
-static uint64_t g_last_buffer_id;
-static int g_has_last_buffer;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
@@ -118,7 +115,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
-  int visible = g_shown && (g_on_screen || g_retained_on_screen) && g_alpha > 0;
+  int visible = g_shown && g_on_screen && g_alpha > 0;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
@@ -147,7 +144,6 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     ++g_layer->holds;
     ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     g_on_screen = 1;
-    g_retained_on_screen = 0;
     g_on_screen_seq = seq;
     g_frame_width = width, g_frame_height = height;
   }
@@ -163,8 +159,6 @@ static void forget_buffers(void) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
   }
-  g_has_last_buffer = 0;
-  g_retained_on_screen = 0;
 }
 
 static void serve(int fd) {
@@ -172,7 +166,6 @@ static void serve(int fd) {
   g_client = fd;
   ++g_generation;
   g_on_screen = 0;
-  g_retained_on_screen = 0;
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -220,8 +213,6 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       if (b) {
         ++g_frames;
-        g_last_buffer_id = id;
-        g_has_last_buffer = 1;
         apply(b->buffer, b->width, b->height, fence, p.c);
       } else {
         if (fence >= 0) close(fence);
@@ -276,7 +267,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   if (g_layer) layer_drop(g_layer);
   if (g_window) ANativeWindow_release(g_window);
   g_layer = NULL;
-  g_retained_on_screen = 0;
   g_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
   ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
   if (control) {
@@ -288,30 +278,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   // The frame that was on the old layer went with it.
   if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
   g_on_screen = 0;
-  // Re-attach the last known GPU buffer immediately when returning from background so an idle
-  // Home Screen shows right away without waiting for iOS to dirty a pixel.
-  if (g_layer && g_client >= 0 && g_has_last_buffer) {
-    struct Buffer* b = NULL;
-    for (int i = 0; i < kBuffers; ++i)
-      if (g_buffers[i].buffer && g_buffers[i].id == g_last_buffer_id) b = &g_buffers[i];
-    if (b && b->buffer) {
-      g_retained_on_screen = 1;
-      g_frame_width = b->width, g_frame_height = b->height;
-      ASurfaceTransaction* t = ASurfaceTransaction_create();
-      ASurfaceTransaction_setBuffer(t, g_layer->control, b->buffer, -1);
-      ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-      if (g_width > 0 && g_height > 0) {
-        ARect source = {0, 0, (int32_t)b->width, (int32_t)b->height};
-        ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-        ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
-      }
-      set_shown(t);
-      ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
-      set_rate(t);
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
-    }
-  }
   send_showing();
   if (!g_started) {
     g_started = 1;
@@ -350,7 +316,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    if ((g_on_screen || g_retained_on_screen) && g_width > 0 && g_height > 0) {
+    if (g_on_screen && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
