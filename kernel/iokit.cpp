@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "device.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -58,7 +59,7 @@ constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
 // The built-in panel the framebuffer service reports (iPhone14,7).
-constexpr uint32_t kPanelWidth = 1170, kPanelHeight = 2532, kPanelPpi = 460;
+constexpr uint32_t kPanelWidth = IDROID_PANEL_WIDTH, kPanelHeight = IDROID_PANEL_HEIGHT, kPanelPpi = IDROID_PANEL_PPI;
 bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
 // ---- values (OSObject trees) ---------------------------------------------------------------

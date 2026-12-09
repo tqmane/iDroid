@@ -5,6 +5,11 @@ project(idroid LANGUAGES CXX ASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(IDROID_IPAD "Build ikernel for iPad14,1 (iPadOS 27.2.1)" OFF)
+if(IDROID_IPAD)
+  add_compile_definitions(IDROID_IPAD=1)
+endif()
+
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 

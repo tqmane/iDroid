@@ -10,12 +10,35 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
-// The IPSW's members the app downloads (FirmwareDownload.java).
-const (
-	systemImage  = "141-10327-223.dmg.aea"
-	cryptexImage = "141-09773-235.dmg.aea"
-	deviceTree   = "DeviceTree.d27ap.im4p"
-)
+type firmwareMembers struct {
+	system     string
+	cryptex    string
+	deviceTree string
+}
+
+// The IPSW's members the app downloads (FirmwareDownload.java), for the iPhone (iPhone14,7)
+// and iPad (iPad14,1) builds on 27.2.1 (24B156).
+var knownFirmwares = []firmwareMembers{
+	{
+		system:     "141-10327-223.dmg.aea",
+		cryptex:    "141-09773-235.dmg.aea",
+		deviceTree: "DeviceTree.d27ap.im4p",
+	},
+	{
+		system:     "141-10472-224.dmg.aea",
+		cryptex:    "141-09336-234.dmg.aea",
+		deviceTree: "DeviceTree.j310ap.im4p",
+	},
+}
+
+func resolveFirmwareMembers(dir string) (firmwareMembers, error) {
+	for _, m := range knownFirmwares {
+		if _, err := os.Stat(filepath.Join(dir, m.deviceTree)); err == nil {
+			return m, nil
+		}
+	}
+	return knownFirmwares[0], fmt.Errorf("no known DeviceTree.*.im4p in %s", dir)
+}
 
 // install makes a root ikernel boots out of the downloaded members, in `root`, which must
 // not exist yet or be what an interrupted install left (it is started over).
@@ -29,6 +52,10 @@ func install(args []string) error {
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
 	}
+	members, err := resolveFirmwareMembers(*firmware)
+	if err != nil {
+		return err
+	}
 	img := func(name string) string { return filepath.Join(*firmware, name) }
 	if err := os.RemoveAll(*root); err != nil {
 		return err
@@ -36,7 +63,7 @@ func install(args []string) error {
 
 	// The System volume, with what restore leaves of the Data volume under private/var.
 	step("system")
-	im, err := openImage(img(systemImage))
+	im, err := openImage(img(members.system))
 	if err != nil {
 		return err
 	}
@@ -49,7 +76,7 @@ func install(args []string) error {
 
 	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
 	step("cryptex")
-	im, err = openImage(img(cryptexImage))
+	im, err = openImage(img(members.cryptex))
 	if err != nil {
 		return err
 	}
@@ -70,7 +97,7 @@ func install(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
 		return err
 	}
-	if err := makeRegistry(img(deviceTree), reg); err != nil {
+	if err := makeRegistry(img(members.deviceTree), reg); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
 
@@ -86,7 +113,7 @@ func install(args []string) error {
 		}
 	}
 	if !*keep {
-		for _, name := range []string{systemImage, cryptexImage} {
+		for _, name := range []string{members.system, members.cryptex} {
 			os.Remove(img(name))
 			os.Remove(img(name) + ".key")
 		}

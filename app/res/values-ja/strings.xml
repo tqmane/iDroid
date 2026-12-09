@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iDroid</string>
+    <string name="status_first_boot">iOS を初回起動しています</string>
+    <string name="status_first_boot_detail">初回は約1分かかります。次回以降は高速に起動します。</string>
+    <string name="status_failed">iOS を起動できませんでした</string>
+    <string name="status_failed_detail">ログ: files/ikernel.log</string>
+
+    <string name="setup_step">ステップ %1$d / %2$d</string>
+    <string name="next">次へ</string>
+    <string name="back">戻る</string>
+    <string name="retry">再チェック</string>
+
+    <string name="welcome_title">iDroid へようこそ</string>
+    <string name="welcome_body">iDroid は iPhone のシステムである iOS をこのアプリ内で直接実行します。\n\n初回起動の前に端末の互換性を確認し、Apple のサーバーから iOS ファームウェア（約 %1$s）をダウンロードして展開します。ファームウェアは Apple のソフトウェアであり、ダウンロードすることで Apple のライセンス条件に同意したものとみなされます。\n\n初回のみ時間がかかりますが、ダウンロード中は他のアプリに切り替えても構いません。</string>
+    <string name="welcome_start">はじめる</string>
+
+    <string name="device_title">この端末のチェック</string>
+    <string name="device_body">iOS はこの端末の CPU 上で直接動作するため、以下の要件が必要です：</string>
+    <string name="device_cpu">プロセッサ</string>
+    <string name="device_cpu_ok">iOS が使用する命令セットに対応した 64 ビット ARM</string>
+    <string name="device_cpu_bad">不足: %1$s（このプロセッサでは iOS を実行できません）</string>
+    <string name="device_cpu_not64">64 ビット ARM プロセッサではないため実行できません。</string>
+    <string name="device_kernel">Linux カーネル</string>
+    <string name="device_kernel_ok">%1$s</string>
+    <string name="device_kernel_bad">%1$s: 5.13 以降が必要です。</string>
+    <string name="device_memory">メモリ</string>
+    <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_low">%1$s: 8 GB 以上を推奨します。動作が遅くなるか強制終了される場合があります。</string>
+    <string name="device_storage">空きストレージ</string>
+    <string name="device_storage_ok">空き %1$s</string>
+    <string name="device_storage_low">空き %1$s: %2$s 必要です。容量を空けてから再チェックしてください。</string>
+    <string name="device_storage_installed">空き %1$s（ファームウェア展開済み）</string>
+    <string name="device_unsupported">この端末では iOS を実行できません。</string>
+
+    <string name="gpu_title">グラフィックス</string>
+    <string name="gpu_body">対応している場合は端末の GPU で iOS を描画します。非対応の場合は CPU 描画（低速）になります。</string>
+    <string name="gpu_checking">GPU を確認しています…</string>
+    <string name="gpu_ok">GPU ハードウェア描画に対応しています。</string>
+    <string name="gpu_no_host">このビルドには GPU サポートが含まれていないため CPU で描画します。</string>
+    <string name="gpu_refused">この GPU は利用できないため CPU で描画します（低速）。</string>
+
+    <string name="background_title">バックグラウンド実行</string>
+    <string name="background_body">iOS は多数のプロセスを起動します。Android の「子プロセス制限（32 プロセス上限 / Phantom Process）」が有効のままだと iOS が強制終了されるため、解除が必要です。</string>
+    <string name="phantom_item">子プロセス制限</string>
+    <string name="phantom_off">解除済み</string>
+    <string name="phantom_adb_confirmed">ADB で解除済み</string>
+    <string name="phantom_on">有効（iOS が停止します）</string>
+    <string name="phantom_not_needed">この Android バージョンには制限がありません。</string>
+    <string name="phantom_how_settings">開発者向けオプションで<b>子プロセスの制限を無効にする</b>をオンにしてから戻ってきてください。</string>
+    <string name="phantom_how_devoptions">開発者向けオプションが非表示です。<b>端末情報</b>を開き、<b>ビルド番号</b>を7回タップしてから戻ってきてください。</string>
+    <string name="phantom_how_adb">このバージョンでは PC の ADB（USB デバッグ有効）から以下のコマンドを実行して解除してください：</string>
+    <string name="phantom_how_adb_fallback">スイッチが見当たらない場合は ADB で解除できます：</string>
+    <string name="phantom_open_devoptions">開発者向けオプションを開く</string>
+    <string name="phantom_open_about">端末情報を開く</string>
+    <string name="phantom_copy">コマンドをコピー</string>
+    <string name="phantom_copied">コピーしました</string>
+    <string name="phantom_did_adb">ADB で解除した</string>
+    <string name="phantom_adb_xiaomi">Xiaomi / Redmi / POCO 端末では開発者向けオプションの<b>USB デバッグ（セキュリティ設定）</b>もオンにしてください。</string>
+    <string name="phantom_adb_note">ADB で設定した上限値はアプリから読み取れません。端末再起動後にリセットされた場合は再実行してください。</string>
+    <string name="battery_item">バッテリー最適化</string>
+    <string name="battery_off">iDroid は制限なし</string>
+    <string name="battery_on">有効（バックグラウンドで停止される可能性があります）</string>
+    <string name="battery_allow">バックグラウンド実行を許可</string>
+    <string name="vendor_hint">OnePlus / OPPO (ColorOS・OxygenOS) / Xiaomi / vivo 等の端末では、「アプリ情報 → バッテリー使用量」で「バックグラウンド動作を許可」をオンにし、履歴画面（マルチタスク画面）で iDroid をロックすると裏での強制終了を防げます。</string>
+
+    <string name="firmware_title">iOS ファームウェア</string>
+    <string name="firmware_body">%3$s 向け iOS %1$s (%2$s) を Apple のサーバーから必要な部分のみダウンロードします（計 %4$s）。</string>
+    <string name="firmware_installed">ファームウェアは準備完了しています。</string>
+    <string name="firmware_metered">従量制課金接続（モバイルデータ等）です。ダウンロード容量は %1$s です。</string>
+    <string name="firmware_download">ダウンロード</string>
+    <string name="firmware_pause">一時停止</string>
+    <string name="firmware_resume">再開</string>
+    <string name="firmware_progress">%1$s / %2$s</string>
+    <string name="firmware_speed">%1$s/秒 · 残り約 %2$s</string>
+    <string name="firmware_connecting">Apple に接続中…</string>
+    <string name="firmware_waiting">接続が切れました。%1$d 秒後に再試行します…</string>
+    <string name="firmware_verifying">ファイルを検証中…</string>
+    <string name="firmware_paused">一時停止中</string>
+    <string name="firmware_error">ダウンロード失敗: %1$s</string>
+    <string name="firmware_no_space">空きストレージが不足しています</string>
+    <string name="firmware_downloaded">ダウンロードと検証が完了しました。</string>
+    <string name="install_body">端末上でファームウェアを展開・構築します（数分かかります）。他のアプリに切り替えても構いませんが、充電しながら行うことを推奨します。</string>
+    <string name="install_starting">開始中…</string>
+    <string name="install_system">システムを展開中</string>
+    <string name="install_cryptex">共有キャッシュを展開中</string>
+    <string name="install_cache">共有キャッシュを構築中</string>
+    <string name="install_registry">ハードウェア情報を生成中</string>
+    <string name="install_data">データ領域を作成中</string>
+    <string name="install_start">準備を開始</string>
+    <string name="install_failed">準備に失敗しました: %1$s</string>
+    <string name="install_keep_open">残り時間を計算中…</string>
+    <string name="time_left">残り約 %1$s</string>
+    <string name="notification_title_install">iOS ファームウェアを準備中</string>
+    <string name="firmware_delete">ダウンロードを削除</string>
+
+    <string name="first_boot_title">初回起動</string>
+    <string name="first_boot_body">初回起動時はアプリデータベースとホーム画面を構築するため<b>約1分</b>かかります。2回目以降は高速に起動します。\n\n• 初回起動中は画面を点灯したままお待ちください。iOS を終了したいときは通知の「停止」ボタンを押してください。\n• CPU を多く使うため充電しながらの利用を推奨します。\n• 左端からの戻るジェスチャーが iOS の「戻る」、音量ボタンが iPhone の音量ボタンとして動作します。</string>
+    <string name="first_boot_start">iOS を起動</string>
+    <string name="first_boot_no_firmware">ファームウェアがまだインストールされていません。</string>
+
+    <string name="minutes">%1$d 分</string>
+    <string name="hours_minutes">%1$d 時間 %2$d 分</string>
+    <string name="seconds">1 分未満</string>
+
+    <string name="notification_channel">ファームウェアのダウンロード</string>
+    <string name="notification_title">iOS ファームウェアをダウンロード中</string>
+    <string name="vm_notification_channel">バックグラウンド実行保護</string>
+    <string name="vm_notification_title">iOS を実行中</string>
+    <string name="vm_notification_text">バックグラウンドで維持中 · タップして画面に戻る</string>
+    <string name="vm_notification_stop">停止</string>
+    <string name="ipa_target">iOS にインストール</string>
+    <string name="ipa_not_ipa">IPA ファイルではありません: %1$s</string>
+    <string name="ipa_not_zip">%1$s は ZIP/IPA アーカイブではありません。</string>
+    <string name="ipa_no_payload">%1$s に Payload フォルダが含まれていません。</string>
+    <string name="ipa_no_ios">先に iDroid の初期設定を完了してください。</string>
+    <string name="ipa_no_space">空き容量不足: %1$s 必要です（空き %2$s）。</string>
+    <string name="ipa_read_failed">%1$s を読み込めませんでした。</string>
+</resources>

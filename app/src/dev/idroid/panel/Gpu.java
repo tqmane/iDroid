@@ -29,7 +29,7 @@ import java.util.zip.ZipFile;
 final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    private static final String SOCKET = DeviceConfig.GPU_SOCKET;
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     static final String[] PROGRAMS = {"libgpuhost.so", "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
@@ -57,7 +57,7 @@ final class Gpu {
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", "--mode", DeviceConfig.PANEL_WIDTH + "x" + DeviceConfig.PANEL_HEIGHT, SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
                     .redirectErrorStream(true)

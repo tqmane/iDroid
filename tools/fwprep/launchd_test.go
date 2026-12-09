@@ -36,6 +36,9 @@ func TestEnsureOwnJobs(t *testing.T) {
 	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
 		t.Errorf("installer job = %#v", lds[installerJobKey])
 	}
+	if _, hasIrisin := lds[irisinJobKey]; hasIrisin {
+		t.Errorf("irisin job should not be added without irisind binary")
+	}
 	if !reflect.DeepEqual(lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"], firmware) {
 		t.Errorf("firmware job changed: %#v", lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"])
 	}
@@ -52,6 +55,40 @@ func TestEnsureOwnJobs(t *testing.T) {
 	after, _ := os.Stat(cache)
 	if !after.ModTime().Equal(before.ModTime()) {
 		t.Error("the cache was written again")
+	}
+}
+
+func TestEnsureOwnJobsWithIrisin(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	irisind := filepath.Join(root, "private/var/jb/usr/libexec/irisind")
+	if err := os.MkdirAll(filepath.Dir(irisind), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(irisind, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	if !reflect.DeepEqual(lds[irisinJobKey], irisinJob()) {
+		t.Errorf("irisin job = %#v, want %#v", lds[irisinJobKey], irisinJob())
 	}
 }
 

@@ -12,9 +12,9 @@
 #           build/gpu/bundle/reims-graphics.bundle. Needs the iOS SDK and, for the link stub
 #           of the private IOGPU framework (the SDK ships none), the firmware's shared cache
 #           and `ipsw` (IOGPU_IMAGE names an image extracted already).
-#   host    gpu-host (gpu/host), against the library: build/gpu/host/bin, with the library
-#           and its helper beside it as they go to the device (the library is looked for in
-#           ../lib, and beside the host, where an app's package has it).
+#   host    gpu-host (gpu/host), against the library: build/gpu/host/bin (or build/gpu/host-ipad/bin
+#           when IDROID_DEVICE=ipad), with the library and its helper beside it as they go to the
+#           device.
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
 set -eu
@@ -106,11 +106,17 @@ build_bundle() {
 }
 
 build_host() {
-    local H=$GPU_OUT/host
+    local DEVICE="${IDROID_DEVICE:-iphone}"
+    local H=$GPU_OUT/host EXTRA_CXXFLAGS=""
+    if [ "$DEVICE" = ipad ]; then
+        H=$GPU_OUT/host-ipad
+        EXTRA_CXXFLAGS="-DIDROID_IPAD=1"
+    fi
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
-    "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    # shellcheck disable=SC2086
+    "$CXX_aarch64_linux_android" $EXTRA_CXXFLAGS -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \

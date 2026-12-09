@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">iDroid</string>
     <string name="status_first_boot">正在首次启动 iOS</string>
     <string name="status_first_boot_detail">大约需要一分钟，以后启动会更快。</string>
     <string name="status_failed">iOS 没有启动</string>
@@ -61,7 +62,7 @@
     <string name="battery_off">已对 iDroid 关闭</string>
     <string name="battery_on">开启中：Android 可能在后台结束下载或 iOS</string>
     <string name="battery_allow">允许后台运行</string>
-    <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
+    <string name="vendor_hint">一加、OPPO、小米、华为、vivo 等设备还需在“应用信息 → 耗电管理”中开启“允许完全后台行为”，并在最近任务界面锁定 iDroid。</string>
 
     <string name="firmware_title">iOS 固件</string>
     <string name="firmware_body">适用于 %3$s 的 iOS %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
@@ -94,7 +95,7 @@
     <string name="firmware_delete">删除下载</string>
 
     <string name="first_boot_title">首次启动</string>
-    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
+    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 首次启动期间保持 iDroid 在前台、屏幕常亮。需要关闭 iOS 时可点按通知栏中的“关机”。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
     <string name="first_boot_start">启动 iOS</string>
     <string name="first_boot_no_firmware">固件还没有安装。</string>
 
@@ -104,6 +105,10 @@
 
     <string name="notification_channel">固件下载</string>
     <string name="notification_title">正在下载 iOS 固件</string>
+    <string name="vm_notification_channel">后台运行保护</string>
+    <string name="vm_notification_title">iOS 正在运行</string>
+    <string name="vm_notification_text">已在后台保持运行 · 点按返回画面</string>
+    <string name="vm_notification_stop">关机</string>
     <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_target">安装到 iOS</string>
     <string name="ipa_not_ipa">不是 IPA 文件：%1$s</string>

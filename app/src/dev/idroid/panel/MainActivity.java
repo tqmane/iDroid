@@ -1,7 +1,13 @@
 package dev.idroid.panel;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -10,46 +16,84 @@ import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import java.io.File;
+import java.lang.ref.WeakReference;
+
 /**
- * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
- * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
- * is no side button (iOS is set not to lock: tools/fwprep/data.go).
+ * The iPhone that runs on this device: boots it (Kernel), keeps it alive in the foreground
+ * service bucket (VmService), and shows its screen on the whole of this one's. The Android
+ * volume keys are the phone's volume keys; there is no side button (iOS is set not to lock:
+ * tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    private static volatile WeakReference<MainActivity> activeInstance;
+
     private PanelLink link;
-    private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+
+    static void closeFromService() {
+        WeakReference<MainActivity> ref = activeInstance;
+        MainActivity a = ref == null ? null : ref.get();
+        if (a != null) {
+            a.runOnUiThread(() -> {
+                if (!a.isFinishing()) a.finishAndRemoveTask();
+            });
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
-            startActivity(new android.content.Intent(this, SetupActivity.class));
+            startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
         }
+        activeInstance = new WeakReference<>(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars (hidden, onWindowFocusChanged) and around
         // a camera cutout, as the phone's own panel goes around its.
         WindowManager.LayoutParams attrs = getWindow().getAttributes();
         attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
-        if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         panel = new PanelView(this);
         link = new PanelLink(panel);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
-        if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
-        else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
+        if (Build.VERSION.SDK_INT >= 34) followBackGestures();
+        else if (Build.VERSION.SDK_INT >= 33) takeBack();
+        ensureBackgroundProtections();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
     }
 
+    /**
+     * Ensures notification permission (so OEM cleaners see an active ongoing notification) and
+     * battery-optimization exemption (once, unless automated by scripts/demo.sh).
+     */
+    private void ensureBackgroundProtections() {
+        if (new File(Kernel.home(this), "setup-by-script").exists()) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && Setup.takeNotificationPrompt(this)) {
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 2);
+        }
+        if (!Setup.batteryUnrestricted(this) && Setup.takeBatteryPrompt(this)) {
+            try {
+                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     @Override
-    protected void onNewIntent(android.content.Intent intent) {
+    protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         Installer.handle(this, intent);
     }
 
@@ -139,27 +183,39 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        VmService.onActivityVisibility(true);
+        // Start VmService synchronously while MainActivity is in the foreground so Android 12+
+        // always allows foreground service promotion and AudioLink stays up across app switches.
+        if (Kernel.hasFirmware(app)) VmService.start(app);
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
             homeReady.start();  // after the boot: a new one has removed what the last said
-            if (state == Kernel.State.FAILED)
-                panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
-            else if (first)
+            if (state != Kernel.State.RUNNING) {
+                VmService.stop(app);
+                if (state == Kernel.State.FAILED)
+                    panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
+            } else if (first) {
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            }
         }, "boot").start();
         link.start();
-        sound = new AudioLink();
-        sound.start();
     }
 
     @Override
     protected void onStop() {
-        sound.stop();
+        VmService.onActivityVisibility(false);
         link.stop();
         homeReady.stop();
         link = new PanelLink(panel);
         panel.setLink(link);
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        WeakReference<MainActivity> ref = activeInstance;
+        if (ref != null && ref.get() == this) activeInstance = null;
+        super.onDestroy();
     }
 }

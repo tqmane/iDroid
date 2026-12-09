@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">iDroid</string>
     <!-- The panel, while iOS is not on it yet. -->
     <string name="status_first_boot">Starting iOS for the first time</string>
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
@@ -63,7 +64,7 @@
     <string name="battery_off">Off for iDroid</string>
     <string name="battery_on">On: Android may stop the download or iOS in the background</string>
     <string name="battery_allow">Allow running in the background</string>
-    <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
+    <string name="vendor_hint">On OnePlus, OPPO, Xiaomi, Huawei and vivo devices, also enable “Allow background activity” in App info → Battery usage and lock iDroid in Recent apps so the system cleaner does not force-kill it.</string>
 
     <string name="firmware_title">iOS firmware</string>
     <string name="firmware_body">iOS %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
@@ -96,7 +97,7 @@
     <string name="firmware_delete">Delete the download</string>
 
     <string name="first_boot_title">The first start</string>
-    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
+    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on during the first start. Use the notification\'s Shut down button when you want to power iOS off.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -106,6 +107,10 @@
 
     <string name="notification_channel">Firmware download</string>
     <string name="notification_title">Downloading the iOS firmware</string>
+    <string name="vm_notification_channel">Background execution</string>
+    <string name="vm_notification_title">iOS is running</string>
+    <string name="vm_notification_text">Protected in the background · Tap to return</string>
+    <string name="vm_notification_stop">Shut down</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_target">Install in iOS</string>
     <string name="ipa_not_ipa">Not an IPA file: %1$s</string>

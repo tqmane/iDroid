@@ -38,7 +38,7 @@ import java.nio.ByteBuffer;
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
     /** The panel's shape until the first frame says otherwise (iPhone14,7). */
-    private static final float DEFAULT_ASPECT = 1170f / 2532f;
+    private static final float DEFAULT_ASPECT = (float) DeviceConfig.PANEL_WIDTH / DeviceConfig.PANEL_HEIGHT;
     private static final int MAX_FINGERS = 5;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */

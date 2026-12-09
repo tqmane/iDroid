@@ -7,6 +7,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "device.h"
 #include "log.h"
 #include "trap.h"
 
@@ -58,7 +59,7 @@ const Entry kEntries[] = {
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
-    {"kern.hostname", {1, 10}, [] { return str("iPhone"); }},
+    {"kern.hostname", {1, 10}, [] { return str(IDROID_HOSTNAME); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
@@ -95,8 +96,8 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str("D27AP"); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str("D27"); }},
+    {"hw.target", {0}, [] { return str(IDROID_MODEL); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return str(IDROID_TARGET_TYPE); }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -105,8 +106,8 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(80); }},
-    {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
-    {"hw.model", {6, 2}, [] { return str("D27AP"); }},
+    {"hw.machine", {6, 1}, [] { return str(IDROID_MACHINE); }},
+    {"hw.model", {6, 2}, [] { return str(IDROID_MODEL); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -130,8 +131,8 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
-    {"hw.targettype", {0}, [] { return str("D27"); }},
-    {"hw.product", {0}, [] { return str("iPhone14,7"); }},
+    {"hw.targettype", {0}, [] { return str(IDROID_TARGET_TYPE); }},
+    {"hw.product", {0}, [] { return str(IDROID_MACHINE); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},

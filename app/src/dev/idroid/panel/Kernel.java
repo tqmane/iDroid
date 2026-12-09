@@ -33,6 +33,33 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
+    /** Whether any ikernel guest process is currently alive in this app's sandbox. */
+    static synchronized boolean isRunning() {
+        if (process != null && process.isAlive()) return true;
+        return hasGuestProcesses();
+    }
+
+    static boolean hasGuestProcesses() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return false;
+        int self = android.os.Process.myPid();
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                String exe = Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libikernel.so")) return true;
+            } catch (ErrnoException ignored) {
+            }
+        }
+        return false;
+    }
+
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;

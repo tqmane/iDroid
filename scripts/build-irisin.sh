@@ -1,0 +1,83 @@
+#!/bin/bash
+# Builds Irisin (https://github.com/tqmane/Irisin, FLAVOR=rootless) and unpacks its verified
+# /var/jb payload into build/guest-irisin/var/jb so scripts/build-apk.sh bundles it in the APK.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IRISIN_URL="${IRISIN_URL:-https://github.com/tqmane/Irisin.git}"
+IRISIN_REF="${IRISIN_REF:-main-4.0}"
+IRISIN_SRC="${IRISIN_SRC:-$REPO/work/src/Irisin}"
+DERIVED_DATA="${DERIVED_DATA:-$HOME/Library/Caches/irisin-deriveddata}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+
+if [ ! -d "$IRISIN_SRC/.git" ]; then
+    mkdir -p "$(dirname "$IRISIN_SRC")"
+    git clone --depth 1 --branch "$IRISIN_REF" "$IRISIN_URL" "$IRISIN_SRC"
+fi
+
+make -C "$IRISIN_SRC" compile \
+    CONFIGURATION=Release \
+    DERIVED_DATA="$DERIVED_DATA" \
+    BUILD_NUMBER="$BUILD_NUMBER"
+
+make -C "$IRISIN_SRC" _package-deb \
+    FLAVOR=rootless \
+    CONFIGURATION=Release \
+    DERIVED_DATA="$DERIVED_DATA" \
+    BUILD_NUMBER="$BUILD_NUMBER"
+
+DEB="$(ls "$IRISIN_SRC"/build/Packages/wiki.qaq.irisin_*_iphoneos-arm64.deb | head -1)"
+[ -f "$DEB" ] || { echo "build-irisin.sh: rootless .deb not found" >&2; exit 1; }
+
+OUT="$REPO/build/guest-irisin"
+rm -rf "$OUT"
+mkdir -p "$OUT"
+dpkg-deb -x "$DEB" "$OUT"
+
+# Ensure every Irisin executable carries both XML (0xfade7171) and DER (0xfade7172)
+# entitlement blobs in LC_CODE_SIGNATURE so ikernel's csops answers both formats.
+python3 - "$OUT/var/jb" "$IRISIN_SRC/Packaging" << 'PY'
+import os, struct, subprocess, sys
+
+jb, pkg = sys.argv[1], sys.argv[2]
+targets = [
+    (os.path.join(jb, "Applications/irisin.app/irisin"), os.path.join(pkg, "irisin.entitlements")),
+    (os.path.join(jb, "usr/libexec/irisind"), os.path.join(pkg, "irisind.entitlements")),
+    (os.path.join(jb, "usr/libexec/irisin-install"), os.path.join(pkg, "irisin-install.entitlements")),
+    (os.path.join(jb, "usr/bin/irisin-cli"), os.path.join(pkg, "irisin-cli.entitlements")),
+]
+
+def sig_magics(path):
+    data = open(path, "rb").read()
+    magic, _, _, _, ncmds, _ = struct.unpack_from("<IIIIII", data, 0)
+    assert magic == 0xFEEDFACF, f"{path}: expected 64-bit Mach-O"
+    off = 32
+    found = set()
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack_from("<II", data, off)
+        if cmd == 0x1D:
+            doff, dsz = struct.unpack_from("<II", data, off + 8)
+            blob = data[doff:doff+dsz]
+            smagic, slen, count = struct.unpack_from(">III", blob, 0)
+            if smagic == 0xFADE0CC0:
+                for i in range(count):
+                    _, boff = struct.unpack_from(">II", blob, 12 + i * 8)
+                    bmagic = struct.unpack_from(">I", blob, boff)[0]
+                    found.add(bmagic)
+        off += csz
+    return found
+
+for bin_path, ent_path in targets:
+    m = sig_magics(bin_path)
+    if 0xFADE7171 not in m or 0xFADE7172 not in m:
+        print(f"Re-signing {os.path.basename(bin_path)} with codesign --generate-entitlement-der (had {[hex(x) for x in sorted(m)]})")
+        subprocess.check_call([
+            "/usr/bin/codesign", "--force", "--sign", "-",
+            "--entitlements", ent_path, "--generate-entitlement-der", bin_path
+        ])
+        m = sig_magics(bin_path)
+    assert 0xFADE7171 in m and 0xFADE7172 in m, f"{bin_path}: missing XML/DER entitlements ({[hex(x) for x in sorted(m)]})"
+    print(f"Verified entitlements (XML+DER) on {os.path.relpath(bin_path, jb)}")
+PY
+
+echo "Prepared Irisin rootless payload in $OUT/var/jb"

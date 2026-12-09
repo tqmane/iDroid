@@ -1,6 +1,8 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -10,6 +12,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
@@ -18,9 +21,9 @@ import java.util.zip.ZipFile;
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
- * driver (guest/audio, scripts/build-audio.sh), which scripts/install-audio.sh puts there
- * from a computer, and the app installer's daemon (guest/installer, scripts/build-installer.sh;
- * scripts/install-installer.sh), with its launchd job.
+ * driver (guest/audio, scripts/build-audio.sh), the app installer's daemon (guest/installer,
+ * scripts/build-installer.sh), and preinstalled Irisin (assets/irisin/var/jb, built from
+ * tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
@@ -29,22 +32,43 @@ final class GuestFiles {
 
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
+        boolean hasInstaller = copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0;
+        boolean hasIrisin = copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0;
+        if (hasIrisin) {
+            mkdir0755(new File(root, "private/var/mobile"));
+            mkdir0755(new File(root, "private/var/mobile/Documents"));
+            mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+        }
+        if (hasInstaller || hasIrisin) ensureJobs(c, root, hasInstaller, hasIrisin);
+    }
+
+    private static void mkdir0755(File dir) {
+        dir.mkdirs();
+        chmod(dir, 0755);
+    }
+
+    private static void chmod(File f, int mode) {
+        try {
+            Os.chmod(f.getPath(), mode);
+        } catch (ErrnoException ignored) {
+        }
     }
 
     /**
-     * The installer daemon's job in launchd's job cache, where it is not (`fwprep job`, the
-     * one place that writes the cache: a firmware install makes it again from the firmware's).
+     * Ensures iDroid's own launchd jobs (and Irisin's on-demand daemon when bundled) are
+     * present in launchd's job cache (`fwprep job`).
      */
-    private static void installerJob(Context c, File root) {
+    private static void ensureJobs(Context c, File root, boolean wantInstaller, boolean wantIrisin) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
         try {
-            // A binary plist keeps its strings as they are: the label is in it once the job is.
             byte[] all = readAll(cache);
-            if (new String(all, java.nio.charset.StandardCharsets.ISO_8859_1).contains("dev.idroid.installd")) return;
+            String text = new String(all, StandardCharsets.ISO_8859_1);
+            boolean okInstaller = !wantInstaller || text.contains("dev.idroid.installd");
+            boolean okIrisin = !wantIrisin || text.contains("wiki.qaq.irisind");
+            if (okInstaller && okIrisin) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
-                Log.w(TAG, "no fwprep in this build: no app installer");
+                Log.w(TAG, "no fwprep in this build: cannot update launchd jobs");
                 return;
             }
             Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
@@ -54,15 +78,28 @@ final class GuestFiles {
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
-            Log.w(TAG, "cannot add the installer's job", e);
+            Log.w(TAG, "cannot update launchd jobs", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
+    private static boolean isMachO(byte[] b) {
+        if (b.length < 4) return false;
+        int m = ((b[0] & 0xff) << 24) | ((b[1] & 0xff) << 16) | ((b[2] & 0xff) << 8) | (b[3] & 0xff);
+        return m == 0xfeedfacf || m == 0xcffaedfe || m == 0xcafebabe || m == 0xbebafeca;
+    }
+
+    private static void mkdirs0755(File dir, File stopAt) {
+        if (dir == null || dir.exists()) return;
+        mkdirs0755(dir.getParentFile(), stopAt);
+        if (dir.mkdir()) chmod(dir, 0755);
+    }
+
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
-     * Returns how many files the package has there (0 also when it cannot be read).
+     * Enforces 0755 on directories and executables (0644 on data files) so group/other write
+     * bits are never set (required by Irisin's ExecutableAdmission / PeerAuthenticator).
      */
     private static int copy(Context c, String prefix, File to) {
         int files = 0;
@@ -71,21 +108,28 @@ final class GuestFiles {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
                 files++;
+                if (!to.exists()) mkdirs0755(to, to.getParentFile());
+                else chmod(to, 0755);
                 File f = new File(to, e.getName().substring(prefix.length()));
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
-                f.getParentFile().mkdirs();
+                mkdirs0755(f.getParentFile(), to);
                 byte[] bytes;
                 try (InputStream in = apk.getInputStream(e)) {
                     bytes = readAll(in);
                 }
-                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) continue;
+                int mode = isMachO(bytes) ? 0755 : 0644;
+                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
+                    chmod(f, mode);
+                    continue;
+                }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
                 File fresh = new File(f.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(fresh)) {
                     out.write(bytes);
                 }
+                chmod(fresh, mode);
                 if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                f.setExecutable(true, false);
+                chmod(f, mode);
             }
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);

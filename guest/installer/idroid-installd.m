@@ -1,4 +1,6 @@
-// The app installer: puts the apps the Android side unpacked from IPA files into iOS.
+// The app installer: puts the apps the Android side unpacked from IPA files into iOS,
+// and ensures preinstalled bootstrap apps (Irisin under /private/var/jb) are registered
+// with LaunchServices on boot.
 //
 // The app (app/src/.../Installer.java) unpacks an IPA's Payload/ into the inbox,
 // /private/var/mobile/Media/iDroidInbox/NAME (as NAME.part, renamed when whole), then writes
@@ -25,6 +27,7 @@
 #include <mach-o/loader.h>
 #include <notify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 @interface LSApplicationWorkspace : NSObject
@@ -41,13 +44,84 @@
 // CFUserNotification is marked unavailable on iOS in the SDK's headers; iOS's CoreFoundation
 // has it (SpringBoard shows the alerts): the same symbol under a name of our own.
 extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef iconURL,
-                                                  CFURLRef soundURL, CFURLRef localizationURL, CFStringRef alertHeader,
-                                                  CFStringRef alertMessage, CFStringRef defaultButtonTitle)
+                            CFURLRef soundURL, CFURLRef localizationURL, CFStringRef alertHeader,
+                            CFStringRef alertMessage, CFStringRef defaultButtonTitle)
     __asm__("_CFUserNotificationDisplayNotice");
+
+typedef void* SpawnActions;
+extern int spawnActionsInit(SpawnActions* actions) __asm__("_posix_spawn_file_actions_init");
+extern int spawnActionsDestroy(SpawnActions* actions) __asm__("_posix_spawn_file_actions_destroy");
+extern int spawnActionsAddOpen(SpawnActions* actions, int fd, const char* path, int oflag, mode_t mode)
+    __asm__("_posix_spawn_file_actions_addopen");
+extern int spawnProcess(pid_t* pid, const char* path, const SpawnActions* actions,
+                        const void* attrp, char* const argv[], char* const envp[])
+    __asm__("_posix_spawn");
 
 static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
+
+static void ensureMobileDir(const char* path) {
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    if (S_ISDIR(st.st_mode) && st.st_uid == 0) lchown(path, 501, 501);
+    return;
+  }
+  if (mkdir(path, 0755) == 0) lchown(path, 501, 501);
+}
+
+// Registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) when bundled in the
+// root. Runs irisin-install's rebuildIconCache first; if LaunchServices still does not list
+// wiki.qaq.irisin, exposes /Applications/irisin.app as a symlink to the rootless bundle (so
+// realpath keeps /private/var/jb/Applications/irisin.app/irisin for irisind's PeerAuthenticator)
+// and rebuilds the system app database.
+static void ensureIrisin(void) {
+  static const char kIrisinApp[] = "/private/var/jb/Applications/irisin.app";
+  static const char kIrisinInfo[] = "/private/var/jb/Applications/irisin.app/Info.plist";
+  static const char kIrisinHelper[] = "/private/var/jb/usr/libexec/irisin-install";
+  if (access(kIrisinInfo, R_OK) != 0) return;
+
+  ensureMobileDir("/private/var/mobile");
+  ensureMobileDir("/private/var/mobile/Documents");
+  ensureMobileDir("/private/var/mobile/Documents/wiki.qaq.irisin");
+
+  LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  if ([ws applicationIsInstalled:@"wiki.qaq.irisin"]) return;
+
+  if (access(kIrisinHelper, X_OK) == 0) {
+    static const char kJobFile[] = "/private/var/tmp/irisin-rebuild.json";
+    static const char kJobJson[] = "{\"rebuildIconCache\":{}}\n";
+    int jfd = open(kJobFile, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (jfd >= 0) {
+      (void)write(jfd, kJobJson, sizeof kJobJson - 1);
+      close(jfd);
+      SpawnActions fa = NULL;
+      if (spawnActionsInit(&fa) == 0) {
+        spawnActionsAddOpen(&fa, STDIN_FILENO, kJobFile, O_RDONLY, 0);
+        spawnActionsAddOpen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        char* const argv[] = {(char*)kIrisinHelper, NULL};
+        char* const envp[] = {(char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                              (char*)"DISABLE_TWEAKS=1", NULL};
+        pid_t pid = 0;
+        if (spawnProcess(&pid, kIrisinHelper, &fa, NULL, argv, envp) == 0 && pid > 0) {
+          int status = 0;
+          (void)waitpid(pid, &status, 0);
+        }
+        spawnActionsDestroy(&fa);
+      }
+      unlink(kJobFile);
+    }
+  }
+
+  if (![ws applicationIsInstalled:@"wiki.qaq.irisin"]) {
+    struct stat st;
+    if (lstat("/Applications/irisin.app", &st) != 0) {
+      (void)symlink(kIrisinApp, "/Applications/irisin.app");
+    }
+    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+  }
+  NSLog(@"Irisin registration checked (installed=%d)", [ws applicationIsInstalled:@"wiki.qaq.irisin"]);
+}
 
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
 // appear by its name).
@@ -56,6 +130,7 @@ static void watchHome(void) {
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
     (void)t;
+    ensureIrisin();
     mkdir("/private/var/idroid", 0755);
     char part[sizeof kHomeReady + 5];
     snprintf(part, sizeof part, "%s.part", kHomeReady);
@@ -73,7 +148,7 @@ static void watchHome(void) {
 static void alert(NSString* title, NSString* message) {
   NSLog(@"%@: %@", title, message);
   displayNotice(0, 0 /* plain alert */, NULL, NULL, NULL, (__bridge CFStringRef)title,
-                                  (__bridge CFStringRef)message, CFSTR("OK"));
+                (__bridge CFStringRef)message, CFSTR("OK"));
 }
 
 // What is wrong with the app's executable, or nil: no 64-bit ARM code, or code the App
@@ -172,6 +247,7 @@ int main(void) {
   @autoreleasepool {
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+    ensureIrisin();
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
     struct stat st;

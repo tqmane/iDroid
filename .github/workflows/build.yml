@@ -1,0 +1,329 @@
+# Full build of iDroid (iPhone & iPad APKs) with all optional layers:
+#   - Hardware GPU acceleration (reims-vgpu + metal2vulkan + gpu-host + reims-graphics.bundle)
+#   - Firmware installer & registry builder (fwprep)
+#   - CoreAudio guest HAL plug-in (iDroidAudio.driver)
+#   - IPA installer & LaunchServices bootstrap daemon (idroid-installd)
+#   - Preinstalled Irisin rootless package manager (https://github.com/tqmane/Irisin)
+name: Build APKs
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'site/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  gpu-android:
+    name: Build Android GPU host (iPhone & iPad)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android NDK 29
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          if [ ! -d "$SDK/ndk/29.0.14206865" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" >/dev/null
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Clone and patch GPU sources
+        run: scripts/gpu-sources.sh
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            work/src/reims-vgpu/target/
+          key: cargo-reims-android-${{ hashFiles('gpu/patches/*.patch', 'scripts/gpu-sources.sh') }}
+          restore-keys: |
+            cargo-reims-android-
+
+      - name: Install Rust target aarch64-linux-android
+        run: |
+          cd work/src/reims-vgpu
+          rustup target add aarch64-linux-android
+          rustc --version
+
+      - name: Build libreims_vgpu and gpu-host (iPhone & iPad)
+        run: |
+          scripts/build-gpu.sh lib
+          IDROID_DEVICE=iphone scripts/build-gpu.sh host
+          IDROID_DEVICE=ipad scripts/build-gpu.sh host
+
+      - name: Archive Android GPU host outputs
+        run: tar -czf gpu-android.tar.gz build/gpu/host build/gpu/host-ipad
+
+      - name: Upload Android GPU host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-android
+          path: gpu-android.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  guest-ios:
+    name: Build iOS guest bundle, audio, installer & test fwprep
+    runs-on: xcode-27
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          else
+            latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
+            sudo xcode-select -s "$latest/Contents/Developer"
+          fi
+          xcodebuild -version
+          echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Install ipsw
+        run: command -v ipsw >/dev/null 2>&1 || brew install blacktop/tap/ipsw
+
+      - name: Test and build host fwprep
+        run: |
+          (cd tools/fwprep && go test -v ./...)
+          scripts/build-fwprep.sh host
+
+      - name: Cache extracted IOGPU framework image
+        uses: actions/cache@v4
+        with:
+          path: build/gpu/bundle/fw-image/IOGPU
+          key: iogpu-24B156-v1
+
+      - name: Extract IOGPU framework image
+        run: scripts/extract-iogpu.sh
+
+      - name: Clone GPU sources and build iOS guest components
+        run: |
+          scripts/gpu-sources.sh
+          scripts/build-gpu.sh bundle
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+
+      - name: Archive iOS guest outputs
+        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer
+
+      - name: Upload iOS guest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-ios
+          path: guest-ios.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  irisin:
+    name: Build Irisin (rootless)
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          else
+            latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
+            sudo xcode-select -s "$latest/Contents/Developer"
+          fi
+          xcodebuild -version
+          echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Install dpkg and ldid
+        shell: bash
+        run: |
+          set -euo pipefail
+          formulae=()
+          command -v dpkg-deb >/dev/null 2>&1 || formulae+=(dpkg)
+          command -v ldid >/dev/null 2>&1 || formulae+=(ldid)
+          if (( ${#formulae[@]} > 0 )); then
+            brew install "${formulae[@]}"
+          fi
+
+      - name: Build Irisin rootless payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DERIVED_DATA="$RUNNER_TEMP/irisin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          scripts/build-irisin.sh
+          tar -czf guest-irisin.tar.gz build/guest-irisin
+
+      - name: Upload Irisin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-irisin
+          path: guest-irisin.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  package-apk:
+    name: Package iPhone & iPad full APKs
+    needs: [gpu-android, guest-ios, irisin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Install Ninja and Android SDK/NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ninja-build)
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --sdk_root="$SDK" --licenses >/dev/null || true
+          if ! yes | "$SM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" >/dev/null; then
+            yes | "$SM" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" >/dev/null
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Download prebuilt GPU, guest-ios and Irisin artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts-in
+          merge-multiple: true
+
+      - name: Unpack artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf artifacts-in/gpu-android.tar.gz
+          tar -xzf artifacts-in/guest-ios.tar.gz
+          tar -xzf artifacts-in/guest-irisin.tar.gz
+          rm -rf artifacts-in
+
+      - name: Build Android fwprep
+        run: scripts/build-fwprep.sh android
+
+      - name: Build ikernel and package iPhone & iPad APKs (full configuration)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IDROID_DEVICE=iphone scripts/build.sh
+          IDROID_DEVICE=iphone IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
+
+          IDROID_DEVICE=ipad scripts/build.sh
+          IDROID_DEVICE=ipad IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
+
+      - name: Verify APK contents and manifest packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          mkdir -p dist
+          cp build/apk/idroid-iphone.apk dist/idroid-iphone.apk
+          cp build/apk-ipad/idroid-ipad.apk dist/idroid-ipad.apk
+
+          for pair in "dist/idroid-iphone.apk:dev.idroid.panel" "dist/idroid-ipad.apk:dev.idroid.panel.ipad"; do
+            apk="${pair%%:*}"
+            pkg="${pair##*:}"
+            echo "=== Verifying $apk (expected package: $pkg) ==="
+            badging="$("$BT/aapt2" dump badging "$apk")"
+            echo "$badging" | grep -F "package: name='$pkg'"
+            listing="$(unzip -l "$apk")"
+            for required in \
+              "lib/arm64-v8a/libikernel.so" \
+              "lib/arm64-v8a/libidroidpanel.so" \
+              "lib/arm64-v8a/libidroidrelay.so" \
+              "lib/arm64-v8a/libfwprep.so" \
+              "lib/arm64-v8a/libgpuhost.so" \
+              "lib/arm64-v8a/libreims_vgpu.so" \
+              "lib/arm64-v8a/libreims_vgpu_compile.so" \
+              "assets/gpu/reims-graphics.bundle/reims-graphics" \
+              "assets/audio/iDroidAudio.driver/iDroidAudio" \
+              "assets/installer/idroid-installd" \
+              "assets/irisin/var/jb/Applications/irisin.app/irisin" \
+              "assets/irisin/var/jb/usr/libexec/irisind"; do
+              echo "$listing" | grep -F "$required" >/dev/null || {
+                echo "MISSING $required in $apk" >&2
+                exit 1
+              }
+            done
+          done
+
+          (cd dist && sha256sum idroid-iphone.apk idroid-ipad.apk > SHA256SUMS && cat SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload iPhone APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-iphone-apk
+          path: dist/idroid-iphone.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload iPad APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-ipad-apk
+          path: dist/idroid-ipad.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload combined APKs and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-apks-${{ github.sha }}
+          path: |
+            dist/idroid-iphone.apk
+            dist/idroid-ipad.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

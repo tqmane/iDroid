@@ -34,9 +34,11 @@
 #pragma once
 #include <cstdint>
 
+#include "device.h"
+
 namespace idroid::hostlink {
 
-inline constexpr int kDefaultPort = 27042;
+inline constexpr int kDefaultPort = IDROID_DEFAULT_PORT;
 extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 

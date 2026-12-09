@@ -318,6 +318,7 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.seld":                             true,
 	"com.apple.aonsensed":                        true,
 	"dev.idroid.installd":                        true,
+	"wiki.qaq.irisind":                           true,
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -415,7 +416,10 @@ func pruneLaunchdDoc(doc map[string]any) {
 
 // iDroid's own daemons, which launchd takes from the job cache like the firmware's: the app
 // installer (guest/installer; the app puts its program into the root at every boot).
-const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+const (
+	installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+	irisinJobKey    = "/Library/LaunchDaemons/wiki.qaq.irisind.plist"
+)
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -428,9 +432,25 @@ func installerJob() map[string]any {
 	}
 }
 
-// ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
-// missing or differ (`fwprep data`, and `fwprep job`, which the app runs before a boot when
-// the cache lacks them: pruneLaunchdCache makes the cache again from the firmware's).
+func irisinJob() map[string]any {
+	return map[string]any{
+		"Label":               "wiki.qaq.irisind",
+		"ProgramArguments":    []any{"/var/jb/usr/libexec/irisind"},
+		"UserName":            "root",
+		"ProcessType":         "Background",
+		"Umask":               uint64(18),
+		"AbandonProcessGroup": true,
+		"EnvironmentVariables": map[string]any{
+			"DISABLE_TWEAKS": "1",
+		},
+		"MachServices": map[string]any{
+			"wiki.qaq.irisin.service": true,
+		},
+	}
+}
+
+// ensureOwnJobs puts iDroid's daemons (and Irisin's on-demand daemon when present under
+// /private/var/jb) into /System/Library/xpc/launchd.plist where they are missing or differ.
 func ensureOwnJobs(root string) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
@@ -448,11 +468,22 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	want := installerJob()
-	if reflect.DeepEqual(lds[installerJobKey], want) {
+	changed := false
+	wantInstaller := installerJob()
+	if !reflect.DeepEqual(lds[installerJobKey], wantInstaller) {
+		lds[installerJobKey] = wantInstaller
+		changed = true
+	}
+	if _, err := os.Stat(filepath.Join(root, "private/var/jb/usr/libexec/irisind")); err == nil {
+		wantIrisin := irisinJob()
+		if !reflect.DeepEqual(lds[irisinJobKey], wantIrisin) {
+			lds[irisinJobKey] = wantIrisin
+			changed = true
+		}
+	}
+	if !changed {
 		return nil
 	}
-	lds[installerJobKey] = want
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)

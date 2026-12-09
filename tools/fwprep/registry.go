@@ -189,44 +189,91 @@ type regNode struct {
 	children    []*regNode
 }
 
-// Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
-var fills = map[string][]byte{
-	"serial-number":           []byte("F2LXJ0NN0D27\x00"),
-	"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
-	"region-info":             []byte("CH/A\x00"),
-	"model-number":            []byte("MPUX3\x00"),
-	"regulatory-model-number": []byte("A2649\x00"),
-	"config-number":           make([]byte, 16),
-	"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
-	"chip-id":                 u32(0x8110),
-	"board-id":                u32(0x0E),
-	"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
-	"mac-address-bluetooth0":  {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02},
-	"mac-address-ethernet0":   {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03},
-	"local-mac-address":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+type deviceProfile struct {
+	model        string
+	subType      string
+	compatible   []byte
+	serial       string
+	mlb          string
+	modelNum     string
+	regModelNum  string
+	boardID      uint32
+	displayScale uint32
 }
 
-// Properties XNU adds to device tree nodes at boot.
-var added = map[string][]kv{
-	"sep": {{"sepfw-loaded", vData(u32(1))}},
-	"chosen": {
-		// iBoot writes the panel's UI scale here (3: @3x, 390 x 844 points on this panel);
-		// MobileGestalt's main-screen-scale and with it every UIKit size come from it.
-		{"display-scale", vData(u32(3))},
-		// The fuse state iBoot reports. The template has zeros; this is a production-fused
-		// device that has been demoted (certificate production/secure, effective AP
-		// production status 0). It is the closest real state to this environment, where
-		// nothing enforces the secure boot chain, and it is the one in which the firmware
-		// itself skips activation (mobileactivationd "hactivates"): there is no SEP identity
-		// or baseband to activate, and without it SpringBoard treats the device as bricked
-		// and stays in Setup.
-		{"certificate-production-status", vData(u32(1))},
-		{"certificate-security-mode", vData(u32(1))},
-		{"effective-production-status-ap", vData(u32(0))},
-		{"effective-production-status-sep", vData(u32(1))},
-		{"effective-security-mode-ap", vData(u32(1))},
-		{"effective-security-mode-sep", vData(u32(1))},
-	},
+func profileForDT(dt *dtNode) deviceProfile {
+	model := "iPhone14,7"
+	if v, ok := dt.prop("model"); ok && cstr(v) != "" {
+		model = cstr(v)
+	}
+	subType := "D27AP"
+	if v, ok := dt.prop("target-sub-type"); ok && cstr(v) != "" {
+		subType = cstr(v)
+	}
+	compat := []byte(subType + "\x00" + model + "\x00AppleARM\x00")
+	if v, ok := dt.prop("compatible"); ok && len(v) > 0 {
+		compat = v
+	}
+	if strings.HasPrefix(model, "iPad") {
+		return deviceProfile{
+			model:        model,
+			subType:      subType,
+			compatible:   compat,
+			serial:       "F2LXJ0NNJ310",
+			mlb:          "C07J31000000000AB",
+			modelNum:     "MK7M3",
+			regModelNum:  "A2567",
+			boardID:      0x04,
+			displayScale: 2,
+		}
+	}
+	return deviceProfile{
+		model:        model,
+		subType:      subType,
+		compatible:   compat,
+		serial:       "F2LXJ0NN0D27",
+		mlb:          "C07D27000000000AB",
+		modelNum:     "MPUX3",
+		regModelNum:  "A2649",
+		boardID:      0x0E,
+		displayScale: 3,
+	}
+}
+
+func fillsForProfile(prof deviceProfile) map[string][]byte {
+	return map[string][]byte{
+		"serial-number":           []byte(prof.serial + "\x00"),
+		"mlb-serial-number":       []byte(prof.mlb + "\x00"),
+		"region-info":             []byte("CH/A\x00"),
+		"model-number":            []byte(prof.modelNum + "\x00"),
+		"regulatory-model-number": []byte(prof.regModelNum + "\x00"),
+		"config-number":           make([]byte, 16),
+		"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
+		"chip-id":                 u32(0x8110),
+		"board-id":                u32(prof.boardID),
+		"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+		"mac-address-bluetooth0":  {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02},
+		"mac-address-ethernet0":   {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03},
+		"local-mac-address":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
+	}
+}
+
+func addedForProfile(prof deviceProfile) map[string][]kv {
+	return map[string][]kv{
+		"sep": {{"sepfw-loaded", vData(u32(1))}},
+		"chosen": {
+			{"display-scale", vData(u32(prof.displayScale))},
+			{"chip-id", vData(u32(0x8110))},
+			{"board-id", vData(u32(prof.boardID))},
+			{"unique-chip-id", vData(u64(0x001A2B3C4D5E6F70))},
+			{"certificate-production-status", vData(u32(1))},
+			{"certificate-security-mode", vData(u32(1))},
+			{"effective-production-status-ap", vData(u32(0))},
+			{"effective-production-status-sep", vData(u32(1))},
+			{"effective-security-mode-ap", vData(u32(1))},
+			{"effective-security-mode-sep", vData(u32(1))},
+		},
+	}
 }
 
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
@@ -246,7 +293,7 @@ type ids struct{ next uint64 }
 
 func (i *ids) take() uint64 { i.next++; return i.next - 1 }
 
-func dtToNodes(n *dtNode, id *ids) *regNode {
+func dtToNodes(n *dtNode, id *ids, fills map[string][]byte, added map[string][]kv) *regNode {
 	var props vDict
 	for _, p := range n.props {
 		if p.placeholder {
@@ -271,7 +318,7 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 		if removed[cstr(v)] {
 			continue
 		}
-		r.children = append(r.children, dtToNodes(c, id))
+		r.children = append(r.children, dtToNodes(c, id, fills, added))
 	}
 	return r
 }
@@ -301,8 +348,9 @@ func volumeUUID(bsd string) string {
 }
 
 func buildRegistry(dt *dtNode) *regNode {
+	prof := profileForDT(dt)
 	id := &ids{0x100000100}
-	tree := dtToNodes(dt, id)
+	tree := dtToNodes(dt, id, fillsForProfile(prof), addedForProfile(prof))
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
 	services := []*regNode{
@@ -440,11 +488,11 @@ func buildRegistry(dt *dtNode) *regNode {
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
-	platform := &regNode{name: "D27AP", class: "AppleARMPE",
+	platform := &regNode{name: prof.subType, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(prof.serial)},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
-			{"model", vData("iPhone14,7\x00")}, {"compatible", vData("D27AP\x00iPhone14,7\x00AppleARM\x00")},
+			{"model", vData(prof.model + "\x00")}, {"compatible", vData(prof.compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,

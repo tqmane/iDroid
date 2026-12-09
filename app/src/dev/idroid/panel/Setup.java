@@ -26,6 +26,7 @@ import java.util.Locale;
 final class Setup {
     private static final String PREFS = "setup";
     private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String NOTIF_ASKED = "notif-asked", BATTERY_ASKED = "battery-asked";
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
@@ -56,6 +57,18 @@ final class Setup {
 
     static void markDone(Context c) {
         prefs(c).edit().putBoolean(DONE, true).apply();
+    }
+
+    static boolean takeNotificationPrompt(Context c) {
+        if (prefs(c).getBoolean(NOTIF_ASKED, false)) return false;
+        prefs(c).edit().putBoolean(NOTIF_ASKED, true).apply();
+        return true;
+    }
+
+    static boolean takeBatteryPrompt(Context c) {
+        if (prefs(c).getBoolean(BATTERY_ASKED, false)) return false;
+        prefs(c).edit().putBoolean(BATTERY_ASKED, true).apply();
+        return true;
     }
 
     /**
