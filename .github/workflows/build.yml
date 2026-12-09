@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
           if [ ! -d "$SDK/ndk/29.0.14206865" ]; then
-            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" >/dev/null
+            (yes || true) | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;29.0.14206865" >/dev/null
           fi
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
@@ -157,7 +157,24 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Resolve Irisin upstream commit
+        id: irisin-ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote https://github.com/tqmane/Irisin.git refs/heads/main-4.0 | awk '{print $1}')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Irisin main-4.0 HEAD: $sha"
+
+      - name: Cache built Irisin rootless payload
+        id: irisin-cache
+        uses: actions/cache@v4
+        with:
+          path: build/guest-irisin
+          key: irisin-rootless-${{ steps.irisin-ref.outputs.sha }}-${{ hashFiles('scripts/build-irisin.sh') }}
+
       - name: Select Xcode 27.1
+        if: steps.irisin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -171,6 +188,7 @@ jobs:
           echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
 
       - name: Install dpkg and ldid
+        if: steps.irisin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -182,13 +200,16 @@ jobs:
           fi
 
       - name: Build Irisin rootless payload
+        if: steps.irisin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           export DERIVED_DATA="$RUNNER_TEMP/irisin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
           scripts/build-irisin.sh
-          tar -czf guest-irisin.tar.gz build/guest-irisin
+
+      - name: Archive Irisin rootless payload
+        run: tar -czf guest-irisin.tar.gz build/guest-irisin
 
       - name: Upload Irisin artifact
         uses: actions/upload-artifact@v4
@@ -227,10 +248,20 @@ jobs:
           command -v ninja >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ninja-build)
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
           SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SM" --sdk_root="$SDK" --licenses >/dev/null || true
-          if ! yes | "$SM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" >/dev/null; then
-            yes | "$SM" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" >/dev/null
+          pkgs=()
+          [ -d "$SDK/ndk/29.0.14206865" ] || pkgs+=("ndk;29.0.14206865")
+          if [ ! -f "$SDK/platforms/android-36/android.jar" ] && [ ! -f "$SDK/platforms/android-35/android.jar" ] && [ ! -f "$SDK/platforms/android-34/android.jar" ]; then
+            pkgs+=("platforms;android-35")
           fi
+          if [ -z "$(ls "$SDK/build-tools" 2>/dev/null || true)" ]; then
+            pkgs+=("build-tools;35.0.0")
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            (yes || true) | "$SM" --sdk_root="$SDK" --licenses >/dev/null
+            (yes || true) | "$SM" --sdk_root="$SDK" "${pkgs[@]}" >/dev/null
+          fi
+          echo "Available Android platforms: $(ls "$SDK/platforms")"
+          echo "Available Android build-tools: $(ls "$SDK/build-tools")"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
