@@ -116,4 +116,18 @@
     <string name="ipa_no_ios">先に iDroid の初期設定を完了してください。</string>
     <string name="ipa_no_space">空き容量不足: %1$s 必要です（空き %2$s）。</string>
     <string name="ipa_read_failed">%1$s を読み込めませんでした。</string>
+    <string name="ipa_manager_title">IPAマネージャー</string>
+    <string name="ipa_manager_body">復号済みのIPAファイルを選択すると、対応デバイスを確認してiOS内へのインストール待ちに入れます。</string>
+    <string name="ipa_manager_choose">IPAファイルを選択</string>
+    <string name="ipa_manager_open_ios">iOSを開く</string>
+    <string name="ipa_manager_pending">インストール待ち</string>
+    <string name="ipa_manager_installed">iOSにインストール済み</string>
+    <string name="ipa_manager_empty">まだ何もありません。</string>
+    <string name="ipa_manager_confirm">これらのアプリをインストールしますか？</string>
+    <string name="ipa_manager_install">インストール</string>
+    <string name="ipa_manager_queued">iOS内へのインストール待ちに追加しました</string>
+    <string name="ipa_manager_remove">削除</string>
+    <string name="ipa_device_iphone">iPhone</string>
+    <string name="ipa_device_ipad">iPad</string>
+    <string name="ipa_devices_unknown">対応デバイス不明</string>
 </resources>

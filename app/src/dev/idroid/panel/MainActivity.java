@@ -45,6 +45,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Setup.disablePhantomMonitorIfPermitted(this);
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new Intent(this, SetupActivity.class));
             finish();

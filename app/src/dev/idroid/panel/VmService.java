@@ -37,6 +37,8 @@ public final class VmService extends Service {
     private static final int NOTIFICATION = 2;
     private static final long BOOT_GRACE_MS = 25_000;
     private static final long WATCHDOG_MS = 4_000;
+    private static final long STABLE_MS = 60_000;
+    private static final long MAX_RESTART_DELAY_MS = 120_000;
 
     private static volatile boolean activityVisible;
     private static volatile boolean active;
@@ -47,6 +49,9 @@ public final class VmService extends Service {
     private MediaSession mediaSession;
     private AudioLink sound;
     private long startedAt;
+    private boolean recoveryRunning;
+    private int restartAttempts;
+    private long nextRestartAt;
 
     static void start(Context c) {
         try {
@@ -75,16 +80,42 @@ public final class VmService extends Service {
         @Override
         public void run() {
             if (!active) return;
-            if (SystemClock.uptimeMillis() - startedAt >= BOOT_GRACE_MS && !Kernel.isRunning()) {
-                Log.i(TAG, "ikernel is no longer running: stopping VmService");
-                teardown();
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                stopSelf();
-                return;
+            long now = SystemClock.uptimeMillis();
+            if (Kernel.isRunning()) {
+                if (now - startedAt >= STABLE_MS) restartAttempts = 0;
+            } else if (now - startedAt >= BOOT_GRACE_MS) {
+                recoverKernel(now);
             }
             main.postDelayed(this, WATCHDOG_MS);
         }
     };
+
+    /**
+     * Android or an OEM cleaner sometimes kills the whole app process, launchd's children
+     * included. A sticky foreground service is the one part Android starts again; when it
+     * comes back to no guest, boot iOS again instead of declaring the run over. Restarts are
+     * spaced out so a firmware that crashes immediately cannot spin the CPU in a tight loop,
+     * while a boot that stays up for a minute is treated as healthy again.
+     */
+    private void recoverKernel(long now) {
+        if (recoveryRunning || now < nextRestartAt) return;
+        recoveryRunning = true;
+        restartAttempts++;
+        long delay = Math.min(MAX_RESTART_DELAY_MS, 10_000L * restartAttempts);
+        nextRestartAt = now + delay;
+        Log.w(TAG, "ikernel is no longer running: booting iOS again (attempt " + restartAttempts + ")");
+        new Thread(() -> {
+            Kernel.State state = Kernel.boot(getApplicationContext());
+            main.post(() -> {
+                recoveryRunning = false;
+                if (state == Kernel.State.RUNNING) {
+                    startedAt = SystemClock.uptimeMillis();
+                } else {
+                    Log.w(TAG, "iOS recovery boot did not start: " + state);
+                }
+            });
+        }, "vm-recovery").start();
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {

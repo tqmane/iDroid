@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Optional, grantable once with ADB: lets the app switch Android's phantom-process monitor off itself. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <application
         android:label="@string/app_name"
@@ -40,6 +42,18 @@
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:screenOrientation="portrait" />
+        <!-- The IPA manager is a second launcher entry: the main one goes straight into iOS. -->
+        <activity
+            android:name="dev.idroid.panel.IpaManagerActivity"
+            android:exported="true"
+            android:label="@string/ipa_manager_title"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         <service
             android:name="dev.idroid.panel.DownloadService"
             android:exported="false"

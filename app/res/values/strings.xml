@@ -119,4 +119,18 @@
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
+    <string name="ipa_manager_title">IPA Manager</string>
+    <string name="ipa_manager_body">Choose decrypted IPA files. iDroid checks which Apple devices they support and queues them for installation in iOS.</string>
+    <string name="ipa_manager_choose">Choose IPA files</string>
+    <string name="ipa_manager_open_ios">Open iOS</string>
+    <string name="ipa_manager_pending">Waiting to install</string>
+    <string name="ipa_manager_installed">Installed in iOS</string>
+    <string name="ipa_manager_empty">Nothing here yet.</string>
+    <string name="ipa_manager_confirm">Install these apps?</string>
+    <string name="ipa_manager_install">Install</string>
+    <string name="ipa_manager_queued">Queued for installation in iOS</string>
+    <string name="ipa_manager_remove">Remove</string>
+    <string name="ipa_device_iphone">iPhone</string>
+    <string name="ipa_device_ipad">iPad</string>
+    <string name="ipa_devices_unknown">device support unknown</string>
 </resources>

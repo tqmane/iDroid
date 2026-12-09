@@ -266,11 +266,11 @@ public final class SetupActivity extends Activity {
             String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
             if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco"))
                 text(body, getText(R.string.phantom_adb_xiaomi), 15, AMBER);
-            code(Setup.PHANTOM_ADB_COMMANDS);
+            code(Setup.phantomAdbCommands(this));
             LinearLayout row = new LinearLayout(this);
             Button copy = button(row, getString(R.string.phantom_copy), null);
             copy.setOnClickListener(v -> {
-                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("adb", Setup.PHANTOM_ADB_COMMANDS));
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("adb", Setup.phantomAdbCommands(this)));
                 copy.setText(R.string.phantom_copied);
             });
             button(row, getString(R.string.phantom_did_adb), v -> {

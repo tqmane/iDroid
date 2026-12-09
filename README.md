@@ -54,8 +54,14 @@ There is no prebuilt app yet. Build it:
 scripts/build.sh            # ikernel                -> build/android/ikernel
 scripts/build-audio.sh      # the speaker's driver   -> build/guest-audio
 scripts/build-installer.sh  # the IPA installer      -> build/guest-installer
-scripts/build-apk.sh        # the Android app        -> build/apk/idroid.apk
+scripts/build-apk.sh        # the iPhone app         -> build/apk/idroid.apk
+IDROID_DEVICE=ipad scripts/build.sh       # ikernel for iPad     -> build/android-ipad/ikernel
+IDROID_DEVICE=ipad scripts/build-apk.sh   # the iPad app         -> build/apk-ipad/idroid-ipad.apk
 ```
+
+The iPhone and iPad builds are separate APKs (`dev.idroid.panel` and
+`dev.idroid.panel.ipad`) and can be installed side by side. The iPad build uses the iPad
+mini 6 Wi‑Fi (`iPad14,1`) firmware target and its panel geometry.
 
 `build-apk.sh` also builds `tools/fwprep` for Android (with Go) and packs what is built of
 the rest; without a part it says what the app will lack. With `scripts/gpu-sources.sh` and
@@ -80,8 +86,16 @@ first-run guide (`SetupActivity`) that:
 Then it boots iOS. The first boot of a new Data volume is the phone's first boot after a
 restore, and takes minutes at the Apple logo with a progress bar. Later boots take under
 a minute and end at the Home Screen: there is no lock screen (the Android device has its
-own), the screen stays on, and the side button does not lock. iOS keeps running while the
-app is in the background; force-stopping the app ends it.
+own), the screen stays on, and the side button does not lock. While iOS runs, a foreground
+service keeps the app out of Android's cached-process freezer, holds wake and Wi‑Fi locks,
+and continues audio in the background. If Android or an OEM cleaner still kills the run,
+the service boots iOS again with spaced-out retries instead of leaving it dead.
+Force-stopping the app ends it.
+
+Android's phantom-process limit cannot be removed by an ordinary app. The setup guide's
+ADB commands now also grant `WRITE_SECURE_SETTINGS`; with that one-time grant iDroid can
+switch the phantom-process monitor back off itself after a device restart. Without the
+grant, the manual `device_config`/`settings` commands are still required.
 
 ### From a computer
 
@@ -141,11 +155,18 @@ takes the processors iOS is booting on. The launcher icon is the same picture;
 `tools/gen_logo.py` writes its vectors and `assets/idroid-logo.svg`.
 
 An `.ipa` shared to the app or opened with it from Android ("Install in iOS") is
-installed in iOS and shows on the last Home Screen page. `Installer.java` unpacks the
-`.app` into an inbox in the root; a daemon inside iOS (`guest/installer`, the launchd job
-`dev.idroid.installd`) makes its containers, moves it in and has the app database rebuilt.
-Only apps whose code is not encrypted run: an App Store download is encrypted, a build of
-one's own is not.
+installed in iOS and shows on the last Home Screen page. The separate **IPA Manager**
+launcher entry picks one or more IPA files, shows their iPhone/iPad `UIDeviceFamily`
+support and versions, queues them, and lists pending and installed apps. `Installer.java`
+unpacks the `.app` into an inbox in the root; a daemon inside iOS (`guest/installer`, the
+launchd job `dev.idroid.installd`) makes its containers, moves it in and has the app
+database rebuilt. Only apps whose code is not encrypted run: an App Store download is
+encrypted, a build of one's own is not.
+
+A full build also carries the rootless [Irisin](https://github.com/tqmane/Irisin) package
+manager under `/var/jb`, with `irisind` registered as an on-demand launchd job. Irisin is
+experimental in iDroid: it is a package manager, not the IPA installer, and package
+operations still depend on what the unmodified iOS userspace provides.
 
 iOS's log: `adb shell run-as dev.idroid.panel cat files/ikernel.log`.
 

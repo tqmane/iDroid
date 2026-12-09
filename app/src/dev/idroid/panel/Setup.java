@@ -1,8 +1,10 @@
 package dev.idroid.panel;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.StatFs;
@@ -26,6 +28,7 @@ import java.util.Locale;
 final class Setup {
     private static final String PREFS = "setup";
     private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String PHANTOM_FLAG = "settings_enable_monitor_phantom_procs";
     private static final String NOTIF_ASKED = "notif-asked", BATTERY_ASKED = "battery-asked";
 
     /**
@@ -155,14 +158,13 @@ final class Setup {
      */
     static Phantom phantom(Context c) {
         if (Build.VERSION.SDK_INT < 31) return Phantom.NONE;
-        final String flag = "settings_enable_monitor_phantom_procs";
         String v = null;
         try {
-            v = Settings.Global.getString(c.getContentResolver(), flag);
+            v = Settings.Global.getString(c.getContentResolver(), PHANTOM_FLAG);
         } catch (RuntimeException e) {
             // not readable by this app
         }
-        if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
+        if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + PHANTOM_FLAG);
         if ("false".equalsIgnoreCase(v)) return Phantom.OFF;
         return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
     }
@@ -172,10 +174,28 @@ final class Setup {
     }
 
     /** What the user runs on a computer to lift the limit (scripts/demo.sh does the same). */
-    static final String PHANTOM_ADB_COMMANDS =
-            "adb shell device_config set_sync_disabled_for_tests persistent\n"
-            + "adb shell device_config put activity_manager max_phantom_processes 2147483647\n"
-            + "adb shell settings put global settings_enable_monitor_phantom_procs false";
+    static String phantomAdbCommands(Context c) {
+        return "adb shell pm grant " + DeviceConfig.APP_PACKAGE + " android.permission.WRITE_SECURE_SETTINGS\n"
+                + "adb shell device_config set_sync_disabled_for_tests persistent\n"
+                + "adb shell device_config put activity_manager max_phantom_processes 2147483647\n"
+                + "adb shell settings put global settings_enable_monitor_phantom_procs false";
+    }
+
+    /**
+     * WRITE_SECURE_SETTINGS is not grantable in the package manager UI, but `pm grant` can
+     * give it once. With that grant the app switches the phantom-process monitor off itself,
+     * including after a device restart resets the global setting.
+     */
+    static boolean disablePhantomMonitorIfPermitted(Context c) {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        if (c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED)
+            return false;
+        try {
+            return Settings.Global.putString(c.getContentResolver(), PHANTOM_FLAG, "false");
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
 
     /** Developer options are on (the switch to lift the limit is among them). */
     static boolean developerOptions(Context c) {

@@ -117,4 +117,18 @@
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
+    <string name="ipa_manager_title">IPA 管理器</string>
+    <string name="ipa_manager_body">选择已解密的 IPA 文件。iDroid 会检查它们支持的 Apple 设备，并排队安装到 iOS。</string>
+    <string name="ipa_manager_choose">选择 IPA 文件</string>
+    <string name="ipa_manager_open_ios">打开 iOS</string>
+    <string name="ipa_manager_pending">等待安装</string>
+    <string name="ipa_manager_installed">已安装到 iOS</string>
+    <string name="ipa_manager_empty">这里还没有内容。</string>
+    <string name="ipa_manager_confirm">安装这些应用？</string>
+    <string name="ipa_manager_install">安装</string>
+    <string name="ipa_manager_queued">已排队安装到 iOS</string>
+    <string name="ipa_manager_remove">移除</string>
+    <string name="ipa_device_iphone">iPhone</string>
+    <string name="ipa_device_ipad">iPad</string>
+    <string name="ipa_devices_unknown">设备支持未知</string>
 </resources>
