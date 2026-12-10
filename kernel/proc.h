@@ -56,10 +56,12 @@ struct Cred {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
-// settid: the calling thread takes uid/gid as its identity, or with both 0xffffffff goes
-// back to the process's. Errno-style result: 0, or EPERM (not the superuser, already
-// assuming one, or nothing to go back from).
+// settid: the calling thread takes uid/gid as its identity, or with both KAUTH_UID_NONE /
+// 0xffffffff goes back to the process's. Errno-style result: 0, or EPERM (not the superuser,
+// already assuming one, or nothing to go back from).
 int assume_identity(uint32_t uid, uint32_t gid);
+// Resets any per-thread assumed identity when a workqueue worker returns to the pool.
+void clear_assumed_identity();
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];

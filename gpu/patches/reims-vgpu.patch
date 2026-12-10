@@ -1497,44 +1497,18 @@ index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c
  pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
  pub use command::RtCommandBuffer;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
-index 065ae829ef6f7a6bd5fb8d0c4736c7621324aa7d..5e77b900ec5c086b080a6cb320f805d39bfd6109 100644
+index 065ae829ef6f7a6bd5fb8d0c4736c7621324aa7d..5105cd591262e5f4d00965a7e08528c7458517d9 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
-@@ -224,6 +224,9 @@ pub struct Facts {
-     /// function's raster order groups inside that interlock, and refuses them on a device without
-     /// it (`RasterOrderGroups`).
-     pub raster_order_groups: bool,
-+    /// Whether rt's floor enabled `VK_EXT_attachment_feedback_loop_layout`, without which a
-+    /// two-plane `RGB10A8_2P_XR10` alpha-plane framebuffer fetch is refused at pipeline creation.
-+    pub feedback_loop: bool,
- }
- 
- /// The registry ID the rt platform gives the device of `uuid`, its `deviceUUID`: its two halves'
-@@ -317,7 +320,7 @@ pub fn caps(facts: &Facts) -> Arc<DeviceCaps> {
+@@ -317,7 +317,7 @@ pub fn caps(facts: &Facts) -> Arc<DeviceCaps> {
          are_raster_order_groups_supported: facts.raster_order_groups,
          is_rgb10a2_gamma_supported: stand_in::RGB10A2_GAMMA,
          supports_buffer_with_address_ranges: false,
 -        supports_extended_xr10_formats: stand_in::EXTENDED_XR10_FORMATS,
-+        supports_extended_xr10_formats: facts.feedback_loop,
++        supports_extended_xr10_formats: false,
          supports_float16_bcubic_filtering: stand_in::FLOAT16_BCUBIC_FILTERING,
          supports_heap_with_address_ranges: false,
          supports_image_blocks: stand_in::IMAGE_BLOCKS,
-@@ -484,6 +487,7 @@ pub(crate) mod tests {
-             max_threadgroup_memory_length: 32768,
-             programmable_sample_positions: true,
-             raster_order_groups: true,
-+            feedback_loop: true,
-         }
-     }
- 
-@@ -580,6 +584,7 @@ pub(crate) mod tests {
-         facts.max_threadgroup_memory_length = 16368;
-         facts.programmable_sample_positions = false;
-         facts.raster_order_groups = false;
-+        facts.feedback_loop = false;
-         facts
-     }
- 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a325020c3df16 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
@@ -1846,7 +1820,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 07e0599adbf9df4691d9915e3c820556a5904f78..58f5d5561a722ac1416e67503d9c5d3716a0ebd6 100644
+index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7ff4fde4e6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -1591,7 +1591,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
@@ -1858,14 +1832,6 @@ index 07e0599adbf9df4691d9915e3c820556a5904f78..58f5d5561a722ac1416e67503d9c5d37
      crate::os::learn_dma_buf_granule(device.dma_buf_granule());
      let present_fences =
          fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
-@@ -1953,6 +1953,7 @@ fn facts(
-         max_threadgroup_memory_length: device.max_threadgroup_memory_length(),
-         programmable_sample_positions: device.programmable_sample_positions_supported(),
-         raster_order_groups: floor.features.interlock.fragment_shader_pixel_interlock == vk::TRUE,
-+        feedback_loop: floor.feedback_loop,
-     }
- }
- 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
 index c6f580b38d4c59dc0276d7805a0e8ccd854a147f..50ee1e64a812894fdd8c619f484e8c773c6dc34e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs

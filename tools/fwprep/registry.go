@@ -282,6 +282,9 @@ var removed = map[string]bool{"xART": true}
 //     and telephony wait on drivers that never answer.
 //   - dispext0 / dcpext / dcpext-expert / dart-dcpext / dart-dispext0 / dp-audio1: iPad trees
 //     declare an external DisplayPort display pipe with no IOMobileFramebufferShim attached.
+//   - spmi-backlight: LCD iPads declare an SPMI hardware backlight driver (AppleARMBacklight)
+//     that is not emulated; dropping it and normalizing backlight + core-brightness routes
+//     CoreBrightness through CABrightnessControl / IOMobileFramebufferShim as on iPhone.
 var droppedDTNodes = []string{
 	"wlan",
 	"baseband",
@@ -291,6 +294,7 @@ var droppedDTNodes = []string{
 	"dart-dcpext",
 	"dart-dispext0",
 	"dp-audio1",
+	"spmi-backlight",
 }
 
 func u32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
@@ -305,6 +309,16 @@ func cat(a []string, b ...string) []string { return append(append([]string{}, b.
 type ids struct{ next uint64 }
 
 func (i *ids) take() uint64 { i.next++; return i.next - 1 }
+
+func maxRegNodeID(n *regNode) uint64 {
+	m := n.id
+	for _, c := range n.children {
+		if cm := maxRegNodeID(c); cm > m {
+			m = cm
+		}
+	}
+	return m
+}
 
 func dtToNodes(n *dtNode, id *ids, fills map[string][]byte, added map[string][]kv) *regNode {
 	var props vDict
@@ -387,7 +401,7 @@ func dropRegNode(n *regNode, name string) {
 
 // sanitizeDeviceTree normalizes the IODeviceTree subtree for single-Data-volume, single-display
 // execution under ikernel across both iPhone (d27ap) and iPad (j310ap) device trees.
-func sanitizeDeviceTree(tree *regNode) {
+func sanitizeDeviceTree(tree *regNode, id *ids) {
 	// One Data volume holds everything here: without the separate User volume (and the
 	// sessions restore binds to it) the tree must not announce the split layout, or
 	// usermanagerd refuses to boot with no user sessions.
@@ -396,8 +410,37 @@ func sanitizeDeviceTree(tree *regNode) {
 	}
 	// iPad DeviceTree sets multiuser-sessions=1 on product (Shared iPad), which routes
 	// usermanagerd / SpringBoard down multi-user session setup instead of single-user boot.
+	// LCD iPad trees also omit oled-display on product, causing CoreBrightness + BLSHost to
+	// wait for an unemulated AppleARMBacklight service instead of CABrightnessControl / IOMFB.
 	if prod := findRegNode(tree, "product"); prod != nil {
 		prod.props.del("multiuser-sessions")
+		prod.props.set("oled-display", vData(u32(1)))
+	}
+	// Route CoreBrightness through CABrightnessControl -> IOMobileFramebufferShim (use-syncdbv=1,
+	// backlight-update-policy=4, syncdbv-supported=1) instead of SPMI/Trinity AppleARMBacklight,
+	// which otherwise leaves _displayControlModule nil and triggers the BLS CB_DM watchdog abort
+	// in SpringBoard on ActiveOn transition.
+	if bl := findRegNode(tree, "backlight"); bl != nil {
+		bl.props.del("spmi-backlight")
+		bl.props.del("use-trinity")
+		bl.props.del("sync-backlight-off")
+		bl.props.set("use-syncdbv", vData(u32(1)))
+		bl.props.set("backlight-update-policy", vData(u32(4)))
+	}
+	if cb := findRegNode(tree, "core-brightness"); cb != nil {
+		cb.props.set("syncdbv-supported", vData(u32(1)))
+	} else if id != nil {
+		tree.children = append(tree.children, &regNode{
+			name:   "core-brightness",
+			class:  "IOService",
+			chain:  []string{"IOService", "IORegistryEntry", "OSObject"},
+			planes: 2,
+			id:     id.take(),
+			props: vDict{
+				{"name", vData([]byte("core-brightness\x00"))},
+				{"syncdbv-supported", vData(u32(1))},
+			},
+		})
 	}
 	// Keep chosen's non-placeholder chip-id / board-id / unique-chip-id zeroed as in the raw
 	// DeviceTree (fills apply only to root placeholders).
@@ -516,7 +559,7 @@ func buildRegistry(dt *dtNode) *regNode {
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
-	sanitizeDeviceTree(tree)
+	sanitizeDeviceTree(tree, id)
 
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
@@ -779,8 +822,9 @@ func sanitizeRegistryFile(path string) error {
 	if err != nil {
 		return err
 	}
+	nextID := &ids{maxRegNodeID(root) + 1}
 	if tree := findRegNode(root, "device-tree"); tree != nil {
-		sanitizeDeviceTree(tree)
+		sanitizeDeviceTree(tree, nextID)
 	}
 	return writeAtomic(path, serializeRegistry(root), 0o644)
 }

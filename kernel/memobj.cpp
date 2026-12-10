@@ -566,6 +566,19 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     return 0;
   }
 
+  // Never replace a MAP_SHARED destination mapping (such as IconServices' file-backed store
+  // creation buffer) or a non-writable range with a MAP_PRIVATE CoW snapshot: doing so unmaps
+  // the shared file without flushing any bytes to disk.
+  for (uint64_t p = dst; p < dst + size; ) {
+    MapInfo dmi;
+    if (!map_info(p, &dmi) || dmi.shared || !(logical_prot(p, dmi.prot) & PROT_WRITE) || dmi.hi <= p) {
+      prepare_write(dst, size);
+      memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
+      return 0;
+    }
+    p = dmi.hi;
+  }
+
   ensure_table();
 
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
@@ -608,7 +621,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
   MapInfo mi;
-  if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
+  if (map_info(src, &mi) && !mi.shared && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
     int idx = -1;
     int fd = new_backing(size, &idx, /*immutable=*/true);
     if (fd >= 0) {

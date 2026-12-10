@@ -28,7 +28,7 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v2\n";
+    private static final String REFRESH_STAMP = "refresh-v3\n";
 
     private GuestFiles() { }
 

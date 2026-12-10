@@ -7,6 +7,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
@@ -17,6 +19,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -52,6 +55,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean drawScheduled = new AtomicBoolean(false);
+    private final Runnable scheduledDraw = () -> {
+        drawScheduled.set(false);
+        draw();
+    };
     private Bitmap frame;              // guarded by lock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
@@ -89,11 +98,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         java.util.Arrays.fill(pointerOfFinger, -1);
     }
 
+    /** Coalesces draw() onto the main thread so lockHardwareCanvas() never races HWUI. */
+    private void requestDraw() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            drawScheduled.set(false);
+            draw();
+        } else if (drawScheduled.compareAndSet(false, true)) {
+            mainHandler.post(scheduledDraw);
+        }
+    }
+
+    private void requestDrawAndKeepMoving() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            drawScheduled.set(false);
+            draw();
+            keepMoving();
+        } else {
+            mainHandler.post(() -> {
+                drawScheduled.set(false);
+                draw();
+                keepMoving();
+            });
+        }
+    }
+
     /** What the screen says while there is no picture. */
     void setStatus(String line, String detail) {
         status = line;
         statusDetail = detail;
-        draw();
+        requestDraw();
     }
 
     void setLink(PanelLink link) {
@@ -113,8 +146,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             linkFrames = 0;
         }
         placeLayer();
-        draw();
-        post(this::keepMoving);
+        requestDrawAndKeepMoving();
     }
 
     // ---- drawing ----
@@ -140,6 +172,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         DisplayLink.surface(null);
+        if (ticking) {
+            Choreographer.getInstance().removeFrameCallback(tick);
+            ticking = false;
+        }
         synchronized (lock) {
             surfaceReady = false;
         }
@@ -293,15 +329,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
         }
-        if (resized) layoutScreen(getWidth(), getHeight());
-        draw();
+        if (resized) {
+            mainHandler.post(() -> {
+                layoutScreen(getWidth(), getHeight());
+                drawScheduled.set(false);
+                draw();
+            });
+        } else {
+            requestDraw();
+        }
     }
 
     @Override
     public void onPower(boolean on) {
         panelOn = on;
         placeLayer();
-        draw();
+        requestDraw();
     }
 
     /**
@@ -312,7 +355,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void onRefreshRate(int hz) {
         DisplayLink.frameRate(hz);
-        post(() -> {
+        mainHandler.post(() -> {
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
@@ -343,10 +386,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             connectedAt = now;
             if (wasUp) downSince = now;
         }
-        if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
-        if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
-        draw();
-        post(this::keepMoving);
+        mainHandler.post(() -> {
+            if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
+            if (isConnected) mainHandler.postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
+            drawScheduled.set(false);
+            draw();
+            keepMoving();
+        });
     }
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
@@ -362,8 +408,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
         }
-        draw();
-        post(this::keepMoving);
+        requestDrawAndKeepMoving();
     }
 
     // ---- touches ----
@@ -457,7 +502,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
         for (int s = 1; s <= BACK_END_STEPS; ++s) {
             final int step = s;
-            postDelayed(() -> {
+            mainHandler.postDelayed(() -> {
                 if (backFinger != f || !backHeld()) return;
                 backX = from + (to - from) * step / BACK_END_STEPS;
                 link.touch(0, f, PanelLink.MOVE, backX, backY);
@@ -498,7 +543,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
                     splashFade = SystemClock.uptimeMillis();  // iOS is up: one cuts the story short
-                    post(this::keepMoving);
+                    mainHandler.post(this::keepMoving);
                 }
                 return true;
             }

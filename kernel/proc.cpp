@@ -621,17 +621,21 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+void clear_assumed_identity() { t_assumed_by = 0; }
+
 int assume_identity(uint32_t uid, uint32_t gid) {
-  constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
+  // Darwin sys/kauth.h defines KAUTH_UID_NONE / KAUTH_GID_NONE as (~(uid_t)0 - 100) == 0xffffff9bu,
+  // which pthread_setugid_np passes to settid(2) to revert to the process's credentials.
+  auto is_none = [](uint32_t id) { return id == 0xffffffffu || id == 0xffffff9bu; };
+  if (is_none(uid) && is_none(gid)) {  // back to the process's (XNU: only when assuming one)
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
   if (assumed() || self().cred.euid != 0) return d::EPERM_;  // no nesting; superuser only
   t_cred = self().cred;
-  if (uid != kNone) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kNone) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  if (!is_none(uid)) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
+  if (!is_none(gid)) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
   t_assumed_by = self().pid;
   return 0;
 }

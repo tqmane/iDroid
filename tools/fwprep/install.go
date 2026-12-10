@@ -122,10 +122,34 @@ func install(args []string) error {
 	return nil
 }
 
+// cleanIconServicesCaches removes any IconServices store / cache directories that an earlier
+// boot may have zero-filled via vm_copy over MAP_SHARED, so iconservicesagent regenerates
+// clean .index / .storedata files on next launch.
+func cleanIconServicesCaches(root string) {
+	patterns := []string{
+		"Library/Caches/com.apple.iconservices.store",
+		"private/var/root/Library/Caches/com.apple.iconservices.store",
+		"private/var/mobile/Library/Caches/com.apple.iconservices.store",
+		"private/var/mobile/Library/Caches/com.apple.IconsCache",
+		"private/var/containers/Shared/SystemGroup/*/Library/Caches/com.apple.iconservices.store",
+		"private/var/containers/Data/System/*/Library/Caches/com.apple.iconservices.store",
+	}
+	for _, pat := range patterns {
+		matches, err := filepath.Glob(filepath.Join(root, pat))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			os.RemoveAll(m)
+		}
+	}
+}
+
 // refreshRoot repairs an already-unpacked root in place after an APK upgrade: regenerates
 // registry.bin from DeviceTree.*.im4p (or sanitizes the existing registry.bin if firmware/
-// was removed), removes any legacy /Applications/irisin.app symlink, re-prunes launchd.plist
-// from launchd.plist.orig, updates iDroid/Irisin launchd jobs, and refreshes disabled.plist.
+// was removed), removes any legacy /Applications/irisin.app symlink, clears any previously
+// corrupted IconServices caches, re-prunes launchd.plist from launchd.plist.orig, updates
+// iDroid/Irisin launchd jobs, and refreshes disabled.plist.
 func refreshRoot(root, firmware string) error {
 	reg := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
 	rebuilt := false
@@ -151,6 +175,7 @@ func refreshRoot(root, firmware string) error {
 	if fi, err := os.Lstat(irisinLink); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		os.Remove(irisinLink)
 	}
+	cleanIconServicesCaches(root)
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}

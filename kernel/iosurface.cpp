@@ -135,7 +135,13 @@ bool layout(Props& p) {
       Plane& pl = p.planes[i];
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      if (!pl.bytes_per_element) {
+        if (p.pixel_format == 0x62336138) {  // 'b3a8' (2-plane 10-bit XR + 8-bit alpha)
+          pl.bytes_per_element = (i == 0) ? 4 : 1;
+        } else {
+          pl.bytes_per_element = 1;
+        }
+      }
       if (!pl.bytes_per_row) pl.bytes_per_row = align(pl.width * pl.bytes_per_element, 64);
       if (!pl.size) pl.size = pl.bytes_per_row * pl.height;
       if (!pl.offset && i) pl.offset = align(at, 64);
