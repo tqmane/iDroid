@@ -195,7 +195,20 @@ final class Kernel {
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, installer/DNS daemons, Irisin, an 8-bit framebuffer
         File ikernelLog = new File(home, "ikernel.log");
         ikernelLog.delete();
-        cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
+        java.util.List<String> gpu = Gpu.start(c, home);  // hardware rendering, where the GPU's host starts
+        cmd.addAll(gpu);
+        if (gpu.isEmpty()) {
+            // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
+            // slist->end ()", push_surface, ogl-context.cpp, under
+            // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
+            // depends on timing: a Pixel 6 whose shared cache traps on few PAC instructions
+            // aborts every time, the same phone kept busy does not. Without Core Animation's
+            // asynchronous layers the path is not taken. Like the GPU's options this is a
+            // --guest-env: one of ikernel's 16, not given to the programs --only leaves out,
+            // and replaced by a later one of the same name in ikernel.args.
+            cmd.add("--guest-env");
+            cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
+        }
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
