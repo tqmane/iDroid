@@ -470,10 +470,11 @@ func pruneLaunchdDoc(doc map[string]any) {
 // GuestFiles installs the bundled daemons in /usr/libexec (and Irisin under /private/var/jb)
 // before launchd starts.
 const (
-	installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
-	dnsJobKey       = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
-	mdnsJobKey      = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
-	irisinJobKey    = "/Library/LaunchDaemons/wiki.qaq.irisind.plist"
+	installerJobKey    = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+	dnsJobKey          = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+	mdnsJobKey         = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+	irisinJobKey       = "/System/Library/LaunchDaemons/wiki.qaq.irisind.plist"
+	legacyIrisinJobKey = "/Library/LaunchDaemons/wiki.qaq.irisind.plist"
 )
 
 func installerJob() map[string]any {
@@ -546,6 +547,10 @@ func ensureOwnJobs(root string) error {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	if _, hasLegacy := lds[legacyIrisinJobKey]; hasLegacy {
+		delete(lds, legacyIrisinJobKey)
 		changed = true
 	}
 	if _, err := os.Stat(filepath.Join(root, "private/var/jb/usr/libexec/irisind")); err == nil {

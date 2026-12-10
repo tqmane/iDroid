@@ -74,7 +74,9 @@ func TestEnsureOwnJobsWithIrisin(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(xpc, "launchd.plist")
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		legacyIrisinJobKey: irisinJob(),
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := ensureOwnJobs(root); err != nil {
@@ -89,6 +91,12 @@ func TestEnsureOwnJobsWithIrisin(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := doc["LaunchDaemons"].(map[string]any)
+	if irisinJobKey != "/System/Library/LaunchDaemons/wiki.qaq.irisind.plist" {
+		t.Fatalf("irisinJobKey = %q, must live under /System/Library/LaunchDaemons/", irisinJobKey)
+	}
+	if _, stillLegacy := lds[legacyIrisinJobKey]; stillLegacy {
+		t.Errorf("legacy %s entry was not removed", legacyIrisinJobKey)
+	}
 	if !reflect.DeepEqual(lds[irisinJobKey], irisinJob()) {
 		t.Errorf("irisin job = %#v, want %#v", lds[irisinJobKey], irisinJob())
 	}
@@ -105,6 +113,7 @@ func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
 		"com.apple.chronod",
 	}
 	prunedBlockers := []string{
+		"com.apple.bluetoothd",
 		"com.apple.linkd",
 		"com.apple.siriappintentsd",
 		"com.apple.remoteappintentsd",

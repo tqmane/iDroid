@@ -600,7 +600,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 2: {  // DUP2: XNU clears FD_CLOEXEC even when fd == nfd.
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (fd == nfd) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+          } else {
+            dup2(fd, nfd);
+          }
+          break;
+        }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -612,7 +622,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
   if (flags & 0x400) setsid();  // SETSID
-  if (setexec) note_exec();
+  if (setexec) {
+    trap::reset_sync_after_fork();
+    note_exec();
+  }
   exec_image(gpath, argv, envp);
 }
 

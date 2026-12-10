@@ -6,8 +6,12 @@
 // idle would answer.
 #include <unistd.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <fcntl.h>
 
 #include <atomic>
@@ -18,6 +22,7 @@
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
 #include "trap.h"
 #include "gen/trap_names.inc"
 
@@ -71,18 +76,167 @@ PersonaTable* personas() {
 }
 
 // Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
-struct Fileport { int32_t host_pid; int32_t fd; };
+// duplicate at a high descriptor and serves it over an abstract AF_UNIX SOCK_SEQPACKET
+// SCM_RIGHTS helper socket when another process cannot take it via pidfd_getfd (blocked
+// with EPERM inside Android's untrusted_app sandbox for pipes and sockets).
+struct Fileport {
+  int32_t host_pid;
+  int32_t fd;
+  uint32_t gen;
+};
 struct FileportTable {
   shm::Lock lock;
   uint32_t n;
+  uint32_t next_gen;
   Fileport f[4096];
 };
+static_assert(sizeof(FileportTable) <= 64 * 1024, "FileportTable exceeds shared slot");
 FileportTable* fileports() {
   static FileportTable* t;
   if (!t) t = static_cast<FileportTable*>(proc::shared_slot("fileports", sizeof(FileportTable)));
   return t;
+}
+
+struct FileportReq {
+  uint32_t idx;
+  uint32_t gen;
+  int32_t fd;
+};
+
+std::atomic<int> g_fp_lock{0};
+int g_fp_listen_fd = -1;
+pid_t g_fp_owner_pid = 0;
+bool g_fp_started = false;
+pthread_t g_fp_thread{};
+constexpr int kMaxLocalFpDups = 256;
+int g_fp_dups[kMaxLocalFpDups];
+int g_fp_ndups = 0;
+
+socklen_t fileport_sockaddr(pid_t pid, sockaddr_un* sa) {
+  memset(sa, 0, sizeof *sa);
+  sa->sun_family = AF_UNIX;
+  int n = snprintf(sa->sun_path + 1, sizeof(sa->sun_path) - 1, "idroid-fp-%d", static_cast<int>(pid));
+  return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+}
+
+void* fileport_server(void* arg) {
+  int ls = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  FileportTable* t = fileports();
+  pid_t me = getpid();
+  for (;;) {
+    int cfd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    if (cfd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    timeval tv{2, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    FileportReq req{};
+    ssize_t got = recv(cfd, &req, sizeof req, 0);
+    if (got == static_cast<ssize_t>(sizeof req) && t) {
+      Fileport fp{};
+      {
+        shm::Hold h(t->lock);
+        fp = t->f[req.idx % 4096];
+      }
+      if (fp.host_pid == static_cast<int32_t>(me) && fp.gen == req.gen && fp.fd == req.fd &&
+          req.fd >= 0) {
+        char ok = 1;
+        iovec iov{&ok, 1};
+        union {
+          cmsghdr align;
+          char buf[CMSG_SPACE(sizeof(int))];
+        } ctrl{};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof ctrl.buf;
+        cmsghdr* c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &req.fd, sizeof(int));
+        sendmsg(cfd, &msg, MSG_NOSIGNAL);
+      }
+    }
+    close(cfd);
+  }
+  return nullptr;
+}
+
+void ensure_fileport_server() {
+  while (g_fp_lock.exchange(1, std::memory_order_acquire) != 0) {}
+  pid_t me = getpid();
+  if (g_fp_started && g_fp_owner_pid == me) {
+    g_fp_lock.store(0, std::memory_order_release);
+    return;
+  }
+  if (g_fp_listen_fd >= 0) {
+    close(g_fp_listen_fd);
+    g_fp_listen_fd = -1;
+  }
+  int raw = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (raw >= 0) {
+    int ls = fcntl(raw, F_DUPFD_CLOEXEC, 2000);
+    close(raw);
+    if (ls >= 0) {
+      sockaddr_un sa{};
+      socklen_t slen = fileport_sockaddr(me, &sa);
+      if (bind(ls, reinterpret_cast<sockaddr*>(&sa), slen) == 0 && listen(ls, 16) == 0) {
+        if (create_host_thread(&g_fp_thread, nullptr, fileport_server,
+                               reinterpret_cast<void*>(static_cast<intptr_t>(ls))) == 0) {
+          g_fp_listen_fd = ls;
+          g_fp_owner_pid = me;
+          g_fp_started = true;
+        } else {
+          close(ls);
+        }
+      } else {
+        close(ls);
+      }
+    }
+  }
+  g_fp_lock.store(0, std::memory_order_release);
+}
+
+int fetch_fileport_scm_rights(const Fileport& fp, uint32_t idx) {
+  int cfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (cfd < 0) return -1;
+  timeval tv{2, 0};
+  setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_un sa{};
+  socklen_t slen = fileport_sockaddr(static_cast<pid_t>(fp.host_pid), &sa);
+  int received = -1;
+  if (connect(cfd, reinterpret_cast<sockaddr*>(&sa), slen) == 0) {
+    FileportReq req{idx, fp.gen, fp.fd};
+    if (send(cfd, &req, sizeof req, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof req)) {
+      char ok = 0;
+      iovec iov{&ok, 1};
+      union {
+        cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int))];
+      } ctrl{};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = ctrl.buf;
+      msg.msg_controllen = sizeof ctrl.buf;
+      if (recvmsg(cfd, &msg, 0) == 1 && ok == 1) {
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+              c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(&received, CMSG_DATA(c), sizeof(int));
+            break;
+          }
+        }
+      }
+    }
+  }
+  close(cfd);
+  return received;
 }
 
 Sys fileport_makeport(int fd, uint64_t name_out) {
@@ -90,11 +244,19 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   if (!t) return Sys::fail(d::ENOMEM_);
   int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
   if (keep < 0) return Sys::fail(d::err(errno));
+  ensure_fileport_server();
+  {
+    while (g_fp_lock.exchange(1, std::memory_order_acquire) != 0) {}
+    if (g_fp_ndups < kMaxLocalFpDups) g_fp_dups[g_fp_ndups++] = keep;
+    g_fp_lock.store(0, std::memory_order_release);
+  }
   uint32_t idx;
   {
     shm::Hold h(t->lock);
     idx = t->n++ % 4096;
-    t->f[idx] = {static_cast<int32_t>(getpid()), keep};
+    uint32_t gen = ++t->next_gen;
+    if (!gen) gen = ++t->next_gen;
+    t->f[idx] = {static_cast<int32_t>(getpid()), keep, gen};
   }
   uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, idx);
   memcpy(gp<uint8_t>(name_out), &name, 4);
@@ -118,6 +280,9 @@ Sys fileport_makefd(uint32_t name) {
     if (pfd >= 0) {
       fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
       close(pfd);
+    }
+    if (fd < 0) {
+      fd = fetch_fileport_scm_rights(fp, static_cast<uint32_t>(idx % 4096));
     }
     if (fd < 0) {
       char p[64];
@@ -207,6 +372,32 @@ Sys persona_call(const uint64_t* a) {
 
 
 }  // namespace
+
+void reset_fileports_after_fork() {
+  pid_t me = getpid();
+  if (g_fp_started && g_fp_owner_pid == me) {
+    // In-place execve / POSIX_SPAWN_SETEXEC: stop the previous image's listener thread.
+    int ls = g_fp_listen_fd;
+    g_fp_listen_fd = -1;
+    if (ls >= 0) {
+      shutdown(ls, SHUT_RDWR);
+      close(ls);
+    }
+    pthread_join(g_fp_thread, nullptr);
+  } else if (g_fp_listen_fd >= 0) {
+    // Forked child: close inherited listener fd without touching the parent's thread.
+    close(g_fp_listen_fd);
+    g_fp_listen_fd = -1;
+  }
+  for (int i = 0; i < g_fp_ndups; ++i) {
+    if (g_fp_dups[i] >= 0) close(g_fp_dups[i]);
+    g_fp_dups[i] = -1;
+  }
+  g_fp_ndups = 0;
+  g_fp_owner_pid = 0;
+  g_fp_started = false;
+  g_fp_lock.store(0, std::memory_order_release);
+}
 
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {

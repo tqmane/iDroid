@@ -34,7 +34,7 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v8\n";
+    private static final String REFRESH_STAMP = "refresh-v9\n";
 
     private GuestFiles() { }
 
@@ -71,6 +71,7 @@ final class GuestFiles {
         }
 
         ensureFallbackShell(root);
+        ensureIrisinRuntimeDirs(root);
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
         ensureSystemState(c, root);
@@ -122,6 +123,38 @@ final class GuestFiles {
                 } catch (ErrnoException e) {
                     Log.w(TAG, "cannot link fallback shell " + dst, e);
                 }
+            }
+        }
+        File jbUsrBin = new File(root, "private/var/jb/usr/bin");
+        mkdir0755(jbUsrBin);
+        File usrSh = new File(jbUsrBin, "sh");
+        if (!Files.exists(usrSh.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Os.symlink("/usr/libexec/idroid-sh", usrSh.getPath());
+            } catch (ErrnoException e) {
+                Log.w(TAG, "cannot link fallback shell " + usrSh, e);
+            }
+        }
+    }
+
+    /**
+     * Ensures Irisin's rootless dpkg database and temp directories exist with safe permissions
+     * so irisind / irisin-install can stage and install packages on fresh or upgraded roots.
+     */
+    private static void ensureIrisinRuntimeDirs(File root) {
+        if (!new File(root, "private/var/jb/usr/libexec/irisind").exists()) return;
+        File dpkg = new File(root, "private/var/jb/Library/dpkg");
+        mkdir0755(dpkg);
+        mkdir0755(new File(dpkg, "updates"));
+        mkdir0755(new File(dpkg, "info"));
+        mkdir0755(new File(dpkg, "triggers"));
+        mkdir0755(new File(root, "private/var/jb/tmp"));
+        File status = new File(dpkg, "status");
+        if (!status.exists()) {
+            try {
+                if (status.createNewFile()) chmod(status, 0644);
+            } catch (IOException e) {
+                Log.w(TAG, "cannot create dpkg status file", e);
             }
         }
     }
@@ -213,7 +246,8 @@ final class GuestFiles {
                 String jobs = new String(all, StandardCharsets.ISO_8859_1);
                 boolean okInstaller = !wantInstaller || jobs.contains("dev.idroid.installd");
                 boolean okDns = jobs.contains("dev.idroid.dns") == wantDns;
-                boolean okIrisin = !wantIrisin || jobs.contains("wiki.qaq.irisind");
+                boolean okIrisin = !wantIrisin
+                        || jobs.contains("/System/Library/LaunchDaemons/wiki.qaq.irisind.plist");
                 if (okInstaller && okDns && okIrisin) return;
             }
 
