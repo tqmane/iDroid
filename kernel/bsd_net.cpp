@@ -897,10 +897,12 @@ void append_ifinfo(std::vector<uint8_t>* out, bool v2, uint16_t index, const cha
 }
 
 void append_newaddr_v4(std::vector<uint8_t>* out, uint16_t index, int32_t flags,
-                       in_addr addr, in_addr mask, in_addr brd, bool has_brd) {
-  // ifa_msghdr (20 B) + netmask (16 B) + ifa (16 B) [+ brd (16 B)]
-  uint16_t msglen = has_brd ? 68 : 52;
-  int32_t addrs = 0x04 /*RTA_NETMASK*/ | 0x20 /*RTA_IFA*/ | (has_brd ? 0x80 /*RTA_BRD*/ : 0);
+                       in_addr addr, in_addr mask, in_addr brd) {
+  // XNU's sysctl_iflist (rtsock.c) always emits RTA_NETMASK (0x04), RTA_IFA (0x20), and
+  // RTA_BRD (0x80 = ia_dstaddr) on every IPv4 RTM_NEWADDR — including lo0 — and configd's
+  // IPv4 monitor dereferences &((sockaddr_in*)ifa->ifa_dstaddr)->sin_addr without a NULL check.
+  uint16_t msglen = 68;  // ifa_msghdr (20 B) + netmask (16 B) + ifa (16 B) + brd (16 B)
+  int32_t addrs = 0x04 /*RTA_NETMASK*/ | 0x20 /*RTA_IFA*/ | 0x80 /*RTA_BRD*/;
   uint8_t hdr[20] = {};
   memcpy(hdr + 0, &msglen, 2);
   hdr[2] = 5;
@@ -919,7 +921,7 @@ void append_newaddr_v4(std::vector<uint8_t>* out, uint16_t index, int32_t flags,
   };
   put_sin(mask);
   put_sin(addr);
-  if (has_brd) put_sin(brd);
+  put_sin(brd);
 }
 
 void append_newaddr_v6(std::vector<uint8_t>* out, uint16_t index, int32_t flags,
@@ -959,7 +961,7 @@ void build_rt_iflist(int af_filter, bool v2, uint16_t idx_filter, std::vector<ui
       in_addr lo{}, lomask{};
       lo.s_addr = htonl(INADDR_LOOPBACK);
       lomask.s_addr = htonl(0xff000000u);
-      append_newaddr_v4(out, 1, kLoFlags, lo, lomask, lo, false);
+      append_newaddr_v4(out, 1, kLoFlags, lo, lomask, lo);
     }
     if (af_filter == 0 || af_filter == kDarwinAfInet6) {
       in6_addr lo6 = IN6ADDR_LOOPBACK_INIT, mask6{};
@@ -975,7 +977,7 @@ void build_rt_iflist(int af_filter, bool v2, uint16_t idx_filter, std::vector<ui
     static const uint8_t kMac[6] = {0x02, 0x00, 0x5e, 0x10, 0x27, 0x01};
     append_ifinfo(out, v2, 2, "en0", 0x06, en_flags, 1500, kMac);
     if (s.has_v4 && (af_filter == 0 || af_filter == kDarwinAfInet)) {
-      append_newaddr_v4(out, 2, en_flags, s.v4_addr, s.v4_mask, s.v4_bcast, true);
+      append_newaddr_v4(out, 2, en_flags, s.v4_addr, s.v4_mask, s.v4_bcast);
     }
     if (s.has_v6 && (af_filter == 0 || af_filter == kDarwinAfInet6)) {
       append_newaddr_v6(out, 2, en_flags, s.v6_addr, s.v6_mask);
@@ -1561,7 +1563,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     case 34:    // SIOCGIFDSTADDR
     case 35: {  // SIOCGIFBRDADDR (0xc0206923)
-      if (is_lo || !s.has_v4) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+      if (is_lo) {
+        in_addr lo{htonl(INADDR_LOOPBACK)};
+        write_sin_ifr(lo);
+        *out = Sys::ok();
+        return true;
+      }
+      if (!s.has_v4) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
       write_sin_ifr(s.v4_bcast);
       *out = Sys::ok();
       return true;
@@ -1584,6 +1592,32 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       *out = Sys::ok();
       return true;
     }
+    case 72: {  // SIOCGIFMEDIA (0xc02c6948, 44-byte struct ifmediareq on 64-bit Darwin)
+      if (is_lo || sz < 44) {
+        *out = Sys::fail(d::EOPNOTSUPP_);
+        return true;
+      }
+      int32_t req_count = 0;
+      uint64_t ulist_ptr = 0;
+      memcpy(&req_count, ifr + 32, 4);
+      memcpy(&ulist_ptr, ifr + 36, 8);
+      int32_t current = 0x20;  // IFM_ETHER | IFM_AUTO
+      int32_t mask = 0;
+      int32_t status = 0x01 /*IFM_AVALID*/ | ((s.has_v4 || s.has_v6) ? 0x02 /*IFM_ACTIVE*/ : 0);
+      int32_t active = 0x100030;  // IFM_ETHER | IFM_1000_T | IFM_FDX
+      int32_t count = 1;
+      memcpy(ifr + 16, &current, 4);
+      memcpy(ifr + 20, &mask, 4);
+      memcpy(ifr + 24, &status, 4);
+      memcpy(ifr + 28, &active, 4);
+      memcpy(ifr + 32, &count, 4);
+      if (req_count >= 1 && ulist_ptr && vm::range_in_guest(ulist_ptr, 4)) {
+        memobj::prepare_write(ulist_ptr, 4);
+        memcpy(gp<void>(ulist_ptr), &active, 4);
+      }
+      *out = Sys::ok();
+      return true;
+    }
     case 173: {  // SIOCGIFFUNCTIONALTYPE (0xc02069ad): 1=loopback, 3=wifi
       uint32_t ft = is_lo ? 1 : 3;
       memcpy(ifr + 16, &ft, 4);
@@ -1593,6 +1627,10 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     default:
       if (cmd & 0x40000000u) {
         memset(ifr + 16, 0, sz - 16);
+        *out = Sys::ok();
+        return true;
+      }
+      if (cmd & 0x80000000u) {
         *out = Sys::ok();
         return true;
       }
