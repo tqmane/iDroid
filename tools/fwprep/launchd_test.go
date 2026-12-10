@@ -99,3 +99,64 @@ func TestEnsureOwnJobsNoCache(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPruneLaunchdKeepsWidgetAndNetworkDaemons(t *testing.T) {
+	keptOnDemand := []string{
+		"com.apple.chronod",
+		"com.apple.liveactivitiesd",
+		"com.apple.linkd",
+		"com.apple.siriappintentsd",
+		"com.apple.remoteappintentsd",
+		"com.apple.symptomsd",
+	}
+	lds := map[string]any{}
+	for _, label := range keptOnDemand {
+		lds["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
+			"Label":        label,
+			"Program":      "/usr/libexec/" + label,
+			"RunAtLoad":    true,
+			"MachServices": map[string]any{label: true},
+		}
+	}
+	doc := map[string]any{"LaunchDaemons": lds}
+	pruneLaunchdDoc(doc)
+	for _, label := range keptOnDemand {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		raw, ok := lds[key]
+		if !ok {
+			t.Fatalf("%s was pruned from LaunchDaemons", label)
+		}
+		job := raw.(map[string]any)
+		if _, eager := job["RunAtLoad"]; eager {
+			t.Errorf("%s kept RunAtLoad", label)
+		}
+		if _, hasMach := job["MachServices"]; !hasMach {
+			t.Errorf("%s lost MachServices", label)
+		}
+	}
+
+	dir := t.TempDir()
+	preDisabled := map[string]any{}
+	for _, label := range keptOnDemand {
+		preDisabled[label] = true
+	}
+	if err := writePlist(filepath.Join(dir, "disabled.plist"), preDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after map[string]any
+	if _, err := plist.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range keptOnDemand {
+		if _, still := after[label]; still {
+			t.Errorf("%s remained in disabled.plist", label)
+		}
+	}
+}

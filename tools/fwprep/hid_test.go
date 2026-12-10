@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func assertHIDServices(t *testing.T, root *regNode) {
+	t.Helper()
+	want := map[string]struct {
+		page  uint64
+		usage uint64
+	}{
+		"touchscreen":   {0x0D, 0x04},
+		"stylus":        {0x0D, 0x20},
+		"buttons":       {0x0C, 0x01},
+		"accelerometer": {0xFF00, 0x03},
+		"motion":        {0xFF00, 0x09},
+	}
+	var platform *regNode
+	for _, c := range root.children {
+		if c.class == "AppleARMPE" {
+			platform = c
+			break
+		}
+	}
+	if platform == nil {
+		t.Fatal("missing AppleARMPE platform node")
+	}
+	for name, spec := range want {
+		var found *regNode
+		for _, c := range platform.children {
+			if c.name == name {
+				found = c
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("missing HID node %q under AppleARMPE", name)
+		}
+		if p, i := found.props.get("PrimaryUsagePage"); i < 0 || p != vNum(spec.page) {
+			t.Fatalf("%s PrimaryUsagePage = %#v, want %#x", name, p, spec.page)
+		}
+		if u, i := found.props.get("PrimaryUsage"); i < 0 || u != vNum(spec.usage) {
+			t.Fatalf("%s PrimaryUsage = %#v, want %#x", name, u, spec.usage)
+		}
+	}
+}
+
+func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("iPad14,1\x00")},
+			{name: "target-sub-type", value: []byte("J310AP\x00")},
+		},
+		children: []*dtNode{
+			{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}},
+		},
+	}
+	reg := buildRegistry(dt)
+	assertUniqueRegNodeIDs(t, reg)
+	assertHIDServices(t, reg)
+
+	// Simulate an existing pre-upgrade registry.bin that only had touchscreen + buttons.
+	for _, drop := range []string{"stylus", "accelerometer", "motion"} {
+		dropRegNode(reg, drop)
+	}
+	regPath := filepath.Join(t.TempDir(), "registry.bin")
+	if err := os.WriteFile(regPath, serializeRegistry(reg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sanitizeRegistryFile(regPath); err != nil {
+		t.Fatalf("sanitizeRegistryFile: %v", err)
+	}
+	b, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := deserializeRegistry(b)
+	if err != nil {
+		t.Fatalf("deserializeRegistry: %v", err)
+	}
+	assertUniqueRegNodeIDs(t, repaired)
+	assertHIDServices(t, repaired)
+}

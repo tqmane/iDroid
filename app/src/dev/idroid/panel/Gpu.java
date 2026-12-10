@@ -138,7 +138,6 @@ final class Gpu {
                 "--guest-env", "CA_DISABLE_FRAMEBUFFER_COMPRESSION=1",
                 "--guest-env", "CA_DISABLE_LOSSY_TEXTURES=1",
                 "--guest-env", "CA_DISABLE_LUMA_BOOST=1",
-                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "RGFX_SOFT_PIPELINE_REFUSAL=1");

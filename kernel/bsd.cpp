@@ -45,6 +45,8 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
+bool net_call(Ctx& c, int n, const uint64_t* a, Sys* out);
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -940,9 +942,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
     }
     case B_guarded_close_np:
-    case B_close: case B_close_nocancel:
-      if (static_cast<int>(a[0]) == kLogFd) return Sys::fail(d::EBADF_);
-      return host(close(static_cast<int>(a[0])));
+    case B_close: case B_close_nocancel: {
+      int fd = static_cast<int>(a[0]);
+      if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      kevent::on_close(fd);
+      return host(close(fd));
+    }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
@@ -1131,6 +1136,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           }
         }
       }
+      if (Sys nr; net_ioctl(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &nr))
+        return nr;
       ILOG(kMissing, "ioctl %#llx", (unsigned long long)a[1]);
       return Sys::fail(d::ENOTTY_);
     }
@@ -1495,6 +1502,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     default: {
       Sys r;
       if (fs_call(c, n, a, &r)) return r;
+      if (net_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);

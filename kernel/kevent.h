@@ -14,6 +14,8 @@ trap::Sys kqueue_create();
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
+// Before a descriptor is closed: drops any knotes watching it (or the kqueue itself).
+void on_close(int fd);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

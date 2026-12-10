@@ -606,23 +606,7 @@ func buildRegistry(dt *dtNode) *regNode {
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
-	hidChain := append([]string{"IOHIDEventDriver", "IOHIDEventService"}, base...)
-	hid := func(name, product string, page, usage uint64, extra vDict) *regNode {
-		props := vDict{{"IOClass", vStr("IOHIDEventDriver")}, {"IOProviderClass", vStr("IOHIDInterface")},
-			{"IOUserClientClass", vStr("IOHIDEventServiceUserClient")},
-			{"HIDServiceSupport", vBool(true)}, {"Built-In", vBool(true)},
-			{"Transport", vStr("SPI")}, {"Product", vStr(product)}, {"Manufacturer", vStr("Apple Inc.")},
-			{"VendorID", vNum(0x05AC)}, {"ProductID", vNum(0)}, {"LocationID", vNum(0)},
-			{"PrimaryUsagePage", vNum(page)}, {"PrimaryUsage", vNum(usage)},
-			{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(page)}, {"DeviceUsage", vNum(usage)}}}},
-			{"ReportInterval", vNum(8333)}}
-		for _, e := range extra {
-			props.set(e.k, e.v)
-		}
-		return &regNode{name: name, class: "IOHIDEventDriver", chain: hidChain, planes: 1, id: id.take(), props: props}
-	}
-	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
-	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
+	services = append(services, defaultHIDServices(id)...)
 
 	sanitizeDeviceTree(tree, id)
 
@@ -889,6 +873,7 @@ func sanitizeRegistryFile(path string) error {
 		sanitizeDeviceTree(tree, nextID)
 	}
 	ensureIOMFBProps(root, tree, nextID)
+	ensureHIDServices(root, nextID)
 	return writeAtomic(path, serializeRegistry(root), 0o644)
 }
 
@@ -939,4 +924,66 @@ func registryCmd(args []string) error {
 		usage()
 	}
 	return makeRegistry(args[0], args[1])
+}
+
+func makeHIDNode(name, product string, page, usage uint64, extra vDict, id *ids) *regNode {
+	hidChain := []string{"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"}
+	props := vDict{{"IOClass", vStr("IOHIDEventDriver")}, {"IOProviderClass", vStr("IOHIDInterface")},
+		{"IOUserClientClass", vStr("IOHIDEventServiceUserClient")},
+		{"HIDServiceSupport", vBool(true)}, {"Built-In", vBool(true)},
+		{"Transport", vStr("SPI")}, {"Product", vStr(product)}, {"Manufacturer", vStr("Apple Inc.")},
+		{"VendorID", vNum(0x05AC)}, {"ProductID", vNum(0)}, {"LocationID", vNum(0)},
+		{"PrimaryUsagePage", vNum(page)}, {"PrimaryUsage", vNum(usage)},
+		{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(page)}, {"DeviceUsage", vNum(usage)}}}},
+		{"ReportInterval", vNum(8333)}}
+	for _, e := range extra {
+		props.set(e.k, e.v)
+	}
+	return &regNode{name: name, class: "IOHIDEventDriver", chain: hidChain, planes: 1, id: id.take(), props: props}
+}
+
+func defaultHIDServices(id *ids) []*regNode {
+	return []*regNode{
+		makeHIDNode("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}, id),
+		makeHIDNode("stylus", "Apple Pencil", 0x0D, 0x20, vDict{
+			{"DisplayIntegrated", vBool(true)},
+			{"DeviceUsagePairs", vArray{
+				vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
+				vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
+			}},
+		}, id),
+		makeHIDNode("buttons", "Buttons", 0x0C, 0x01, nil, id),
+		makeHIDNode("accelerometer", "Accelerometer", 0xFF00, 0x03, nil, id),
+		makeHIDNode("motion", "Motion", 0xFF00, 0x09, vDict{
+			{"DeviceUsagePairs", vArray{
+				vDict{{"DeviceUsagePage", vNum(0xFF00)}, {"DeviceUsage", vNum(0x09)}},
+				vDict{{"DeviceUsagePage", vNum(0x20)}, {"DeviceUsage", vNum(0x8A)}},
+			}},
+		}, id),
+	}
+}
+
+func ensureHIDServices(root *regNode, id *ids) {
+	if root == nil {
+		return
+	}
+	var platform *regNode
+	for _, c := range root.children {
+		if c.class == "AppleARMPE" {
+			platform = c
+			break
+		}
+	}
+	if platform == nil {
+		return
+	}
+	existing := map[string]bool{}
+	for _, c := range platform.children {
+		existing[c.name] = true
+	}
+	for _, h := range defaultHIDServices(id) {
+		if !existing[h.name] {
+			platform.children = append(platform.children, h)
+		}
+	}
 }

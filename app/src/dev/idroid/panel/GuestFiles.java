@@ -3,6 +3,9 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -14,9 +17,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -26,11 +33,12 @@ import java.util.zip.ZipFile;
  * speaker's driver (guest/audio, scripts/build-audio.sh), the app installer's daemon
  * (guest/installer, scripts/build-installer.sh), preinstalled Irisin (assets/irisin/var/jb,
  * built from tqmane/Irisin with FLAVOR=rootless), Managed Preferences for an uncompressed
- * 8-bit BGRA framebuffer, and in-place registry / launchd repairs across APK upgrades.
+ * 8-bit BGRA framebuffer, host DNS resolvers (/private/var/idroid/resolv.conf and
+ * /private/var/run/resolv.conf), and in-place registry / launchd repairs across APK upgrades.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v4\n";
+    private static final String REFRESH_STAMP = "refresh-v5\n";
 
     private GuestFiles() { }
 
@@ -73,7 +81,76 @@ final class GuestFiles {
             }
         }
         shallowFramebuffer(root);
+        syncDns(c, root);
         ensureSystemState(c, root, hasInstaller, hasIrisin);
+    }
+
+    /**
+     * Writes Android's active DNS servers (plus public fallbacks) into the guest root so both
+     * libresolv (/etc/resolv.conf -> ../var/run/resolv.conf) and idroid-installd's
+     * SCDynamicStore publisher (for mDNSResponder) stay in sync with host connectivity.
+     */
+    static void syncDns(Context c, File root) {
+        if (root == null || !root.isDirectory()) return;
+        List<String> servers = new ArrayList<>();
+        try {
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                Network net = cm.getActiveNetwork();
+                LinkProperties lp = net != null ? cm.getLinkProperties(net) : null;
+                if (lp != null) {
+                    for (InetAddress addr : lp.getDnsServers()) {
+                        if (addr == null || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
+                        if (addr instanceof Inet6Address && ((Inet6Address) addr).getScopeId() != 0) continue;
+                        String ip = addr.getHostAddress();
+                        if (ip == null) continue;
+                        int pct = ip.indexOf('%');
+                        if (pct > 0) ip = ip.substring(0, pct);
+                        if (!ip.isEmpty() && !servers.contains(ip)) servers.add(ip);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (!servers.contains("8.8.8.8")) servers.add("8.8.8.8");
+        if (!servers.contains("1.1.1.1")) servers.add("1.1.1.1");
+
+        StringBuilder sb = new StringBuilder();
+        for (String ip : servers) sb.append("nameserver ").append(ip).append('\n');
+        byte[] content = sb.toString().getBytes(StandardCharsets.UTF_8);
+
+        String[] targets = {
+            "private/var/idroid/resolv.conf",
+            "private/var/run/resolv.conf",
+        };
+        for (String rel : targets) {
+            File f = new File(root, rel);
+            try {
+                if (f.isFile() && f.length() == content.length && Arrays.equals(content, readAll(f))) continue;
+                mkdir0755(f.getParentFile());
+                File fresh = new File(f.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(fresh)) {
+                    out.write(content);
+                }
+                chmod(fresh, 0644);
+                if (!fresh.renameTo(f)) fresh.delete();
+                else chmod(f, 0644);
+            } catch (IOException ignored) {
+            }
+        }
+
+        File etcDir = new File(root, "private/etc");
+        if (etcDir.isDirectory()) {
+            File etcResolv = new File(etcDir, "resolv.conf");
+            try {
+                Os.lstat(etcResolv.getPath());
+            } catch (ErrnoException e) {
+                try {
+                    Os.symlink("../var/run/resolv.conf", etcResolv.getPath());
+                } catch (ErrnoException ignored) {
+                }
+            }
+        }
     }
 
     /**
@@ -119,6 +196,7 @@ final class GuestFiles {
     }
 
     private static void mkdir0755(File dir) {
+        if (dir == null) return;
         dir.mkdirs();
         chmod(dir, 0755);
     }
@@ -219,7 +297,6 @@ final class GuestFiles {
                     chmod(f, mode);
                     continue;
                 }
-                // A new file, not the old one written over: a process that has it mapped keeps its own.
                 File fresh = new File(f.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(fresh)) {
                     out.write(bytes);

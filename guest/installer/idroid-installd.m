@@ -1,33 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The app installer: puts the apps the Android side unpacked from IPA files into iOS,
-// and registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) into an
-// MCMAppContainer asynchronously after SpringBoard's Home Screen is already up.
-//
-// The app (app/src/.../Installer.java) unpacks an IPA's Payload/ into the inbox,
-// /private/var/mobile/Media/iDroidInbox/NAME (as NAME.part, renamed when whole), then writes
-// a byte to the FIFO .wake there. This daemon waits on that FIFO and installs every whole
-// entry of the inbox, oldest first; also when it starts, for what came while iOS was not
-// running. An entry is gone afterwards; an app that cannot be installed is said in an alert.
-//
-// How an app is installed: iOS 27's LaunchServices registers apps only for installd, and
-// installd checks the signature an app came with (an IPA's own, or none, does not pass).
-// What does: the bundle goes into a bundle container of containermanagerd's, the app gets
-// its data container, and a rebuild of LaunchServices' database asks installd what is
-// installed: it reports the bundles of its containers, ours too, and they are registered
-// as user apps. Apps encrypted by the App Store (FairPlay) are refused: nothing here can
-// decrypt them.
-//
-// It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
-// Apple logo boot screen gone): it writes kHomeReady immediately on
-// com.apple.springboard.finishedstartup, which the app watches (HomeReady.java) to end its
-// boot animation. The app removes the file before it boots iOS.
+// The app installer & guest helper daemon:
+//   1. Installs unpacked IPA bundles from /private/var/mobile/Media/iDroidInbox into
+//      MCMAppContainer + MCMAppDataContainer and rebuilds LaunchServices.
+//   2. Ad-hoc signs unsigned or partially signed Mach-O executables, frameworks, dylibs,
+//      and plug-ins inside installed .app bundles (both during installation and at boot for
+//      already-installed bundles under /private/var/containers/Bundle/Application) so iOS 27's
+//      dyld never aborts embedded frameworks with "missing code signature".
+//   3. Publishes host DNS (/private/var/run/resolv.conf) and active en0 IPv4/IPv6 network
+//      state into SystemConfiguration's SCDynamicStore so mDNSResponder, CFNetwork,
+//      Network.framework, and SCNetworkReachability resolve names and see internet connectivity.
+//   4. Signals kHomeReady on com.apple.springboard.finishedstartup and registers preinstalled
+//      Irisin (/private/var/jb/Applications/irisin.app).
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <notify.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -44,6 +39,13 @@
 @property(readonly) NSURL* url;
 @end
 
+// SCDynamicStore symbols live in SystemConfiguration.framework on iOS even though the public
+// iOS SDK headers mark them macOS-only.
+typedef const struct __SCDynamicStore* SCDynamicStoreRef;
+extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name,
+                                              void* callout, void* context);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
+
 // CFUserNotification is marked unavailable on iOS in the SDK's headers; iOS's CoreFoundation
 // has it (SpringBoard shows the alerts): the same symbol under a name of our own.
 extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef iconURL,
@@ -55,6 +57,545 @@ static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t readBE32(const uint8_t* p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void writeBE32(uint8_t* p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static inline uint64_t readBE64(const uint8_t* p) {
+  return ((uint64_t)readBE32(p) << 32) | (uint64_t)readBE32(p + 4);
+}
+
+// ---- In-process Mach-O ad-hoc code signer --------------------------------------------------
+
+// Checks whether a thin 64-bit ARM64 Mach-O slice already carries a structurally valid
+// LC_CODE_SIGNATURE (CS_SuperBlob 0xfade0cc0 containing a CS_CodeDirectory 0xfade0c02).
+static bool sliceHasValidCodeSignature(const uint8_t* slice, size_t len) {
+  if (len < sizeof(struct mach_header_64)) return false;
+  const struct mach_header_64* mh = (const struct mach_header_64*)slice;
+  if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) return false;
+  if (sizeof(*mh) + (size_t)mh->sizeofcmds > len) return false;
+
+  uint64_t leFileOff = 0, leFileSize = 0;
+  bool hasLinkedit = false;
+  uint32_t sigOff = 0, sigSize = 0;
+  bool hasSig = false;
+
+  size_t off = sizeof(*mh);
+  for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= sizeof(*mh) + mh->sizeofcmds; ++i) {
+    const struct load_command* lc = (const struct load_command*)(slice + off);
+    if (lc->cmdsize < sizeof(*lc) || off + lc->cmdsize > sizeof(*mh) + mh->sizeofcmds) return false;
+    if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+      const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+      if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
+        leFileOff = seg->fileoff;
+        leFileSize = seg->filesize;
+        hasLinkedit = true;
+      }
+    } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+      const struct linkedit_data_command* sig = (const struct linkedit_data_command*)lc;
+      sigOff = sig->dataoff;
+      sigSize = sig->datasize;
+      hasSig = true;
+    }
+    off += lc->cmdsize;
+  }
+  if (!hasLinkedit || !hasSig || sigSize < 20) return false;
+  if ((uint64_t)sigOff < leFileOff || (uint64_t)sigOff + sigSize > leFileOff + leFileSize) return false;
+  if ((size_t)sigOff + sigSize > len) return false;
+
+  const uint8_t* blob = slice + sigOff;
+  if (readBE32(blob) != 0xfade0cc0u) return false;
+  uint32_t totalLen = readBE32(blob + 4);
+  uint32_t count = readBE32(blob + 8);
+  if (totalLen > sigSize || totalLen < 12 || count > 32 || 12 + (uint64_t)count * 8 > totalLen) return false;
+  for (uint32_t k = 0; k < count; ++k) {
+    uint32_t type = readBE32(blob + 12 + k * 8);
+    uint32_t boff = readBE32(blob + 16 + k * 8);
+    if (boff + 44 > totalLen) continue;
+    if (type == 0 && readBE32(blob + boff) == 0xfade0c02u) {
+      uint32_t cdLen = readBE32(blob + boff + 4);
+      if (boff + cdLen <= totalLen) return true;
+    }
+  }
+  return false;
+}
+
+// Builds an ad-hoc signed thin ARM64 Mach-O from `slice` (len bytes), returning signed bytes
+// or nil if the file cannot be signed.
+static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString* ident) {
+  if (len < sizeof(struct mach_header_64)) return nil;
+  const struct mach_header_64* origMh = (const struct mach_header_64*)slice;
+  if (origMh->magic != MH_MAGIC_64 || origMh->cputype != CPU_TYPE_ARM64) return nil;
+  if (sizeof(*origMh) + (size_t)origMh->sizeofcmds > len) return nil;
+
+  NSMutableData* out = [NSMutableData dataWithBytes:slice length:len];
+  uint8_t* buf = (uint8_t*)out.mutableBytes;
+  struct mach_header_64* mh = (struct mach_header_64*)buf;
+
+  size_t linkeditCmdOff = 0;
+  size_t sigCmdOff = 0;
+  uint64_t firstContentOff = UINT64_MAX;
+  uint64_t textOff = 0, textSize = 0;
+
+  size_t off = sizeof(*mh);
+  size_t cmdEnd = sizeof(*mh) + mh->sizeofcmds;
+  for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= cmdEnd; ++i) {
+    const struct load_command* lc = (const struct load_command*)(buf + off);
+    if (lc->cmdsize < sizeof(*lc) || off + lc->cmdsize > cmdEnd) return nil;
+    if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+      const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+      if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
+        linkeditCmdOff = off;
+      } else if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+        textOff = seg->fileoff;
+        textSize = seg->filesize;
+      }
+      if (seg->fileoff > 0 && seg->filesize > 0 && seg->fileoff < firstContentOff) {
+        firstContentOff = seg->fileoff;
+      }
+      const struct section_64* secs = (const struct section_64*)((const uint8_t*)seg + sizeof(*seg));
+      uint32_t maxSecs = (seg->cmdsize - (uint32_t)sizeof(*seg)) / (uint32_t)sizeof(struct section_64);
+      uint32_t nsects = seg->nsects < maxSecs ? seg->nsects : maxSecs;
+      for (uint32_t s = 0; s < nsects; ++s) {
+        if (secs[s].offset > 0 && secs[s].size > 0 && secs[s].offset < firstContentOff) {
+          firstContentOff = secs[s].offset;
+        }
+      }
+    } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+      sigCmdOff = off;
+    }
+    off += lc->cmdsize;
+  }
+  if (!linkeditCmdOff) return nil;
+
+  uint32_t codeLimit = 0;
+  if (sigCmdOff) {
+    const struct linkedit_data_command* oldSig = (const struct linkedit_data_command*)(buf + sigCmdOff);
+    const struct segment_command_64* le = (const struct segment_command_64*)(buf + linkeditCmdOff);
+    if (oldSig->dataoff >= le->fileoff && oldSig->dataoff <= len) {
+      codeLimit = (oldSig->dataoff + 15u) & ~15u;
+    }
+  }
+  if (!codeLimit) {
+    codeLimit = ((uint32_t)len + 15u) & ~15u;
+  }
+
+  if (!sigCmdOff) {
+    if (cmdEnd + sizeof(struct linkedit_data_command) > firstContentOff) {
+      NSLog(@"ad-hoc sign (%@): no header padding for LC_CODE_SIGNATURE (cmdEnd=%zu first=%llu)",
+            ident, cmdEnd, (unsigned long long)firstContentOff);
+      return nil;
+    }
+    sigCmdOff = cmdEnd;
+    struct linkedit_data_command newSig = {};
+    newSig.cmd = LC_CODE_SIGNATURE;
+    newSig.cmdsize = sizeof(struct linkedit_data_command);
+    memcpy(buf + sigCmdOff, &newSig, sizeof(newSig));
+    mh->ncmds += 1;
+    mh->sizeofcmds += sizeof(struct linkedit_data_command);
+  }
+
+  if (out.length < codeLimit) {
+    [out setLength:codeLimit];
+  } else if (out.length > codeLimit) {
+    [out setLength:codeLimit];
+  }
+  buf = (uint8_t*)out.mutableBytes;
+  mh = (struct mach_header_64*)buf;
+
+  const char* identCStr = ident.UTF8String ?: "dev.idroid.unsigned";
+  uint32_t identLen = (uint32_t)strlen(identCStr) + 1;
+
+  bool addEnts = (mh->filetype == MH_EXECUTE);
+  NSData* entsBlob = nil;
+  if (addEnts) {
+    NSString* xml = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+         "<plist version=\"1.0\">\n<dict>\n"
+         "\t<key>application-identifier</key>\n\t<string>0000000000.%@</string>\n"
+         "\t<key>get-task-allow</key>\n\t<true/>\n"
+         "</dict>\n</plist>\n", ident];
+    NSData* xmlBytes = [xml dataUsingEncoding:NSUTF8StringEncoding];
+    uint32_t ebLen = 8 + (uint32_t)xmlBytes.length;
+    NSMutableData* eb = [NSMutableData dataWithLength:ebLen];
+    uint8_t* ep = (uint8_t*)eb.mutableBytes;
+    writeBE32(ep + 0, 0xfade7171u);
+    writeBE32(ep + 4, ebLen);
+    memcpy(ep + 8, xmlBytes.bytes, xmlBytes.length);
+    entsBlob = eb;
+  }
+
+  uint32_t nSpecialSlots = addEnts ? 5 : 0;
+  uint32_t nCodeSlots = (codeLimit + 4095u) / 4096u;
+  uint32_t cdHeaderSize = 88;  // CS_CodeDirectory v0x20400 (execSegBase/Limit/Flags included)
+  uint32_t identOff = cdHeaderSize;
+  uint32_t hashesOff = (identOff + identLen + 15u) & ~15u;
+  uint32_t hashOff = hashesOff + nSpecialSlots * 32u;
+  uint32_t cdLen = hashOff + nCodeSlots * 32u;
+
+  uint32_t blobCount = addEnts ? 2 : 1;
+  uint32_t sbHeaderSize = 12 + blobCount * 8;
+  uint32_t cdOffsetInSB = (sbHeaderSize + 15u) & ~15u;
+  uint32_t entsOffsetInSB = (cdOffsetInSB + cdLen + 15u) & ~15u;
+  uint32_t sbTotalLen = addEnts ? (entsOffsetInSB + (uint32_t)entsBlob.length) : (cdOffsetInSB + cdLen);
+  uint32_t sigDataSize = (sbTotalLen + 15u) & ~15u;
+
+  // Update __LINKEDIT and LC_CODE_SIGNATURE before hashing pages 0..codeLimit so page 0's
+  // SHA-256 matches the exact final bytes on disk.
+  struct segment_command_64* le = (struct segment_command_64*)(buf + linkeditCmdOff);
+  uint64_t newLeFilesize = ((uint64_t)codeLimit + sigDataSize) - le->fileoff;
+  le->filesize = newLeFilesize;
+  uint64_t minVmSize = (newLeFilesize + 0x3fffull) & ~0x3fffull;
+  if (le->vmsize < minVmSize) le->vmsize = minVmSize;
+
+  struct linkedit_data_command* sigCmd = (struct linkedit_data_command*)(buf + sigCmdOff);
+  sigCmd->dataoff = codeLimit;
+  sigCmd->datasize = sigDataSize;
+
+  [out setLength:(NSUInteger)codeLimit + sigDataSize];
+  buf = (uint8_t*)out.mutableBytes;
+  mh = (struct mach_header_64*)buf;
+
+  uint8_t* sb = buf + codeLimit;
+  memset(sb, 0, sigDataSize);
+  writeBE32(sb + 0, 0xfade0cc0u);  // CSMAGIC_EMBEDDED_SIGNATURE
+  writeBE32(sb + 4, sbTotalLen);
+  writeBE32(sb + 8, blobCount);
+  writeBE32(sb + 12, 0u);          // CSSLOT_CODEDIRECTORY
+  writeBE32(sb + 16, cdOffsetInSB);
+  if (addEnts) {
+    writeBE32(sb + 20, 5u);        // CSSLOT_ENTITLEMENTS
+    writeBE32(sb + 24, entsOffsetInSB);
+    memcpy(sb + entsOffsetInSB, entsBlob.bytes, entsBlob.length);
+  }
+
+  uint8_t* cd = sb + cdOffsetInSB;
+  writeBE32(cd + 0, 0xfade0c02u);  // CSMAGIC_CODEDIRECTORY
+  writeBE32(cd + 4, cdLen);
+  writeBE32(cd + 8, 0x00020400u);  // CS_SUPPORTSEXECSEG
+  writeBE32(cd + 12, 0x00000002u); // CS_ADHOC
+  writeBE32(cd + 16, hashOff);
+  writeBE32(cd + 20, identOff);
+  writeBE32(cd + 24, nSpecialSlots);
+  writeBE32(cd + 28, nCodeSlots);
+  writeBE32(cd + 32, codeLimit);
+  cd[36] = 32;                     // SHA-256 digest length
+  cd[37] = 2;                      // CS_HASHTYPE_SHA256
+  cd[38] = 0;                      // platform
+  cd[39] = 12;                     // 2^12 = 4096-byte pages
+  writeBE32(cd + 40, 0);           // spare2
+  writeBE32(cd + 44, 0);           // scatterOffset
+  writeBE32(cd + 48, 0);           // teamOffset
+  writeBE32(cd + 52, 0);           // spare3
+  writeBE32(cd + 56, 0);           // codeLimit64 high
+  writeBE32(cd + 60, 0);           // codeLimit64 low
+  writeBE32(cd + 64, (uint32_t)(textOff >> 32));
+  writeBE32(cd + 68, (uint32_t)textOff);
+  writeBE32(cd + 72, (uint32_t)(textSize >> 32));
+  writeBE32(cd + 76, (uint32_t)textSize);
+  uint64_t execFlags = (mh->filetype == MH_EXECUTE) ? 1ull /* CS_EXECSEG_MAIN_BINARY */ : 0ull;
+  writeBE32(cd + 80, (uint32_t)(execFlags >> 32));
+  writeBE32(cd + 84, (uint32_t)execFlags);
+
+  memcpy(cd + identOff, identCStr, identLen);
+
+  // Special slot -5 (entitlements hash) if entitlements were embedded.
+  if (addEnts) {
+    CC_SHA256(entsBlob.bytes, (CC_LONG)entsBlob.length, cd + hashOff - 5 * 32);
+  }
+  // Code page hashes across [0, codeLimit).
+  for (uint32_t p = 0; p < nCodeSlots; ++p) {
+    uint32_t pOff = p * 4096u;
+    uint32_t pLen = (codeLimit - pOff) < 4096u ? (codeLimit - pOff) : 4096u;
+    CC_SHA256(buf + pOff, (CC_LONG)pLen, cd + hashOff + p * 32u);
+  }
+  return out;
+}
+
+// Ensures a Mach-O file at `path` has a valid ARM64 LC_CODE_SIGNATURE. Non-Mach-O files and
+// already-signed Mach-Os are skipped without touching disk. Returns true if re-signed.
+static bool ensureMachOSigned(NSString* path, NSString* defaultIdent) {
+  int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  uint8_t hdr[32];
+  ssize_t n = pread(fd, hdr, sizeof(hdr), 0);
+  close(fd);
+  if (n < 4) return false;
+
+  uint32_t mLE = 0;
+  memcpy(&mLE, hdr, 4);
+  uint32_t mBE = readBE32(hdr);
+  if (mLE != MH_MAGIC_64 && mBE != 0xCAFEBABEu && mBE != 0xCAFEBABFu) return false;
+
+  NSError* err = nil;
+  NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&err];
+  if (!data || data.length < sizeof(struct mach_header_64)) return false;
+
+  const uint8_t* bytes = (const uint8_t*)data.bytes;
+  const uint8_t* bestSlice = NULL;
+  size_t bestLen = 0;
+  int bestRank = -1;
+
+  if (mLE == MH_MAGIC_64) {
+    const struct mach_header_64* mh = (const struct mach_header_64*)bytes;
+    if (mh->cputype != CPU_TYPE_ARM64) return false;
+    if (sliceHasValidCodeSignature(bytes, data.length)) return false;
+    bestSlice = bytes;
+    bestLen = data.length;
+    bestRank = 1;
+  } else if (mBE == 0xCAFEBABEu && data.length >= 8) {
+    uint32_t nfat = readBE32(bytes + 4);
+    for (uint32_t i = 0; i < nfat && 8 + (size_t)(i + 1) * 20 <= data.length; ++i) {
+      const uint8_t* a = bytes + 8 + i * 20;
+      uint32_t cputype = readBE32(a);
+      uint32_t cpusub = readBE32(a + 4) & 0xffu;
+      uint32_t off = readBE32(a + 8);
+      uint32_t sz = readBE32(a + 12);
+      if ((cpu_type_t)cputype != CPU_TYPE_ARM64 || (uint64_t)off + sz > data.length) continue;
+      int rank = (cpusub == 2) ? 2 : 1;
+      if (rank > bestRank) {
+        bestRank = rank;
+        bestSlice = bytes + off;
+        bestLen = sz;
+      }
+    }
+    if (!bestSlice || sliceHasValidCodeSignature(bestSlice, bestLen)) return false;
+  } else if (mBE == 0xCAFEBABFu && data.length >= 8) {
+    uint32_t nfat = readBE32(bytes + 4);
+    for (uint32_t i = 0; i < nfat && 8 + (size_t)(i + 1) * 32 <= data.length; ++i) {
+      const uint8_t* a = bytes + 8 + i * 32;
+      uint32_t cputype = readBE32(a);
+      uint32_t cpusub = readBE32(a + 4) & 0xffu;
+      uint64_t off = readBE64(a + 8);
+      uint64_t sz = readBE64(a + 16);
+      if ((cpu_type_t)cputype != CPU_TYPE_ARM64 || off + sz > data.length) continue;
+      int rank = (cpusub == 2) ? 2 : 1;
+      if (rank > bestRank) {
+        bestRank = rank;
+        bestSlice = bytes + off;
+        bestLen = (size_t)sz;
+      }
+    }
+    if (!bestSlice || sliceHasValidCodeSignature(bestSlice, bestLen)) return false;
+  }
+
+  if (!bestSlice) return false;
+  NSString* ident = defaultIdent.length ? defaultIdent : path.lastPathComponent;
+  NSData* signedData = buildAdHocSignedSlice(bestSlice, bestLen, ident);
+  if (!signedData) return false;
+
+  NSString* tmp = [path stringByAppendingString:@".idsign"];
+  unlink(tmp.fileSystemRepresentation);
+  if (![signedData writeToFile:tmp options:0 error:&err]) {
+    NSLog(@"ad-hoc sign write %@ failed: %@", tmp, err.localizedDescription);
+    return false;
+  }
+  lchown(tmp.fileSystemRepresentation, 0, 0);
+  chmod(tmp.fileSystemRepresentation, 0755);
+  if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+    unlink(tmp.fileSystemRepresentation);
+    NSLog(@"ad-hoc sign rename %@ failed: %s", path, strerror(errno));
+    return false;
+  }
+  NSLog(@"ad-hoc signed unsigned Mach-O: %@", path);
+  return true;
+}
+
+static NSUInteger adHocSignBundle(NSString* appPath, NSString* bundleID) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+  NSString* mainExe = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? info[@"CFBundleExecutable"] : nil;
+  NSUInteger signedCount = 0;
+  for (NSString* rel in [fm enumeratorAtPath:appPath]) {
+    @autoreleasepool {
+      NSString* full = [appPath stringByAppendingPathComponent:rel];
+      struct stat st;
+      if (lstat(full.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      NSString* ident = (mainExe && [rel isEqualToString:mainExe]) ? bundleID : full.lastPathComponent;
+      if (ensureMachOSigned(full, ident)) signedCount++;
+    }
+  }
+  return signedCount;
+}
+
+// Repairs any already-installed user apps under /private/var/containers/Bundle/Application
+// whose embedded frameworks or executables lack LC_CODE_SIGNATURE (such as iMonos.app).
+static void repairInstalledApps(void) {
+  NSString* containersRoot = @"/private/var/containers/Bundle/Application";
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSArray<NSString*>* uuids = [fm contentsOfDirectoryAtPath:containersRoot error:nil];
+  for (NSString* uuid in uuids) {
+    if ([uuid hasPrefix:@"."]) continue;
+    NSString* dir = [containersRoot stringByAppendingPathComponent:uuid];
+    for (NSString* item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+      if (![item.pathExtension isEqualToString:@"app"]) continue;
+      NSString* app = [dir stringByAppendingPathComponent:item];
+      NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+      NSString* bid = [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? info[@"CFBundleIdentifier"] : item.stringByDeletingPathExtension;
+      NSUInteger n = adHocSignBundle(app, bid);
+      if (n > 0) NSLog(@"repaired %lu unsigned Mach-O file(s) in %@", (unsigned long)n, app);
+    }
+  }
+}
+
+// ---- SCDynamicStore DNS & Reachability sync ------------------------------------------------
+
+static NSArray<NSString*>* readDnsServers(void) {
+  NSMutableArray<NSString*>* servers = [NSMutableArray array];
+  NSString* text = [NSString stringWithContentsOfFile:@"/private/var/idroid/resolv.conf"
+                                             encoding:NSUTF8StringEncoding
+                                                error:nil];
+  if (text.length > 0) {
+    NSString* runText = [NSString stringWithContentsOfFile:@"/private/var/run/resolv.conf"
+                                                  encoding:NSUTF8StringEncoding
+                                                     error:nil];
+    if (![text isEqualToString:runText]) {
+      mkdir("/private/var/run", 0755);
+      [text writeToFile:@"/private/var/run/resolv.conf" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      chmod("/private/var/run/resolv.conf", 0644);
+    }
+  } else {
+    text = [NSString stringWithContentsOfFile:@"/private/var/run/resolv.conf"
+                                     encoding:NSUTF8StringEncoding
+                                        error:nil];
+    if (!text) {
+      text = [NSString stringWithContentsOfFile:@"/private/etc/resolv.conf"
+                                       encoding:NSUTF8StringEncoding
+                                          error:nil];
+    }
+  }
+  if (text) {
+    for (NSString* raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+      NSString* line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+      if (![line hasPrefix:@"nameserver"]) continue;
+      NSArray<NSString*>* parts = [line componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+      for (NSUInteger i = 1; i < parts.count; ++i) {
+        NSString* ip = parts[i];
+        if (ip.length == 0) continue;
+        if ([ip hasPrefix:@"#"] || [ip hasPrefix:@";"]) break;
+        if (![servers containsObject:ip]) [servers addObject:ip];
+        break;
+      }
+    }
+  }
+  if (servers.count == 0) {
+    [servers addObjectsFromArray:@[@"8.8.8.8", @"1.1.1.1"]];
+  }
+  return servers;
+}
+
+static void readPrimaryAddresses(NSString** outIPv4, NSString** outIPv6) {
+  *outIPv4 = nil;
+  *outIPv6 = nil;
+  struct ifaddrs* list = NULL;
+  if (getifaddrs(&list) != 0 || !list) return;
+  for (struct ifaddrs* ifa = list; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || !ifa->ifa_name) continue;
+    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (ifa->ifa_addr->sa_family == AF_INET) {
+      const struct sockaddr_in* sin = (const struct sockaddr_in*)ifa->ifa_addr;
+      if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+        NSString* ip = [NSString stringWithUTF8String:buf];
+        if (!*outIPv4 || strcmp(ifa->ifa_name, "en0") == 0) *outIPv4 = ip;
+      }
+    } else if (ifa->ifa_addr->sa_family == AF_INET6) {
+      const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)ifa->ifa_addr;
+      if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
+      if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+        NSString* ip = [NSString stringWithUTF8String:buf];
+        if (!*outIPv6 || strcmp(ifa->ifa_name, "en0") == 0) *outIPv6 = ip;
+      }
+    }
+  }
+  freeifaddrs(list);
+}
+
+static void syncNetworkStoreOnce(void) {
+  static SCDynamicStoreRef store = NULL;
+  static NSString* lastSignature = nil;
+  if (!store) {
+    store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("dev.idroid.installd"), NULL, NULL);
+    if (!store) return;
+  }
+
+  NSArray<NSString*>* dns = readDnsServers();
+  NSString* ipv4 = nil;
+  NSString* ipv6 = nil;
+  readPrimaryAddresses(&ipv4, &ipv6);
+  if (!ipv4 && !ipv6) ipv4 = @"10.0.2.15";
+
+  NSString* sig = [NSString stringWithFormat:@"v4=%@;v6=%@;dns=%@",
+                   ipv4 ?: @"", ipv6 ?: @"", [dns componentsJoinedByString:@","]];
+  if ([sig isEqualToString:lastSignature]) return;
+
+  NSDictionary* dnsDict = @{@"ServerAddresses": dns};
+  BOOL ok = SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/DNS"), (__bridge CFPropertyListRef)dnsDict);
+  if (!ok) return;  // configd not ready yet: retry on next tick
+  SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/DNS"), (__bridge CFPropertyListRef)dnsDict);
+  SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/Link"),
+                         (__bridge CFPropertyListRef)@{@"Active": @YES});
+
+  if (ipv4) {
+    NSArray<NSString*>* octets = [ipv4 componentsSeparatedByString:@"."];
+    NSString* router = octets.count == 4
+        ? [NSString stringWithFormat:@"%@.%@.%@.1", octets[0], octets[1], octets[2]]
+        : @"10.0.2.2";
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/IPv4"), (__bridge CFPropertyListRef)@{
+      @"PrimaryInterface": @"en0",
+      @"PrimaryService": @"idroid-en0",
+      @"Router": router,
+    });
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/IPv4"), (__bridge CFPropertyListRef)@{
+      @"Addresses": @[ipv4],
+      @"InterfaceName": @"en0",
+      @"Router": router,
+    });
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/IPv4"), (__bridge CFPropertyListRef)@{
+      @"Addresses": @[ipv4],
+    });
+  }
+  if (ipv6) {
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/IPv6"), (__bridge CFPropertyListRef)@{
+      @"PrimaryInterface": @"en0",
+      @"PrimaryService": @"idroid-en0",
+    });
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/IPv6"), (__bridge CFPropertyListRef)@{
+      @"Addresses": @[ipv6],
+      @"InterfaceName": @"en0",
+    });
+    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/IPv6"), (__bridge CFPropertyListRef)@{
+      @"Addresses": @[ipv6],
+    });
+  }
+  lastSignature = sig;
+  notify_post("com.apple.system.config.network_change");
+  NSLog(@"published network state to SCDynamicStore (%@)", sig);
+}
+
+static void startNetworkSync(void) {
+  static dispatch_source_t timer;
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+  timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 3 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+  dispatch_source_set_event_handler(timer, ^{
+    @autoreleasepool {
+      syncNetworkStoreOnce();
+    }
+  });
+  dispatch_resume(timer);
+}
+
+// ---- Irisin & IPA installation -------------------------------------------------------------
 
 static void ensureMobileDir(const char* path) {
   struct stat st;
@@ -91,10 +632,6 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
   return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
 }
 
-// Registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) into an
-// MCMAppContainer so iOS 27's installd/lsd exposes it on the Home Screen while keeping the
-// full /private/var/jb rootless bootstrap intact for irisind. Runs only in the background
-// after kHomeReady is already written so it never delays boot or the Home Screen transition.
 static void ensureIrisin(void) {
   NSString* srcApp = @"/private/var/jb/Applications/irisin.app";
   NSString* srcExe = [srcApp stringByAppendingPathComponent:@"irisin"];
@@ -158,8 +695,6 @@ static void ensureIrisin(void) {
   pthread_mutex_unlock(&g_install_lock);
 }
 
-// kHomeReady once SpringBoard says it has finished starting (written whole immediately so the
-// Android panel fades out the boot animation without waiting on background app registration).
 static void watchHome(void) {
   static int token;
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
@@ -178,31 +713,34 @@ static void watchHome(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       @autoreleasepool {
         ensureIrisin();
+        repairInstalledApps();
       }
     });
   });
 }
 
-// An alert on the iOS screen (it does not wait for the OK).
 static void alert(NSString* title, NSString* message) {
   NSLog(@"%@: %@", title, message);
   displayNotice(0, 0 /* plain alert */, NULL, NULL, NULL, (__bridge CFStringRef)title,
                 (__bridge CFStringRef)message, CFSTR("OK"));
 }
 
-// What is wrong with the app's executable, or nil: no 64-bit ARM code, or code the App
-// Store encrypted (LC_ENCRYPTION_INFO_64 with a cryptid).
 static NSString* executableProblem(NSString* path) {
   NSData* d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
   if (d.length < sizeof(struct mach_header_64)) return @"Its executable is missing.";
   const uint8_t* base = (const uint8_t*)d.bytes;
-  NSMutableArray<NSNumber*>* slices = [NSMutableArray array];  // offsets of arm64 Mach-Os
+  NSMutableArray<NSNumber*>* slices = [NSMutableArray array];
   uint32_t magic = *(const uint32_t*)base;
   if (magic == FAT_CIGAM) {
     uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
     const struct fat_arch* a = (const struct fat_arch*)(base + sizeof(struct fat_header));
     for (uint32_t i = 0; i < n && (const uint8_t*)(a + i + 1) <= base + d.length; ++i)
       if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64) [slices addObject:@(OSSwapBigToHostInt32(a[i].offset))];
+  } else if (magic == FAT_CIGAM_64) {
+    uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
+    const struct fat_arch_64* a = (const struct fat_arch_64*)(base + sizeof(struct fat_header));
+    for (uint32_t i = 0; i < n && (const uint8_t*)(a + i + 1) <= base + d.length; ++i)
+      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64) [slices addObject:@(OSSwapBigToHostInt64(a[i].offset))];
   } else if (magic == MH_MAGIC_64 && ((const struct mach_header_64*)base)->cputype == CPU_TYPE_ARM64) {
     [slices addObject:@0];
   }
@@ -225,7 +763,6 @@ static NSString* executableProblem(NSString* path) {
   return nil;
 }
 
-// Installs the entry (a directory with Payload/X.app). Returns why not, or nil when it did.
 static NSString* installEntry(NSString* entry, NSString** name) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSString* payload = [entry stringByAppendingPathComponent:@"Payload"];
@@ -242,9 +779,9 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   if ([shown isKindOfClass:NSString.class]) *name = shown;
   NSString* problem = executableProblem([app stringByAppendingPathComponent:exe]);
   if (problem) return problem;
-  // What the Android side wrote is rw for its owner only: as an install leaves it.
-  chmod(app.fileSystemRepresentation, 0755);
-  for (NSString* rel in [fm enumeratorAtPath:app]) chmod([app stringByAppendingPathComponent:rel].fileSystemRepresentation, 0755);
+
+  adHocSignBundle(app, bundleID);
+  fixRootOwnedBundlePermissions(app);
 
   pthread_mutex_lock(&g_install_lock);
   NSError* err = nil;
@@ -253,7 +790,7 @@ static NSString* installEntry(NSString* entry, NSString** name) {
     pthread_mutex_unlock(&g_install_lock);
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
   }
-  for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil])  // an update: its data stays
+  for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil])
     if ([old.pathExtension isEqualToString:@"app"]) [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
   if (![fm moveItemAtPath:app toPath:[bundle.path stringByAppendingPathComponent:apps[0]] error:&err]) {
     pthread_mutex_unlock(&g_install_lock);
@@ -269,7 +806,6 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   return installed ? nil : @"LaunchServices did not register it.";
 }
 
-// Installs every whole entry of the inbox, oldest first (names start with the time).
 static void scan(void) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSArray* names = [[fm contentsOfDirectoryAtPath:kInbox error:nil] sortedArrayUsingSelector:@selector(compare:)];
@@ -287,15 +823,17 @@ static void scan(void) {
 int main(void) {
   @autoreleasepool {
     removeStaleIrisinSymlink();
-    watchHome();  // first: SpringBoard may finish while the inbox is scanned
+    watchHome();
+    startNetworkSync();
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
-    if (access(kHomeReady, F_OK) == 0) {
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      @autoreleasepool {
+        repairInstalledApps();
+        if (access(kHomeReady, F_OK) == 0) {
           ensureIrisin();
         }
-      });
-    }
+      }
+    });
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
     struct stat st;
@@ -303,14 +841,13 @@ int main(void) {
       unlink(wake.fileSystemRepresentation);
       mkfifo(wake.fileSystemRepresentation, 0666);
     }
-    // Read and write: there is always a writer (this), so a read waits instead of ending.
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
     while (true) {
       scan();
       char buf[64];
       if (fd < 0) sleep(10);
-      else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) return 1;  // launchd starts it again
+      else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) return 1;
     }
   }
 }

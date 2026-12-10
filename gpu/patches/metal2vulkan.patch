@@ -32,38 +32,44 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              device.cmd_pipeline_barrier2(
                  command,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..e0384e222b44bf18efeeb8fa22b4b98f83f4f41a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -266,6 +266,13 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
 +    /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
 +    /// ([`Core::fill_skips`]).
 +    fill_skips: bool,
++    /// Whether `[[color(n)]]` framebuffer fetches copy the attachment into a shadow texture rather
++    /// than reading via `INPUT_ATTACHMENT` (`subpassLoad` in `GENERAL`), avoiding Qualcomm Adreno
++    /// tile-read speckle artifacts on Liquid Glass folders while keeping `in_place.slots` intact.
++    pub(crate) fetched_colors_copied: bool,
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+@@ -941,6 +948,10 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
 +        // Qualcomm's driver, every version: the one measured is the only one known, and a fill
 +        // recorded the other way writes the same bytes on a driver without the fault.
 +        let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        let fetched_colors_copied = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +989,8 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
 +            fill_skips,
++            fetched_colors_copied,
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -2031,6 +2044,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -438,6 +444,20 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      Ok(Module {
          module,
          entry,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f444fb7f6faf992aaa6f847fcd381d65e649a39e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4578,7 +4578,8 @@ impl RenderCommandEncoder {
+             // its image holds the format itself, so the input, an attachment view, reads what the
+             // element reads (or its alpha in red, which the read moves to alpha).
+             let held = target.texture.emulation();
+-            if self.own_inputs()
++            if !self.core.fetched_colors_copied
++                && self.own_inputs()
+                 && draws.in_place_colors.binary_search(&color).is_ok()
+                 && crate::render_pass::own_input(target)
+                 && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs

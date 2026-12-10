@@ -13,26 +13,33 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * The client end of ikernel's panel link (kernel/hostlink.h): frames and the panel's power
- * state come in, touches and button changes go out. Reconnects for as long as it runs.
+ * state come in; touches, Apple Pencil stylus poses, device orientation, and button changes
+ * go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
     static final int PORT = DeviceConfig.PANEL_PORT;
-    private static final int FRAME = 0x42464449;  // 'IDFB'
-    private static final int POWER = 0x57504449;  // 'IDPW'
-    private static final int TOUCH = 0x43544449;  // 'IDTC'
-    private static final int KEY = 0x594B4449;    // 'IDKY'
-    private static final int TIME = 0x4D544449;   // 'IDTM'
+    private static final int FRAME = 0x42464449;        // 'IDFB'
+    private static final int POWER = 0x57504449;        // 'IDPW'
+    private static final int TOUCH = 0x43544449;        // 'IDTC'
+    private static final int KEY = 0x594B4449;          // 'IDKY'
+    private static final int TIME = 0x4D544449;         // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    private static final int STYLUS_ATTR = 0x41504449;  // 'IDPA'
+    private static final int STYLUS = 0x4E504449;       // 'IDPN'
+    private static final int ORIENT = 0x524F4449;       // 'IDOR'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
+            STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
+
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
 
     interface Listener {
-        /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
         void onPower(boolean on);
-        /** How often iOS draws at most, a second: what this screen should refresh at. */
         void onRefreshRate(int hz);
         void onConnection(PanelLink source, boolean connected);
     }
@@ -41,7 +48,8 @@ final class PanelLink {
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile Socket socket;
-    private long touchTime;  // the time the server has for the touches that follow
+    private long touchTime;
+    private int quarterTurns;
     private Thread reader, writer;
 
     PanelLink(Listener listener) {
@@ -65,16 +73,48 @@ final class PanelLink {
         writer.interrupt();
     }
 
-    /**
-     * A touch change that happened at `nanos` of the monotonic clock (a MotionEvent's time);
-     * 0: now, as the server gets it.
-     */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
         if (nanos != touchTime) {
             touchTime = nanos;
             send(packet(TIME).putLong(nanos).putLong(0));
         }
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    synchronized void stylus(long nanos, int phase, int flags, float x, float y,
+                             float pressure, float altitudeDeg, float azimuthDeg) {
+        if (nanos != touchTime) {
+            touchTime = nanos;
+            send(packet(TIME).putLong(nanos).putLong(0));
+        }
+        send(packet(STYLUS_ATTR).putFloat(pressure).putFloat(altitudeDeg).putFloat(azimuthDeg).putInt(flags));
+        send(packet(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y));
+    }
+
+    synchronized void orientation(int newQuarterTurns) {
+        quarterTurns = newQuarterTurns & 3;
+        send(orientationPacket(quarterTurns));
+    }
+
+    private static ByteBuffer orientationPacket(int q) {
+        // IOFixed 16.16 in G's (0.98g = 64225, -0.15g = -9830 so flat-table hysteresis never blocks rotation).
+        final int g = 64225, z = -9830;
+        int usage, gx, gy;
+        switch (q & 3) {
+            case 1:  // device turned 90 deg CCW (top on left): UIDeviceOrientationLandscapeLeft (3)
+                usage = 3; gx = -g; gy = 0;
+                break;
+            case 2:  // upside down: UIDeviceOrientationPortraitUpsideDown (2)
+                usage = 2; gx = 0; gy = g;
+                break;
+            case 3:  // device turned 90 deg CW (top on right): UIDeviceOrientationLandscapeRight (4)
+                usage = 4; gx = g; gy = 0;
+                break;
+            default: // upright: UIDeviceOrientationPortrait (1)
+                usage = 1; gx = 0; gy = -g;
+                break;
+        }
+        return packet(ORIENT).putInt(usage).putInt(gx).putInt(gy).putInt(z);
     }
 
     void key(int usage, boolean down) {
@@ -96,13 +136,15 @@ final class PanelLink {
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
                 s.setTcpNoDelay(true);
-                synchronized (this) {  // a new server has no time for the touches yet
+                int q;
+                synchronized (this) {
                     outgoing.clear();
                     touchTime = 0;
                     socket = s;
+                    q = quarterTurns;
                 }
-                // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                send(orientationPacket(q));
                 listener.onConnection(this, true);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {

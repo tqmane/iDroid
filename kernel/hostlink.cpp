@@ -28,25 +28,27 @@ int g_port = kDefaultPort;
 int g_refresh_hz = 60;
 namespace {
 
-constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
-constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
-constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
-constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
-constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
+constexpr uint32_t kFrameMagic = 0x42464449;       // 'IDFB'
+constexpr uint32_t kPowerMagic = 0x57504449;       // 'IDPW'
+constexpr uint32_t kTouchMagic = 0x43544449;       // 'IDTC'
+constexpr uint32_t kKeyMagic = 0x594b4449;         // 'IDKY'
+constexpr uint32_t kTimeMagic = 0x4d544449;        // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;  // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;      // 'IDPN'
+constexpr uint32_t kOrientMagic = 0x524f4449;      // 'IDOR'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
-uint32_t g_changes = 0;  // changed() calls (under g_lock)
+uint32_t g_changes = 0;       // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
-// A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
-  bool gone = false;  // its connection ended (under g_lock)
-  bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool gone = false;
+  bool host_shown = true;
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -69,7 +71,8 @@ void* touch_main(void* arg) {
   const int fd = client->fd;
   uint8_t pkt[20];
   size_t have = 0;
-  uint64_t at = 0;  // when the client's touches happened, as it last said
+  uint64_t at = 0;
+  float pen_pressure = 0.f, pen_altitude = 90.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
@@ -96,6 +99,27 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
+    } else if (magic == kOrientMagic) {
+      in.kind = Input::kOrientation;
+      in.a = w[0];
+      memcpy(&in.gx, &w[1], 4);
+      memcpy(&in.gy, &w[2], 4);
+      memcpy(&in.gz, &w[3], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -123,7 +147,6 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
-// Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
@@ -178,15 +201,13 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   return hash ? hash : 1;
 }
 
-// One client, on a thread of its own: it gets the picture as it is now, then every change of
-// it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
-  uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
+  uint32_t seen = g_changes - 1;
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
@@ -212,21 +233,18 @@ void* serve_client(void* arg) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
-    // The picture changed. Not more often than the client can use.
     uint64_t now = now_ms(), gap = 1000 / kMaxFps;
     if (now - scanned_at < gap) usleep(static_cast<useconds_t>((gap - (now - scanned_at)) * 1000));
     pthread_mutex_lock(&g_lock);
-    // Nothing to read for a client that takes none of the host's pictures, where every change
-    // since was one of those.
     const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
-    seen = g_changes;  // changes from here on are another picture
+    seen = g_changes;
     seen_host = g_host_changes;
     pthread_mutex_unlock(&g_lock);
     if (skip) continue;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
-    if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+    if (!hash || hash == sent_hash) continue;
     sent_hash = hash;
     hdr[0] = kFrameMagic;
     hdr[1] = w;
@@ -249,7 +267,6 @@ void* listen_main(void*) {
   sa.sin_port = htons(static_cast<uint16_t>(g_port));
   sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
-    // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
     if (ls >= 0) close(ls);
     return nullptr;
@@ -276,8 +293,6 @@ void* listen_main(void*) {
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 
-// What the guest's driver writes to `in` (one record per write), out to the socket's
-// client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
@@ -297,11 +312,11 @@ void* audio_main(void* arg) {
       logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
     }
   }
-  uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
-  size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
+  uint32_t format[4] = {};
+  size_t may_lag = 0;
   int client = -1;
   bool client_has_format = false;
-  std::vector<uint8_t> out;     // what the client's socket has not taken yet
+  std::vector<uint8_t> out;
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
     if (client >= 0) close(client);
@@ -333,14 +348,13 @@ void* audio_main(void* arg) {
       break;
     }
     if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
-      // A client sends nothing: this is its end of the connection closing.
       uint8_t byte;
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
     if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-      if (fd >= 0) {  // the newcomer is the client
+      if (fd >= 0) {
         drop_client();
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -350,7 +364,7 @@ void* audio_main(void* arg) {
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t r = recv(in, record.data(), record.size(), MSG_DONTWAIT);
-      if (r == 0) break;  // closed by the guest
+      if (r == 0) break;
       if (r < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
         break;
@@ -379,7 +393,6 @@ void* audio_main(void* arg) {
 }  // namespace
 
 int audio_open(bool cloexec) {
-  // Records, so that a write is taken whole or not at all.
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);

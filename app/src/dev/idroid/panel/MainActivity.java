@@ -6,6 +6,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -24,10 +26,8 @@ import java.io.File;
 import java.lang.ref.WeakReference;
 
 /**
- * The iPhone that runs on this device: boots it (Kernel), keeps it alive in the foreground
- * service bucket (VmService), and shows its screen on the whole of this one's. The Android
- * volume keys are the phone's volume keys; there is no side button (iOS is set not to lock:
- * tools/fwprep/data.go).
+ * The iPhone/iPad that runs on this device: boots it (Kernel), keeps it alive in the foreground
+ * service bucket (VmService), and shows its screen across portrait and landscape orientations.
  */
 public final class MainActivity extends Activity {
     private static volatile WeakReference<MainActivity> activeInstance;
@@ -36,9 +36,23 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private PanelView panel;
     private HomeReady homeReady;
+    private DisplayManager displayManager;
     private volatile boolean started;
     private volatile boolean firstBootSession;
     private volatile Kernel.State bootState;
+
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) { }
+
+        @Override
+        public void onDisplayRemoved(int displayId) { }
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            if (panel != null) panel.syncRotation();
+        }
+    };
 
     private final Runnable statusPoller = new Runnable() {
         @Override
@@ -82,15 +96,14 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (Setup.needed(this)) {  // a device not set up yet: the guide first
+        if (Setup.needed(this)) {
             startActivity(new Intent(this, SetupActivity.class));
             finish();
             return;
         }
         activeInstance = new WeakReference<>(this);
+        displayManager = getSystemService(DisplayManager.class);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        // The whole screen, under the system bars (hidden, onWindowFocusChanged) and around
-        // a camera cutout, as the phone's own panel goes around its.
         WindowManager.LayoutParams attrs = getWindow().getAttributes();
         attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
@@ -104,14 +117,16 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         ensureBackgroundProtections();
-        if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+        if (savedInstanceState == null) Installer.handle(this, getIntent());
+        UpdateCheck.onLaunch(this);
     }
 
-    /**
-     * Ensures notification permission (so OEM cleaners see an active ongoing notification) and
-     * battery-optimization exemption (once, unless automated by scripts/demo.sh).
-     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (panel != null) panel.syncRotation();
+    }
+
     private void ensureBackgroundProtections() {
         if (new File(Kernel.home(this), "setup-by-script").exists()) return;
         if (Build.VERSION.SDK_INT >= 33
@@ -135,27 +150,18 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
     private void backWithoutGesture() {
         if (!panel.showsIos()) moveTaskToBack(true);
     }
 
-    /**
-     * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
-     * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
-     */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
-                    private boolean following;  // a gesture under way, which iOS takes
+                    private boolean following;
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
                         following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
@@ -180,7 +186,6 @@ public final class MainActivity extends Activity {
                 });
     }
 
-    /** Android 13: back is a callback, with nothing of the gesture before its end. */
     @android.annotation.TargetApi(33)
     private void takeBack() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -189,8 +194,6 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
-        // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
             return true;
@@ -253,13 +256,13 @@ public final class MainActivity extends Activity {
         super.onStart();
         started = true;
         bootState = null;
+        if (displayManager != null) displayManager.registerDisplayListener(displayListener, mainHandler);
+        if (panel != null) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         VmService.onActivityVisibility(true);
-        // Start VmService synchronously while MainActivity is in the foreground so Android 12+
-        // always allows foreground service promotion and AudioLink stays up across app switches.
         if (Kernel.hasFirmware(app)) VmService.start(app);
-        new Thread(() -> {  // (it looks for a running system over the network first)
-            boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
+        new Thread(() -> {
+            boolean first = Setup.firstBoot(app);
             firstBootSession = first;
             if (first) {
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
@@ -268,7 +271,7 @@ public final class MainActivity extends Activity {
             }
             Kernel.State state = Kernel.boot(app);
             bootState = state;
-            homeReady.start();  // after the boot: a new one has removed what the last said
+            homeReady.start();
             if (state != Kernel.State.RUNNING) {
                 VmService.stop(app);
                 if (state == Kernel.State.FAILED)
@@ -284,6 +287,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         started = false;
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         mainHandler.removeCallbacks(statusPoller);
         VmService.onActivityVisibility(false);
         link.stop();

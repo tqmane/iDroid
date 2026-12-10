@@ -14,6 +14,7 @@
 #include "trap.h"
 
 namespace idroid::trap {
+bool net_sysctl(const int* name, unsigned nlen, uint64_t oldp, uint64_t oldlenp, Sys* out);
 namespace {
 
 namespace d = idroid::darwin;
@@ -158,6 +159,12 @@ const Entry kEntries[] = {
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
+    {"kern.ipc.maxsockbuf", {0}, [] { return i32(8388608); }},
+    {"kern.ipc.somaxconn", {0}, [] { return i32(128); }},
+    {"net.inet.ip.forwarding", {0}, [] { return i32(0); }},
+    {"net.inet.ip.ttl", {0}, [] { return i32(64); }},
+    {"net.inet.tcp.mssdflt", {0}, [] { return i32(1460); }},
+    {"net.inet6.ip6.v6only", {0}, [] { return i32(0); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
@@ -244,6 +251,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  if (Sys nr; net_sysctl(name, n, a[2], a[3], &nr)) return nr;
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
     const char* nm = reinterpret_cast<const char*>(a[4]);

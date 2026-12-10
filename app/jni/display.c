@@ -33,8 +33,6 @@ struct Buffer {
   uint32_t width, height;
 };
 
-// The layer, held by the surface it lies on and by each transaction whose end is yet to come
-// (ASurfaceControl_acquire is Android 12's; this runs from 10).
 struct Layer {
   ASurfaceControl* control;
   int holds;  // guarded by g_lock
@@ -51,6 +49,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow* g_window;
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
@@ -64,8 +63,19 @@ static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 
-// The layer's frame rate goes with the next transaction where it changed (g_lock held). The
-// call is Android 11's, looked up: this library loads from 10.
+static int32_t transform_for_quarter_turns(int q) {
+  switch (q & 3) {
+    case 1:
+      return ANATIVEWINDOW_TRANSFORM_ROT_270;
+    case 2:
+      return ANATIVEWINDOW_TRANSFORM_ROT_180;
+    case 3:
+      return ANATIVEWINDOW_TRANSFORM_ROT_90;
+    default:
+      return ANATIVEWINDOW_TRANSFORM_IDENTITY;
+  }
+}
+
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
   static int looked;
@@ -90,8 +100,6 @@ static void send_showing(void) {  // g_lock held
   send(g_client, &p, sizeof p, MSG_NOSIGNAL);
 }
 
-// A transaction's end: the frame it replaced is off the screen once its release fence
-// signals. The context is the frame replaced.
 struct Shown {
   uint32_t generation;
   uint32_t replaced_seq;
@@ -115,7 +123,6 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   free(shown);
 }
 
-// Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
@@ -123,7 +130,6 @@ static void set_shown(ASurfaceTransaction* t) {
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
 }
 
-// Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq) {
   if (!g_layer) {
     if (fence >= 0) close(fence);
@@ -137,7 +143,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     ARect source = {0, 0, (int32_t)width, (int32_t)height};
     ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
     if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     struct Shown* shown = calloc(1, sizeof *shown);
     shown->generation = g_generation;
     shown->replaced = g_on_screen;
@@ -231,7 +237,7 @@ static void serve(int fd) {
   ++g_generation;
   g_on_screen = 0;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0);
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");
@@ -262,7 +268,6 @@ static void* listen_main(void* arg) {
   return NULL;
 }
 
-// The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -276,8 +281,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_layer->control = control;
     g_layer->holds = 1;
   }
-  g_rate_set = 0;  // a new layer has no rate yet
-  // The frame that was on the old layer went with it.
+  g_rate_set = 0;
   if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
   g_on_screen = 0;
   send_showing();
@@ -293,7 +297,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   pthread_mutex_unlock(&g_lock);
 }
 
-// How many pictures a second the host sends at most.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
   (void)env;
   (void)cls;
@@ -308,20 +311,21 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   pthread_mutex_unlock(&g_lock);
 }
 
-// The panel's rectangle on the surface, in its pixels, and whether the panel is on.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
-                                                                   jint width, jint height, jboolean on) {
+                                                                   jint width, jint height, jint quarter_turns,
+                                                                   jboolean on) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     }
     set_shown(t);
     ASurfaceTransaction_apply(t);
@@ -330,7 +334,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   pthread_mutex_unlock(&g_lock);
 }
 
-// How much the layer shows, from 0 (hidden) to 1: the panel fades in over the boot animation.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, jclass cls, jfloat alpha) {
   (void)env;
   (void)cls;
@@ -349,7 +352,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
   pthread_mutex_unlock(&g_lock);
 }
 
-// How many frames the host has sent: the panel tells from them when iOS's screen moves.
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;

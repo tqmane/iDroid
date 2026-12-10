@@ -17,18 +17,19 @@ import (
 // launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing
 // roots automatically re-prune from launchd.plist.orig on the next `fwprep data`
 // or `fwprep refresh`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// Continuity/AirDrop, Spotlight) that no foreground iOS app depends on.
 //
-// Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
+// Daemons whose live clients retry-loop on bootstrap_look_up or power user-visible features
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
-// biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
+// biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd, chronod, liveactivitiesd,
+// linkd, siriappintentsd, remoteappintentsd, symptomsd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
 	// Absent SEP DRM (H2 on iPhone, A2 on iPad), IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.fairplayd.H2",
@@ -141,7 +142,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.homed",
 	"com.apple.ThreadCommissionerService",
 
-	// Siri / Speech / AI / MicroLocation / AppIntents.
+	// Siri / Speech / AI / MicroLocation.
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
@@ -149,7 +150,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -237,22 +237,17 @@ var launchdDisabledLabels = []string{
 	"com.apple.remoted",
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
-	"com.apple.symptomsd",
 	"com.apple.pfd",
 	"com.apple.donotdisturbd",
-	"com.apple.liveactivitiesd",
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
+	// Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
 	"com.apple.spotlight.IndexAgent",
-	"com.apple.siriappintentsd",
-	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
 	"com.apple.contacts.donation-agent",
 	"com.apple.assetsd.nebulad",
@@ -268,29 +263,29 @@ var launchdDisabledBins = map[string]bool{
 	"mobilerepaird":             true,
 }
 
-// Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
-// out of disabled.plist again on roots that have them there.
-//   com.apple.videocodecd: VideoToolbox's decompression sessions. Without it mediaplaybackd
-//   crashes at its first video (FigXPCRemoteClientCreateSecondaryConnection on the missing
-//   com.apple.coremedia.videocodecd.decompressionsession.xpc) and launchd restarts it every
-//   10 s, so an app playing a video through AVPlayer waits on it: Sneaky Sasquatch's two intro
-//   videos kept the screen black for about 25 s.
-//   com.apple.nanoregistryd, com.apple.nanoregistrylaunchd: NanoRegistry. On the first boot of
-//   a Data volume profiled sets TCC overrides while SpringBoard waits for its migration, and
-//   tccd asks NanoRegistry for the paired devices: with the daemon gone tccd never answers,
-//   and the boot stays on the Apple logo (issue #43).
-//   com.apple.dasd: the Duet activity scheduler. PosterBoard makes its poster store (and with it
-//   the Home Screen's wallpaper) in a task dasd runs: without it a new Data volume has no
-//   wallpaper, ever.
-//   com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
-//   that dictation's availability changed, and asks again each time: a processor kept busy
-//   for as long as iOS runs.
+// Daemons an earlier prune disabled that apps or the Home Screen turned out to need:
+// disableDaemons takes them out of disabled.plist again on roots that have them there.
+//   com.apple.videocodecd: VideoToolbox's decompression sessions.
+//   com.apple.nanoregistryd, com.apple.nanoregistrylaunchd: NanoRegistry (issue #43).
+//   com.apple.dasd: the Duet activity scheduler (PosterBoard wallpaper creation).
+//   com.apple.assistantd: Siri's daemon (prevents Spotlight dictation polling loop).
+//   com.apple.chronod, com.apple.liveactivitiesd, com.apple.linkd, com.apple.siriappintentsd,
+//   com.apple.remoteappintentsd: WidgetKit timeline & AppIntents hosts required by
+//   SpringBoard and WidgetRenderer_Default so Home Screen and Today View widgets render
+//   instead of showing blank white cards.
+//   com.apple.symptomsd: Network symptom/reachability broker queried by CFNetwork / Safari.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.chronod",
+	"com.apple.liveactivitiesd",
+	"com.apple.linkd",
+	"com.apple.siriappintentsd",
+	"com.apple.remoteappintentsd",
+	"com.apple.symptomsd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from

@@ -1020,32 +1020,37 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
-constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D, kUsagePageAppleVendor = 0xFF00;
+constexpr uint32_t kUsageTouchScreen = 0x04, kUsageStylus = 0x20, kUsageAccelerometer = 0x03, kUsageMotion = 0x09;
 
 struct HidService {
   int node = -1;
   uint32_t usage_page = 0;       // PrimaryUsagePage: which of the host's events it reports
+  uint32_t usage = 0;            // PrimaryUsage: distinguishes touchscreen (0x04) vs stylus (0x20)
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool in_range, touching; int source; float x, y; } g_stylus;
+struct { uint32_t usage; int32_t gx, gy, gz; uint32_t seq; } g_last_orient{1, 0, -64225, -9830, 0};
 
-// The service of a node (made on first use), or of a usage page. Lock held.
+// The service of a node (made on first use), or of a usage page / usage pair. Lock held.
 HidService* hid_service(int node) {
   for (auto& h : g_hid)
     if (h.node == node) return &h;
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
+  if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
 
-HidService* hid_service_for_page(uint32_t page) {
+HidService* hid_service_for(uint32_t page, uint32_t usage = 0) {
   for (auto& h : g_hid)
-    if (h.usage_page == page) return &h;
+    if (h.usage_page == page && (!usage || h.usage == usage)) return &h;
   return nullptr;
 }
 
@@ -1259,28 +1264,205 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   hid_enqueue(d, &q, sizeof q);
 }
 
+struct HidOrientationEventData {  // IOHIDDeviceOrientationEventData, 36 bytes (type = 10)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t usage;
+  int32_t x, y, z;
+  uint32_t orientation_type;
+};
+static_assert(sizeof(HidOrientationEventData) == 36);
+
+struct HidAccelerometerEventData {  // IOHIDAccelerometerEventData, 40 bytes (type = 13)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;
+  uint32_t motion_type, sub_type, sequence;
+};
+static_assert(sizeof(HidAccelerometerEventData) == 40);
+
+// Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
+// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit:
+// altitude (0..90 deg) sits in `quality` (+0x60) and azimuth (0..360 deg) in `density` (+0x68).
+void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
+                      float pressure, float altitude, float azimuth, uint64_t time_ns) {
+  const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+  const float cy = y < 0.f ? 0.f : y > 1.f ? 1.f : y;
+  const bool in_range = (flags & 1u) != 0 && phase != 2 && phase != 6;
+  const bool touch = in_range && ((flags & 2u) != 0) && phase != 0 && phase != 1 && phase != 5;
+  const bool eraser = (flags & 4u) != 0;
+  const bool barrel = (flags & 8u) != 0;
+
+  enum : uint32_t {
+    kRange = 1u,
+    kTouch = 2u,
+    kPosition = 4u,
+    kAttribute = 1u << 6,
+    kCancel = 1u << 7,
+  };
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptInvert = 1u << 18,
+                     kOptDisplayIntegrated = 1u << 19;
+  constexpr uint32_t kDigitizer = 11, kStylus = 0;
+
+  uint32_t change = 0;
+  if (in_range != g_stylus.in_range) change |= kRange;
+  if (touch != g_stylus.touching) change |= kTouch;
+  if (phase == 1 || phase == 4 || (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
+    change |= kPosition | kAttribute;
+  if (phase == 6) change |= kCancel;
+  if (!change) change = kPosition | kAttribute;
+
+  g_stylus.in_range = in_range;
+  g_stylus.touching = touch;
+  g_stylus.x = cx;
+  g_stylus.y = cy;
+
+  struct Element {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed));
+  Element q[2] = {};
+
+  HidEventHeader head{};
+  head.timestamp = mach_time_of(time_ns);
+  head.sender = g_nodes[d.node].id;
+  head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  head.event_count = 2;
+
+  HidDigitizerEventData parent{};
+  parent.size = sizeof parent;
+  parent.type = kDigitizer;
+  parent.options = head.options | kOptDisplayIntegrated;
+  parent.x = cx;
+  parent.y = cy;
+  parent.transducer_type = kStylus;
+  parent.event_mask = change;
+  parent.child_event_mask = change;
+
+  HidDigitizerEventData tip{};
+  tip.size = sizeof tip;
+  tip.type = kDigitizer;
+  tip.options = head.options | (eraser ? kOptInvert : 0);
+  tip.depth = 1;
+  tip.x = cx;
+  tip.y = cy;
+  tip.transducer_index = 1;
+  tip.transducer_type = kStylus;
+  tip.identity = 1;
+  tip.event_mask = change;
+  tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
+  tip.tip_pressure = touch ? (pressure > 0.f ? (pressure > 1.f ? 1.f : pressure) : 0.35f) : 0.0;
+  tip.barrel_pressure = barrel ? 1.0 : 0.0;
+  tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
+  tip.quality = altitude < 0.f ? 0.0 : altitude > 90.f ? 90.0 : altitude;   // +0x60: altitude (deg)
+  tip.density = azimuth < 0.f ? 0.0 : azimuth >= 360.f ? 0.0 : azimuth;     // +0x68: azimuth (deg)
+  tip.irregularity = 1.0;                                                   // +0x70: quality
+  tip.major_radius = tip.minor_radius = 0.5;
+
+  q[0].h = head;
+  q[0].e = parent;
+  q[1].h = head;
+  q[1].h.options = tip.options;
+  q[1].e = tip;
+  hid_enqueue(d, q, sizeof q);
+}
+
+void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
+  // Send a short burst so BKAccelerometerInterface's low-pass filter settles immediately.
+  for (int rep = 0; rep < 3; ++rep) {
+    struct {
+      HidEventHeader h;
+      HidAccelerometerEventData e;
+    } __attribute__((packed)) q{};
+    q.h.timestamp = mach_time_of(0);
+    q.h.sender = g_nodes[d.node].id;
+    q.h.options = 0;
+    q.h.event_count = 1;
+    q.e.size = sizeof q.e;
+    q.e.type = 13;  // kIOHIDEventTypeAccelerometer
+    q.e.x = gx;
+    q.e.y = gy;
+    q.e.z = gz;
+    q.e.motion_type = 0;
+    q.e.sub_type = 0;
+    q.e.sequence = ++g_last_orient.seq;
+    hid_enqueue(d, &q, sizeof q);
+  }
+}
+
+void emit_device_orientation(HidService& d, uint32_t usage) {
+  if (usage < 1 || usage > 6) return;
+  struct {
+    HidEventHeader h;
+    HidOrientationEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(0);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = 0;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 10;  // kIOHIDEventTypeOrientation
+  q.e.usage = usage;
+  q.e.orientation_type = 1;  // kIOHIDDeviceOrientationTypeCMUsage
+  hid_enqueue(d, &q, sizeof q);
+}
+
+void replay_orientation_if_ready(HidService& h) {
+  if (!h.queue || !h.notify_port || !g_last_orient.usage) return;
+  if (h.usage_page == kUsagePageAppleVendor && h.usage == kUsageAccelerometer) {
+    emit_accelerometer(h, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz);
+    emit_device_orientation(h, g_last_orient.usage);
+  } else if (h.usage_page == kUsagePageAppleVendor && h.usage == kUsageMotion) {
+    emit_device_orientation(h, g_last_orient.usage);
+  }
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
-    HidService* d = hid_service_for_page(kUsagePageDigitizer);
-    if (!d) return;
-    if (in.kind == hostlink::Input::kDisconnected) {
+  if (in.kind == hostlink::Input::kDisconnected) {
+    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
-      return;
     }
-    if (in.a >= 5) return;
+    if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
+      HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+      if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 90.f, 0.f, 0);
+    }
+    return;
+  }
+  if (in.kind == hostlink::Input::kTouch) {
+    HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    if (!d) d = hid_service_for(kUsagePageDigitizer);
+    if (!d || in.a >= 5) return;
     auto& f = g_fingers[in.a];
     if (in.b == 0) {
-      // A new panel may already be taking input while the old connection is closing.
       if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
       f.source = in.source;
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+  } else if (in.kind == hostlink::Input::kStylus) {
+    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    if (!s) return;
+    g_stylus.source = in.source;
+    stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
+  } else if (in.kind == hostlink::Input::kOrientation) {
+    g_last_orient.usage = in.a;
+    g_last_orient.gx = in.gx;
+    g_last_orient.gy = in.gy;
+    g_last_orient.gz = in.gz;
+    if (HidService* acc = hid_service_for(kUsagePageAppleVendor, kUsageAccelerometer)) {
+      emit_accelerometer(*acc, in.gx, in.gy, in.gz);
+      emit_device_orientation(*acc, in.a);
+    }
+    if (HidService* mot = hid_service_for(kUsagePageAppleVendor, kUsageMotion)) {
+      emit_device_orientation(*mot, in.a);
+    }
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    if (HidService* d = hid_service_for(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   }
 }
 
@@ -1630,6 +1812,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
       }
+      replay_orientation_if_ready(*h);
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
       return true;
@@ -1640,7 +1823,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(g_conns[rq.kobj_data].node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        HidService* h = hid_service(g_conns[rq.kobj_data].node);
+        h->notify_port = rq.nports ? rq.ports[0] : 0;
+        replay_orientation_if_ready(*h);
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
