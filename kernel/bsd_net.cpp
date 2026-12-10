@@ -46,7 +46,6 @@ namespace d = idroid::darwin;
 
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 constexpr int kDarwinAfUnspec = 0;
