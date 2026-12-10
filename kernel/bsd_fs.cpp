@@ -193,13 +193,16 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
-    static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
+#ifndef __ANDROID__
+    static std::atomic<bool> g_ficlone_unsupported{false};
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
       if (ioctl(out, 0x40049409 /*FICLONE*/, in) == 0) cloned = true;
-      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS ||
+               errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
+#endif
     if (!cloned) {
       off_t left = st.st_size;
       while (left > 0 && !e) {

@@ -415,6 +415,36 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
            (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
       return 0;
     }
+    case 1: {  // release(id)
+      if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
+      Local l;
+      if (!local(id, &l)) return kIOReturnNotFound;
+      detach(id);
+      drop_global(id);
+      return 0;
+    }
+    case 2: case 3: {  // lock / unlock fallback when called via externalMethod instead of trap
+      uint32_t id = 0, options = 0;
+      if (struct_in.size() >= 8) {
+        memcpy(&id, struct_in.data(), 4);
+        memcpy(&options, struct_in.data() + 4, 4);
+      } else if (!in.empty()) {
+        id = static_cast<uint32_t>(in[0]);
+        if (in.size() >= 2) options = static_cast<uint32_t>(in[1]);
+      } else {
+        return kIOReturnBadArgument;
+      }
+      Local l;
+      if (!local(id, &l)) return kIOReturnNotFound;
+      const bool read_only = (options & 1) != 0;
+      if (selector == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      const uint32_t seed = (selector == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      if (!out.empty()) out[0] = seed;
+      struct_out.resize(4);
+      memcpy(struct_out.data(), &seed, 4);
+      return 0;
+    }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
@@ -451,8 +481,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
     case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
-    default:
+    default: {
+      static std::atomic<uint32_t> s_unhandled{0};
+      if (s_unhandled.fetch_add(1, std::memory_order_relaxed) < 16)
+        logf("ikernel: unhandled IOSurface method %u (scalars=%zu struct_in=%zu)",
+             selector, in.size(), struct_in.size());
       return kIOReturnUnsupported;
+    }
   }
 }
 
@@ -474,7 +509,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      uint32_t seed = (index == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
@@ -497,9 +532,13 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     }
     case 8: case 9:  // remove bridged values / bulk attachments
       return 0;
-    default:
+    default: {
+      static std::atomic<uint32_t> s_trap_unhandled{0};
+      if (s_trap_unhandled.fetch_add(1, std::memory_order_relaxed) < 16)
+        logf("ikernel: unhandled IOSurface trap %u (id=%u)", index, id);
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);
+    }
   }
 }
 

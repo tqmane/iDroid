@@ -350,6 +350,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1100:  // SO_DEFUNCTOK
       case 0x1101:  // SO_ISDEFUNCT
       case 0x1108:  // SO_RESTRICTIONS
+      case 0x1109:  // SO_ extended restriction / policy flag
       case 0x1110:  // SO_NECP_CLIENTUUID
       case 0x1111:  // SO_NECP_ATTRIBUTES
       case 0x1112:  // SO_NUMRCVPKT
@@ -357,6 +358,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1118:  // SO_MARK_KNOWN_TRACKER
       case 0x1119:  // SO_TRACKER_ATTRIBUTE
       case 0x1120:  // SO_NECP_LISTENUUID
+      case 0x1137:  // SO_ iOS 27 libnetwork advisory option
+      case 0x10000: // SO_NOWAKEFROMSLEEP
+      case 0x20000: // SO_NOAPNFALLBK
         noop = true;
         break;
       default:

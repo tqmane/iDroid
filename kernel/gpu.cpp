@@ -375,16 +375,28 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
     }
   }
-  if (selector == 0x10a /*kRgfxAccelMethodSurfaceWrites*/ && op == gpulink::kMethod &&
+  if (selector == 0x10c /*kRgfxAccelMethodSurfaceWrites*/ && op == gpulink::kMethod &&
       struct_in.size() >= 24 && (struct_in.size() % 8) == 0) {
     uint64_t words[3] = {};
     memcpy(words, struct_in.data(), sizeof words);
     const uint64_t max_pairs = (struct_in.size() - sizeof words) / 16;
     const uint64_t count = std::min(words[2], max_pairs);
+    uint32_t first_id = 0, bumped = 0;
     for (uint64_t i = 0; i < count; ++i) {
       uint64_t pair[2] = {};
       memcpy(pair, struct_in.data() + sizeof words + i * 16, sizeof pair);
-      if (pair[1]) iosurface::bump_seed(static_cast<uint32_t>(pair[1]));
+      if (pair[1]) {
+        const uint32_t sid = static_cast<uint32_t>(pair[1]);
+        iosurface::bump_seed(sid);
+        if (!first_id) first_id = sid;
+        ++bumped;
+      }
+    }
+    if (bumped) {
+      static std::atomic<uint32_t> s_logged{0};
+      if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        logf("ikernel: Rgfx SurfaceWrites(0x10c) bumped %u IOSurface seed(s) (first=%u, q=%#llx, seq=%llu)",
+             bumped, first_id, (unsigned long long)words[0], (unsigned long long)words[1]);
     }
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
