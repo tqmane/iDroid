@@ -475,6 +475,41 @@ void add_accelerator() {
 }
 
 bool conforms(const Node& n, const std::string& cls);
+// The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
+// for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
+// stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
+// the key. With the service and no IONetworkInterface to name, the key comes at once.
+// Added here rather than by fwprep so that a root prepared before has it too. Attached to
+// IOResources, its provider (IONetworkingFamily matches it there).
+void add_network_stack() {
+  int resources = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (resources < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "IONetworkStack";
+  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("IONetworkStack")},
+                  {"IOProviderClass", str("IOResources")},
+                  {"IOMatchCategory", str("IONetworkStack")},
+                  {"IOUserClientClass", str("IONetworkStackUserClient")}};
+  n.parent = resources;
+  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
