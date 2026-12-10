@@ -511,21 +511,21 @@ void add_network_stack() {
   g_nodes.push_back(std::move(n));
 }
 
-// The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
-// for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
-// stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
-// the key. With the service and no IONetworkInterface to name, the key comes at once.
-// Added here rather than by fwprep so that a root prepared before has it too. Attached to
-// IOResources, its provider (IONetworkingFamily matches it there).
-void add_network_stack() {
-  int resources = -1;
+// The SMC's keys endpoint, which every device has and the firmware's daemons open without
+// checking: libSMC matches "AppleSMC" and treats a failed open as an error of each call, and
+// PerfPowerServices walks the keys by index (SMCGetKeyFromIndex) until the SMC answers that the
+// index is out of range, so without the service it never stops. Nothing here models the SMC's
+// keys: the endpoint has none (its client's selector 2). It hangs below IOResources, in the
+// IOService plane: the device tree's "smc" node is in IODeviceTree's alone.
+void add_smc() {
+  int parent = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "IONetworkStack") return;
-    if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    if (conforms(g_nodes[i], "AppleSMC")) return;
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
-  if (resources < 0) return;
+  if (parent < 0) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
@@ -533,17 +533,16 @@ void add_network_stack() {
     return v;
   };
   Node n;
-  n.name = n.cls = "IONetworkStack";
-  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  n.name = n.cls = "AppleSMCKeysEndpoint";
+  n.chain = {"AppleSMCKeysEndpoint", "AppleSMC", "IOService", "IORegistryEntry", "OSObject"};
   n.id = top + 1;
   n.planes = 1;
   n.props.t = Value::kDict;
-  n.props.dict = {{"IOClass", str("IONetworkStack")},
+  n.props.dict = {{"IOClass", str("AppleSMCKeysEndpoint")},
                   {"IOProviderClass", str("IOResources")},
-                  {"IOMatchCategory", str("IONetworkStack")},
-                  {"IOUserClientClass", str("IONetworkStackUserClient")}};
-  n.parent = resources;
-  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
+                  {"IOUserClientClass", str("AppleSMCClient")}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
 }
 
@@ -573,6 +572,7 @@ void load() {
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
+  add_smc();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -2298,6 +2298,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
           swap_end(std::move(swap));
+        }
+      } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
+        // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8
+        // bytes: the command at 0x2a, its index at 0x2c, the SMC's result at 0x28). An SMC
+        // without keys: listing them by index ends at once (kSMCKeyIndexRangeError), and
+        // every other command names a key it does not have (kSMCKeyNotFound).
+        constexpr size_t kBlock = 0xa8, kResult = 0x28, kCommand = 0x2a;
+        constexpr uint8_t kGetKeyFromIndex = 8, kKeyNotFound = 0x84, kKeyIndexRangeError = 0xb8;
+        if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
+        if (selector == 2) {
+          if (inband.size() < kBlock || inband_out < kBlock) { out.ret = kIOReturnBadArgument; return true; }
+          inband_out = kBlock;  // the reply is the block, whatever room the caller gave
+          memcpy(obytes.data(), inband.data(), kBlock);
+          const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
+          obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
