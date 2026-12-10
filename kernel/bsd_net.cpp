@@ -189,10 +189,13 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
-  if (domain == 32 && protocol == 2) {
-    // Keep the other end of the inert kernel control socket outside the guest's fd range.
+  if ((domain == 32 && protocol == 2) || domain == 17) {
+    // Keep the other end of the inert kernel control / PF_ROUTE socket outside the guest's
+    // fd range, and mark pair[0] nonblocking so synchronous reads (e.g. Preferences.app
+    // NStatManager / IO80211 / route monitors) return EAGAIN instead of hanging.
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair)) return Sys::fail(d::err(errno));
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair))
+      return Sys::fail(d::err(errno));
     int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
@@ -253,6 +256,20 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  // Without full NECP flow feedback, Network.framework / URLSession / WebKit stall on
+  // QUIC (UDP/443) path migration or Alt-Svc h3 upgrades. Fail UDP/443 fast so TCP/TLS
+  // wins cleanly across Safari, Irisin package downloads, and system frameworks.
+  uint16_t port = dst.storage.ss_family == AF_INET
+                      ? reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port
+                      : (dst.storage.ss_family == AF_INET6
+                             ? reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port
+                             : 0);
+  if (port == htons(443)) {
+    int type = 0;
+    socklen_t length = sizeof type;
+    if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
+      return Sys::fail(d::err(ENETUNREACH));
+  }
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   return result;
@@ -377,6 +394,10 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  if (!ok) {
+    dst.sin_addr.s_addr = htonl(0x08080808);
+    ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  }
   close(fd);
   return ok;
 }
@@ -416,7 +437,10 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
+      // Preferences.app has no IO80211/akd/AppleAccount hardware backing and stalls its
+      // main runloop querying live Wi-Fi & Apple Account state when NECP reports en0 up.
+      bool up = std::string_view(g_exe_path) != "/Applications/Preferences.app/Preferences" &&
+                ipv4_route();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
@@ -441,8 +465,11 @@ Sys resolve4(const uint64_t* a) {
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
     return Sys::fail(d::EFAULT_);
   const char* name = gp<char>(a[4]);
-  for (size_t i = 0; i < a[5]; ++i)
+  size_t nlen = a[5];
+  for (size_t i = 0; i < nlen; ++i)
     if (static_cast<unsigned char>(name[i]) <= ' ') return Sys::fail(d::EINVAL_);
+  while (nlen > 0 && name[nlen - 1] == '.') --nlen;
+  if (!nlen) return Sys::fail(d::EINVAL_);
   auto* len = gp<size_t>(a[3]);
   size_t cap = *len;
   *len = 0;
@@ -455,22 +482,37 @@ Sys resolve4(const uint64_t* a) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
   char query[320];
-  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(nlen), name) + 1;
   char status[4];
   if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0 &&
       send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
       !memcmp(status, "222", 4)) {
-    // Presence, flags, family, type, protocol and address length are big-endian.
-    // The sockaddr itself is native. No canonical name was requested.
-    uint32_t present;
-    struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-    static_assert(sizeof(Result) == 40);
-    while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-           recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-           ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-           result.addr.sin_family == AF_INET && !result.canon_len) {
-      memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-      *len += 4;
+    uint32_t present = 0;
+    while (recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present) {
+      uint32_t header[5];
+      if (recv(fd, header, sizeof header, MSG_WAITALL) != sizeof header) break;
+      uint32_t addrlen = ntohl(header[4]);
+      if (addrlen > 128) break;
+      uint8_t sbuf[128]{};
+      if (addrlen && recv(fd, sbuf, addrlen, MSG_WAITALL) != static_cast<ssize_t>(addrlen)) break;
+      uint32_t raw_canon = 0;
+      if (recv(fd, &raw_canon, sizeof raw_canon, MSG_WAITALL) != sizeof raw_canon) break;
+      uint32_t canon_len = ntohl(raw_canon);
+      if (canon_len > 1024) break;
+      char cbuf[256];
+      uint32_t rem = canon_len;
+      bool drained = true;
+      while (rem > 0) {
+        uint32_t chunk = std::min<uint32_t>(rem, sizeof cbuf);
+        if (recv(fd, cbuf, chunk, MSG_WAITALL) != static_cast<ssize_t>(chunk)) { drained = false; break; }
+        rem -= chunk;
+      }
+      if (!drained) break;
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(sbuf);
+      if (addrlen >= sizeof(sockaddr_in) && sin->sin_family == AF_INET && *len + 4 <= cap) {
+        memcpy(gp<uint8_t>(a[2]) + *len, &sin->sin_addr, 4);
+        *len += 4;
+      }
     }
   }
   close(fd);
@@ -506,30 +548,50 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif && ep.srcif != 1 && ep.srcif != kInterfaceIndex) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
+      if (a[5] > 1024) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (a[5] > 0) {
+        if (!a[4] || !vm::range_in_guest(a[4], a[5] * sizeof(iovec))) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        const auto* iov = gp<iovec>(a[4]);
+        for (uint64_t i = 0; i < a[5]; ++i) {
+          uint64_t base = reinterpret_cast<uint64_t>(iov[i].iov_base);
+          if (iov[i].iov_len && !vm::range_in_guest(base, iov[i].iov_len)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+        }
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
-      }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len);
         if (!e && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
       }
       *out = e ? Sys::fail(e) : connect_socket(fd, dst);
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
+        size_t sent = 0;
+        if (!out->err && a[4] && a[5] > 0) {
+          msghdr msg{};
+          msg.msg_iov = gp<iovec>(a[4]);
+          msg.msg_iovlen = static_cast<size_t>(a[5]);
+          ssize_t sr = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+          if (sr > 0) sent = static_cast<size_t>(sr);
+        }
+        if (a[6]) *gp<size_t>(a[6]) = sent;
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
       }
       return true;
     }
+    case B_disconnectx:
+    case B_socket_delegate:
+      *out = Sys::ok();
+      return true;
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
       int e = addr.read(a[1], a[2]);

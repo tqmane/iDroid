@@ -128,9 +128,10 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-sh.sh
 
       - name: Archive iOS guest outputs
-        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer build/guest-dns
+        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer build/guest-dns build/guest-sh
 
       - name: Upload iOS guest artifact
         uses: actions/upload-artifact@v4
@@ -319,6 +320,7 @@ jobs:
               "assets/audio/iDroidAudio.driver/iDroidAudio" \
               "assets/daemons/idroid-installd" \
               "assets/daemons/idroid-dns" \
+              "assets/daemons/idroid-sh" \
               "assets/irisin/var/jb/Applications/irisin.app/irisin" \
               "assets/irisin/var/jb/usr/libexec/irisind" \
               "assets/LICENSE" \

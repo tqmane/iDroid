@@ -1455,13 +1455,16 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
 }
 
 void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
-  // Send a short burst so BKAccelerometerInterface's low-pass filter settles immediately.
-  for (int rep = 0; rep < 3; ++rep) {
+  // Space 8 samples monotonically (~20 ms apart at 24 MHz timebase) with a slight face-up
+  // Z tilt when flat so BKAccelerometerInterface's low-pass filter settles immediately.
+  const uint64_t base_ts = mach_time_of(0);
+  const int32_t eff_gz = gz != 0 ? gz : -8192;
+  for (int rep = 0; rep < 8; ++rep) {
     struct {
       HidEventHeader h;
       HidAccelerometerEventData e;
     } __attribute__((packed)) q{};
-    q.h.timestamp = mach_time_of(0);
+    q.h.timestamp = base_ts + static_cast<uint64_t>(rep) * 480000ull;
     q.h.sender = g_nodes[d.node].id;
     q.h.options = 0;
     q.h.event_count = 1;
@@ -1469,7 +1472,7 @@ void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
     q.e.type = 13;  // kIOHIDEventTypeAccelerometer
     q.e.x = gx;
     q.e.y = gy;
-    q.e.z = gz;
+    q.e.z = eff_gz;
     q.e.motion_type = 0;
     q.e.sub_type = 0;
     q.e.sequence = ++g_last_orient.seq;

@@ -533,6 +533,85 @@ static void ensureIrisin(void) {
   pthread_mutex_unlock(&g_install_lock);
 }
 
+// Mirrors any rootless .app bundles installed into /private/var/jb/Applications (such as
+// Fila.app, Filza.app, NewTerm.app) into MCMAppContainer + MCMAppDataContainer, ad-hoc
+// signs unsigned Mach-Os, and rebuilds LaunchServices so they appear on the Home Screen.
+static void syncRootlessApps(void) {
+  if (access(kHomeReady, F_OK) != 0) return;
+  NSString* jbApps = @"/private/var/jb/Applications";
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:jbApps error:nil];
+  pthread_mutex_lock(&g_install_lock);
+  LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  bool changed = false;
+  NSMutableSet<NSString*>* activeBids = [NSMutableSet set];
+  for (NSString* item in items) {
+    if (![item.pathExtension isEqualToString:@"app"] || [item isEqualToString:@"irisin.app"]) continue;
+    @autoreleasepool {
+      NSString* srcApp = [jbApps stringByAppendingPathComponent:item];
+      NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"Info.plist"]];
+      NSString* bid = info[@"CFBundleIdentifier"];
+      NSString* exe = info[@"CFBundleExecutable"];
+      if (![bid isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class] || !bid.length || !exe.length) continue;
+      [activeBids addObject:bid];
+      NSString* srcExe = [srcApp stringByAppendingPathComponent:exe];
+      struct stat srcSt;
+      if (stat(srcExe.fileSystemRepresentation, &srcSt) != 0) continue;
+      NSError* err = nil;
+      NSURL* bundle = container(@"MCMAppContainer", bid, &err);
+      if (!bundle || !container(@"MCMAppDataContainer", bid, &err)) continue;
+      NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
+      NSString* stampPath = [bundle.path stringByAppendingPathComponent:@".idroid-rootless"];
+      NSString* wantStamp = [NSString stringWithFormat:@"%@:%lld:%ld\n", bid, (long long)srcSt.st_size, (long)srcSt.st_mtime];
+      NSString* haveStamp = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+      if ([haveStamp isEqualToString:wantStamp] && [fm fileExistsAtPath:dstApp] && [ws applicationIsInstalled:bid]) continue;
+      NSString* staged = [bundle.path stringByAppendingPathComponent:[item stringByAppendingString:@".new"]];
+      [fm removeItemAtPath:staged error:nil];
+      if (![fm copyItemAtPath:srcApp toPath:staged error:&err]) {
+        NSLog(@"rootless app copy %@ failed: %@", srcApp, err.localizedDescription);
+        continue;
+      }
+      adHocSignBundle(staged, bid);
+      lchown(bundle.path.fileSystemRepresentation, 0, 0);
+      chmod(bundle.path.fileSystemRepresentation, 0755);
+      fixRootOwnedBundlePermissions(staged);
+      for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
+        if ([old.pathExtension isEqualToString:@"app"])
+          [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
+      }
+      if (![fm moveItemAtPath:staged toPath:dstApp error:&err]) {
+        [fm removeItemAtPath:staged error:nil];
+        continue;
+      }
+      [wantStamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      NSLog(@"synced rootless app %@ (%@)", item, bid);
+      changed = true;
+    }
+  }
+  NSString* containersRoot = @"/private/var/containers/Bundle/Application";
+  for (NSString* uuid in [fm contentsOfDirectoryAtPath:containersRoot error:nil]) {
+    if ([uuid hasPrefix:@"."]) continue;
+    NSString* dir = [containersRoot stringByAppendingPathComponent:uuid];
+    NSString* stampPath = [dir stringByAppendingPathComponent:@".idroid-rootless"];
+    NSString* stamp = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+    if (!stamp.length) continue;
+    NSString* bid = [[stamp componentsSeparatedByString:@":"] firstObject];
+    if (bid.length && ![activeBids containsObject:bid]) {
+      for (NSString* old in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        if ([old.pathExtension isEqualToString:@"app"])
+          [fm removeItemAtPath:[dir stringByAppendingPathComponent:old] error:nil];
+      }
+      [fm removeItemAtPath:stampPath error:nil];
+      NSLog(@"removed uninstalled rootless app %@", bid);
+      changed = true;
+    }
+  }
+  if (changed) {
+    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+  }
+  pthread_mutex_unlock(&g_install_lock);
+}
+
 static void watchHome(void) {
   static int token;
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
@@ -551,6 +630,7 @@ static void watchHome(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       @autoreleasepool {
         ensureIrisin();
+        syncRootlessApps();
         repairInstalledApps();
       }
     });
@@ -668,6 +748,7 @@ int main(void) {
         repairInstalledApps();
         if (access(kHomeReady, F_OK) == 0) {
           ensureIrisin();
+          syncRootlessApps();
         }
       }
     });
@@ -680,8 +761,18 @@ int main(void) {
     }
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+    static dispatch_source_t jbTimer;
+    jbTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (jbTimer) {
+      dispatch_source_set_timer(jbTimer, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+                                4 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+      dispatch_source_set_event_handler(jbTimer, ^{ @autoreleasepool { syncRootlessApps(); } });
+      dispatch_resume(jbTimer);
+    }
     while (true) {
       scan();
+      syncRootlessApps();
       char buf[64];
       if (fd < 0) sleep(10);
       else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) return 1;

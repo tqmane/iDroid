@@ -812,6 +812,9 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
+  // Unprotect any partial overlap with an earlier CoW snapshot first so mi.prot reflects
+  // the true guest protection rather than temporary PROT_READ.
+  prepare_write(src, size);
   MapInfo mi;
   if (map_info(src, &mi) && !mi.shared && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
     int idx = -1;
@@ -927,6 +930,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     bool guarded = false;
     int orig_prot = PROT_READ | PROT_WRITE;
     if (want_copy && len >= kCowMinSize) {
+      prepare_write(addr, len);
       MapInfo mi;
       if (map_info(addr, &mi) && mi.lo <= addr && addr + len <= mi.hi && !mi.shared && (mi.prot & PROT_READ)) {
         orig_prot = mi.prot;
@@ -1075,7 +1079,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!vm::range_in_guest(start, len)) return 1;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
-  if (!copy) prepare_write(start, len);
+  prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);

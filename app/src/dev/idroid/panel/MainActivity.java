@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.KeyEvent;
+import android.view.OrientationEventListener;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -37,6 +38,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private HomeReady homeReady;
     private DisplayManager displayManager;
+    private OrientationEventListener orientationListener;
     private volatile boolean started;
     private volatile boolean firstBootSession;
     private volatile Kernel.State bootState;
@@ -114,6 +116,14 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
+        orientationListener = new OrientationEventListener(this) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                if (panel != null && orientation != ORIENTATION_UNKNOWN) {
+                    panel.onPhysicalOrientationChanged(orientation);
+                }
+            }
+        };
         setContentView(panel);
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
@@ -283,6 +293,21 @@ public final class MainActivity extends Activity {
             }
         }, "boot").start();
         link.start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (orientationListener != null && orientationListener.canDetectOrientation()) {
+            orientationListener.enable();
+        }
+        if (panel != null) panel.syncRotation();
+    }
+
+    @Override
+    protected void onPause() {
+        if (orientationListener != null) orientationListener.disable();
+        super.onPause();
     }
 
     @Override

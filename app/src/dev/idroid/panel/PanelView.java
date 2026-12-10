@@ -50,7 +50,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean surfaceReady;      // guarded by lock
-    private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
+    private int quarterTurns;          // guarded by lock: window/display transform (0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW)
+    private int rawSensorRot = -1;     // guarded by lock: physical gravity rotation before natural-landscape offset
+    private int deviceQuarterTurns = -1; // guarded by lock: physical orientation sent to iOS HID
+    private boolean naturalLandscape;  // guarded by lock: true when ROTATION_0 is landscape
     private int lastSentQuarterTurns = -1;
     private volatile boolean panelOn = true;
     private boolean connected;
@@ -118,7 +121,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int q;
         synchronized (lock) {
             this.link = link;
-            q = quarterTurns;
+            q = deviceQuarterTurns >= 0 ? deviceQuarterTurns : quarterTurns;
             lastSentQuarterTurns = q;
         }
         if (link != null) link.orientation(q);
@@ -152,25 +155,71 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /**
+     * Updates physical device orientation from Android's gravity sensor (0..359 deg clockwise),
+     * rotating iOS even when a system overlay (such as Rotation Control) locks the Android window.
+     */
+    void onPhysicalOrientationChanged(int degrees) {
+        if (degrees < 0 || degrees >= 360) return;
+        PanelLink targetLink = null;
+        int sendQ = 0;
+        synchronized (lock) {
+            if (rawSensorRot >= 0) {
+                int center = ((4 - rawSensorRot) & 3) * 90;
+                int diff = Math.abs(degrees - center);
+                if (diff > 180) diff = 360 - diff;
+                if (diff <= 65) return;
+            }
+            int rot;
+            if (degrees >= 315 || degrees < 45) rot = Surface.ROTATION_0;
+            else if (degrees < 135) rot = Surface.ROTATION_270;
+            else if (degrees < 225) rot = Surface.ROTATION_180;
+            else rot = Surface.ROTATION_90;
+            rawSensorRot = rot;
+            int q = naturalLandscape ? ((rot + 1) & 3) : rot;
+            deviceQuarterTurns = q;
+            if (q != lastSentQuarterTurns && link != null) {
+                lastSentQuarterTurns = q;
+                sendQ = q;
+                targetLink = link;
+            }
+        }
+        if (targetLink != null) targetLink.orientation(sendQ);
+    }
+
     private int updateQuarterTurns(int width, int height) {
         Display d = getDisplay();
         int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
         int q = rot & 3;
-        if (width > 0 && height > 0) {
-            boolean naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
+        boolean natLand = false;
+        boolean haveSize = width > 0 && height > 0;
+        if (haveSize) {
+            natLand = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
                     ? (width > height)
                     : (height > width);
-            if (naturalLandscape) q = (q + 1) & 3;
+            if (natLand) q = (q + 1) & 3;
         }
         PanelLink targetLink = null;
+        int sendQ = q;
         synchronized (lock) {
+            if (haveSize) {
+                naturalLandscape = natLand;
+            } else if (naturalLandscape) {
+                q = (q + 1) & 3;
+            }
             quarterTurns = q;
-            if (q != lastSentQuarterTurns && link != null) {
-                lastSentQuarterTurns = q;
+            if (rawSensorRot >= 0) {
+                deviceQuarterTurns = naturalLandscape ? ((rawSensorRot + 1) & 3) : rawSensorRot;
+            } else {
+                deviceQuarterTurns = q;
+            }
+            sendQ = deviceQuarterTurns;
+            if (sendQ != lastSentQuarterTurns && link != null) {
+                lastSentQuarterTurns = sendQ;
                 targetLink = link;
             }
         }
-        if (targetLink != null) targetLink.orientation(q);
+        if (targetLink != null) targetLink.orientation(sendQ);
         return q;
     }
 

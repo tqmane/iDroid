@@ -7,6 +7,7 @@
 #include "hostlink.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "memobj.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -271,6 +272,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  memobj::reset_local();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
@@ -579,7 +581,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
       if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      else if ((type == 0 || type == 3) && fd >= 0 && fd < 1024) keep[fd] = true;
       switch (type) {
         case 0: {  // OPEN
           int oflag;

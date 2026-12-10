@@ -362,9 +362,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // WebKit retries with a linear surface if the Apple lossless format
-      // cannot be allocated. A successful allocation leaves its tiles blank.
-      if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338)  // '&w3r', '&b38'
+      // WebKit and PencilKit retry with linear BGRA/RGBA surfaces when Apple AGX
+      // lossless compressed formats ('&w3r', '&b38', '&b3a', '&w3a', '-...', etc.)
+      // cannot be allocated. A successful allocation leaves their tiles blank.
+      const uint32_t fmt_prefix = props->pixel_format >> 24;
+      if (fmt_prefix == '&' || fmt_prefix == '-')
         return kIOReturnUnsupported;
       Props p = *props;
       if (!layout(p)) return kIOReturnBadArgument;

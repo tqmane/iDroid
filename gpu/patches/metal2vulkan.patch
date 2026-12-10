@@ -970,7 +970,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
                  found.in_place.colors.push(color);
                  continue;
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a209584b80384 100644
+index 6613f2ea0c326f154f0f0bd81895e1574b968384..ead78a5c23e3958fe362ecb3f5d8a6507a0e50ba 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -5,15 +5,20 @@
@@ -1023,7 +1023,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a2095
 +    /// path across load and `subpassLoad`.
 +    pub(crate) fn two_subpasses(&self) -> bool {
 +        self.inputs.is_some()
-+            && self.colors.iter().flatten().count() >= 2
++            && self.colors.iter().flatten().next().is_some()
 +            && self.resolves.is_empty()
 +            && self.depth_stencil_resolve.is_none()
 +            && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
@@ -1269,7 +1269,7 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b2046d4f678 100644
+index ac68cedef78b5f742e736ac7cd9c45f142593259..a3d825eb9ef5d776097d280929d2eafdb93639c7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 @@ -50,10 +50,10 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
@@ -1302,7 +1302,7 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b20
 +    assert!(multi.two_subpasses());
 +    assert!(multi.resumed().two_subpasses());
 +    assert!(Shape::of(&one(&[A, NONE, B]), true).two_subpasses());
-+    assert!(!Shape::of(&one(&[A]), true).two_subpasses());
++    assert!(Shape::of(&one(&[A]), true).two_subpasses());
 +    assert!(!Shape::of(&one(&[]), true).two_subpasses());
 +    assert!(!Shape::of(&one(&[A, B]), false).two_subpasses());
 +    assert!(!Shape::of(&form(&[A, B], 0, D, D), true).two_subpasses());
@@ -1312,10 +1312,21 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b20
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d7075cab49a 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefbfc268a95 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2798,6 +2798,11 @@ struct Plan {
+@@ -1859,7 +1859,9 @@ impl Device {
+         if descriptor.storage_mode == StorageMode::Memoryless {
+             return Ok(Source::HeapOwn(block, heap));
+         }
+-        if block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
++        if block.memory.class == MemoryClass::Shared
++            && (!self.core().unified_memory() || block.memory.own.is_some())
++        {
+             let fit = self.heap_texture_size_and_align(descriptor)?;
+             let (base, block_len) = (block.memory.base(), block.memory.len);
+             heap_place(heap, offset, fit, base, block_len)?;
+@@ -2798,6 +2800,11 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -1327,7 +1338,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
  }
  
  impl Plan {
-@@ -2880,6 +2885,8 @@ impl Plan {
+@@ -2880,6 +2887,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1336,7 +1347,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2896,6 +2903,8 @@ impl Plan {
+@@ -2896,6 +2905,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1345,7 +1356,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..self.unextended()
          }
      }
-@@ -2912,6 +2921,7 @@ impl Plan {
+@@ -2912,6 +2923,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -1353,7 +1364,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2923,6 +2933,9 @@ impl Plan {
+@@ -2923,6 +2935,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -1363,7 +1374,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          Plan {
              format,
              usage,
-@@ -2931,10 +2944,11 @@ impl Plan {
+@@ -2931,10 +2946,11 @@ impl Plan {
              storage: false,
              twin: None,
              storage_reads: false,
@@ -1379,7 +1390,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              },
              extended: false,
              attachment_word: None,
-@@ -2949,6 +2963,8 @@ impl Plan {
+@@ -2949,6 +2965,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1388,7 +1399,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..*self
          }
      }
-@@ -3882,6 +3898,23 @@ fn planned(
+@@ -3882,6 +3900,23 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -1412,7 +1423,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4206,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,

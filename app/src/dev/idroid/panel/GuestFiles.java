@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -68,6 +70,7 @@ final class GuestFiles {
             }
         }
 
+        ensureFallbackShell(root);
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
         ensureSystemState(c, root);
@@ -97,6 +100,24 @@ final class GuestFiles {
             Log.w(TAG, "cannot make the registry again", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void ensureFallbackShell(File root) {
+        File helper = new File(root, "usr/libexec/idroid-sh");
+        if (!helper.exists()) return;
+        chmod(helper, 0755);
+        File jbBin = new File(root, "private/var/jb/bin");
+        mkdir0755(jbBin);
+        for (String name : new String[] {"sh", "bash"}) {
+            File dst = new File(jbBin, name);
+            if (!Files.exists(dst.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Os.symlink("/usr/libexec/idroid-sh", dst.getPath());
+                } catch (ErrnoException e) {
+                    Log.w(TAG, "cannot link fallback shell " + dst, e);
+                }
+            }
         }
     }
 
