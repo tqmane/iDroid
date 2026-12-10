@@ -62,6 +62,7 @@
 #include <unwind.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -70,6 +71,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -657,6 +659,48 @@ class Host {
     bool done;
     uint32_t sent_type = 0;  // the message's, for the dump
   };
+
+  using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
+  struct SizeDescHash {
+    size_t operator()(const SizeDescKey& k) const {
+      uint64_t h = 1469598103934665603ull;
+      for (uint8_t b : k) {
+        h ^= b;
+        h *= 1099511628211ull;
+      }
+      return static_cast<size_t>(h);
+    }
+  };
+  static constexpr size_t kSizeCacheGenMax = 8192;
+
+  bool lookup_size_cache(const SizeDescKey& key, RgfxSizeAndAlign* out_val) {
+    std::lock_guard<std::mutex> hold(size_cache_lock_);
+    auto it = size_cache_cur_.find(key);
+    if (it != size_cache_cur_.end()) {
+      *out_val = it->second;
+      return true;
+    }
+    auto pit = size_cache_prev_.find(key);
+    if (pit == size_cache_prev_.end()) return false;
+    *out_val = pit->second;
+    size_cache_prev_.erase(pit);
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
+      size_cache_prev_ = std::move(size_cache_cur_);
+      size_cache_cur_.clear();
+    }
+    size_cache_cur_.emplace(key, *out_val);
+    return true;
+  }
+
+  void store_size_cache(const SizeDescKey& key, const RgfxSizeAndAlign& val) {
+    std::lock_guard<std::mutex> hold(size_cache_lock_);
+    if (size_cache_cur_.count(key)) return;
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
+      size_cache_prev_ = std::move(size_cache_cur_);
+      size_cache_cur_.clear();
+    }
+    size_cache_cur_.emplace(key, val);
+  }
 
   // ---- the device --------------------------------------------------------------------------
 
@@ -1378,6 +1422,19 @@ class Host {
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
         }
+        if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign)) {
+          SizeDescKey key;
+          memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+          RgfxSizeAndAlign cached = {};
+          if (lookup_size_cache(key, &cached)) {
+            cached.header.seqno = 0;
+            const auto* raw = reinterpret_cast<const uint8_t*>(&cached);
+            const size_t n = std::min<size_t>({sizeof(cached), rq.struct_out_max, kLifecycleReplyMax});
+            out[0] = 0;
+            struct_out.assign(raw, raw + n);
+            return kIOReturnSuccess;
+          }
+        }
         // The answers the client waits for (the kext's submitMethod).
         uint32_t reply_type = 0;
         if (rgfxSubmitIsPipelineCreate(type))
@@ -1422,6 +1479,17 @@ class Host {
           post(bytes_of(destroy));
         }
         if (r != kIOReturnSuccess) return r;
+        if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign) &&
+            reply.size() >= sizeof(RgfxSizeAndAlign)) {
+          RgfxSizeAndAlign ans = {};
+          memcpy(&ans, reply.data(), sizeof(ans));
+          if (ans.header.type == RGFX_EVT_SIZE_AND_ALIGN && ans.status == RGFX_STATUS_OK) {
+            ans.header.seqno = 0;
+            SizeDescKey key;
+            memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+            store_size_cache(key, ans);
+          }
+        }
         out[0] = seqno;
         const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});
         struct_out.assign(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n));
@@ -2671,11 +2739,55 @@ class Host {
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint32_t presents_refused_ = 0;
+
+  std::mutex size_cache_lock_;
+  std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
 };
 
 }  // namespace
 
+// SIGTERM (Android's Process.destroy, a script's kill) ends the host after a quiesce, so the
+// library's caches are written once more (the pipeline cache keeps what this run compiled: a
+// driver whose compiles are slow, PowerVR's, otherwise compiles them again at every boot). A
+// thread of its own waits for the signal, blocked everywhere else before any thread starts:
+// the quiesce is not a call for a signal handler. SIGUSR1 and SIGUSR2 (main's dump thread's) are
+// blocked here too, before this thread starts, so that neither reaches it, nor any other thread
+// the host starts, where its default action would end the host.
+//
+// Before the host has started (its device made, `started`), a SIGTERM ends it at once, as the
+// signal's default action did: the app sends one where the host has not answered in time (Gpu's
+// start and probe), and a quiesce then could wait on a device creation that does not end.
+static std::atomic<bool> started{false};
+
+static void exit_on_sigterm() {
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGTERM);
+  sigaddset(&blocked, SIGUSR1);
+  sigaddset(&blocked, SIGUSR2);
+  pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGTERM);
+  std::thread([set] {
+    int sig = 0;
+    while (sigwait(&set, &sig) != 0 || sig != SIGTERM) {
+    }
+    if (!started.load()) {
+      fprintf(stderr, "gpu-host: SIGTERM before the host started: exiting\n");
+      _exit(0);
+    }
+    fprintf(stderr, "gpu-host: SIGTERM: quiescing, then exiting\n");
+    // Within the app's wait before it kills the host (Kernel.HOST_EXIT_MS, 3 s), so that the
+    // runtime's last write of its pipeline cache, at the quiesce's end, is not cut off.
+    bool clean = rvg_quiesce_for_exit(2500);
+    fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
+    _exit(0);
+  }).detach();
+}
+
 int main(int argc, char** argv) {
+  exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
   uint32_t mode_width = IDROID_PANEL_WIDTH, mode_height = IDROID_PANEL_HEIGHT;
@@ -2750,7 +2862,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
-  // (blocked in every other, from here).
+  // (blocked in every other since exit_on_sigterm; one sent before then waits for it).
   sigset_t dump_set;
   sigemptyset(&dump_set);
   sigaddset(&dump_set, SIGUSR1);
@@ -2761,6 +2873,7 @@ int main(int argc, char** argv) {
   static DisplayOut display(say);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  started.store(true);
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {

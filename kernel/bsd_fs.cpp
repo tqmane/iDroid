@@ -8,11 +8,9 @@
 #include <poll.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/time.h>
@@ -36,7 +34,6 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
-void net_fd_reset(int fd);
 namespace {
 
 using namespace idroid::gen;
@@ -823,7 +820,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(fd);
       return true;
     }
-    case B_sem_close: { int fd = static_cast<int>(a[0]); net_fd_reset(fd); *out = host(close(fd)); return true; }
+    case B_sem_close: *out = host(close(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -947,7 +944,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_getsid: *out = Sys::ok(static_cast<uint64_t>(a[0] ? a[0] : 1)); return true;
     case B_setpgid: *out = Sys::ok(); return true;
-    case B_getpgid: case B_getpgrp: *out = Sys::ok(1); return true;
+    case B_getpgid: case B_getpgrp: *out = Sys::ok(proc::kProcessGroup); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
       // XNU's rules: the superuser sets any id (setuid/setgid set all three); others

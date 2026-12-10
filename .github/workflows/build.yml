@@ -2,7 +2,7 @@
 #   - Hardware GPU acceleration (reims-vgpu + metal2vulkan + gpu-host + reims-graphics.bundle)
 #   - Firmware installer & registry builder (fwprep)
 #   - CoreAudio guest HAL plug-in (iDroidAudio.driver)
-#   - IPA installer & LaunchServices bootstrap daemon (idroid-installd)
+#   - IPA installer & DNS-SD bridge daemons (idroid-installd, idroid-dns)
 #   - Preinstalled Irisin rootless package manager (https://github.com/tqmane/Irisin)
 name: Build APKs
 
@@ -127,9 +127,10 @@ jobs:
           JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
           scripts/build-audio.sh
           scripts/build-installer.sh
+          scripts/build-dns.sh
 
       - name: Archive iOS guest outputs
-        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer
+        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer build/guest-dns
 
       - name: Upload iOS guest artifact
         uses: actions/upload-artifact@v4
@@ -316,7 +317,8 @@ jobs:
               "lib/arm64-v8a/libreims_vgpu_compile.so" \
               "assets/gpu/reims-graphics.bundle/reims-graphics" \
               "assets/audio/iDroidAudio.driver/iDroidAudio" \
-              "assets/installer/idroid-installd" \
+              "assets/daemons/idroid-installd" \
+              "assets/daemons/idroid-dns" \
               "assets/irisin/var/jb/Applications/irisin.app/irisin" \
               "assets/irisin/var/jb/usr/libexec/irisind" \
               "assets/LICENSE" \

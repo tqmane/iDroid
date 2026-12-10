@@ -7,22 +7,15 @@
 //      and plug-ins inside installed .app bundles (both during installation and at boot for
 //      already-installed bundles under /private/var/containers/Bundle/Application) so iOS 27's
 //      dyld never aborts embedded frameworks with "missing code signature".
-//   3. Publishes host DNS (/private/var/run/resolv.conf) and active en0 IPv4/IPv6 network
-//      state into SystemConfiguration's SCDynamicStore so mDNSResponder, CFNetwork,
-//      Network.framework, and SCNetworkReachability resolve names and see internet connectivity.
-//   4. Signals kHomeReady on com.apple.springboard.finishedstartup and registers preinstalled
+//   3. Signals kHomeReady on com.apple.springboard.finishedstartup and registers preinstalled
 //      Irisin (/private/var/jb/Applications/irisin.app).
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
-#include <net/if.h>
-#include <netinet/in.h>
 #include <notify.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -38,13 +31,6 @@
 + (instancetype)containerWithIdentifier:(NSString*)ident createIfNecessary:(BOOL)create existed:(BOOL*)existed error:(NSError**)error;
 @property(readonly) NSURL* url;
 @end
-
-// SCDynamicStore symbols live in SystemConfiguration.framework on iOS even though the public
-// iOS SDK headers mark them macOS-only.
-typedef const struct __SCDynamicStore* SCDynamicStoreRef;
-extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name,
-                                              void* callout, void* context);
-extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
 
 // CFUserNotification is marked unavailable on iOS in the SDK's headers; iOS's CoreFoundation
 // has it (SpringBoard shows the alerts): the same symbol under a name of our own.
@@ -447,154 +433,6 @@ static void repairInstalledApps(void) {
   }
 }
 
-// ---- SCDynamicStore DNS & Reachability sync ------------------------------------------------
-
-static NSArray<NSString*>* readDnsServers(void) {
-  NSMutableArray<NSString*>* servers = [NSMutableArray array];
-  NSString* text = [NSString stringWithContentsOfFile:@"/private/var/idroid/resolv.conf"
-                                             encoding:NSUTF8StringEncoding
-                                                error:nil];
-  if (text.length > 0) {
-    NSString* runText = [NSString stringWithContentsOfFile:@"/private/var/run/resolv.conf"
-                                                  encoding:NSUTF8StringEncoding
-                                                     error:nil];
-    if (![text isEqualToString:runText]) {
-      mkdir("/private/var/run", 0755);
-      [text writeToFile:@"/private/var/run/resolv.conf" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-      chmod("/private/var/run/resolv.conf", 0644);
-    }
-  } else {
-    text = [NSString stringWithContentsOfFile:@"/private/var/run/resolv.conf"
-                                     encoding:NSUTF8StringEncoding
-                                        error:nil];
-    if (!text) {
-      text = [NSString stringWithContentsOfFile:@"/private/etc/resolv.conf"
-                                       encoding:NSUTF8StringEncoding
-                                          error:nil];
-    }
-  }
-  if (text) {
-    for (NSString* raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-      NSString* line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-      if (![line hasPrefix:@"nameserver"]) continue;
-      NSArray<NSString*>* parts = [line componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-      for (NSUInteger i = 1; i < parts.count; ++i) {
-        NSString* ip = parts[i];
-        if (ip.length == 0) continue;
-        if ([ip hasPrefix:@"#"] || [ip hasPrefix:@";"]) break;
-        if (![servers containsObject:ip]) [servers addObject:ip];
-        break;
-      }
-    }
-  }
-  if (servers.count == 0) {
-    [servers addObjectsFromArray:@[@"8.8.8.8", @"1.1.1.1"]];
-  }
-  return servers;
-}
-
-static void readPrimaryAddresses(NSString** outIPv4, NSString** outIPv6) {
-  *outIPv4 = nil;
-  *outIPv6 = nil;
-  struct ifaddrs* list = NULL;
-  if (getifaddrs(&list) != 0 || !list) return;
-  for (struct ifaddrs* ifa = list; ifa; ifa = ifa->ifa_next) {
-    if (!ifa->ifa_addr || !ifa->ifa_name) continue;
-    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
-    char buf[INET6_ADDRSTRLEN] = {};
-    if (ifa->ifa_addr->sa_family == AF_INET) {
-      const struct sockaddr_in* sin = (const struct sockaddr_in*)ifa->ifa_addr;
-      if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
-        NSString* ip = [NSString stringWithUTF8String:buf];
-        if (!*outIPv4 || strcmp(ifa->ifa_name, "en0") == 0) *outIPv4 = ip;
-      }
-    } else if (ifa->ifa_addr->sa_family == AF_INET6) {
-      const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)ifa->ifa_addr;
-      if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
-      if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
-        NSString* ip = [NSString stringWithUTF8String:buf];
-        if (!*outIPv6 || strcmp(ifa->ifa_name, "en0") == 0) *outIPv6 = ip;
-      }
-    }
-  }
-  freeifaddrs(list);
-}
-
-static void syncNetworkStoreOnce(void) {
-  static SCDynamicStoreRef store = NULL;
-  static NSString* lastSignature = nil;
-  if (!store) {
-    store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("dev.idroid.installd"), NULL, NULL);
-    if (!store) return;
-  }
-
-  NSArray<NSString*>* dns = readDnsServers();
-  NSString* ipv4 = nil;
-  NSString* ipv6 = nil;
-  readPrimaryAddresses(&ipv4, &ipv6);
-  if (!ipv4 && !ipv6) ipv4 = @"10.0.2.15";
-
-  NSString* sig = [NSString stringWithFormat:@"v4=%@;v6=%@;dns=%@",
-                   ipv4 ?: @"", ipv6 ?: @"", [dns componentsJoinedByString:@","]];
-  if ([sig isEqualToString:lastSignature]) return;
-
-  NSDictionary* dnsDict = @{@"ServerAddresses": dns};
-  BOOL ok = SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/DNS"), (__bridge CFPropertyListRef)dnsDict);
-  if (!ok) return;  // configd not ready yet: retry on next tick
-  SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/DNS"), (__bridge CFPropertyListRef)dnsDict);
-  SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/Link"),
-                         (__bridge CFPropertyListRef)@{@"Active": @YES});
-
-  if (ipv4) {
-    NSArray<NSString*>* octets = [ipv4 componentsSeparatedByString:@"."];
-    NSString* router = octets.count == 4
-        ? [NSString stringWithFormat:@"%@.%@.%@.1", octets[0], octets[1], octets[2]]
-        : @"10.0.2.2";
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/IPv4"), (__bridge CFPropertyListRef)@{
-      @"PrimaryInterface": @"en0",
-      @"PrimaryService": @"idroid-en0",
-      @"Router": router,
-    });
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/IPv4"), (__bridge CFPropertyListRef)@{
-      @"Addresses": @[ipv4],
-      @"InterfaceName": @"en0",
-      @"Router": router,
-    });
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/IPv4"), (__bridge CFPropertyListRef)@{
-      @"Addresses": @[ipv4],
-    });
-  }
-  if (ipv6) {
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Global/IPv6"), (__bridge CFPropertyListRef)@{
-      @"PrimaryInterface": @"en0",
-      @"PrimaryService": @"idroid-en0",
-    });
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Service/idroid-en0/IPv6"), (__bridge CFPropertyListRef)@{
-      @"Addresses": @[ipv6],
-      @"InterfaceName": @"en0",
-    });
-    SCDynamicStoreSetValue(store, CFSTR("State:/Network/Interface/en0/IPv6"), (__bridge CFPropertyListRef)@{
-      @"Addresses": @[ipv6],
-    });
-  }
-  lastSignature = sig;
-  notify_post("com.apple.system.config.network_change");
-  NSLog(@"published network state to SCDynamicStore (%@)", sig);
-}
-
-static void startNetworkSync(void) {
-  static dispatch_source_t timer;
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-  timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 3 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
-  dispatch_source_set_event_handler(timer, ^{
-    @autoreleasepool {
-      syncNetworkStoreOnce();
-    }
-  });
-  dispatch_resume(timer);
-}
-
 // ---- Irisin & IPA installation -------------------------------------------------------------
 
 static void ensureMobileDir(const char* path) {
@@ -824,7 +662,6 @@ int main(void) {
   @autoreleasepool {
     removeStaleIrisinSymlink();
     watchHome();
-    startNetworkSync();
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       @autoreleasepool {

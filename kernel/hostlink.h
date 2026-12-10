@@ -22,8 +22,28 @@
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the portrait panel);
 //   device orientation & gravity: u32 'IDOR', u32 usage (1 portrait, 2 portrait_upside_down,
 //     3 landscape_left, 4 landscape_right), i32 gx, i32 gy, i32 gz (IOFixed 16.16 in G's);
-//   which pictures it takes: u32 'IDNP', u32 1, then zeros.
-// All little-endian.
+//   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
+//     itself (the display link, kernel/display_link.h), which the app that shows those has
+//     no use for. With u32 0, every picture again.
+// All little-endian. The process whose framebuffer or digitizer client comes first
+// (backboardd) serves the socket.
+//
+// The speaker ends at a second socket, on the port after the panel's. The audio driver in
+// the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
+// /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
+// u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
+// there is sound. The process that opens the device (audiomxd) serves the socket: a client
+// gets the 16 bytes, then the samples as they are played. One that does not keep up loses
+// whole cycles, never part of one.
+//
+// The battery's fuel gauge uses a Unix socket in the Android app's private directory.
+// The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
+// record whenever it changes: u32 'IDBT', then i32 each: percent, BatteryManager status,
+// plugged (BatteryManager.BATTERY_PLUGGED_* bits), present, temperature (0.1 degrees
+// Celsius), millivolts, milliamps (into the battery: negative while it discharges), the
+// charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
+// serves it from the start: a process reads whether there is a battery once (MobileGestalt's
+// gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
 #pragma once
 #include <cstdint>
 
@@ -51,6 +71,13 @@ using InputSink = void (*)(const Input&);
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();
 void set_input_sink(InputSink sink);
+
+// Serves the battery link from the first process, which lives as long as the system: the
+// gauge has its first reading before the processes that read it start. Readings go to
+// kernel/battery.h.
+bool serve_battery(const char* path);
+void battery_before_fork();
+void battery_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

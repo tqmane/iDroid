@@ -17,7 +17,7 @@ import (
 // launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing
 // roots automatically re-prune from launchd.plist.orig on the next `fwprep data`
 // or `fwprep refresh`.
-const launchdPruneVersion = "p1-2-v7\n"
+const launchdPruneVersion = "p1-2-v8\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,8 +28,7 @@ const launchdPruneVersion = "p1-2-v7\n"
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or power user-visible features
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
-// biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd, chronod, liveactivitiesd,
-// linkd, siriappintentsd, remoteappintentsd, symptomsd) are intentionally NOT here.
+// biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd, chronod) are intentionally NOT here.
 var launchdDisabledLabels = []string{
 	// Absent SEP DRM (H2 on iPhone, A2 on iPad), IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.fairplayd.H2",
@@ -146,11 +145,19 @@ var launchdDisabledLabels = []string{
 	"com.apple.homed",
 	"com.apple.ThreadCommissionerService",
 
-	// Siri / Speech / AI / MicroLocation.
+	// Siri / Speech / AI / AppIntents / MicroLocation.
+	// Note: linkd / siriappintentsd / remoteappintentsd / liveactivitiesd / symptomsd MUST stay
+	// disabled; when enabled without biomed/spotlightknowledged/real XNU interfaces, Preferences.app
+	// blocks its main thread on XPC startup until RunningBoard kills it after 20 s.
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
 	"com.apple.siriactionsd",
+	"com.apple.siriappintentsd",
+	"com.apple.remoteappintentsd",
+	"com.apple.linkd",
+	"com.apple.liveactivitiesd",
+	"com.apple.symptomsd",
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
@@ -273,11 +280,9 @@ var launchdDisabledBins = map[string]bool{
 //   com.apple.nanoregistryd, com.apple.nanoregistrylaunchd: NanoRegistry (issue #43).
 //   com.apple.dasd: the Duet activity scheduler (PosterBoard wallpaper creation).
 //   com.apple.assistantd: Siri's daemon (prevents Spotlight dictation polling loop).
-//   com.apple.chronod, com.apple.liveactivitiesd, com.apple.linkd, com.apple.siriappintentsd,
-//   com.apple.remoteappintentsd: WidgetKit timeline & AppIntents hosts required by
-//   SpringBoard and WidgetRenderer_Default so Home Screen and Today View widgets render
-//   instead of showing blank white cards.
-//   com.apple.symptomsd: Network symptom/reachability broker queried by CFNetwork / Safari.
+//   com.apple.chronod: WidgetKit timeline daemon required by SpringBoard and
+//   WidgetRenderer_Default so Home Screen and Today View widgets render instead of showing
+//   blank white cards (without blocking Preferences.app).
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -285,11 +290,6 @@ var launchdReenabledLabels = []string{
 	"com.apple.dasd",
 	"com.apple.assistantd",
 	"com.apple.chronod",
-	"com.apple.liveactivitiesd",
-	"com.apple.linkd",
-	"com.apple.siriappintentsd",
-	"com.apple.remoteappintentsd",
-	"com.apple.symptomsd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -353,6 +353,7 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.seld":                           true,
 	"com.apple.aonsensed":                      true,
 	"dev.idroid.installd":                      true,
+	"dev.idroid.dns":                           true,
 	"wiki.qaq.irisind":                         true,
 }
 
@@ -441,14 +442,6 @@ func pruneLaunchdDoc(doc map[string]any) {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if label == "com.apple.mDNSResponder.reloaded" {
-				// Launch mDNSResponder eagerly so udsserver_init() binds /var/run/mDNSResponder
-				// directly without launchd socket-activation proxy or localhost getaddrinfo deadlock.
-				delete(job, "Sockets")
-				job["RunAtLoad"] = true
-				job["KeepAlive"] = true
-				continue
-			}
 			if launchdCoreKeepLabels[label] {
 				continue
 			}
@@ -470,10 +463,12 @@ func pruneLaunchdDoc(doc map[string]any) {
 	}
 }
 
-// iDroid's own daemons, which launchd takes from the job cache like the firmware's: the app
-// installer (guest/installer; the app puts its program into the root at every boot).
+// GuestFiles installs the bundled daemons in /usr/libexec (and Irisin under /private/var/jb)
+// before launchd starts.
 const (
 	installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+	dnsJobKey       = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+	mdnsJobKey      = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 	irisinJobKey    = "/Library/LaunchDaemons/wiki.qaq.irisind.plist"
 )
 
@@ -528,6 +523,25 @@ func ensureOwnJobs(root string) error {
 	wantInstaller := installerJob()
 	if !reflect.DeepEqual(lds[installerJobKey], wantInstaller) {
 		lds[installerJobKey] = wantInstaller
+		changed = true
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	const service = "com.apple.dnssd.service"
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if err == nil && services != nil {
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{service: true},
+		}
+		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
+		delete(services, service)
+		lds[dnsJobKey] = job
+	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		delete(lds, dnsJobKey)
+		services[service] = true
 		changed = true
 	}
 	if _, err := os.Stat(filepath.Join(root, "private/var/jb/usr/libexec/irisind")); err == nil {

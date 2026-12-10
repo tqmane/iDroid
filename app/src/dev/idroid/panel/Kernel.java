@@ -190,7 +190,9 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, Irisin, an 8-bit framebuffer
+        cmd.add("--battery-socket");
+        cmd.add(BatteryLink.socketPath(c).getPath());
+        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, installer/DNS daemons, Irisin, an 8-bit framebuffer
         File ikernelLog = new File(home, "ikernel.log");
         ikernelLog.delete();
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
@@ -364,10 +366,17 @@ final class Kernel {
      * Every guest process is an ikernel process of this app (others are not visible in
      * /proc); the GPU's host and its helpers go with them.
      */
+    /**
+     * Ends what a boot left: iOS's processes at once, then the GPU's host with SIGTERM, which it
+     * takes as a quiesce, writing its pipeline cache, so the next boot does not compile again what
+     * this one did (seconds of stalls on a driver whose creates are slow). A host that has not
+     * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
+     */
     private static void killAll() {
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        java.util.List<Integer> hosts = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -378,12 +387,43 @@ final class Kernel {
             if (pid == self) continue;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
-                boolean ours = exe.endsWith("/libikernel.so");
-                for (String program : Gpu.PROGRAMS) ours |= exe.endsWith("/" + program);
-                if (ours) android.os.Process.killProcess(pid);
+                if (exe.endsWith("/libikernel.so")) {
+                    android.os.Process.killProcess(pid);
+                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                    hosts.add(pid);
+                } else {
+                    for (String program : Gpu.PROGRAMS)
+                        if (exe.endsWith("/" + program)) android.os.Process.killProcess(pid);
+                }
             } catch (ErrnoException x) {
                 // not ours, or gone
             }
         }
+        for (int pid : hosts) {
+            try {
+                Os.kill(pid, android.system.OsConstants.SIGTERM);
+            } catch (ErrnoException x) {
+                // gone
+            }
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + HOST_EXIT_MS;
+        for (int pid : hosts) {
+            while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException x) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
+        }
     }
+
+    /**
+     * How long the GPU's host may take to write its caches and end (killAll): past its own quiesce
+     * deadline (2.5 s, gpu-host.cpp's exit_on_sigterm), so that a quiesce that takes its whole
+     * time still reaches the last write.
+     */
+    private static final long HOST_EXIT_MS = 3000;
 }

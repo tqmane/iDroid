@@ -150,15 +150,11 @@ func install(args []string) error {
 	}
 
 	step("registry")
-	reg := filepath.Join(*root, "System/Library/Caches/idroid/registry.bin")
-	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
-		return err
-	}
 	treePath := img(members.deviceTree)
 	if *local {
 		treePath += ".local"
 	}
-	if err := makeRegistry(treePath, reg); err != nil {
+	if err := installRegistry(*root, treePath); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
 
@@ -213,21 +209,21 @@ func cleanIconServicesCaches(root string) {
 // launchd.plist from launchd.plist.orig, updates iDroid/Irisin launchd jobs, and refreshes
 // disabled.plist.
 func refreshRoot(root, firmware string) error {
-	reg := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
-	rebuilt := false
+	var treePath string
 	if firmware != "" {
 		if members, err := resolveFirmwareMembers(firmware); err == nil {
-			if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
-				return err
-			}
-			if err := makeRegistry(filepath.Join(firmware, members.deviceTree), reg); err != nil {
-				return fmt.Errorf("registry: %w", err)
-			}
-			rebuilt = true
+			treePath = filepath.Join(firmware, members.deviceTree)
 		}
 	}
-	if !rebuilt {
-		if _, err := os.Stat(reg); err == nil {
+	reg := filepath.Join(root, registryDir, registryFile)
+	keptTree := filepath.Join(root, registryDir, registryTree)
+	_, hasReg := os.Stat(reg)
+	_, hasKept := os.Stat(keptTree)
+	if treePath != "" || hasKept == nil || hasReg == nil {
+		if _, err := refreshRegistry(root, treePath); err != nil {
+			return fmt.Errorf("registry: %w", err)
+		}
+		if treePath == "" && hasKept != nil && hasReg == nil {
 			if err := sanitizeRegistryFile(reg); err != nil {
 				return fmt.Errorf("sanitize registry: %w", err)
 			}

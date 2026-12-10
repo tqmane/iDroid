@@ -75,6 +75,7 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -232,6 +233,8 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 pthread_t g_epoll_thread;
+constexpr int kSockBits = 1024;
+uint64_t g_sock_connecting[kSockBits / 64];
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
@@ -290,24 +293,48 @@ void port_ready(uint64_t cookie) {
   activate(i);
 }
 
-void epoll_sync_fd(int fd) {
-  if (g_epoll < 0 || fd < 0) return;
-  uint32_t want = 0;
-  for (int j = 0; j < g_knote_end; ++j) {
-    const Knote& n = g_knotes[j];
-    if (!n.used || n.dying || !n.in_epoll || static_cast<int>(n.kev.ident) != fd) continue;
-    if (n.kev.filter == EVFILT_READ) want |= EPOLLIN | EPOLLRDHUP;
-    else if (n.kev.filter == EVFILT_WRITE) want |= EPOLLOUT;
-    else if (n.kev.filter == EVFILT_EXCEPT) want |= EPOLLPRI;
+void set_sock_connecting(int fd, bool v) {
+  if (fd < 0 || fd >= kSockBits) return;
+  uint64_t bit = 1ull << (fd & 63);
+  if (v) g_sock_connecting[fd >> 6] |= bit;
+  else g_sock_connecting[fd >> 6] &= ~bit;
+}
+
+bool is_sock_connecting(int fd) {
+  if (fd < 0) return false;
+  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  sockaddr_storage ss{};
+  socklen_t len = sizeof ss;
+  return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
+}
+
+uint32_t epoll_events(const Knote& k) {
+  if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
+  if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
+  if (k.kev.filter == EVFILT_SOCK) {
+    if (!k.sock_connected) return EPOLLOUT;
+    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
   }
-  if (want) {
-    epoll_event ev{};
-    ev.events = want | EPOLLONESHOT;
-    ev.data.u64 = static_cast<uint32_t>(fd);
-    if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
-  } else {
+  return 0;
+}
+
+// epoll has one registration per fd. Network.framework watches the same socket
+// for incoming data and completion of a nonblocking connect at the same time.
+void update_epoll(int fd) {
+  if (g_epoll < 0) return;
+  epoll_event ev{};
+  ev.data.fd = fd;
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
+    ev.events |= epoll_events(k);
+  }
+  if (!ev.events) {
     epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    return;
   }
+  ev.events |= EPOLLONESHOT;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
 }
 
 void* epoll_main(void*) {
@@ -317,23 +344,33 @@ void* epoll_main(void*) {
     if (n < 0) continue;
     KevHold h;
     for (int i = 0; i < n; ++i) {
-      int fd = static_cast<int>(evs[i].data.u64);
-      uint32_t rev = evs[i].events;
-      for (int k = 0; k < g_knote_end; ++k) {
-        Knote& kn = g_knotes[k];
-        if (!kn.used || kn.dying || !kn.in_epoll || static_cast<int>(kn.kev.ident) != fd) continue;
-        bool hit = false;
-        if (kn.kev.filter == EVFILT_READ) hit = (rev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0;
-        else if (kn.kev.filter == EVFILT_WRITE) hit = (rev & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0;
-        else if (kn.kev.filter == EVFILT_EXCEPT) hit = (rev & (EPOLLPRI | EPOLLERR)) != 0;
-        if (hit) {
-          kn.in_epoll = false;  // EPOLLONESHOT: re-armed after delivery
-          if (rev & (EPOLLHUP | EPOLLRDHUP)) kn.kev.flags |= EV_EOF;
-          activate(k);
+      int fd = evs[i].data.fd;
+      uint32_t events = evs[i].events;
+      for (int j = 0; j < g_knote_end; ++j) {
+        auto& k = g_knotes[j];
+        if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
+        uint32_t ready = epoll_events(k);
+        if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
+        k.in_epoll = false;
+        if (k.kev.filter == EVFILT_SOCK) {
+          if (!k.sock_connected) {
+            bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
+            k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
+            if (!failed) k.sock_connected = true;
+            if (!(k.kev.fflags & k.fired)) {
+              if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
+              continue;
+            }
+          } else {
+            k.fired = 0x1000;  // disconnected
+            if (!(k.kev.fflags & k.fired)) continue;
+          }
+        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
+          k.kev.flags |= EV_EOF;
         }
+        activate(j);
       }
-      // Re-arm any remaining armed direction (e.g. EVFILT_READ when only EPOLLOUT fired).
-      epoll_sync_fd(fd);
+      update_epoll(fd);
     }
   }
   return nullptr;
@@ -528,9 +565,9 @@ void kick_timers() {
 
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
-  if (k.in_epoll) return;
+  if (k.in_epoll || !epoll_events(k)) return;
   k.in_epoll = true;
-  epoll_sync_fd(static_cast<int>(k.kev.ident));
+  update_epoll(static_cast<int>(k.kev.ident));
 }
 
 void timer_set(Knote& k) {
@@ -583,11 +620,11 @@ void drop(int i) {
     ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
     g_lock.lock();
   }
-  bool was_epoll = k.in_epoll;
-  int fd = static_cast<int>(k.kev.ident);
-  k.in_epoll = false;
+  if (k.in_epoll) {
+    k.in_epoll = false;
+    update_epoll(static_cast<int>(k.kev.ident));
+  }
   detach_knote(i);
-  if (was_epoll && g_epoll >= 0) epoll_sync_fd(fd);
 }
 
 // Flight recorder: the last events delivered and changes applied in this process.
@@ -657,13 +694,12 @@ int apply(int kq, const Kev& c) {
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
-      case EVFILT_EXCEPT:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
-        if (k.enabled) epoll_arm(i);
+        epoll_arm(i);
         break;
       case EVFILT_SOCK:
-      case EVFILT_VNODE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -697,6 +733,7 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
+    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -715,16 +752,12 @@ int apply(int kq, const Kev& c) {
     else if (ctrl == 0xc0000000u) k.kev.fflags = ff;    // NOTE_FFCOPY
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
-  if (c.flags & EV_DISABLE) {
-    k.enabled = false;
-    if (k.in_epoll) {
-      k.in_epoll = false;
-      epoll_sync_fd(static_cast<int>(k.kev.ident));
-    }
-  }
+  if (c.flags & EV_DISABLE) k.enabled = false;
   if (c.flags & EV_ENABLE) {
     k.enabled = true;
-    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE || k.kev.filter == EVFILT_EXCEPT) epoll_arm(i);
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+      epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
       temp_unlock();
@@ -760,26 +793,25 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.fired = 0;
       k.active = false;
       break;
+    case EVFILT_SOCK:
+      out->fflags = k.fired;
+      k.active = false;
+      break;
     case EVFILT_USER:
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
     case EVFILT_READ:
-    case EVFILT_WRITE:
-    case EVFILT_EXCEPT: {
+    case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
-      if (k.kev.filter == EVFILT_WRITE) {
-        out->data = 65536;  // XNU filt_sowrite reports send buffer space available
-      } else if (k.kev.filter == EVFILT_READ) {
-        int avail = 0;
-        if (ioctl(fd, FIONREAD, &avail) != 0) {
-          avail = (out->flags & EV_EOF) ? 0 : 1;
-        } else if (avail == 0 && !(out->flags & EV_EOF)) {
-          int acc = 0;
-          socklen_t alen = sizeof acc;
-          if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &alen) == 0 && acc) avail = 1;
-        }
-        out->data = avail;
+      int avail = 0;
+      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
+        // A listening socket: the data is its queue's length in XNU, which Linux does not
+        // tell. One at least, or it would not be readable.
+        int listening = 0;
+        socklen_t len = sizeof listening;
+        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
+      out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
     }
@@ -886,7 +918,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   } else if (k.kev.flags & (EV_DISPATCH | EV_ONESHOT)) {
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
-  } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE || k.kev.filter == EVFILT_EXCEPT) {
+  } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+             (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident)))) {
     epoll_arm(i);
   }
   return true;
@@ -1274,21 +1307,32 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
 namespace {
 }  // namespace
 
-void on_close(int fd) {
-  if (fd < 0 || (!g_threads_started && g_kq_end == 0)) return;
+void socket_connecting(int fd) {
   KevHold h;
-  int kq = kq_from_fd(fd);
-  if (kq >= 0) {
-    while (uint16_t cur = g_kqs[kq].knote_head) drop(cur - 1);
-    g_kqs[kq].used = false;
-    g_kqs[kq].fd = -1;
-  }
+  set_sock_connecting(fd, true);
   for (int i = 0; i < g_knote_end; ++i) {
-    Knote& k = g_knotes[i];
-    if (!k.used || k.dying) continue;
-    int16_t f = k.kev.filter;
-    if ((f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_EXCEPT || f == EVFILT_SOCK || f == EVFILT_VNODE) &&
-        static_cast<int>(k.kev.ident) == fd) {
+    auto& k = g_knotes[i];
+    if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
+  }
+}
+
+void fd_closed(int fd) {
+  if (fd < 0) return;
+  KevHold h;
+  set_sock_connecting(fd, false);
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
+    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
+    if (k.busy) {
+      k.enabled = false;
+      k.active = false;
+      k.dying = true;
+      if (k.in_epoll) {
+        k.in_epoll = false;
+        update_epoll(fd);
+      }
+    } else {
       drop(i);
     }
   }
@@ -1298,6 +1342,7 @@ void reset_after_fork() {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
+  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {

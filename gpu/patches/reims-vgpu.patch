@@ -1496,19 +1496,6 @@ index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c
  pub use buffer::import_host_block;
  pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
  pub use command::RtCommandBuffer;
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
-index 065ae829ef6f7a6bd5fb8d0c4736c7621324aa7d..5105cd591262e5f4d00965a7e08528c7458517d9 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
-@@ -317,7 +317,7 @@ pub fn caps(facts: &Facts) -> Arc<DeviceCaps> {
-         are_raster_order_groups_supported: facts.raster_order_groups,
-         is_rgb10a2_gamma_supported: stand_in::RGB10A2_GAMMA,
-         supports_buffer_with_address_ranges: false,
--        supports_extended_xr10_formats: stand_in::EXTENDED_XR10_FORMATS,
-+        supports_extended_xr10_formats: false,
-         supports_float16_bcubic_filtering: stand_in::FLOAT16_BCUBIC_FILTERING,
-         supports_heap_with_address_ranges: false,
-         supports_image_blocks: stand_in::IMAGE_BLOCKS,
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a325020c3df16 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
@@ -3504,7 +3491,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
+@@ -1939,6 +1940,9 @@ @implementation RgfxCmdBuffer {
  	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
  	// it encodes.
  	RgfxKept _kept;
@@ -3514,7 +3501,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// The IOSurface copies this buffer writes, written back to their surfaces' pages
  	// when it completes (RgfxIOSurface.h).
  	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
+@@ -2145,6 +2149,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3522,7 +3509,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
+@@ -2281,6 +2286,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3530,7 +3517,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
+@@ -2344,6 +2350,14 @@ - (void)commit
  	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
  	// held first (RgfxSerializer::postHeldCreates, publishVia).
  	std::atomic_thread_fence(std::memory_order_acquire);
@@ -3545,50 +3532,6 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// Its commit's time, where its stream carries the guest's times: on entry.
  	if (_encoder->stampsGuestTimes())
  		_encoder->noteCommitted(rgfxGuestClockNs());
-diff --git a/guest/bundle/src/RgfxComputePipelineState.mm b/guest/bundle/src/RgfxComputePipelineState.mm
-index ef12f7179791f61a3416c4e809c6250d338bea09..59908f144d32eb4708ce324e11030192430a4864 100644
---- a/guest/bundle/src/RgfxComputePipelineState.mm
-+++ b/guest/bundle/src/RgfxComputePipelineState.mm
-@@ -775,23 +775,25 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
- 	// A required size's threads, as Metal's pipelines of one answer (RgfxComputeThreadsVerdictOf).
- 	if (_requiredThreads != 0)
- 		return _requiredThreads;
--	if (_haveReflection) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK &&
-+	    _reflection.max_total_threads_per_threadgroup != 0) {
- 		return static_cast<NSUInteger>(_reflection.max_total_threads_per_threadgroup);
- 	}
--	return 1024; // Metal's common threadgroup floor until reflection is read
-+	return 1024; // Metal's common threadgroup floor until reflection is read (or when soft-refused)
- }
- 
- - (NSUInteger)threadExecutionWidth
- {
--	if (_haveReflection) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK &&
-+	    _reflection.thread_execution_width != 0) {
- 		return _reflection.thread_execution_width;
- 	}
--	return 32; // the common Apple-GPU SIMD width until reflection is read
-+	return 32; // the common Apple-GPU SIMD width until reflection is read (or when soft-refused)
- }
- 
- - (NSUInteger)staticThreadgroupMemoryLength
- {
--	if (_haveReflection) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK) {
- 		return static_cast<NSUInteger>(_reflection.static_threadgroup_memory_length);
- 	}
- 	return 0;
-@@ -817,7 +819,7 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
- 
- - (BOOL)supportIndirectCommandBuffers
- {
--	if (_haveReflection)
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK)
- 		return (_reflection.flags & RGFX_PIPELINE_REFLECT_SUPPORT_ICB) != 0;
- 	return (_createFlags & RGFX_COMPUTE_PIPELINE_SUPPORT_ICB) != 0;
- }
 diff --git a/guest/bundle/src/RgfxFeatureProfile.hpp b/guest/bundle/src/RgfxFeatureProfile.hpp
 index 4b20e9f0f96aa9b6a932790f675fae31be94e330..360720083235cd9958f8456d9db70331e7f08ba5 100644
 --- a/guest/bundle/src/RgfxFeatureProfile.hpp
@@ -3656,50 +3599,6 @@ index 4b20e9f0f96aa9b6a932790f675fae31be94e330..360720083235cd9958f8456d9db70331
  }
  
  } // namespace rgfx_profile
-diff --git a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
-index 7f80f0ffc4bdf02c9f25d61c7bf994d90574239b..34f84589eb469669eb39138c8a64151599d21bc8 100644
---- a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
-+++ b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
-@@ -25,6 +25,8 @@
- #include "RgfxSerializer.hpp"
- #include "RgfxLog.hpp"
- 
-+#include <atomic>
-+#include <cstdlib>
- #include <map>
- #include <mutex>
- #include <utility>
-@@ -777,11 +779,30 @@ static NSError *rgfxNotDynamicError()
- // without waiting (RgfxKnownPipelines.hpp): the device refuses it only where the platform cannot
- // make the new state's own pipeline, which shows at its gpuResourceID and in the command buffers
- // that name it (docs/graphics-kext/design.md, "Known pipeline creates").
-+static bool rgfxSoftPipelineRefusal()
-+{
-+	static const bool soft = [] {
-+		const char *v = std::getenv("RGFX_SOFT_PIPELINE_REFUSAL");
-+		return v != nullptr && v[0] == '1' && v[1] == '\0';
-+	}();
-+	return soft;
-+}
-+
- template <typename State>
- static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
- {
- 	if (state == nil || ![state rgfxRefused])
- 		return state;
-+	if (rgfxSoftPipelineRefusal()) {
-+		static std::atomic<uint32_t> logged{0};
-+		uint32_t n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
-+		if (n <= 32) {
-+			rgfxLogLine(@"RGFX: soft-accepted refused pipeline %llu (%@ #%u)",
-+			            static_cast<unsigned long long>(state.rgfxObjId),
-+			            state.label ?: @"unlabeled", n);
-+		}
-+		return state;
-+	}
- 	if (error)
- 		*error = RgfxMakeError(RgfxMetalErrorRefused, @"pipeline: the device refused the pipeline");
- 	return nil;
 diff --git a/guest/bundle/src/RgfxMetalDevice+Resources.mm b/guest/bundle/src/RgfxMetalDevice+Resources.mm
 index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0a19b380a 100644
 --- a/guest/bundle/src/RgfxMetalDevice+Resources.mm
@@ -3720,7 +3619,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +122,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -120,6 +122,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
  
  } // namespace
  
@@ -3759,7 +3658,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -297,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -297,6 +331,11 @@ @implementation RgfxMetalDevice (Resources)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
@@ -3771,7 +3670,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
-@@ -394,6 +433,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -394,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -3834,22 +3733,10 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  // An equal descriptor's sampler where the device holds it, as Metal's (RgfxStateCache.h); none
 diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
-index 968d6e463b04669349f1774467dbc0ede0df1608..5c7b3625f3605f2e58633a3850923d6577f819b2 100644
+index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -1997,6 +1997,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
- 	return [self isFramebufferReadSupported];
- }
- 
-+- (BOOL)supportsExtendedXR10Formats
-+{
-+	return _caps.valid() && _caps.flag(kRgfxFlagSupportsExtendedXR10Formats);
-+}
-+
- - (BOOL)supportsTileShaders
- {
- 	return _caps.valid() && _caps.flag(kRgfxFlagSupportsTileShaders);
-@@ -2160,7 +2165,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -3862,7 +3749,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..5c7b3625f3605f2e58633a3850923d65
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2184,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {
@@ -3872,7 +3759,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..5c7b3625f3605f2e58633a3850923d65
  	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
  }
  
-@@ -2736,13 +2748,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2736,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
  	return nil;
  }
  
@@ -3890,103 +3777,6 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..5c7b3625f3605f2e58633a3850923d65
  }
  
  // Shader profiling's sample buffers: none.
-diff --git a/guest/bundle/src/RgfxMetalPrivate.h b/guest/bundle/src/RgfxMetalPrivate.h
-index d7e7f948bddf474f0a8fffa5020f87489c9e03ff..e8d64f2d3541cb733440dc7755d3ddbfe129d945 100644
---- a/guest/bundle/src/RgfxMetalPrivate.h
-+++ b/guest/bundle/src/RgfxMetalPrivate.h
-@@ -209,6 +209,7 @@ NS_ASSUME_NONNULL_END
- - (NSUInteger)linearTextureAlignmentBytes;
- - (NSUInteger)deviceLinearTextureAlignmentBytes;
- - (BOOL)isFramebufferReadSupported;
-+- (BOOL)supportsExtendedXR10Formats;
- - (BOOL)supportsTileShaders;
- - (BOOL)supportsNonSquareTileShaders;
- - (BOOL)supportsImageBlocks;
-diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
-index 5d83addb5f2d0b94112b82d6c661a6b55015c258..5a3bfd555b20945c8ebcdde300273c025c31852e 100644
---- a/guest/bundle/src/RgfxRenderPipelineState.mm
-+++ b/guest/bundle/src/RgfxRenderPipelineState.mm
-@@ -825,7 +825,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
- {
- 	_reflection = *r;
- 	_haveReflection = YES;
--	if (r->hasMesh) {
-+	if (r->hasMesh && r->status == RGFX_PIPELINE_OK) {
- 		_meshLimits = r->mesh;
- 		_haveMeshLimits = YES;
- 	}
-@@ -844,15 +844,16 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
- 
- - (NSUInteger)maxTotalThreadsPerThreadgroup
- {
--	if (_haveReflection) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK &&
-+	    _reflection.max_total_threads_per_threadgroup != 0) {
- 		return static_cast<NSUInteger>(_reflection.max_total_threads_per_threadgroup);
- 	}
--	return 1024; // Metal's common threadgroup floor until reflection is read
-+	return 1024; // Metal's common threadgroup floor until reflection is read (or when soft-refused)
- }
- 
- - (BOOL)threadgroupSizeMatchesTileSize
- {
--	if (_haveReflection) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK) {
- 		return (_reflection.flags & RGFX_PIPELINE_REFLECT_THREADGROUP_MATCHES_TILE) != 0;
- 	}
- 	return NO;
-@@ -865,7 +866,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
- // macOS 26.7.1, r_plain, r_mixed and r_mesh).
- - (NSUInteger)imageblockSampleLength
- {
--	if (_haveReflection && rgfxAppleGPU(self.device)) {
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK && rgfxAppleGPU(self.device)) {
- 		return _reflection.imageblock_sample_length;
- 	}
- 	return 0;
-@@ -891,7 +892,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
- 
- - (BOOL)supportIndirectCommandBuffers
- {
--	if (_haveReflection)
-+	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK)
- 		return (_reflection.flags & RGFX_PIPELINE_REFLECT_SUPPORT_ICB) != 0;
- 	return _supportIndirectCommandBuffers;
- }
-@@ -945,28 +946,28 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
- 
- - (NSUInteger)maxTotalThreadsPerObjectThreadgroup
- {
--	return _haveMeshLimits ? _meshLimits.max_total_threads_per_object_threadgroup : 0;
-+	return _haveMeshLimits ? _meshLimits.max_total_threads_per_object_threadgroup : (_mesh ? 1024 : 0);
- }
- 
- - (NSUInteger)maxTotalThreadsPerMeshThreadgroup
- {
--	return _haveMeshLimits ? _meshLimits.max_total_threads_per_mesh_threadgroup : 0;
-+	return _haveMeshLimits ? _meshLimits.max_total_threads_per_mesh_threadgroup : (_mesh ? 1024 : 0);
- }
- 
- - (NSUInteger)objectThreadExecutionWidth
- {
--	return _haveMeshLimits ? _meshLimits.object_thread_execution_width : 0;
-+	return _haveMeshLimits ? _meshLimits.object_thread_execution_width : (_mesh ? 32 : 0);
- }
- 
- - (NSUInteger)meshThreadExecutionWidth
- {
--	return _haveMeshLimits ? _meshLimits.mesh_thread_execution_width : 0;
-+	return _haveMeshLimits ? _meshLimits.mesh_thread_execution_width : (_mesh ? 32 : 0);
- }
- 
- - (NSUInteger)maxTotalThreadgroupsPerMeshGrid
- {
- 	if (!_haveMeshLimits)
--		return 0;
-+		return _mesh ? NSUIntegerMax : 0;
- 	if (_meshLimits.max_total_threadgroups_per_mesh_grid == UINT32_MAX)
- 		return NSUIntegerMax;
- 	return _meshLimits.max_total_threadgroups_per_mesh_grid;
 diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1e8c12c4f
@@ -4506,7 +4296,7 @@ index d4c76ff27724ce3abac0deaab47fa6c66f95a766..702d2a170f4377ad39a44da3df568a8b
  // lock of the bundle's own, never the device object's: an app may hold @synchronized(device)
  // while it waits for a CPU copy another thread makes (AN APP'S LOCKS, tests/queue_tests.mm). A
 diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
-index d7198422e99cd769b25ab65323f0fc04622aec60..2d7370a2a48e62d004c8b592f7b4b6ea2298bbdf 100644
+index d7198422e99cd769b25ab65323f0fc04622aec60..26015f6de14b14cc2f4b20a3acc24b1e06625e80 100644
 --- a/guest/bundle/tests/protocol_members.txt
 +++ b/guest/bundle/tests/protocol_members.txt
 @@ -728,9 +728,9 @@ newSharedTextureWithHandle:withResourceIndex: unsupported shared textures at a r
@@ -4521,12 +4311,3 @@ index d7198422e99cd769b25ab65323f0fc04622aec60..2d7370a2a48e62d004c8b592f7b4b6ea
  newTextureWithDescriptor: implemented
  newTextureWithDescriptor:iosurface:plane: implemented
  newTextureWithDescriptor:iosurface:plane:slice: implemented
-@@ -851,7 +851,7 @@ supportsExplicitVisibilityGroups base %base-spi
- supportsExtendedIndirectRenderCommand base %base-spi
- supportsExtendedSamplerLODBiasRange base %base-spi
- supportsExtendedVertexFormats gap %spi-unverified
--supportsExtendedXR10Formats base %base-spi
-+supportsExtendedXR10Formats implemented
- supportsExtendedYUVFormats base %base-spi
- supportsFP32TessFactors base %base-spi
- supportsFP8 base %base-spi

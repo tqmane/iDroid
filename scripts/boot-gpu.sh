@@ -31,27 +31,36 @@ adb shell "mkdir -p $M/bin $M/lib $M/tmp"
 printf "pkill -9 -f 'ikernel --root'\nsleep 1\npkill -9 -f 'ikernel --root'\nsleep 1\npgrep -f 'ikernel --root' > /dev/null && sh $D/kill-guests.sh\ntrue\n" > "$TMP/kill-fast.sh"
 adb push -q "$TMP/kill-fast.sh" $M/kill-fast.sh
 adb push -q "$REPO/scripts/kill-guests.sh" $D/kill-guests.sh
-adb shell "sh $M/kill-fast.sh; [ -f $M/host.pid ] && kill \$(cat $M/host.pid) 2>/dev/null; rm -f $M/host.pid; true"
+# The host takes SIGTERM as a quiesce, writing its pipeline cache (up to 2.5 s): a new one waits
+# for it to end, as it still holds the socket, and kills it past 3 s; then waits for that too (up
+# to 2 s more: a thread in a driver's call can hold it), keeping host.pid where it is still there.
+# Only a process of host.pid that is still a gpu-host (its command line): one that ended may have
+# left its PID to another.
+adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/dev/null; }; \
+  if [ -f $M/host.pid ]; then p=\$(cat $M/host.pid); \
+  if host \$p; then kill \$p 2>/dev/null; \
+  i=0; while host \$p && [ \$i -lt 30 ]; do sleep 0.1; i=\$((i+1)); done; \
+  host \$p && kill -9 \$p 2>/dev/null; \
+  i=0; while host \$p && [ \$i -lt 20 ]; do sleep 0.1; i=\$((i+1)); done; \
+  if host \$p; then echo \"the old host (\$p) did not end\"; exit 1; fi; fi; fi; \
+  rm -f $M/host.pid" || exit 1
 [ "${1:-}" = stop ] && exit 0
 # Core Animation without its offline pipeline manifest: one of its pipelines reads the alpha
 # plane of the framebuffer it draws into, which metal2vulkan refuses on this GPU (no
 # VK_EXT_attachment_feedback_loop_layout), and a pipeline that fails there aborts backboardd.
-# And without compressed images, AGX 16x16 framebuffer/drawable compression, or lossy textures:
-# iOS devices wrap IOSurfaces in AGX tile-compressed formats ('&b38' / '&BG8'), which a linear
-# Vulkan buffer-backed texture cannot map.
-# And without luma-boost framebuffer-fetch or compute backdrop capture: luma_boost_lph requires
-# feedback-loop layout on 2-plane targets and backdrop_capture_compute_tile_lph uses unsupported
-# StorageElement compute descriptors; Core Animation falls back to standard render passes.
+# And without compressed images kept as their GPU stores them: an iOS device makes a texture
+# over such bytes (newTextureWithBytesNoCopy:length:descriptor:deallocator:), this one cannot.
 # And no GPU for cameracaptured: it compiles some 470 video pipelines as it starts, and a few of
 # them end Adreno's shader compiler (a null pointer in libllvm-qgl), in the host's process.
 # And SwiftUI's RenderBox on the CPU: its shaders read the attachment they draw into (framebuffer
 # fetch), refused the same way, and what it then draws is black (widgets, rounded corners).
-# And Core Animation's blurs as render passes, not as compute kernels: the kernels keep their
-# tile in an imageblock, which Vulkan has none of, so metal2vulkan gives each 32 by 32
-# threadgroup memory and barriers for it, and on Adreno one such pass over the screen takes
-# 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame: one
-# frame in seven took over 16 ms, one in twenty with the render passes, the same picture.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 --guest-env CA_DISABLE_LOSSY_TEXTURES=1 --guest-env CA_DISABLE_LUMA_BOOST=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env RGFX_SOFT_PIPELINE_REFUSAL=1"
+# And Core Animation's blurs and backdrops as render passes, not as compute kernels: the
+# kernels keep their tile in an imageblock, which Vulkan has none of, so metal2vulkan gives each
+# 32 by 32 threadgroup memory and barriers for it, and on Adreno one such pass over the screen
+# takes 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame:
+# one frame in seven took over 16 ms, one in twenty with the render passes, the same picture;
+# disabling backdrop compute similarly avoids heavy compute dispatch bursts on mobile GPUs.
+GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

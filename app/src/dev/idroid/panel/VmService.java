@@ -12,9 +12,6 @@ import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -33,9 +30,9 @@ import java.io.IOException;
  * service bucket while iOS runs, so Android's cached-app freezer, socket destroyer, phantom
  * process reaper and OEM background cleaners (ColorOS/OxygenOS Athena, Hans, OGuard) do not
  * freeze or SIGKILL iOS when the user switches apps, uses a floating window, or turns the
- * screen off. Also hosts AudioLink so iOS audio continues in the background, mirrors live
- * Android DNS changes into the guest root, and provides notification actions to switch
- * GPU/CPU rendering or power iOS off cleanly.
+ * screen off. Also hosts AudioLink and BatteryLink so iOS audio and battery readings continue
+ * in the background, and provides notification actions to switch GPU/CPU rendering or power
+ * iOS off cleanly.
  */
 public final class VmService extends Service {
     private static final String TAG = "iDroid";
@@ -56,7 +53,6 @@ public final class VmService extends Service {
     private WifiManager.WifiLock wifi;
     private MediaSession mediaSession;
     private AudioLink sound;
-    private ConnectivityManager.NetworkCallback networkCallback;
     private long startedAt;
 
     static void start(Context c) {
@@ -152,56 +148,13 @@ public final class VmService extends Service {
             active = true;
             acquireLocks();
             setupMediaSession();
-            startNetworkMonitor();
+            BatteryLink.start(this);
             sound = new AudioLink();
             sound.start();
             main.removeCallbacks(watchdog);
             main.postDelayed(watchdog, WATCHDOG_MS);
         }
         return START_STICKY;
-    }
-
-    private void startNetworkMonitor() {
-        if (networkCallback != null) return;
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-        if (cm == null) return;
-        final Context app = getApplicationContext();
-        final File root = new File(Kernel.home(app), "root");
-        GuestFiles.syncDns(app, root);
-        ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(Network network) {
-                GuestFiles.syncDns(app, root);
-            }
-
-            @Override
-            public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                GuestFiles.syncDns(app, root);
-            }
-
-            @Override
-            public void onLost(Network network) {
-                GuestFiles.syncDns(app, root);
-            }
-        };
-        try {
-            cm.registerDefaultNetworkCallback(cb);
-            networkCallback = cb;
-        } catch (RuntimeException e) {
-            Log.w(TAG, "cannot register network callback", e);
-        }
-    }
-
-    private void stopNetworkMonitor() {
-        if (networkCallback == null) return;
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-        if (cm != null) {
-            try {
-                cm.unregisterNetworkCallback(networkCallback);
-            } catch (RuntimeException ignored) {
-            }
-        }
-        networkCallback = null;
     }
 
     @SuppressWarnings("deprecation")
@@ -313,7 +266,6 @@ public final class VmService extends Service {
     private void teardown() {
         active = false;
         main.removeCallbacks(watchdog);
-        stopNetworkMonitor();
         if (sound != null) {
             sound.stop();
             sound = null;

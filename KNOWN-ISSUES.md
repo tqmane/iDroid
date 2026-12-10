@@ -35,8 +35,8 @@ no issue.
 | 8 GB of memory | |
 | 50 GB of free storage | |
 
-Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement, and
-it ships in the next release after v0.2 (#20).
+Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement in
+[v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
 
 ## GPU
 

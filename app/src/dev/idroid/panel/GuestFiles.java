@@ -3,9 +3,6 @@
 package dev.idroid.panel;
 
 import android.content.Context;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -17,8 +14,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.Inet6Address;
-import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,139 +24,93 @@ import java.util.zip.ZipFile;
 
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
- * the root whenever the package changes, so that they are always of the package's build: the
- * speaker's driver (guest/audio, scripts/build-audio.sh), the app installer's daemon
- * (guest/installer, scripts/build-installer.sh), preinstalled Irisin (assets/irisin/var/jb,
+ * the root at every boot, so that they are always of the package's build: the speaker's
+ * driver (guest/audio, scripts/build-audio.sh), the app installer and DNS bridge daemons
+ * (assets/daemons/{idroid-installd,idroid-dns}), preinstalled Irisin (assets/irisin/var/jb,
  * built from tqmane/Irisin with FLAVOR=rootless), Managed Preferences for an uncompressed
- * 8-bit BGRA framebuffer, host DNS resolvers (/private/var/idroid/resolv.conf and
- * /private/var/run/resolv.conf), and in-place registry / launchd repairs across APK upgrades.
+ * 8-bit BGRA framebuffer, and in-place IOKit registry / launchd repairs across APK upgrades.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v6\n";
+    private static final String REFRESH_STAMP = "refresh-v7\n";
 
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+
         String apkStamp = Kernel.apkBinaryStamp(c);
-        File assetStamp = new File(root, "System/Library/Caches/idroid/.assets-stamp");
-        File installerBin = new File(root, "usr/libexec/idroid-installd");
+        File irisinStamp = new File(root, "System/Library/Caches/idroid/.irisin-stamp");
         File irisinBin = new File(root, "private/var/jb/usr/libexec/irisind");
-        boolean fastPath = false;
-        if (assetStamp.exists()) {
+        boolean skipIrisinCopy = false;
+        if (irisinBin.exists() && irisinStamp.exists()) {
             try {
-                String have = new String(readAll(assetStamp), StandardCharsets.UTF_8);
+                String have = new String(readAll(irisinStamp), StandardCharsets.UTF_8);
                 if (apkStamp.equals(have)) {
-                    fastPath = true;
+                    skipIrisinCopy = true;
                 }
             } catch (IOException ignored) {
             }
         }
-
-        boolean hasInstaller;
-        boolean hasIrisin;
-        if (fastPath) {
-            hasInstaller = installerBin.exists();
-            hasIrisin = irisinBin.exists();
-        } else {
-            copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            hasInstaller = copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0;
-            hasIrisin = copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0;
-            if (hasIrisin) {
+        if (!skipIrisinCopy) {
+            if (copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0) {
                 mkdir0755(new File(root, "private/var/mobile"));
                 mkdir0755(new File(root, "private/var/mobile/Documents"));
                 mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
-            }
-            try {
-                mkdir0755(assetStamp.getParentFile());
-                try (OutputStream out = new FileOutputStream(assetStamp)) {
-                    out.write(apkStamp.getBytes(StandardCharsets.UTF_8));
+                try {
+                    mkdir0755(irisinStamp.getParentFile());
+                    try (OutputStream out = new FileOutputStream(irisinStamp)) {
+                        out.write(apkStamp.getBytes(StandardCharsets.UTF_8));
+                    }
+                } catch (IOException ignored) {
                 }
-            } catch (IOException ignored) {
             }
         }
+
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
-        syncDns(c, root);
-        ensureSystemState(c, root, hasInstaller, hasIrisin);
+        ensureSystemState(c, root);
+        registry(c, root);
+    }
+
+    /**
+     * The IOKit registry of this build's fwprep: `fwprep registry -root` makes it again when an
+     * older one made it, from the device tree the root keeps, or, in a root installed before
+     * it kept one, from the download's or by updating the existing registry in place.
+     */
+    private static void registry(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File tree = new File(FirmwareDownload.dir(c), new File(DeviceConfig.DEVICE_TREE).getName());
+        List<String> cmd = new ArrayList<>(
+                Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
+        if (tree.exists()) cmd.add(tree.getPath());
+        try {
+            Process p = new ProcessBuilder(cmd)
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot make the registry again", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void cleanStaleRunSockets(File root) {
         File runDir = new File(root, "private/var/run");
-        if (!runDir.isDirectory()) return;
-        String[] names = {"syslog", "mDNSResponder", "vpncontrol.sock", "lockdown.sock"};
-        for (String name : names) {
-            File f = new File(runDir, name);
-            if (f.exists() && !f.isDirectory()) f.delete();
-        }
-    }
-
-    /**
-     * Writes Android's active DNS servers (plus public fallbacks) into the guest root so both
-     * libresolv (/etc/resolv.conf -> ../var/run/resolv.conf) and idroid-installd's
-     * SCDynamicStore publisher (for mDNSResponder) stay in sync with host connectivity.
-     */
-    static void syncDns(Context c, File root) {
-        if (root == null || !root.isDirectory()) return;
-        List<String> servers = new ArrayList<>();
-        try {
-            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
-            if (cm != null) {
-                Network net = cm.getActiveNetwork();
-                LinkProperties lp = net != null ? cm.getLinkProperties(net) : null;
-                if (lp != null) {
-                    for (InetAddress addr : lp.getDnsServers()) {
-                        if (addr == null || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
-                        if (addr instanceof Inet6Address && ((Inet6Address) addr).getScopeId() != 0) continue;
-                        String ip = addr.getHostAddress();
-                        if (ip == null) continue;
-                        int pct = ip.indexOf('%');
-                        if (pct > 0) ip = ip.substring(0, pct);
-                        if (!ip.isEmpty() && !servers.contains(ip)) servers.add(ip);
-                    }
-                }
-            }
-        } catch (RuntimeException ignored) {
-        }
-        if (!servers.contains("8.8.8.8")) servers.add("8.8.8.8");
-        if (!servers.contains("1.1.1.1")) servers.add("1.1.1.1");
-
-        StringBuilder sb = new StringBuilder();
-        for (String ip : servers) sb.append("nameserver ").append(ip).append('\n');
-        byte[] content = sb.toString().getBytes(StandardCharsets.UTF_8);
-
-        String[] targets = {
-            "private/var/idroid/resolv.conf",
-            "private/var/run/resolv.conf",
-        };
-        for (String rel : targets) {
-            File f = new File(root, rel);
-            try {
-                if (f.isFile() && f.length() == content.length && Arrays.equals(content, readAll(f))) continue;
-                mkdir0755(f.getParentFile());
-                File fresh = new File(f.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(fresh)) {
-                    out.write(content);
-                }
-                chmod(fresh, 0644);
-                if (!fresh.renameTo(f)) fresh.delete();
-                else chmod(f, 0644);
-            } catch (IOException ignored) {
+        if (runDir.isDirectory()) {
+            String[] names = {"syslog", "mDNSResponder", "vpncontrol.sock", "lockdown.sock", "resolv.conf"};
+            for (String name : names) {
+                File f = new File(runDir, name);
+                if (f.exists() && !f.isDirectory()) f.delete();
             }
         }
-
-        File etcDir = new File(root, "private/etc");
-        if (etcDir.isDirectory()) {
-            File etcResolv = new File(etcDir, "resolv.conf");
-            try {
-                Os.lstat(etcResolv.getPath());
-            } catch (ErrnoException e) {
-                try {
-                    Os.symlink("../var/run/resolv.conf", etcResolv.getPath());
-                } catch (ErrnoException ignored) {
-                }
-            }
-        }
+        File oldResolv = new File(root, "private/var/idroid/resolv.conf");
+        if (oldResolv.isFile()) oldResolv.delete();
     }
 
     /**
@@ -221,21 +170,25 @@ final class GuestFiles {
 
     /**
      * Ensures an existing unpacked root has up-to-date IOKit registry.bin, pruned launchd.plist,
-     * disabled.plist, and iDroid/Irisin launchd jobs (`fwprep refresh`) so upgrading the APK
+     * disabled.plist, and iDroid/DNS/Irisin launchd jobs (`fwprep refresh`) so upgrading the APK
      * never requires re-downloading firmware.
      */
-    private static void ensureSystemState(Context c, File root, boolean wantInstaller, boolean wantIrisin) {
+    private static void ensureSystemState(Context c, File root) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
         if (!cache.exists()) return;
         File stamp = new File(root, "System/Library/Caches/idroid/.refresh-stamp");
+        boolean wantInstaller = new File(root, "usr/libexec/idroid-installd").exists();
+        boolean wantDns = new File(root, "usr/libexec/idroid-dns").exists();
+        boolean wantIrisin = new File(root, "private/var/jb/usr/libexec/irisind").exists();
         try {
             boolean stamped = stamp.exists() && REFRESH_STAMP.equals(new String(readAll(stamp), StandardCharsets.UTF_8));
             if (stamped) {
                 byte[] all = readAll(cache);
-                String text = new String(all, StandardCharsets.ISO_8859_1);
-                boolean okInstaller = !wantInstaller || text.contains("dev.idroid.installd");
-                boolean okIrisin = !wantIrisin || text.contains("wiki.qaq.irisind");
-                if (okInstaller && okIrisin) return;
+                String jobs = new String(all, StandardCharsets.ISO_8859_1);
+                boolean okInstaller = !wantInstaller || jobs.contains("dev.idroid.installd");
+                boolean okDns = jobs.contains("dev.idroid.dns") == wantDns;
+                boolean okIrisin = !wantIrisin || jobs.contains("wiki.qaq.irisind");
+                if (okInstaller && okDns && okIrisin) return;
             }
 
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
@@ -243,7 +196,7 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot refresh root");
                 return;
             }
-            File fwDir = new File(c.getFilesDir(), "firmware");
+            File fwDir = FirmwareDownload.dir(c);
             Process p = new ProcessBuilder(
                     fwprep.getPath(), "refresh",
                     "-root", root.getPath(),

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- What idroid-installd asks of containermanagerd, lsd, and configd (ikernel reads entitlements
-     from the signature and verifies nothing, so an ad hoc signature carries them). -->
+<!-- What idroid-installd asks of containermanagerd and lsd (ikernel reads entitlements from
+     the signature and verifies nothing, so an ad hoc signature carries them). -->
 <plist version="1.0">
 <dict>
   <key>platform-application</key><true/>
@@ -10,6 +10,5 @@
   <key>com.apple.private.MobileContainerManager.allowed</key><true/>
   <key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
   <key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
-  <key>com.apple.SystemConfiguration.SCDynamicStore-write-access</key><true/>
 </dict>
 </plist>

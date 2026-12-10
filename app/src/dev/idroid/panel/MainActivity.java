@@ -103,6 +103,7 @@ public final class MainActivity extends Activity {
         }
         activeInstance = new WeakReference<>(this);
         displayManager = getSystemService(DisplayManager.class);
+        BatteryLink.start(this);  // the device's battery, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams attrs = getWindow().getAttributes();
         attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;

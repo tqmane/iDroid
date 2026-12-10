@@ -30,6 +30,7 @@
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
+#include "ipc.h"
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
@@ -43,16 +44,10 @@ Sys sysctl(Ctx& c, const uint64_t* a);
 Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
+bool net_call(int n, const uint64_t* a, Sys* out);
+void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
-bool net_call(Ctx& c, int n, const uint64_t* a, Sys* out);
-bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
-void net_reset_after_fork();
-void net_fd_set(int fd, bool is_unix_dgram);
-void net_fd_reset(int fd);
-void net_fd_dup(int oldfd, int newfd);
-bool net_write_unix_dgram(int fd, const void* buf, size_t len, Sys* out);
-bool net_writev_unix_dgram(int fd, const iovec* iov, int iovcnt, Sys* out);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -158,17 +153,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char image[path::kMax];
   if (disk_node(host_path, &raw, &rdev, image)) {
     int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
-    if (fd >= 0) net_fd_set(fd, false);
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
-  if (!strcmp(host_path, hostlink::kAudioDevice)) {
-    int fd = hostlink::audio_open(lflags & O_CLOEXEC);
-    if (fd >= 0) net_fd_set(fd, false);
-    return host(fd);
-  }
+  if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
-  if (fd >= 0) net_fd_set(fd, false);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -211,7 +200,10 @@ Sys do_mmap(const uint64_t* a) {
     addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
     if (!addr) return Sys::fail(d::ENOMEM_);
   }
-  int lflags = MAP_FIXED | ((flags & d::MAP_SHARED_) ? MAP_SHARED : MAP_PRIVATE);
+  // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
+  // executable mapping would be copied by remap, leaving the code view empty.
+  bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
+  int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
   if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
   memobj::on_unmap(addr, len);
@@ -271,16 +263,8 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: {
-      int r = fcntl(fd, F_DUPFD, static_cast<int>(arg));
-      if (r >= 0) net_fd_dup(fd, r);
-      return host(r);
-    }
-    case 67: {
-      int r = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
-      if (r >= 0) net_fd_dup(fd, r);
-      return host(r);
-    }
+    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
+    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -785,7 +769,6 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
-  net_reset_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
@@ -917,8 +900,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
-      if (Sys sr; net_write_unix_dgram(static_cast<int>(a[0]), gp<void>(a[1]), a[2], &sr))
-        return sr;
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -935,17 +916,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: {
-      if (Sys sr; net_write_unix_dgram(static_cast<int>(a[0]), gp<void>(a[2]), a[3], &sr))
-        return sr;
-      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
-    }
+    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: {
-      if (Sys sr; net_writev_unix_dgram(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3]), &sr))
-        return sr;
-      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
-    }
+    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -970,21 +943,38 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
       }
-      if (Sys sr; net_writev_unix_dgram(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), &sr))
-        return sr;
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
-      kevent::on_close(fd);
-      net_fd_reset(fd);
+      if (fd >= 0) {
+        kevent::fd_closed(fd);
+        net_fd_closed(fd);
+      }
       return host(close(fd));
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
+    case B_change_fdguard_np: {
+      // (fd, guard*, guardflags, nguard*, nguardflags, fdflagsp*): guards are not enforced
+      // here, but preserve XNU's FD_CLOEXEC transition and return the previous fd flags.
+      int fd = static_cast<int>(a[0]);
+      if (a[5] && !vm::range_in_guest(a[5], sizeof(int))) return Sys::fail(d::EFAULT_);
+      int old_flags = fcntl(fd, F_GETFD);
+      if (old_flags < 0) return Sys::fail(d::err(errno));
+      int new_flags = old_flags;
+      if (a[3] && (a[4] & 2 /*GUARD_DUP*/)) {
+        new_flags = FD_CLOEXEC;
+      } else if (!a[3]) {
+        new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
+      }
+      if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (a[5]) *gp<int>(a[5]) = old_flags;
+      return Sys::ok();
+    }
     case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
     case B_guarded_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
     case B_open: case B_open_nocancel: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
@@ -993,19 +983,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: {
-      int oldfd = static_cast<int>(a[0]);
-      int r = dup(oldfd);
-      if (r >= 0) net_fd_dup(oldfd, r);
-      return host(r);
-    }
+    case B_dup: return host(dup(static_cast<int>(a[0])));
     case B_dup2: {
-      int oldfd = static_cast<int>(a[0]), newfd = static_cast<int>(a[1]);
-      if (newfd == kLogFd) return Sys::fail(d::EBADF_);
-      if (oldfd != newfd) kevent::on_close(newfd);
-      int r = dup2(oldfd, newfd);
-      if (r >= 0) net_fd_dup(oldfd, r);
-      return host(r);
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
+      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+        kevent::fd_closed(to);
+        net_fd_closed(to);
+      }
+      return host(dup2(from, to));
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
@@ -1180,8 +1166,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           }
         }
       }
-      if (Sys nr; net_ioctl(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &nr))
-        return nr;
       ILOG(kMissing, "ioctl %#llx", (unsigned long long)a[1]);
       return Sys::fail(d::ENOTTY_);
     }
@@ -1461,10 +1445,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
       uint32_t cond = static_cast<uint32_t>(a[0]), mutex = static_cast<uint32_t>(a[1]);
-      if (mutex) threads::semaphore_signal(mutex, false);
-      int64_t ns = a[2] ? static_cast<int64_t>(a[4]) * 1000000000 + static_cast<int64_t>(a[5]) : -1;
+      if (mutex) ipc::semaphore_signal(mutex, false);
+      int64_t ns = -1;
+      if (a[2]) {
+        int64_t sec = static_cast<int64_t>(a[4]), nsec = static_cast<int64_t>(a[5]);
+        if (sec < 0) sec = 0;
+        if (nsec < 0) nsec = 0;
+        if (sec > INT64_MAX / 1000000000ll - 1) ns = INT64_MAX;
+        else {
+          int64_t s = sec * 1000000000ll;
+          ns = nsec > INT64_MAX - s ? INT64_MAX : s + nsec;
+        }
+      }
       if (cond) {
-        uint64_t kr = threads::semaphore_wait(cond, ns);
+        uint64_t kr = ipc::semaphore_wait(cond, ns);
         if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
         if (kr == 0) return Sys::ok();
       }
@@ -1545,8 +1539,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {
       Sys r;
+      if (net_call(n, a, &r)) return r;
       if (fs_call(c, n, a, &r)) return r;
-      if (net_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);

@@ -209,8 +209,17 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-  std::vector<uint8_t> packet(sizeof rp + gpulink::kStructMax);
-  iovec in = {packet.data(), packet.size()};
+  const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
+  alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
+  std::vector<uint8_t> large_buf;
+  uint8_t* recv_buf = small_buf;
+  size_t recv_cap = sizeof small_buf;
+  if (!small_reply) {
+    large_buf.resize(sizeof rp + gpulink::kStructMax);
+    recv_buf = large_buf.data();
+    recv_cap = large_buf.size();
+  }
+  iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
   reply.msg_iov = &in;
@@ -222,12 +231,15 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp);
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
   if (ok) {
-    memcpy(&rp, packet.data(), sizeof rp);
+    memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
   }
-  if (ok) bytes.assign(packet.begin() + sizeof rp, packet.begin() + n);
+  if (ok) {
+    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
+    else bytes.clear();
+  }
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);
   return ok;

@@ -100,17 +100,19 @@ func TestEnsureOwnJobsNoCache(t *testing.T) {
 	}
 }
 
-func TestPruneLaunchdKeepsWidgetAndNetworkDaemons(t *testing.T) {
+func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
 	keptOnDemand := []string{
 		"com.apple.chronod",
-		"com.apple.liveactivitiesd",
+	}
+	prunedBlockers := []string{
 		"com.apple.linkd",
 		"com.apple.siriappintentsd",
 		"com.apple.remoteappintentsd",
+		"com.apple.liveactivitiesd",
 		"com.apple.symptomsd",
 	}
 	lds := map[string]any{}
-	for _, label := range keptOnDemand {
+	for _, label := range append(append([]string{}, keptOnDemand...), prunedBlockers...) {
 		lds["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
 			"Label":        label,
 			"Program":      "/usr/libexec/" + label,
@@ -134,12 +136,15 @@ func TestPruneLaunchdKeepsWidgetAndNetworkDaemons(t *testing.T) {
 			t.Errorf("%s lost MachServices", label)
 		}
 	}
+	for _, label := range prunedBlockers {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		if _, exists := lds[key]; exists {
+			t.Errorf("%s should be pruned so Preferences.app does not hang", label)
+		}
+	}
 
 	dir := t.TempDir()
-	preDisabled := map[string]any{}
-	for _, label := range keptOnDemand {
-		preDisabled[label] = true
-	}
+	preDisabled := map[string]any{"com.apple.chronod": true}
 	if err := writePlist(filepath.Join(dir, "disabled.plist"), preDisabled); err != nil {
 		t.Fatal(err)
 	}
@@ -154,81 +159,59 @@ func TestPruneLaunchdKeepsWidgetAndNetworkDaemons(t *testing.T) {
 	if _, err := plist.Unmarshal(raw, &after); err != nil {
 		t.Fatal(err)
 	}
-	for _, label := range keptOnDemand {
-		if _, still := after[label]; still {
-			t.Errorf("%s remained in disabled.plist", label)
+	if _, still := after["com.apple.chronod"]; still {
+		t.Error("com.apple.chronod remained in disabled.plist")
+	}
+	for _, label := range prunedBlockers {
+		if after[label] != true {
+			t.Errorf("%s missing from disabled.plist", label)
 		}
 	}
 }
 
-func TestPruneLaunchdMDNSResponderAndSocketProxies(t *testing.T) {
-	lds := map[string]any{
-		"/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist": map[string]any{
-			"Label":   "com.apple.mDNSResponder.reloaded",
-			"Program": "/usr/sbin/mDNSResponder",
-			"Sockets": map[string]any{
-				"Listeners": map[string]any{"SockPathName": "/var/run/mDNSResponder"},
-			},
-			"MachServices": map[string]any{"com.apple.dnssd.service": true},
-		},
-		"/System/Library/LaunchDaemons/com.apple.PurpleReverseProxy.plist": map[string]any{
-			"Label":   "com.apple.PurpleReverseProxy",
-			"Program": "/usr/libexec/PurpleReverseProxy",
-			"Sockets": map[string]any{
-				"notify": map[string]any{"SockNodeName": "localhost", "SockServiceName": "1083"},
-			},
-		},
-		"/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist": map[string]any{
-			"Label":   "com.apple.ftp-proxy-embedded",
-			"Program": "/usr/libexec/ftp-proxy",
-		},
-		"/System/Library/LaunchDaemons/bootps.plist": map[string]any{
-			"Label":   "com.apple.bootpd",
-			"Program": "/usr/libexec/bootpd",
-		},
-		"/System/Library/LaunchDaemons/com.apple.racoon.plist": map[string]any{
-			"Label":   "com.apple.racoon",
-			"Program": "/usr/sbin/racoon",
-		},
-		"/System/Library/LaunchDaemons/com.apple.customondemand.plist": map[string]any{
-			"Label":        "com.apple.customondemand",
-			"Program":      "/usr/libexec/customondemand",
-			"RunAtLoad":    true,
-			"Sockets":      map[string]any{"Listeners": map[string]any{}},
-			"MachServices": map[string]any{"com.apple.customondemand": true},
-		},
-	}
-	doc := map[string]any{"LaunchDaemons": lds}
-	pruneLaunchdDoc(doc)
-
-	mdnsRaw, ok := lds["/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"]
-	if !ok {
-		t.Fatal("mDNSResponder was removed")
-	}
-	mdns := mdnsRaw.(map[string]any)
-	if _, hasSock := mdns["Sockets"]; hasSock {
-		t.Error("mDNSResponder kept launchd Sockets")
-	}
-	if mdns["RunAtLoad"] != true || mdns["KeepAlive"] != true {
-		t.Errorf("mDNSResponder RunAtLoad=%v KeepAlive=%v", mdns["RunAtLoad"], mdns["KeepAlive"])
-	}
-	if _, hasMach := mdns["MachServices"]; !hasMach {
-		t.Error("mDNSResponder lost MachServices")
-	}
-
-	for _, key := range []string{
-		"/System/Library/LaunchDaemons/com.apple.PurpleReverseProxy.plist",
-		"/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist",
-		"/System/Library/LaunchDaemons/bootps.plist",
-		"/System/Library/LaunchDaemons/com.apple.racoon.plist",
-	} {
-		if _, exists := lds[key]; exists {
-			t.Errorf("%s should have been pruned", key)
+func TestDNSJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-dns")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	custom := lds["/System/Library/LaunchDaemons/com.apple.customondemand.plist"].(map[string]any)
-	if _, hasSock := custom["Sockets"]; hasSock {
-		t.Error("non-core daemon kept Sockets")
+	const service = "com.apple.dnssd.service"
+	const control = "com.apple.mDNSResponder.control"
+	mdns := map[string]any{"MachServices": map[string]any{service: true, control: true}}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{mdnsJobKey: mdns}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, installed := range []bool{true, true, false} {
+		if !installed {
+			if err := os.Remove(daemon); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ensureOwnJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		jobs := doc["LaunchDaemons"].(map[string]any)
+		services := jobs[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
+		job, ok := jobs[dnsJobKey].(map[string]any)
+		if ok != installed || services[control] != true || (services[service] == true) == installed {
+			t.Fatalf("installed=%t: DNS job %#v, mDNS services %#v", installed, job, services)
+		}
+		if installed && job["MachServices"].(map[string]any)[service] != true {
+			t.Fatal("bridge did not claim DNS-SD")
+		}
 	}
 }

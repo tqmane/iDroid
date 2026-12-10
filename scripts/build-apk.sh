@@ -234,14 +234,16 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   require_or_warn "no build/guest-audio: iOS will have no sound device"
 fi
-
-if [ -f build/guest-installer/idroid-installd ]; then
-  mkdir -p "$O/assets/installer"
-  cp build/guest-installer/idroid-installd "$O/assets/installer/"
-  (cd "$O" && zip -q -r base.apk assets/installer)
-else
-  require_or_warn "no build/guest-installer: IPA files cannot be installed"
-fi
+# GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
+mkdir -p "$O/assets/daemons"
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+  if [ -f "$daemon" ]; then
+    cp "$daemon" "$O/assets/daemons/"
+  else
+    require_or_warn "no $daemon"
+  fi
+done
+(cd "$O" && zip -q -r base.apk assets/daemons)
 
 if [ -d build/guest-irisin/var/jb/Applications/irisin.app ]; then
   mkdir -p "$O/assets/irisin/var"
@@ -250,7 +252,6 @@ if [ -d build/guest-irisin/var/jb/Applications/irisin.app ]; then
 else
   require_or_warn "no build/guest-irisin: Irisin will not be preinstalled"
 fi
-
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
