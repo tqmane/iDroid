@@ -187,6 +187,11 @@ func TestPruneLaunchdCache(t *testing.T) {
 				"Label":     "com.apple.studentd",
 				"RunAtLoad": true,
 			},
+			"/System/Library/LaunchDaemons/com.apple.powerlog.extended.plist": map[string]any{
+				"Label":            "com.apple.powerlog.extended",
+				"ProgramArguments": []any{"/usr/libexec/PerfPowerServicesExtended"},
+				"KeepAlive":        true,
+			},
 			"/System/Library/LaunchDaemons/com.apple.mobile.installd.plist": map[string]any{
 				"Label":        "com.apple.mobile.installd",
 				"Program":      "/usr/libexec/installd",
@@ -244,6 +249,7 @@ func TestPruneLaunchdCache(t *testing.T) {
 		"/System/Library/LaunchDaemons/com.apple.dasd.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
 		"/System/Library/LaunchDaemons/com.apple.studentd.plist",
+		"/System/Library/LaunchDaemons/com.apple.powerlog.extended.plist",
 	} {
 		if _, ok := lds[removedKey]; ok {
 			t.Fatalf("%s was not removed from LaunchDaemons", removedKey)

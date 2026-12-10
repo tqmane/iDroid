@@ -21,18 +21,24 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+
 /**
  * Keeps the app's process (and its ikernel / gpu-host child processes) in the foreground
  * service bucket while iOS runs, so Android's cached-app freezer, socket destroyer, phantom
  * process reaper and OEM background cleaners (ColorOS/OxygenOS Athena, Hans, OGuard) do not
  * freeze or SIGKILL iOS when the user switches apps, uses a floating window, or turns the
- * screen off. Also hosts AudioLink so iOS audio continues in the background, and provides a
- * "Shut down" action in its notification to power iOS off cleanly.
+ * screen off. Also hosts AudioLink so iOS audio continues in the background, and provides
+ * notification actions to switch GPU/CPU rendering or power iOS off cleanly.
  */
 public final class VmService extends Service {
     private static final String TAG = "iDroid";
     static final String START = DeviceConfig.APP_PACKAGE + ".vm.START";
     static final String STOP = DeviceConfig.APP_PACKAGE + ".vm.STOP";
+    static final String REFRESH = DeviceConfig.APP_PACKAGE + ".vm.REFRESH";
+    static final String TOGGLE_GPU = DeviceConfig.APP_PACKAGE + ".vm.TOGGLE_GPU";
     private static final String CHANNEL = "vm";
     private static final int NOTIFICATION = 2;
     private static final long BOOT_GRACE_MS = 25_000;
@@ -53,6 +59,14 @@ public final class VmService extends Service {
             c.startForegroundService(new Intent(c, VmService.class).setAction(START));
         } catch (RuntimeException e) {
             Log.w(TAG, "cannot start VmService", e);
+        }
+    }
+
+    static void refreshNotification(Context c) {
+        if (!active) return;
+        try {
+            c.startService(new Intent(c, VmService.class).setAction(REFRESH));
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -97,6 +111,35 @@ public final class VmService extends Service {
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (REFRESH.equals(action)) {
+            if (active) {
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) nm.notify(NOTIFICATION, notification());
+            }
+            return START_STICKY;
+        }
+        if (TOGGLE_GPU.equals(action)) {
+            promoteForeground();
+            startedAt = SystemClock.uptimeMillis();
+            final Context app = getApplicationContext();
+            new Thread(() -> {
+                File flag = new File(Kernel.home(app), "no-gpu");
+                if (flag.exists()) {
+                    flag.delete();
+                    Log.i(TAG, "switched render mode to GPU from notification");
+                } else {
+                    try (FileOutputStream out = new FileOutputStream(flag)) {
+                        out.write('\n');
+                    } catch (IOException ignored) {
+                    }
+                    Log.i(TAG, "switched render mode to CPU from notification");
+                }
+                Kernel.State state = Kernel.restart(app);
+                MainActivity.onGuestRestarting(state);
+                refreshNotification(app);
+            }, "vm-toggle-gpu").start();
+            return START_STICKY;
         }
         promoteForeground();
         startedAt = SystemClock.uptimeMillis();
@@ -194,10 +237,21 @@ public final class VmService extends Service {
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setContentIntent(open)
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
-                        getString(R.string.vm_notification_stop), stop).build());
+                .setContentIntent(open);
+        if (Gpu.hasHostBinary(this)) {
+            PendingIntent toggle = PendingIntent.getService(this, 12,
+                    new Intent(this, VmService.class).setAction(TOGGLE_GPU),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            int labelRes = Gpu.isDisabledByFile(this)
+                    ? R.string.vm_notification_use_gpu
+                    : R.string.vm_notification_use_cpu;
+            b.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                    getString(labelRes), toggle).build());
+        }
+        b.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                getString(R.string.vm_notification_stop), stop).build());
         if (Build.VERSION.SDK_INT >= 31) setImmediate(b);
         return b.build();
     }

@@ -5,6 +5,13 @@
     <string name="status_first_boot_detail">初回は約1分かかります。次回以降は高速に起動します。</string>
     <string name="status_failed">iOS を起動できませんでした</string>
     <string name="status_failed_detail">ログ: files/ikernel.log</string>
+    <string name="status_boot_starting">iOS システムを起動しています…</string>
+    <string name="status_boot_graphics">グラフィックスを初期化しています…</string>
+    <string name="status_boot_springboard">SpringBoard を起動しています…</string>
+    <string name="status_boot_homescreen">ホーム画面を準備しています…</string>
+    <string name="status_boot_detail">%1$s · %2$d秒</string>
+    <string name="status_mode_gpu">GPU 描画</string>
+    <string name="status_mode_cpu">CPU 描画</string>
 
     <string name="setup_step">ステップ %1$d / %2$d</string>
     <string name="next">次へ</string>
@@ -109,6 +116,8 @@
     <string name="vm_notification_title">iOS を実行中</string>
     <string name="vm_notification_text">バックグラウンドで維持中 · タップして画面に戻る</string>
     <string name="vm_notification_stop">停止</string>
+    <string name="vm_notification_use_cpu">CPU描画で再起動</string>
+    <string name="vm_notification_use_gpu">GPU描画で再起動</string>
     <string name="ipa_target">iOS にインストール</string>
     <string name="ipa_not_ipa">IPA ファイルではありません: %1$s</string>
     <string name="ipa_not_zip">%1$s は ZIP/IPA アーカイブではありません。</string>

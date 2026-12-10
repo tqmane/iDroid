@@ -138,7 +138,7 @@ JAVA
 fi
 
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
-"$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
+"$BT/d8" --lib "$JAR" --min-api 26 --output "$PWD/$O/dex" $(find "$PWD/$O/classes" -name '*.class')
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp "$IKERNEL" "$O/lib/arm64-v8a/libikernel.so"
@@ -208,7 +208,7 @@ else
 fi
 
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
-KS=build/debug.keystore
+KS="${KEYSTORE:-app/debug.keystore}"
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$OUT_APK" "$O/aligned.apk"

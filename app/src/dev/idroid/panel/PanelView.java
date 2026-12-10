@@ -44,7 +44,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** How wide the robot is, of the panel. */
     private static final float SPLASH_WIDTH = 0.22f;
     /** How long iOS may take to say it is ready, once there (the first boot of a Data volume takes minutes). */
-    private static final long READY_AT_LATEST_MS = 120_000;
+    private static final long READY_AT_LATEST_MS = 240_000;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
      * keep coming have after MOVING_MS; with none at all it is gone NO_FRAMES_MS after the word.
@@ -98,6 +98,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void setLink(PanelLink link) {
         this.link = link;
+    }
+
+    void resetForRestart() {
+        synchronized (lock) {
+            long now = SystemClock.uptimeMillis();
+            ready = false;
+            readyAt = 0;
+            firstFrameAt = 0;
+            splashFade = 0;
+            downSince = now;
+            splashStart = now;
+            frame = null;
+            linkFrames = 0;
+        }
+        placeLayer();
+        draw();
+        post(this::keepMoving);
     }
 
     // ---- drawing ----

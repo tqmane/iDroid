@@ -5,6 +5,13 @@
     <string name="status_first_boot_detail">大约需要一分钟，以后启动会更快。</string>
     <string name="status_failed">iOS 没有启动</string>
     <string name="status_failed_detail">日志在 files/ikernel.log</string>
+    <string name="status_boot_starting">正在启动 iOS 系统…</string>
+    <string name="status_boot_graphics">正在初始化图形服务…</string>
+    <string name="status_boot_springboard">正在启动 SpringBoard…</string>
+    <string name="status_boot_homescreen">正在准备主屏幕…</string>
+    <string name="status_boot_detail">%1$s · %2$d 秒</string>
+    <string name="status_mode_gpu">GPU 绘制</string>
+    <string name="status_mode_cpu">CPU 绘制</string>
 
     <string name="setup_step">第 %1$d 步，共 %2$d 步</string>
     <string name="next">下一步</string>
@@ -109,6 +116,8 @@
     <string name="vm_notification_title">iOS 正在运行</string>
     <string name="vm_notification_text">已在后台保持运行 · 点按返回画面</string>
     <string name="vm_notification_stop">关机</string>
+    <string name="vm_notification_use_cpu">切换为 CPU</string>
+    <string name="vm_notification_use_gpu">切换为 GPU</string>
     <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_target">安装到 iOS</string>
     <string name="ipa_not_ipa">不是 IPA 文件：%1$s</string>

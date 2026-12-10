@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -23,8 +24,8 @@ import java.util.zip.ZipFile;
  * The package carries it as three native libraries, the one place an app may execute a
  * file from: libgpuhost.so (gpu-host), libreims_vgpu.so (the library it holds the device
  * of) and libreims_vgpu_compile.so (the library's shader compile helper). iOS's side, the
- * Metal bundle, is among the package's assets and goes into the root at every boot, so
- * the two ends are always of one build.
+ * Metal bundle, is among the package's assets and goes into the root whenever the package
+ * changes, so the two ends are always of one build.
  */
 final class Gpu {
     private static final String TAG = "iDroid";
@@ -34,6 +35,14 @@ final class Gpu {
     static final String[] PROGRAMS = {"libgpuhost.so", "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
+
+    static boolean isDisabledByFile(Context c) {
+        return new File(Kernel.home(c), "no-gpu").exists();
+    }
+
+    static boolean hasHostBinary(Context c) {
+        return new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so").exists();
+    }
 
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
@@ -125,7 +134,8 @@ final class Gpu {
                 "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
+                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                "--guest-env", "RGFX_SOFT_PIPELINE_REFUSAL=1");
         // iOS draws as often as this screen refreshes at its fastest.
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
@@ -134,8 +144,15 @@ final class Gpu {
         return o;
     }
 
-    /** The bundle's files out of the package into `to`, where they differ. */
+    /** The bundle's files out of the package into `to`, skipped when the APK stamp matches. */
     private static void installBundle(Context c, File to) throws IOException {
+        String wantStamp = Kernel.apkBinaryStamp(c);
+        File stamp = new File(to, ".idroid-apk-stamp");
+        File mainBin = new File(to, "reims-graphics");
+        if (mainBin.exists() && stamp.exists()) {
+            String have = new String(readAll(stamp), StandardCharsets.UTF_8);
+            if (wantStamp.equals(have)) return;
+        }
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
@@ -154,6 +171,10 @@ final class Gpu {
                     if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
                 }
             }
+        }
+        to.mkdirs();
+        try (OutputStream out = new FileOutputStream(stamp)) {
+            out.write(wantStamp.getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -174,7 +195,7 @@ final class Gpu {
         try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
             byte[] b = new byte[(int) Math.min(r.length(), 65536)];
             r.readFully(b);
-            return new String(b, java.nio.charset.StandardCharsets.ISO_8859_1).contains(what);
+            return new String(b, StandardCharsets.ISO_8859_1).contains(what);
         } catch (IOException e) {
             return false;
         }

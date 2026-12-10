@@ -1,14 +1,22 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -19,8 +27,13 @@ import java.net.Socket;
 final class Kernel {
     private static final String TAG = "iDroid";
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile long lastBootUptimeMs;
+    private static final AtomicInteger tailGeneration = new AtomicInteger();
+    private static volatile boolean tailersActive;
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
+
+    enum BootStage { STARTING, GRAPHICS, SPRINGBOARD, HOME_SCREEN }
 
     private Kernel() { }
 
@@ -31,6 +44,24 @@ final class Kernel {
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
+    }
+
+    /** Stamp identifying the installed APK binary so upgrades trigger asset & daemon refreshes. */
+    static String apkBinaryStamp(Context c) {
+        long updated = 0;
+        long version = 0;
+        try {
+            PackageInfo pi = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            updated = pi.lastUpdateTime;
+            version = pi.getLongVersionCode();
+        } catch (Exception ignored) {
+        }
+        long apkMtime = new File(c.getApplicationInfo().sourceDir).lastModified();
+        return updated + ":" + version + ":" + apkMtime;
+    }
+
+    private static String bootConfigStamp(Context c) {
+        return apkBinaryStamp(c) + ":" + (Gpu.isDisabledByFile(c) ? "cpu" : "gpu");
     }
 
     /** Whether any ikernel guest process is currently alive in this app's sandbox. */
@@ -60,20 +91,106 @@ final class Kernel {
         return false;
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    static boolean isGpuHostAlive() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return false;
+        int self = android.os.Process.myPid();
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                String exe = Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libgpuhost.so")) return true;
+            } catch (ErrnoException ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** Inspects live guest processes in /proc to report the current iOS boot milestone. */
+    static BootStage bootStage() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return BootStage.STARTING;
+        int self = android.os.Process.myPid();
+        boolean hasBackboard = false;
+        boolean hasSpringBoard = false;
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                String exe = Os.readlink("/proc/" + pid + "/exe");
+                if (!exe.endsWith("/libikernel.so")) continue;
+                String cmd = readProcCmdline(pid);
+                if (cmd.contains("PosterBoard.app/PosterBoard")) return BootStage.HOME_SCREEN;
+                if (cmd.contains("SpringBoard.app/SpringBoard")) hasSpringBoard = true;
+                else if (cmd.contains("/usr/libexec/backboardd")) hasBackboard = true;
+            } catch (ErrnoException ignored) {
+            }
+        }
+        if (hasSpringBoard) return BootStage.SPRINGBOARD;
+        if (hasBackboard) return BootStage.GRAPHICS;
+        return BootStage.STARTING;
+    }
+
+    static long bootElapsedSeconds() {
+        long at = lastBootUptimeMs;
+        if (at == 0) return 0;
+        return Math.max(0L, (SystemClock.uptimeMillis() - at) / 1000L);
+    }
+
+    private static String readProcCmdline(int pid) {
+        try (FileInputStream in = new FileInputStream("/proc/" + pid + "/cmdline")) {
+            byte[] buf = new byte[512];
+            int n = in.read(buf);
+            if (n <= 0) return "";
+            for (int i = 0; i < n; i++) if (buf[i] == 0) buf[i] = ' ';
+            return new String(buf, 0, n, StandardCharsets.ISO_8859_1);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    /**
+     * Boots iOS unless it is running already from the current APK build and render mode.
+     * If the APK was upgraded or the GPU/CPU switch changed while an older guest was running,
+     * restarts cleanly so the new binaries, Metal bundle, and launchd pruning take effect.
+     */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
-        if (panelAnswers()) return State.RUNNING;
-        killAll();  // what is left of a boot that no longer serves the panel
         File home = home(c);
+        File stampFile = new File(home, ".booted-apk-stamp");
+        String wantStamp = bootConfigStamp(c);
+        String haveStamp = readText(stampFile);
+        if (!wantStamp.equals(haveStamp) && ((process != null && process.isAlive()) || panelAnswers() || hasGuestProcesses())) {
+            Log.i(TAG, "APK or render mode changed (" + haveStamp + " -> " + wantStamp + "): restarting guest");
+            killAll();
+            process = null;
+        }
+        if ((process != null && process.isAlive()) || panelAnswers()) {
+            if (lastBootUptimeMs == 0) lastBootUptimeMs = SystemClock.uptimeMillis();
+            ensureLogTailers(home, false);
+            return State.RUNNING;
+        }
+        killAll();  // what is left of a boot that no longer serves the panel
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer
+        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, Irisin
+        File ikernelLog = new File(home, "ikernel.log");
+        ikernelLog.delete();
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
@@ -82,13 +199,126 @@ final class Kernel {
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
+                    .redirectOutput(ikernelLog)
                     .start();
-            Log.i(TAG, "booted: " + ikernel);
+            lastBootUptimeMs = SystemClock.uptimeMillis();
+            writeText(stampFile, wantStamp);
+            ensureLogTailers(home, true);
+            Log.i(TAG, "booted: " + ikernel + " (mode=" + (isGpuHostAlive() ? "gpu" : "cpu") + ")");
             return State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "cannot start ikernel", e);
             return State.FAILED;
+        }
+    }
+
+    /** Forces a clean guest restart (used when switching between GPU and CPU rendering). */
+    static synchronized State restart(Context c) {
+        killAll();
+        process = null;
+        lastBootUptimeMs = 0;
+        return boot(c);
+    }
+
+    /**
+     * Mirrors files/gpu-host.log and files/ikernel.log into Android's logcat so user-captured
+     * LogFox logs always contain Vulkan capability lines, pipeline refusals, and guest crashes.
+     */
+    private static synchronized void ensureLogTailers(File home, boolean freshBoot) {
+        if (tailersActive && !freshBoot) return;
+        int gen = tailGeneration.incrementAndGet();
+        tailersActive = true;
+        startTailer(new File(home, "gpu-host.log"), "iDroid-gpu", freshBoot, gen);
+        startTailer(new File(home, "ikernel.log"), "iDroid-kernel", freshBoot, gen);
+    }
+
+    private static void startTailer(File file, String logTag, boolean fromStart, int gen) {
+        Thread t = new Thread(() -> {
+            long offset = fromStart ? 0L : (file.exists() ? Math.max(0L, file.length() - 8192L) : 0L);
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+            byte[] chunk = new byte[8192];
+            long windowStartMs = SystemClock.uptimeMillis();
+            int linesInWindow = 0;
+            while (tailGeneration.get() == gen) {
+                boolean drainedAll = true;
+                if (file.exists()) {
+                    long len = file.length();
+                    if (len < offset) {
+                        offset = 0;
+                        lineBuf.reset();
+                    }
+                    if (len > offset) {
+                        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                            raf.seek(offset);
+                            int n = raf.read(chunk);
+                            if (n > 0) {
+                                offset += n;
+                                if (offset < len) drainedAll = false;
+                                long now = SystemClock.uptimeMillis();
+                                if (now - windowStartMs >= 1000L) {
+                                    windowStartMs = now;
+                                    linesInWindow = 0;
+                                }
+                                for (int i = 0; i < n; i++) {
+                                    byte b = chunk[i];
+                                    if (b == '\n') {
+                                        String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8).trim();
+                                        lineBuf.reset();
+                                        if (!line.isEmpty()) {
+                                            if (isPriorityLogLine(line) || linesInWindow < 150) {
+                                                Log.i(logTag, line);
+                                                linesInWindow++;
+                                            } else if (linesInWindow == 150) {
+                                                Log.i(logTag, "... (rate-limiting verbose output; see " + file.getName() + ")");
+                                                linesInWindow++;
+                                            }
+                                        }
+                                    } else if (b != '\r' && lineBuf.size() < 4096) {
+                                        lineBuf.write(b);
+                                    }
+                                }
+                            }
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+                if (drainedAll) {
+                    try {
+                        Thread.sleep(400);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }, "tail-" + file.getName());
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean isPriorityLogLine(String s) {
+        return s.contains("RGFX") || s.contains("refused") || s.contains("listening")
+                || s.contains("Vulkan") || s.contains("Adreno") || s.contains("Mali")
+                || s.contains("SpringBoard") || s.contains("backboardd") || s.contains("PosterBoard")
+                || s.contains("abort") || s.contains("panic") || s.contains("fault")
+                || s.contains("error") || s.contains("Error") || s.contains("FAIL");
+    }
+
+    private static String readText(File f) {
+        if (!f.exists()) return "";
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[256];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static void writeText(File f, String s) {
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(s.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
         }
     }
 
@@ -112,8 +342,11 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        tailGeneration.incrementAndGet();
+        tailersActive = false;
         killAll();
         process = null;
+        lastBootUptimeMs = 0;
     }
 
     private static boolean panelAnswers() {

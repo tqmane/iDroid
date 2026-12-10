@@ -4,16 +4,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 
 	"github.com/blacktop/go-plist"
 )
 
-// Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
-// launchdCoreKeepLabels changes so existing roots automatically re-prune from
-// launchd.plist.orig on the next `fwprep data` or `fwprep refresh`.
-const launchdPruneVersion = "p1-2-v4\n"
+// Bump whenever launchdDisabledLabels, launchdDisabledBins,
+// launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing
+// roots automatically re-prune from launchd.plist.orig on the next `fwprep data`
+// or `fwprep refresh`.
+const launchdPruneVersion = "p1-2-v5\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -32,6 +34,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
+
+	// Crash-looping / accumulating hardware auth & telemetry daemons observed on device logs.
+	"com.apple.PerfPowerServicesExtended",
+	"com.apple.ACCHWComponentAuthService",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.findmybeaconingd",
+	"com.apple.mobilerepaird",
 
 	// Apple Watch / Vision / companion sync (includes crash-looping replicatord).
 	"com.apple.nanoprefsyncd.2",
@@ -251,6 +260,16 @@ var launchdDisabledLabels = []string{
 	"com.apple.assetsd.nebulad",
 }
 
+// Executable basenames removed from LaunchDaemons regardless of job Label so daemons whose
+// plist label differs from their binary name (such as PerfPowerServicesExtended or
+// ACCHWComponentAuthService) cannot crash-loop every 10 s or accumulate stuck instances.
+var launchdDisabledBins = map[string]bool{
+	"PerfPowerServicesExtended": true,
+	"ACCHWComponentAuthService": true,
+	"findmybeaconingd":          true,
+	"mobilerepaird":             true,
+}
+
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
 // out of disabled.plist again on roots that have them there.
 //   com.apple.videocodecd: VideoToolbox's decompression sessions. Without it mediaplaybackd
@@ -387,6 +406,18 @@ func pruneLaunchdCache(root string) error {
 	return os.WriteFile(stampPath, []byte(launchdPruneVersion), 0o644)
 }
 
+func jobProgramBase(job map[string]any) string {
+	if p, ok := job["Program"].(string); ok && p != "" {
+		return path.Base(p)
+	}
+	if args, ok := job["ProgramArguments"].([]any); ok && len(args) > 0 {
+		if p, ok := args[0].(string); ok && p != "" {
+			return path.Base(p)
+		}
+	}
+	return ""
+}
+
 func pruneLaunchdDoc(doc map[string]any) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := make(map[string]bool, len(launchdDisabledLabels))
@@ -402,7 +433,7 @@ func pruneLaunchdDoc(doc map[string]any) {
 			if launchdCoreKeepLabels[label] {
 				continue
 			}
-			if disabled[label] {
+			if disabled[label] || launchdDisabledBins[jobProgramBase(job)] {
 				delete(lds, key)
 				continue
 			}

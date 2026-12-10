@@ -7,6 +7,8 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
@@ -28,9 +30,26 @@ import java.lang.ref.WeakReference;
 public final class MainActivity extends Activity {
     private static volatile WeakReference<MainActivity> activeInstance;
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PanelLink link;
     private PanelView panel;
     private HomeReady homeReady;
+    private volatile boolean started;
+    private volatile boolean firstBootSession;
+    private volatile Kernel.State bootState;
+
+    private final Runnable statusPoller = new Runnable() {
+        @Override
+        public void run() {
+            if (!started || panel == null) return;
+            if (bootState == Kernel.State.RUNNING && !panel.showsIos()) {
+                updateBootProgress();
+                mainHandler.postDelayed(this, 1200);
+            } else if (bootState == null) {
+                mainHandler.postDelayed(this, 600);
+            }
+        }
+    };
 
     static void closeFromService() {
         WeakReference<MainActivity> ref = activeInstance;
@@ -38,6 +57,22 @@ public final class MainActivity extends Activity {
         if (a != null) {
             a.runOnUiThread(() -> {
                 if (!a.isFinishing()) a.finishAndRemoveTask();
+            });
+        }
+    }
+
+    static void onGuestRestarting(Kernel.State state) {
+        WeakReference<MainActivity> ref = activeInstance;
+        MainActivity a = ref == null ? null : ref.get();
+        if (a != null) {
+            a.runOnUiThread(() -> {
+                if (a.isFinishing() || !a.started) return;
+                a.bootState = state;
+                a.panel.resetForRestart();
+                a.homeReady.stop();
+                a.homeReady.start();
+                a.mainHandler.removeCallbacks(a.statusPoller);
+                a.mainHandler.post(a.statusPoller);
             });
         }
     }
@@ -179,9 +214,42 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateBootProgress() {
+        new Thread(() -> {
+            if (!started || panel == null) return;
+            Kernel.BootStage stage = Kernel.bootStage();
+            boolean gpu = Kernel.isGpuHostAlive();
+            long elapsed = Kernel.bootElapsedSeconds();
+            int titleRes;
+            switch (stage) {
+                case HOME_SCREEN:
+                    titleRes = R.string.status_boot_homescreen;
+                    break;
+                case SPRINGBOARD:
+                    titleRes = R.string.status_boot_springboard;
+                    break;
+                case GRAPHICS:
+                    titleRes = R.string.status_boot_graphics;
+                    break;
+                default:
+                    titleRes = firstBootSession ? R.string.status_first_boot : R.string.status_boot_starting;
+                    break;
+            }
+            String mode = getString(gpu ? R.string.status_mode_gpu : R.string.status_mode_cpu);
+            String detail = firstBootSession && elapsed < 10
+                    ? getString(R.string.status_first_boot_detail)
+                    : getString(R.string.status_boot_detail, mode, elapsed);
+            if (started && bootState == Kernel.State.RUNNING && !panel.showsIos()) {
+                panel.setStatus(getString(titleRes), detail);
+            }
+        }, "boot-status").start();
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
+        bootState = null;
         final android.content.Context app = getApplicationContext();
         VmService.onActivityVisibility(true);
         // Start VmService synchronously while MainActivity is in the foreground so Android 12+
@@ -189,14 +257,22 @@ public final class MainActivity extends Activity {
         if (Kernel.hasFirmware(app)) VmService.start(app);
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
+            firstBootSession = first;
+            if (first) {
+                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            } else {
+                panel.setStatus(app.getString(R.string.status_boot_starting), "");
+            }
             Kernel.State state = Kernel.boot(app);
+            bootState = state;
             homeReady.start();  // after the boot: a new one has removed what the last said
             if (state != Kernel.State.RUNNING) {
                 VmService.stop(app);
                 if (state == Kernel.State.FAILED)
                     panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
-            } else if (first) {
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            } else {
+                VmService.refreshNotification(app);
+                mainHandler.post(statusPoller);
             }
         }, "boot").start();
         link.start();
@@ -204,6 +280,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        started = false;
+        mainHandler.removeCallbacks(statusPoller);
         VmService.onActivityVisibility(false);
         link.stop();
         homeReady.stop();

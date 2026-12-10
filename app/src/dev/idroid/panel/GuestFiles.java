@@ -20,26 +20,55 @@ import java.util.zip.ZipFile;
 
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
- * the root at every boot, so that they are always of the package's build: the speaker's
- * driver (guest/audio, scripts/build-audio.sh), the app installer's daemon (guest/installer,
- * scripts/build-installer.sh), and preinstalled Irisin (assets/irisin/var/jb, built from
- * tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs and in-place registry /
- * launchd repairs across APK upgrades.
+ * the root whenever the package changes, so that they are always of the package's build: the
+ * speaker's driver (guest/audio, scripts/build-audio.sh), the app installer's daemon
+ * (guest/installer, scripts/build-installer.sh), and preinstalled Irisin (assets/irisin/var/jb,
+ * built from tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs and in-place
+ * registry / launchd repairs across APK upgrades.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v1\n";
+    private static final String REFRESH_STAMP = "refresh-v2\n";
 
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        boolean hasInstaller = copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0;
-        boolean hasIrisin = copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0;
-        if (hasIrisin) {
-            mkdir0755(new File(root, "private/var/mobile"));
-            mkdir0755(new File(root, "private/var/mobile/Documents"));
-            mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+        String apkStamp = Kernel.apkBinaryStamp(c);
+        File assetStamp = new File(root, "System/Library/Caches/idroid/.assets-stamp");
+        File installerBin = new File(root, "usr/libexec/idroid-installd");
+        File irisinBin = new File(root, "private/var/jb/usr/libexec/irisind");
+        boolean fastPath = false;
+        if (assetStamp.exists()) {
+            try {
+                String have = new String(readAll(assetStamp), StandardCharsets.UTF_8);
+                if (apkStamp.equals(have)) {
+                    fastPath = true;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        boolean hasInstaller;
+        boolean hasIrisin;
+        if (fastPath) {
+            hasInstaller = installerBin.exists();
+            hasIrisin = irisinBin.exists();
+        } else {
+            copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            hasInstaller = copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0;
+            hasIrisin = copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0;
+            if (hasIrisin) {
+                mkdir0755(new File(root, "private/var/mobile"));
+                mkdir0755(new File(root, "private/var/mobile/Documents"));
+                mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+            }
+            try {
+                mkdir0755(assetStamp.getParentFile());
+                try (OutputStream out = new FileOutputStream(assetStamp)) {
+                    out.write(apkStamp.getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (IOException ignored) {
+            }
         }
         ensureSystemState(c, root, hasInstaller, hasIrisin);
     }
@@ -67,11 +96,13 @@ final class GuestFiles {
         File stamp = new File(root, "System/Library/Caches/idroid/.refresh-stamp");
         try {
             boolean stamped = stamp.exists() && REFRESH_STAMP.equals(new String(readAll(stamp), StandardCharsets.UTF_8));
-            byte[] all = readAll(cache);
-            String text = new String(all, StandardCharsets.ISO_8859_1);
-            boolean okInstaller = !wantInstaller || text.contains("dev.idroid.installd");
-            boolean okIrisin = !wantIrisin || text.contains("wiki.qaq.irisind");
-            if (stamped && okInstaller && okIrisin) return;
+            if (stamped) {
+                byte[] all = readAll(cache);
+                String text = new String(all, StandardCharsets.ISO_8859_1);
+                boolean okInstaller = !wantInstaller || text.contains("dev.idroid.installd");
+                boolean okIrisin = !wantIrisin || text.contains("wiki.qaq.irisind");
+                if (okInstaller && okIrisin) return;
+            }
 
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
