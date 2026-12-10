@@ -895,6 +895,7 @@ func sanitizeRegistryFile(path string) error {
 		sanitizeDeviceTree(tree, nextID)
 	}
 	ensureIOMFBProps(root, tree, nextID)
+	ensureBatteryService(root, nextID)
 	ensureHIDServices(root, nextID)
 	return writeRegistryFile(path, serializeRegistry(nodeValue(root)))
 }
@@ -1146,4 +1147,38 @@ func ensureHIDServices(root *regNode, id *ids) {
 			platform.children = append(platform.children, h)
 		}
 	}
+}
+
+func ensureBatteryService(root *regNode, id *ids) {
+	if root == nil {
+		return
+	}
+	var platform *regNode
+	for _, c := range root.children {
+		if c.class == "AppleARMPE" {
+			platform = c
+			break
+		}
+	}
+	if platform == nil {
+		return
+	}
+	bat := batteryService(id)
+	replaced := false
+	var kept []*regNode
+	for _, c := range platform.children {
+		if c.class == "AppleSmartBattery" {
+			if !replaced {
+				bat.id = c.id
+				kept = append(kept, bat)
+				replaced = true
+			}
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if !replaced {
+		kept = append(kept, bat)
+	}
+	platform.children = kept
 }
