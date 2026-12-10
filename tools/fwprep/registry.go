@@ -944,7 +944,7 @@ func makeRegistry(devicetree, out string) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "6\n"
+const registryVersion = "7\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -1105,10 +1105,20 @@ func defaultHIDServices(id *ids) []*regNode {
 		makeHIDNode("accelerometer", "Accelerometer", 0xFF00, 0x03, vDict{
 			{"LocationID", vNum(0x104)},
 			{"ReportInterval", vNum(10000)},
+			{"SensorPropertyReportingState", vNum(1)},
+			{"SensorPropertyPowerState", vNum(1)},
+			{"BatchInterval", vNum(0)},
+			{"MinReportInterval", vNum(1000)},
+			{"MaxReportInterval", vNum(1000000)},
 		}, id),
 		makeHIDNode("motion", "Motion", 0xFF00, 0x09, vDict{
 			{"LocationID", vNum(0x105)},
 			{"ReportInterval", vNum(10000)},
+			{"SensorPropertyReportingState", vNum(1)},
+			{"SensorPropertyPowerState", vNum(1)},
+			{"BatchInterval", vNum(0)},
+			{"MinReportInterval", vNum(1000)},
+			{"MaxReportInterval", vNum(1000000)},
 			{"DeviceUsagePairs", vArray{
 				vDict{{"DeviceUsagePage", vNum(0xFF00)}, {"DeviceUsage", vNum(0x09)}},
 				vDict{{"DeviceUsagePage", vNum(0x20)}, {"DeviceUsage", vNum(0x8A)}},
@@ -1117,6 +1127,11 @@ func defaultHIDServices(id *ids) []*regNode {
 		makeHIDNode("orientation", "Device Orientation", 0x20, 0x8A, vDict{
 			{"LocationID", vNum(0x106)},
 			{"ReportInterval", vNum(10000)},
+			{"SensorPropertyReportingState", vNum(1)},
+			{"SensorPropertyPowerState", vNum(1)},
+			{"BatchInterval", vNum(0)},
+			{"MinReportInterval", vNum(1000)},
+			{"MaxReportInterval", vNum(1000000)},
 		}, id),
 	}
 }

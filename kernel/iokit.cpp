@@ -1181,7 +1181,7 @@ std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
-struct { uint32_t usage; int32_t gx, gy, gz; uint32_t seq; } g_last_orient{1, 0, -64225, -9830, 0};
+struct { uint32_t usage; int32_t gx, gy, gz; uint32_t seq; uint64_t accel_ts; } g_last_orient{1, 0, -64225, -9830, 0, 0};
 
 // The service of a node (made on first use), or of a usage page / usage pair. Lock held.
 HidService* hid_service(int node) {
@@ -1515,16 +1515,29 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
 }
 
 void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
-  // Space 8 samples monotonically (~20 ms apart at 24 MHz timebase) with a slight face-up
-  // Z tilt when flat so BKAccelerometerInterface's low-pass filter settles immediately.
-  const uint64_t base_ts = mach_time_of(0);
+  // Space 8 samples monotonically ending at now (~20 ms apart) with a slight face-up
+  // Z tilt when flat so BKAccelerometerInterface's low-pass filter settles immediately
+  // without pushing timestamps into the future (which would make later events go backward).
+  const uint64_t end_ts = mach_time_of(0);
+  uint64_t rate = 24000000ull;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+  const uint64_t step = rate / 50;  // 20 ms
+  const uint64_t span = 7 * step;
+  uint64_t start_ts = end_ts > span ? end_ts - span : 0;
+  if (start_ts <= g_last_orient.accel_ts) start_ts = g_last_orient.accel_ts + 1;
+  if (start_ts > end_ts) start_ts = end_ts;
+  const uint64_t delta = (end_ts > start_ts) ? (end_ts - start_ts) / 7 : 0;
   const int32_t eff_gz = gz != 0 ? gz : -8192;
+  uint64_t last_ts = start_ts;
   for (int rep = 0; rep < 8; ++rep) {
     struct {
       HidEventHeader h;
       HidAccelerometerEventData e;
     } __attribute__((packed)) q{};
-    q.h.timestamp = base_ts + static_cast<uint64_t>(rep) * 480000ull;
+    uint64_t ts = (rep == 7) ? end_ts : (start_ts + static_cast<uint64_t>(rep) * delta);
+    if (ts < last_ts) ts = last_ts;
+    last_ts = ts;
+    q.h.timestamp = ts;
     q.h.sender = g_nodes[d.node].id;
     q.h.options = 0;
     q.h.event_count = 1;
@@ -1538,6 +1551,7 @@ void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
     q.e.sequence = ++g_last_orient.seq;
     hid_enqueue(d, &q, sizeof q);
   }
+  g_last_orient.accel_ts = last_ts;
 }
 
 void emit_device_orientation(HidService& d, uint32_t usage) {
@@ -2013,7 +2027,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
         gpu::close(g_conns[rq.kobj_data].type);
-      if (rq.id == 2828 || rq.id == 2821) out.u32(0);  // result
+      if (rq.id == 2828 || rq.id == 2821) {
+        size_t target = SIZE_MAX;
+        if (kind == Kobj::kIoObject && rq.kobj_data < g_nodes.size()) target = rq.kobj_data;
+        else if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) target = g_conns[rq.kobj_data].node;
+        if (target < g_nodes.size() && conforms(g_nodes[target], "IOHIDEventService")) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          if (HidService* h = hid_service(target)) replay_orientation_if_ready(*h);
+        }
+        out.u32(0);  // result
+      }
       return true;
     case 2831:  // io_service_get_busy_state
       out.u32(0);

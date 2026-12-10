@@ -98,5 +98,14 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 		}
 		assertUniqueRegNodeIDs(t, repaired)
 		assertHIDServices(t, repaired)
+		for _, sensor := range []string{"accelerometer", "motion", "orientation"} {
+			n := findRegNode(repaired, sensor)
+			if n == nil {
+				t.Fatalf("%s: missing %s after sanitizeRegistryFile", tc.model, sensor)
+			}
+			if v, i := n.props.get("SensorPropertyReportingState"); i < 0 || v != vNum(1) {
+				t.Fatalf("%s %s: SensorPropertyReportingState = %#v, want 1", tc.model, sensor, v)
+			}
+		}
 	}
 }

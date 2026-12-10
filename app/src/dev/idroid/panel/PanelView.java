@@ -13,6 +13,7 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
@@ -158,12 +159,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    private boolean isAutoRotateEnabled() {
+        try {
+            return Settings.System.getInt(getContext().getContentResolver(),
+                    Settings.System.ACCELEROMETER_ROTATION, 1) != 0;
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
     /**
-     * Updates physical device orientation from Android's gravity sensor (0..359 deg clockwise),
-     * rotating iOS even when a system overlay (such as Rotation Control) locks the Android window.
+     * Updates physical device orientation from Android's gravity sensor (0..359 deg clockwise).
+     * When Android auto-rotate is enabled, Display.getRotation() drives both the surface transform
+     * and iOS HID orientation in lockstep so they never diverge. When Android auto-rotate is locked
+     * (e.g. via Rotation Control), the gravity sensor still rotates iOS inside the fixed window.
      */
     void onPhysicalOrientationChanged(int degrees) {
         if (degrees < 0 || degrees >= 360) return;
+        if (isAutoRotateEnabled()) return;
         PanelLink targetLink = null;
         int sendQ = 0;
         int loggedRot = 0;
@@ -207,6 +220,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     : (height > width);
             if (natLand) q = (q + 1) & 3;
         }
+        boolean autoRotate = isAutoRotateEnabled();
         PanelLink targetLink = null;
         int sendQ = q;
         boolean winChanged;
@@ -218,13 +232,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             winChanged = (lastWindowRot != rot);
             lastWindowRot = rot;
-            if (winChanged) {
-                // Host window rotation explicitly changed (e.g. Rotation Control or tablet tilt):
-                // sync physical sensor rotation so stale rawSensorRot never overrides it back to 0.
+            if (winChanged || autoRotate) {
+                // Keep physical sensor rotation aligned with Display.getRotation() when auto-rotate
+                // is active or the host window explicitly rotated.
                 rawSensorRot = rot;
             }
             quarterTurns = q;
-            if (rawSensorRot >= 0) {
+            if (!autoRotate && rawSensorRot >= 0) {
                 deviceQuarterTurns = naturalLandscape ? ((rawSensorRot + 1) & 3) : rawSensorRot;
             } else {
                 deviceQuarterTurns = q;
