@@ -34,6 +34,7 @@
     <string name="device_kernel">Linux kernel</string>
     <string name="device_kernel_ok">%1$s</string>
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
+    <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>

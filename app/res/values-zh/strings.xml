@@ -32,6 +32,7 @@
     <string name="device_kernel">Linux 内核</string>
     <string name="device_kernel_ok">%1$s</string>
     <string name="device_kernel_bad">%1$s：需要 %2$s 或更新。系统更新也许能带来新内核。</string>
+    <string name="device_kernel_bad_pac">未找到具有所需 PAC 功能的内核。</string>
     <string name="device_memory">内存</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s：建议 8 GB。iOS 可能较慢，或被 Android 结束。</string>
