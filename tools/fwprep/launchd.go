@@ -17,7 +17,7 @@ import (
 // launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing
 // roots automatically re-prune from launchd.plist.orig on the next `fwprep data`
 // or `fwprep refresh`.
-const launchdPruneVersion = "p1-2-v8\n"
+const launchdPruneVersion = "p1-2-v9\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -236,6 +236,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
+	"com.apple.bluetoothd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
@@ -272,6 +273,7 @@ var launchdDisabledBins = map[string]bool{
 	"ACCHWComponentAuthService": true,
 	"findmybeaconingd":          true,
 	"mobilerepaird":             true,
+	"bluetoothd":                true,
 }
 
 // Daemons an earlier prune disabled that apps or the Home Screen turned out to need:
@@ -307,6 +309,8 @@ var launchdDisabledAppExtensions = []string{
 	"/System/Library/Frameworks/ContactsUI.framework/PlugIns/MonogramPosterExtension.appex",
 	"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex",
 	"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex",
+	"/Applications/Screen Time.app/PlugIns/ScreenTimeWidgetExtension.appex",
+	"/System/Library/PrivateFrameworks/ScreenTimeSettingsUI.framework/PlugIns/ScreenTimeWidgetExtension.appex",
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
@@ -346,7 +350,6 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.devicerecoveryassistant":        true,
 	"com.apple.dhcp6d":                         true,
 	"com.apple.sntpd":                          true,
-	"com.apple.bluetoothd":                     true,
 	"com.apple.wifid":                          true,
 	"com.apple.WirelessRadioManager":           true,
 	"com.apple.PerfPowerServices":              true,
@@ -401,6 +404,7 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
+	fmt.Printf("launchd: pruning launchd.plist (version %q)\n", launchdPruneVersion)
 	pruneLaunchdDoc(doc)
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)

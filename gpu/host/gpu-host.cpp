@@ -1057,7 +1057,6 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
-    surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1072,6 +1071,9 @@ class Host {
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
+    // Release shared surface blocks AFTER CONTEXT_CLOSE destroys all textures/buffers referencing
+    // them on reims-vgpu, preventing RGFX_STATUS_REFUSED (5) and leaked surface RAM regions.
+    surface_let_go_all(c);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
     blocks.swap(c.blocks);

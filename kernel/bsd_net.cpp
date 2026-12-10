@@ -2,6 +2,7 @@
 
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
+#include "proc.h"
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
@@ -300,18 +301,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  const int orig_level = level, orig_opt = opt;
+  const bool out_if = get && ((level == IPPROTO_IP && (opt == kIpOutIf || opt == 25 /*IP_BOUND_IF*/)) ||
+                              (level == IPPROTO_IPV6 && opt == 125 /*IPV6_BOUND_IF*/));
   bool nosigpipe = false;
   bool is_timeval = false;
+  bool is_linger = false;
+  bool is_sec_to_ms = false;
+  bool noop = false;
   if (level == 0xffff) {
     level = SOL_SOCKET;
     switch (opt) {
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
+      case 0x10: opt = SO_DONTROUTE; break;
       case 0x20: opt = SO_BROADCAST; break;
+      case 0x80: case 0x1080: opt = SO_LINGER; is_linger = true; break;
+      case 0x100: opt = SO_OOBINLINE; break;
       case 0x200: opt = SO_REUSEPORT; break;
+      case 0x400: case 0x800: opt = SO_TIMESTAMP; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
+      case 0x1003: opt = SO_SNDLOWAT; break;
+      case 0x1004: opt = SO_RCVLOWAT; break;
       case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
@@ -320,16 +332,183 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      // Darwin/NECP advisory & metadata socket options (libnetwork / NSURLSession):
+      case 0x0040:  // SO_USELOOPBACK
+      case 0x1020:  // SO_NREAD
+      case 0x1021:  // SO_NKE
+      case 0x1023:  // SO_NOADDRERR
+      case 0x1024:  // SO_NWRITE
+      case 0x1025:  // SO_REUSESHAREUID
+      case 0x1026:  // SO_NOTIFYCONFLICT
+      case 0x1082:  // SO_RANDOMPORT
+      case 0x1083:  // SO_NP_EXTENSIONS
+      case 0x1085:  // SO_DELEGATED
+      case 0x1086:  // SO_TRAFFIC_CLASS
+      case 0x1087:  // SO_DELEGATED_UUID
+      case 0x1088:  // SO_RECV_TRAFFIC_CLASS
+      case 0x1090:  // SO_PRIVILEGED_TRAFFIC_CLASS
+      case 0x1100:  // SO_DEFUNCTOK
+      case 0x1101:  // SO_ISDEFUNCT
+      case 0x1108:  // SO_RESTRICTIONS
+      case 0x1110:  // SO_NECP_CLIENTUUID
+      case 0x1111:  // SO_NECP_ATTRIBUTES
+      case 0x1112:  // SO_NUMRCVPKT
+      case 0x1116:  // SO_NET_SERVICE_TYPE
+      case 0x1118:  // SO_MARK_KNOWN_TRACKER
+      case 0x1119:  // SO_TRACKER_ATTRIBUTE
+      case 0x1120:  // SO_NECP_LISTENUUID
+        noop = true;
+        break;
+      default:
+        noop = false;
+        {
+          static std::atomic<uint32_t> s_unk{0};
+          if (s_unk.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("ikernel: unknown SOL_SOCKET opt %#x (%s, pid %d)", orig_opt, get ? "get" : "set", proc::self_pid());
+        }
+        return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 2: opt = IP_HDRINCL; break;
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 9: opt = IP_MULTICAST_IF; break;
+      case 10: opt = IP_MULTICAST_TTL; break;
+      case 11: opt = IP_MULTICAST_LOOP; break;
+      case 12: opt = IP_ADD_MEMBERSHIP; break;
+      case 13: opt = IP_DROP_MEMBERSHIP; break;
+      case 24: opt = IP_RECVTTL; break;
+      case 26: opt = IP_PKTINFO; break;
+      case 27: opt = IP_RECVTOS; break;
+      case 20:  // IP_RECVIF
+      case 23:  // IP_STRIPHDR
+      case 25:  // IP_BOUND_IF
+      case 28:  // IP_DONTFRAG
+      case 69:  // IP_NO_IFT_CELLULAR
+      case kIpOutIf:
+        if (!out_if) noop = true;
+        break;
+      default:
+        {
+          static std::atomic<uint32_t> s_unk{0};
+          if (s_unk.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("ikernel: unknown IPPROTO_IP opt %d (%s, pid %d)", orig_opt, get ? "get" : "set", proc::self_pid());
+        }
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;     // Darwin TCP_KEEPALIVE (seconds)
+      case 0x20: opt = TCP_USER_TIMEOUT; is_sec_to_ms = true; break;  // Darwin TCP_CONNECTIONTIMEOUT
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x201: opt = TCP_NOTSENT_LOWAT; break;
+      case 4:      // TCP_NOPUSH
+      case 5:      // TCP_NOOPT
+      case 0x80:   // TCP_RXT_CONNDROPTIME
+      case 0x100:  // TCP_RXT_FINDROP
+      case 0x103:  // TCP_SENDMOREACKS
+      case 0x104:  // TCP_ENABLE_ECN
+      case 0x105:  // TCP_FASTOPEN
+      case 0x106:  // TCP_CONNECTION_INFO
+      case 0x200:  // TCP_MEASURE_SND_BW
+      case 0x202:  // TCP_MEASURE_BW_BURST
+      case 0x203:  // TCP_PEER_PID
+      case 0x204:  // TCP_ADAPTIVE_READ_TIMEOUT
+      case 0x205:  // TCP_FASTOPEN_FORCE_HEURISTICS
+      case 0x206:  // TCP_ADAPTIVE_WRITE_TIMEOUT
+      case 0x207:  // TCP_SND_CONGESTION_ALGORITHM
+      case 0x208:  // TCP_ECN_MODE
+      case 0x209:  // TCP_KEEPALIVE_OFFLOAD
+        noop = true;
+        break;
+      default:
+        {
+          static std::atomic<uint32_t> s_unk{0};
+          if (s_unk.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("ikernel: unknown IPPROTO_TCP opt %#x (%s, pid %d)", orig_opt, get ? "get" : "set", proc::self_pid());
+        }
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 9: opt = IPV6_MULTICAST_IF; break;
+      case 10: opt = IPV6_MULTICAST_HOPS; break;
+      case 11: opt = IPV6_MULTICAST_LOOP; break;
+      case 12: opt = IPV6_ADD_MEMBERSHIP; break;
+      case 13: opt = IPV6_DROP_MEMBERSHIP; break;
+      case 27: opt = IPV6_V6ONLY; break;
+      case 35: opt = IPV6_RECVTCLASS; break;
+      case 36: opt = IPV6_TCLASS; break;
+      case 37: case 60: opt = IPV6_RECVHOPLIMIT; break;
+      case 19: case 61: opt = IPV6_RECVPKTINFO; break;
+      case 42:   // IPV6_PREFER_TEMPADDR
+      case 62:   // IPV6_RECVPATHMTU
+      case 125:  // IPV6_BOUND_IF
+      case 6969: // IPV6_NO_IFT_CELLULAR
+        if (!out_if) noop = true;
+        break;
+      default:
+        {
+          static std::atomic<uint32_t> s_unk{0};
+          if (s_unk.fetch_add(1, std::memory_order_relaxed) < 32)
+            logf("ikernel: unknown IPPROTO_IPV6 opt %d (%s, pid %d)", orig_opt, get ? "get" : "set", proc::self_pid());
+        }
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
+  }
+  if (noop) {
+    if (get && a[3] && a[4]) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      uint32_t n = std::min<uint32_t>(*len, 4096u);
+      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+      if (n) memset(gp<void>(a[3]), 0, n);
+    }
+    return Sys::ok();
+  }
+  if (is_linger) {
+    struct Linger { int32_t onoff; int32_t linger; };
+    if (!get) {
+      if (a[4] < sizeof(Linger) || !vm::range_in_guest(a[3], sizeof(Linger))) return Sys::fail(d::EINVAL_);
+      Linger dl{};
+      memcpy(&dl, gp<void>(a[3]), sizeof dl);
+      linger ll{dl.onoff, orig_opt == 0x1080 ? dl.linger : (dl.linger + 99) / 100};
+      return host(setsockopt(fd, level, opt, &ll, sizeof ll));
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(Linger) || !vm::range_in_guest(a[3], sizeof(Linger))) return Sys::fail(d::EINVAL_);
+    linger ll{};
+    socklen_t llen = sizeof ll;
+    if (getsockopt(fd, level, opt, &ll, &llen) < 0) return Sys::fail(d::err(errno));
+    Linger dl{ll.l_onoff, orig_opt == 0x1080 ? ll.l_linger : ll.l_linger * 100};
+    memcpy(gp<void>(a[3]), &dl, sizeof dl);
+    *len = sizeof dl;
+    return Sys::ok();
+  }
+  if (is_sec_to_ms) {
+    if (!get) {
+      if (a[4] < sizeof(int) || !vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EINVAL_);
+      int sec = *gp<int>(a[3]);
+      int ms = sec > 0 ? (sec > 2000000 ? 2000000000 : sec * 1000) : 0;
+      return host(setsockopt(fd, level, opt, &ms, sizeof ms));
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int) || !vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EINVAL_);
+    int ms = 0;
+    socklen_t llen = sizeof ms;
+    if (getsockopt(fd, level, opt, &ms, &llen) < 0) return Sys::fail(d::err(errno));
+    *gp<int>(a[3]) = ms / 1000;
+    *len = sizeof(int);
+    return Sys::ok();
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };

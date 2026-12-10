@@ -224,6 +224,16 @@ bool is_free(uint64_t addr, uint64_t len) {
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
+bool try_claim(uint64_t addr, uint64_t len) {
+  if (!range_in_guest(addr, len) || (addr & (kPage - 1))) return false;
+  Guard g;
+  uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
+  if (n == 0) return false;
+  if (first_used_in_range(p, n) != UINT64_MAX) return false;
+  set_range(p, n, true);
+  return true;
+}
+
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   uint64_t n = round_up(len) / kPage;
   if (n == 0) return 0;
@@ -321,14 +331,17 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     if (!addr) return 3;  // KERN_NO_SPACE
   } else if (!range_in_guest(addr, len) || (addr & (kPage - 1))) {
     return 1;  // KERN_INVALID_ADDRESS
-  } else if (!(flags & 0x4000) && !is_free(addr, len)) {
-    return 3;
+  } else if (!(flags & 0x4000)) {
+    if (!try_claim(addr, len)) return 3;
   }
+  const bool claimed = (flags & 1) || !(flags & 0x4000);
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    if (claimed) release(addr, len);
     return 3;
-  mark(addr, len, true);
+  }
+  if (!claimed) mark(addr, len, true);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
        (unsigned long long)len, flags, prot);
@@ -341,7 +354,12 @@ int protect(uint64_t a, uint64_t size, int prot) {
   if (!range_in_guest(addr, len)) return 1;
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  if (mprotect(reinterpret_cast<void*>(addr), len, prot) == 0) return 0;
+  static std::atomic<uint32_t> s_prot_err{0};
+  if (s_prot_err.fetch_add(1, std::memory_order_relaxed) < 32)
+    logf("ikernel: vm::protect(%#llx+%#llx, prot=%d) failed: %s",
+         (unsigned long long)addr, (unsigned long long)len, prot, strerror(errno));
+  return 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {

@@ -1093,8 +1093,11 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     done = true;
   } else if (whole && mi.path[0] == '/') {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
-    // memory entry without copy, private otherwise; code stays executable.
-    int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
+    // memory entry without copy, private otherwise; code stays executable. Open shared memory
+    // entries O_RDWR even when currently PROT_READ so Linux sets VM_MAYWRITE for later vm_protect.
+    int fd = -1;
+    if (mi.shared && !copy) fd = open(mi.path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = open(mi.path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = mi.prot;

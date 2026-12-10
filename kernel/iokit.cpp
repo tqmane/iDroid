@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "iokit.h"
+#include "proc.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -655,12 +656,34 @@ std::string path_of(int i, const std::string& plane) {
 
 bool matches(int i, const Value& m);
 
-bool prop_match(const Value& props, const Value& want) {
-  for (const auto& kv : want.dict) {
-    const Value* have = props.get(kv.first.c_str());
-    if (!have || !equal(*have, kv.second)) return false;
+bool value_subset_match(const Value& have, const Value& want) {
+  if (want.t == Value::kDict && have.t == Value::kDict) {
+    for (const auto& kv : want.dict) {
+      const Value* h = have.get(kv.first.c_str());
+      if (!h || !value_subset_match(*h, kv.second)) return false;
+    }
+    return true;
   }
-  return true;
+  if (want.t == Value::kDict && have.t == Value::kArray) {
+    for (const auto& el : have.arr)
+      if (value_subset_match(el, want)) return true;
+    return false;
+  }
+  if (want.t == Value::kArray && have.t == Value::kArray) {
+    for (const auto& w : want.arr) {
+      bool found = false;
+      for (const auto& h : have.arr)
+        if (value_subset_match(h, w)) { found = true; break; }
+      if (!found) return false;
+    }
+    return true;
+  }
+  return equal(have, want);
+}
+
+bool prop_match(const Value& props, const Value& want) {
+  if (want.t != Value::kDict) return false;
+  return value_subset_match(props, want);
 }
 
 bool matches(int i, const Value& m) {
@@ -717,7 +740,7 @@ bool matches(int i, const Value& m) {
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
     const Value* have = props.get(key);
-    if (!have || !equal(*have, kv.second)) return false;
+    if (!have || !value_subset_match(*have, kv.second)) return false;
   }
   return true;
 }
@@ -1107,8 +1130,8 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
-constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D, kUsagePageAppleVendor = 0xFF00;
-constexpr uint32_t kUsageTouchScreen = 0x04, kUsageStylus = 0x20, kUsageAccelerometer = 0x03, kUsageMotion = 0x09;
+constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D, kUsagePageSensor = 0x20, kUsagePageAppleVendor = 0xFF00;
+constexpr uint32_t kUsageTouchScreen = 0x04, kUsageStylus = 0x20, kUsageAccelerometer = 0x03, kUsageMotion = 0x09, kUsageSensorOrientation = 0x8A;
 
 struct HidService {
   int node = -1;
@@ -1502,7 +1525,8 @@ void replay_orientation_if_ready(HidService& h) {
   if (h.usage_page == kUsagePageAppleVendor && h.usage == kUsageAccelerometer) {
     emit_accelerometer(h, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz);
     emit_device_orientation(h, g_last_orient.usage);
-  } else if (h.usage_page == kUsagePageAppleVendor && h.usage == kUsageMotion) {
+  } else if ((h.usage_page == kUsagePageAppleVendor && h.usage == kUsageMotion) ||
+             (h.usage_page == kUsagePageSensor && h.usage == kUsageSensorOrientation)) {
     emit_device_orientation(h, g_last_orient.usage);
   }
 }
@@ -1544,13 +1568,20 @@ void input_from_host(const hostlink::Input& in) {
     g_last_orient.gx = in.gx;
     g_last_orient.gy = in.gy;
     g_last_orient.gz = in.gz;
-    if (HidService* acc = hid_service_for(kUsagePageAppleVendor, kUsageAccelerometer)) {
-      emit_accelerometer(*acc, in.gx, in.gy, in.gz);
-      emit_device_orientation(*acc, in.a);
+    size_t delivered = 0;
+    for (auto& svc : g_hid) {
+      if (svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageAccelerometer) {
+        emit_accelerometer(svc, in.gx, in.gy, in.gz);
+        emit_device_orientation(svc, in.a);
+        ++delivered;
+      } else if ((svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageMotion) ||
+                 (svc.usage_page == kUsagePageSensor && svc.usage == kUsageSensorOrientation)) {
+        emit_device_orientation(svc, in.a);
+        ++delivered;
+      }
     }
-    if (HidService* mot = hid_service_for(kUsagePageAppleVendor, kUsageMotion)) {
-      emit_device_orientation(*mot, in.a);
-    }
+    logf("ikernel: HID orientation usage=%u gx=%d gy=%d gz=%d delivered=%zu/%zu",
+         in.a, in.gx, in.gy, in.gz, delivered, g_hid.size());
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   }
@@ -1975,7 +2006,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(node);
+        HidService* hs = hid_service(node);
+        logf("ikernel: HID open node=%s page=%#x usage=%#x (pid %d)",
+             g_nodes[node].name.c_str(), hs->usage_page, hs->usage, proc::self_pid());
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -2208,9 +2241,79 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // hang waiting for the next wake instead of activating immediately.
         oscal[0] = 1;
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
-        // IOHIDEventServiceUserClient: 0 open(options), 1 close. Nothing here answers
-        // copyEvent or takes element values.
-        if (selector > 1) { out.ret = kIOReturnUnsupported; return true; }
+        // IOHIDEventServiceUserClient:
+        //   0: open(options)
+        //   1: close(options)
+        //   2: copyEvent(eventType, matchingValue, options) -> serialized IOHIDEvent (OOL/inband)
+        //   3: setElementValue(usagePage, usage, value)
+        //   4: copyMatchingEvent(matchingDict) -> serialized IOHIDEvent (OOL/inband)
+        if (selector == 0 || selector == 1 || selector == 3) {
+          inband_out = 0;
+        } else if (selector == 2 || selector == 4) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          const HidService* hs = hid_service(cn.node);
+          uint32_t ev_type = (selector == 2 && !scalars.empty()) ? static_cast<uint32_t>(scalars[0]) : 0;
+          if (ev_type == 0) {
+            if (hs->usage_page == kUsagePageAppleVendor && hs->usage == kUsageAccelerometer) ev_type = 13;
+            else if ((hs->usage_page == kUsagePageAppleVendor && hs->usage == kUsageMotion) ||
+                     (hs->usage_page == kUsagePageSensor && hs->usage == kUsageSensorOrientation))
+              ev_type = 10;
+          }
+          std::vector<uint8_t> ev;
+          if (ev_type == 10) {
+            struct {
+              HidEventHeader h;
+              HidOrientationEventData e;
+            } __attribute__((packed)) q{};
+            q.h.timestamp = mach_time_of(0);
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 10;
+            q.e.usage = g_last_orient.usage ? g_last_orient.usage : 1;
+            q.e.orientation_type = 1;
+            ev.resize(sizeof q);
+            memcpy(ev.data(), &q, sizeof q);
+          } else if (ev_type == 13) {
+            struct {
+              HidEventHeader h;
+              HidAccelerometerEventData e;
+            } __attribute__((packed)) q{};
+            q.h.timestamp = mach_time_of(0);
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 13;
+            q.e.x = g_last_orient.gx;
+            q.e.y = g_last_orient.gy;
+            q.e.z = g_last_orient.gz != 0 ? g_last_orient.gz : -8192;
+            q.e.sequence = ++g_last_orient.seq;
+            ev.resize(sizeof q);
+            memcpy(ev.data(), &q, sizeof q);
+          } else {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          if (ool_addr && ool_out) {
+            if (ev.size() > ool_out || !vm::range_in_guest(ool_addr, ev.size())) {
+              out.ret = kIOReturnBadArgument;
+              return true;
+            }
+            memcpy(reinterpret_cast<void*>(ool_addr), ev.data(), ev.size());
+            ool_written = ev.size();
+            inband_out = 0;
+          } else {
+            if (ev.size() > inband_out) {
+              out.ret = kIOReturnNoSpace;
+              return true;
+            }
+            obytes = std::move(ev);
+            inband_out = static_cast<uint32_t>(obytes.size());
+          }
+        } else {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;

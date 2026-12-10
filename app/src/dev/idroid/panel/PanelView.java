@@ -13,6 +13,7 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.MotionEvent;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * display rotation to iOS's IOKit HID digitizer and motion services.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
+    private static final String TAG = "iDroid";
     private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = (float) DeviceConfig.PANEL_WIDTH / DeviceConfig.PANEL_HEIGHT;
     private static final int MAX_FINGERS = 5;
@@ -51,6 +53,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Matrix frameMatrix = new Matrix();
     private boolean surfaceReady;      // guarded by lock
     private int quarterTurns;          // guarded by lock: window/display transform (0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW)
+    private int lastWindowRot = -1;    // guarded by lock: last Display.getRotation() seen
     private int rawSensorRot = -1;     // guarded by lock: physical gravity rotation before natural-landscape offset
     private int deviceQuarterTurns = -1; // guarded by lock: physical orientation sent to iOS HID
     private boolean naturalLandscape;  // guarded by lock: true when ROTATION_0 is landscape
@@ -163,12 +166,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (degrees < 0 || degrees >= 360) return;
         PanelLink targetLink = null;
         int sendQ = 0;
+        int loggedRot = 0;
         synchronized (lock) {
             if (rawSensorRot >= 0) {
                 int center = ((4 - rawSensorRot) & 3) * 90;
                 int diff = Math.abs(degrees - center);
                 if (diff > 180) diff = 360 - diff;
-                if (diff <= 65) return;
+                if (diff <= 50) return;
             }
             int rot;
             if (degrees >= 315 || degrees < 45) rot = Surface.ROTATION_0;
@@ -176,6 +180,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             else if (degrees < 225) rot = Surface.ROTATION_180;
             else rot = Surface.ROTATION_90;
             rawSensorRot = rot;
+            loggedRot = rot;
             int q = naturalLandscape ? ((rot + 1) & 3) : rot;
             deviceQuarterTurns = q;
             if (q != lastSentQuarterTurns && link != null) {
@@ -184,7 +189,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 targetLink = link;
             }
         }
-        if (targetLink != null) targetLink.orientation(sendQ);
+        if (targetLink != null) {
+            Log.i(TAG, "orientation(sensor): deg=" + degrees + " rawRot=" + loggedRot + " sendQ=" + sendQ);
+            targetLink.orientation(sendQ);
+        }
     }
 
     private int updateQuarterTurns(int width, int height) {
@@ -201,11 +209,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         PanelLink targetLink = null;
         int sendQ = q;
+        boolean winChanged;
         synchronized (lock) {
             if (haveSize) {
                 naturalLandscape = natLand;
             } else if (naturalLandscape) {
                 q = (q + 1) & 3;
+            }
+            winChanged = (lastWindowRot != rot);
+            lastWindowRot = rot;
+            if (winChanged) {
+                // Host window rotation explicitly changed (e.g. Rotation Control or tablet tilt):
+                // sync physical sensor rotation so stale rawSensorRot never overrides it back to 0.
+                rawSensorRot = rot;
             }
             quarterTurns = q;
             if (rawSensorRot >= 0) {
@@ -214,12 +230,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 deviceQuarterTurns = q;
             }
             sendQ = deviceQuarterTurns;
-            if (sendQ != lastSentQuarterTurns && link != null) {
+            if ((sendQ != lastSentQuarterTurns || winChanged) && link != null) {
                 lastSentQuarterTurns = sendQ;
                 targetLink = link;
             }
         }
-        if (targetLink != null) targetLink.orientation(sendQ);
+        if (targetLink != null) {
+            Log.i(TAG, "orientation(window): size=" + width + "x" + height + " displayRot=" + rot
+                    + " quarterTurns=" + q + " sendQ=" + sendQ + " natLand=" + natLand);
+            targetLink.orientation(sendQ);
+        }
         return q;
     }
 
@@ -466,6 +486,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onConnection(PanelLink source, boolean isConnected) {
+        if (isConnected && source != null) {
+            int q;
+            synchronized (lock) {
+                if (source == this.link) {
+                    q = deviceQuarterTurns >= 0 ? deviceQuarterTurns : quarterTurns;
+                    lastSentQuarterTurns = q;
+                } else {
+                    q = -1;
+                }
+            }
+            if (q >= 0) { Log.i(TAG, "orientation(connect): sendQ=" + q); source.orientation(q); }
+        }
         synchronized (lock) {
             if (link != source) return;
             long now = SystemClock.uptimeMillis();

@@ -61,5 +61,7 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+// Marks that the GPU wrote to surface `id` (advances its shared seed as IOSurface kext writes do).
+void bump_seed(uint32_t id);
 
 }  // namespace idroid::iosurface

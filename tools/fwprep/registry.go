@@ -291,6 +291,7 @@ var removed = map[string]bool{"xART": true}
 //     CoreBrightness through CABrightnessControl / IOMobileFramebufferShim as on iPhone.
 var droppedDTNodes = []string{
 	"wlan",
+	"bluetooth",
 	"baseband",
 	"dispext0",
 	"dcpext",
@@ -942,7 +943,7 @@ func makeRegistry(devicetree, out string) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "4\n"
+const registryVersion = "6\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -954,25 +955,38 @@ const (
 )
 
 // refreshRegistry makes the root's registry again when an older fwprep made it: from the
-// kept device tree, from a downloaded tree, or by updating the battery service in place.
+// kept device tree, from a downloaded tree, or by upgrading the existing registry.bin in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err == nil && string(stamp) == registryVersion {
+		fmt.Printf("registry: up to date (version %q)\n", string(stamp))
 		return false, nil
 	}
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
+	fmt.Printf("registry: upgrading from stamp=%q to %q (tree=%q)\n", string(stamp), registryVersion, tree)
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
+		fmt.Println("registry: rebuilding from retained DeviceTree")
 		return true, writeRegistry(dir, dt, nil)
 	}
 	if tree != "" {
+		fmt.Printf("registry: rebuilding from %s\n", tree)
 		return true, installRegistry(root, tree)
 	}
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
+	}
+	regPath := filepath.Join(dir, registryFile)
+	if _, statErr := os.Stat(regPath); statErr == nil {
+		fmt.Println("registry: sanitizing and upgrading registry.bin in place")
+		if err := sanitizeRegistryFile(regPath); err == nil {
+			return true, writeRegistryFile(filepath.Join(dir, registryStamp), []byte(registryVersion))
+		} else {
+			fmt.Printf("registry: binary sanitize failed (%v), trying legacy migration\n", err)
+		}
 	}
 	switch string(stamp) {
 	case "", "1\n", "2\n", "3\n":
@@ -1071,21 +1085,37 @@ func makeHIDNode(name, product string, page, usage uint64, extra vDict, id *ids)
 
 func defaultHIDServices(id *ids) []*regNode {
 	return []*regNode{
-		makeHIDNode("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}, id),
+		makeHIDNode("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{
+			{"DisplayIntegrated", vBool(true)},
+			{"LocationID", vNum(0x101)},
+		}, id),
 		makeHIDNode("stylus", "Apple Pencil", 0x0D, 0x20, vDict{
 			{"DisplayIntegrated", vBool(true)},
+			{"Authenticated", vBool(true)},
+			{"LocationID", vNum(0x102)},
 			{"DeviceUsagePairs", vArray{
 				vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
 				vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
 			}},
 		}, id),
-		makeHIDNode("buttons", "Buttons", 0x0C, 0x01, nil, id),
-		makeHIDNode("accelerometer", "Accelerometer", 0xFF00, 0x03, nil, id),
+		makeHIDNode("buttons", "Buttons", 0x0C, 0x01, vDict{
+			{"LocationID", vNum(0x103)},
+		}, id),
+		makeHIDNode("accelerometer", "Accelerometer", 0xFF00, 0x03, vDict{
+			{"LocationID", vNum(0x104)},
+			{"ReportInterval", vNum(10000)},
+		}, id),
 		makeHIDNode("motion", "Motion", 0xFF00, 0x09, vDict{
+			{"LocationID", vNum(0x105)},
+			{"ReportInterval", vNum(10000)},
 			{"DeviceUsagePairs", vArray{
 				vDict{{"DeviceUsagePage", vNum(0xFF00)}, {"DeviceUsage", vNum(0x09)}},
 				vDict{{"DeviceUsagePage", vNum(0x20)}, {"DeviceUsage", vNum(0x8A)}},
 			}},
+		}, id),
+		makeHIDNode("orientation", "Device Orientation", 0x20, 0x8A, vDict{
+			{"LocationID", vNum(0x106)},
+			{"ReportInterval", vNum(10000)},
 		}, id),
 	}
 }
@@ -1104,12 +1134,15 @@ func ensureHIDServices(root *regNode, id *ids) {
 	if platform == nil {
 		return
 	}
-	existing := map[string]bool{}
-	for _, c := range platform.children {
-		existing[c.name] = true
+	existingIdx := map[string]int{}
+	for i, c := range platform.children {
+		existingIdx[c.name] = i
 	}
 	for _, h := range defaultHIDServices(id) {
-		if !existing[h.name] {
+		if idx, ok := existingIdx[h.name]; ok {
+			h.id = platform.children[idx].id
+			platform.children[idx] = h
+		} else {
 			platform.children = append(platform.children, h)
 		}
 	}

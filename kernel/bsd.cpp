@@ -195,7 +195,7 @@ Sys do_mmap(const uint64_t* a) {
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
-  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
+  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::try_claim(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
     addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
     if (!addr) return Sys::fail(d::ENOMEM_);
@@ -1494,8 +1494,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
-             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+        logf("ikernel: terminate_with_payload: pid %d ends pid %d (ns %llu code %#llx): %s",
+             proc::self_pid(), static_cast<int32_t>(a[0]),
+             (unsigned long long)a[1], (unsigned long long)a[2], str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

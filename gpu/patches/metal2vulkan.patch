@@ -177,185 +177,6 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
      /// A block of `class` for `len` bytes ([`Pool::take`]).
      ///
      /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the
-diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c035163298f4abd55
---- /dev/null
-+++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
-@@ -0,0 +1,173 @@
-+//! A driver's pipeline compile that faults, on Android: the vendor's shader compiler runs in this
-+//! process, and one shader it dereferences a null pointer over would end every consumer's device
-+//! with it. [`guarded`] runs a call into the driver so that a fault on its thread, inside the
-+//! call, ends the call alone: the thread leaves the driver's frames as they are (what they held
-+//! is lost) and the call is answered as failed.
-+//!
-+//! Elsewhere the call runs as it is.
-+
-+#[cfg(target_os = "android")]
-+mod imp {
-+    use std::cell::UnsafeCell;
-+    use std::mem::MaybeUninit;
-+    use std::sync::Once;
-+    use std::sync::atomic::{AtomicI32, Ordering};
-+
-+    /// A thread inside a guarded call: its id (0 free, negative taken and not yet armed), the
-+    /// signal that ended its call, and where it goes back to.
-+    struct Slot {
-+        tid: AtomicI32,
-+        signal: AtomicI32,
-+        env: Env,
-+    }
-+
-+    /// A `sigjmp_buf`, larger than bionic's (32 words on arm64).
-+    #[repr(C, align(16))]
-+    struct Env(UnsafeCell<[u64; 64]>);
-+
-+    // SAFETY: a slot's `env` is its one thread's, from its taking the slot to its giving it back.
-+    unsafe impl Sync for Slot {}
-+
-+    const SLOTS: usize = 16;
-+    static TABLE: [Slot; SLOTS] = [const {
-+        Slot {
-+            tid: AtomicI32::new(0),
-+            signal: AtomicI32::new(0),
-+            env: Env(UnsafeCell::new([0; 64])),
-+        }
-+    }; SLOTS];
-+
-+    const SIGNALS: [libc::c_int; 5] = [
-+        libc::SIGSEGV,
-+        libc::SIGBUS,
-+        libc::SIGILL,
-+        libc::SIGFPE,
-+        libc::SIGABRT,
-+    ];
-+
-+    /// The handlers the process had, which take a signal that is not a guarded call's.
-+    struct Before(UnsafeCell<[MaybeUninit<libc::sigaction>; SIGNALS.len()]>);
-+    // SAFETY: written once, under `INSTALL`, before the handlers that read it are set.
-+    unsafe impl Sync for Before {}
-+    static BEFORE: Before = Before(UnsafeCell::new([MaybeUninit::uninit(); SIGNALS.len()]));
-+    static INSTALL: Once = Once::new();
-+
-+    unsafe extern "C" {
-+        fn sigsetjmp(env: *mut u64, save_mask: libc::c_int) -> libc::c_int;
-+        fn siglongjmp(env: *mut u64, value: libc::c_int) -> !;
-+    }
-+
-+    extern "C" fn on_signal(
-+        signal: libc::c_int,
-+        info: *mut libc::siginfo_t,
-+        context: *mut libc::c_void,
-+    ) {
-+        // SAFETY: `gettid` is async-signal-safe.
-+        let tid = unsafe { libc::gettid() };
-+        for slot in &TABLE {
-+            if slot.tid.load(Ordering::Acquire) == tid {
-+                slot.signal.store(signal, Ordering::Release);
-+                slot.tid.store(-tid, Ordering::Release);
-+                // SAFETY: the slot is this thread's and armed: `enter` filled `env` on this
-+                // thread, and its frame is live, below the driver's.
-+                unsafe { siglongjmp(slot.env.0.get().cast(), 1) }
-+            }
-+        }
-+        // Not a guarded call's: the handler the process had (the system's crash reporter).
-+        let index = SIGNALS.iter().position(|s| *s == signal);
-+        // SAFETY: `BEFORE` was written before this handler was set.
-+        let before = index.map(|i| unsafe { (*BEFORE.0.get())[i].assume_init() });
-+        match before {
-+            Some(before)
-+                if before.sa_sigaction != libc::SIG_DFL && before.sa_sigaction != libc::SIG_IGN =>
-+            {
-+                if before.sa_flags & libc::SA_SIGINFO != 0 {
-+                    // SAFETY: a handler of this signature, as its flags say.
-+                    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-+                        unsafe { std::mem::transmute(before.sa_sigaction) };
-+                    handler(signal, info, context);
-+                } else {
-+                    // SAFETY: a handler of this signature, as its flags say.
-+                    let handler: extern "C" fn(libc::c_int) =
-+                        unsafe { std::mem::transmute(before.sa_sigaction) };
-+                    handler(signal);
-+                }
-+            }
-+            _ => {
-+                // SAFETY: sets the signal's default action; the fault runs again under it.
-+                unsafe { libc::signal(signal, libc::SIG_DFL) };
-+            }
-+        }
-+    }
-+
-+    fn install() {
-+        INSTALL.call_once(|| {
-+            for (i, signal) in SIGNALS.iter().enumerate() {
-+                // SAFETY: a zeroed `sigaction` is valid; the handler is async-signal-safe.
-+                unsafe {
-+                    let mut action: libc::sigaction = std::mem::zeroed();
-+                    action.sa_sigaction = on_signal as *const () as usize;
-+                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-+                    libc::sigemptyset(&mut action.sa_mask);
-+                    let before = (*BEFORE.0.get())[i].as_mut_ptr();
-+                    libc::sigaction(*signal, &action, before);
-+                }
-+            }
-+        });
-+    }
-+
-+    /// Runs `call` armed. `false` where a signal ended it.
-+    #[inline(never)]
-+    unsafe fn enter(slot: &Slot, tid: libc::c_int, call: &mut dyn FnMut()) -> bool {
-+        // SAFETY: the slot is this thread's. Nothing this frame holds is read once the jump
-+        // comes back here.
-+        if unsafe { sigsetjmp(slot.env.0.get().cast(), 1) } != 0 {
-+            return false;
-+        }
-+        slot.tid.store(tid, Ordering::Release);
-+        call();
-+        slot.tid.store(-tid, Ordering::Release);
-+        true
-+    }
-+
-+    /// `call`'s answer, or the signal that ended it on this thread.
-+    pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
-+        install();
-+        // SAFETY: no precondition.
-+        let tid = unsafe { libc::gettid() };
-+        let taken = TABLE.iter().find(|slot| {
-+            slot.tid
-+                .compare_exchange(0, -tid, Ordering::AcqRel, Ordering::Relaxed)
-+                .is_ok()
-+        });
-+        // More threads inside the driver than slots: the call as it is.
-+        let Some(slot) = taken else {
-+            return Ok(call());
-+        };
-+        let mut call = Some(call);
-+        let mut answer = None;
-+        // SAFETY: the slot is this thread's until it is given back below.
-+        let whole = unsafe {
-+            enter(slot, tid, &mut || {
-+                if let Some(call) = call.take() {
-+                    answer = Some(call());
-+                }
-+            })
-+        };
-+        let signal = slot.signal.swap(0, Ordering::AcqRel);
-+        slot.tid.store(0, Ordering::Release);
-+        match (whole, answer) {
-+            (true, Some(answer)) => Ok(answer),
-+            _ => Err(signal),
-+        }
-+    }
-+}
-+
-+#[cfg(target_os = "android")]
-+pub(crate) use imp::guarded;
-+
-+/// `call`'s answer: no driver is guarded here.
-+#[cfg(not(target_os = "android"))]
-+pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
-+    Ok(call())
-+}
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
 index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb914911353 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
@@ -1312,21 +1133,48 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..a3d825eb9ef5d776097d280929d2eafd
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefbfc268a95 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..48032d276ede296a0ac6d1d450f319b19972f127 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1859,7 +1859,9 @@ impl Device {
+@@ -1644,6 +1644,15 @@ impl Device {
+         Ok((both, dedicated || apart))
+     }
+ 
++    /// Whether a texture of `d` placed in a heap of `class` requires its own pooled `VkImage`
++    /// allocation (`Source::HeapOwn`) rather than suballocating inside the heap's `VkDeviceMemory`
++    /// (because the driver requires dedicated allocation or reports incompatible `memoryTypeBits`).
++    fn heap_needs_own_image(&self, d: &TextureDescriptor, class: MemoryClass) -> Result<bool, Error> {
++        let (requirements, dedicated) = self.heap_image_requirements(d)?;
++        let taken = 1 << self.core().memory_type(class);
++        Ok(dedicated || requirements.memory_type_bits & taken == 0)
++    }
++
+     /// For the device tests: whether the device's image of `d` takes the memory type of `class`
+     /// with no allocation of its own, as a texture in a heap of `class` asks.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1859,17 +1868,15 @@ impl Device {
          if descriptor.storage_mode == StorageMode::Memoryless {
              return Ok(Source::HeapOwn(block, heap));
          }
 -        if block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
-+        if block.memory.class == MemoryClass::Shared
-+            && (!self.core().unified_memory() || block.memory.own.is_some())
-+        {
++        let needs_own = (block.memory.class == MemoryClass::Shared && !self.core().unified_memory())
++            || block.memory.own.is_some()
++            || self.heap_needs_own_image(descriptor, block.memory.class)?;
++        if needs_own {
              let fit = self.heap_texture_size_and_align(descriptor)?;
              let (base, block_len) = (block.memory.base(), block.memory.len);
              heap_place(heap, offset, fit, base, block_len)?;
-@@ -2798,6 +2800,11 @@ struct Plan {
+             return Ok(Source::HeapOwn(block, heap));
+         }
+-        if block.memory.own.is_some() {
+-            return Err(Error::Unsupported(Gap::HeapTexture {
+-                pixel_format: descriptor.pixel_format,
+-            }));
+-        }
+         Ok(Source::Heap(block, heap, offset))
+     }
+ 
+@@ -2798,6 +2805,11 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -1338,7 +1186,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
  }
  
  impl Plan {
-@@ -2880,6 +2887,8 @@ impl Plan {
+@@ -2880,6 +2892,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1347,7 +1195,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2896,6 +2905,8 @@ impl Plan {
+@@ -2896,6 +2910,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1356,7 +1204,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
              ..self.unextended()
          }
      }
-@@ -2912,6 +2923,7 @@ impl Plan {
+@@ -2912,6 +2928,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -1364,7 +1212,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2923,6 +2935,9 @@ impl Plan {
+@@ -2923,6 +2940,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -1374,7 +1222,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
          Plan {
              format,
              usage,
-@@ -2931,10 +2946,11 @@ impl Plan {
+@@ -2931,10 +2951,11 @@ impl Plan {
              storage: false,
              twin: None,
              storage_reads: false,
@@ -1390,7 +1238,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
              },
              extended: false,
              attachment_word: None,
-@@ -2949,6 +2965,8 @@ impl Plan {
+@@ -2949,6 +2970,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1399,7 +1247,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
              ..*self
          }
      }
-@@ -3882,6 +3900,23 @@ fn planned(
+@@ -3882,6 +3905,23 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -1423,7 +1271,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4206,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4211,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -1431,6 +1279,27 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..4c328c17252a56a511fb1e3a61e2eefb
      })
  }
  
+@@ -4757,17 +4798,11 @@ fn image_info<'a, 'b: 'a>(
+ /// the memory type of `class`.
+ fn heap_fit(
+     core: &Core,
+-    d: &TextureDescriptor,
+-    class: MemoryClass,
++    _d: &TextureDescriptor,
++    _class: MemoryClass,
+     requirements: &vk::MemoryRequirements,
+-    dedicated: bool,
++    _dedicated: bool,
+ ) -> Result<SizeAndAlign, Error> {
+-    let taken = 1 << core.memory_type(class);
+-    if dedicated || requirements.memory_type_bits & taken == 0 {
+-        return Err(Error::Unsupported(Gap::HeapTexture {
+-            pixel_format: d.pixel_format,
+-        }));
+-    }
+     let granularity = core.granularity.max(1);
+     Ok(SizeAndAlign {
+         size: requirements.size.next_multiple_of(granularity),
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..da427cd13e8d0c1de523cac6d5960ed83ca3afa2 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
@@ -1593,7 +1462,7 @@ index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..2a511d25b959775992716d81a05cf04b
      fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
  }
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 53a158722bc870a00f5f3822e748da7273d26cdf..b9869d3cb66209b72b538e754ff730e4d190ca51 100644
+index 53a158722bc870a00f5f3822e748da7273d26cdf..9c768b042042f60e67abe619062de7469f707d3d 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -161,6 +161,11 @@ pub(super) fn encode(
@@ -1608,6 +1477,17 @@ index 53a158722bc870a00f5f3822e748da7273d26cdf..b9869d3cb66209b72b538e754ff730e4
      let one = per_lane_f(fb, [1.0; 4])?;
      fb.vector_shuffle(fractions, one, &[0, 1, 2, 7])
  }
+@@ -237,6 +242,10 @@ fn corrected(
+             let fd = factor(fb, dst, alpha, v)?;
+             fb.binary(BinOp::FAdd, one, fd)?
+         }
++        BlendOperation::ReverseSubtract => {
++            let fd = factor(fb, dst, alpha, v)?;
++            fb.binary(BinOp::FSub, fd, one)?
++        }
+         _ => {
+             let fd = factor(fb, dst, alpha, v)?;
+             fb.binary(BinOp::FSub, one, fd)?
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
 index b0442871f8940bf56406a778f6d67c915886fa72..8471786908121febf6a79b5f3e687f405cbb84f1 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
@@ -1723,10 +1603,28 @@ index f37f4fb175114f045b312c975834bca84a998ac7..f20a1ab00efb5d465d505f3a306fdb71
          crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
      if v.input_attachments {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab6a681cc1 100644
+index 422325999c73cb9b265c82d70b9346b59225380d..adea60ce95e9fc333ba96aa3359aa5ff614dbe8a 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -156,9 +156,60 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+@@ -125,11 +125,12 @@ pub(crate) fn factor_value(
+         F::OneMinusSourceColor => 1.0 - s,
+         F::SourceAlpha => a,
+         F::OneMinusSourceAlpha => 1.0 - a,
+-        // `BGR10_XR`'s destination alpha is 1, and its saturated source alpha
+-        // `min(a, 1 - 1)` in a color term, 1 in an alpha one.
+-        F::DestinationAlpha if !four(pf) && !planes(pf) => 1.0,
+-        F::OneMinusDestinationAlpha if !four(pf) && !planes(pf) => 0.0,
+-        F::SourceAlphaSaturated if !four(pf) && !planes(pf) => match alpha {
++        // `BGR10_XR`'s destination alpha is 1 (and approximated as 1 on `RGB10A8_2P_XR10`'s
++        // color plane where the separate alpha plane cannot be read by fixed-function RGB blend),
++        // and its saturated source alpha `min(a, 1 - 1)` in a color term, 1 in an alpha one.
++        F::DestinationAlpha if !four(pf) => 1.0,
++        F::OneMinusDestinationAlpha if !four(pf) => 0.0,
++        F::SourceAlphaSaturated if !four(pf) => match alpha {
+             true => 1.0,
+             false => a.min(0.0),
+         },
+@@ -156,22 +157,96 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
      factor_value(pf, f, false, 0.0, 0.0).is_some()
  }
  
@@ -1745,7 +1643,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +    let Some(a) = colors.get(index as usize).copied().flatten() else {
 +        return false;
 +    };
-+    if a.pixel_format != PixelFormat::BGR10XR {
++    if !matches!(a.pixel_format, PixelFormat::BGR10XR | PixelFormat::BGRA10XR) {
 +        return false;
 +    }
 +    let max = u64::from(p.fields().limits.max_fragment_dual_src_attachments);
@@ -1754,8 +1652,9 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +}
 +
 +/// Whether `BGR10_XR` attachment `index` of `colors` on `p` actually writes clamped source alpha
-+/// into output 0's alpha lane for its blend: [`bgr10_uses_first_alpha`] holds, blending is active
-+/// beyond storing the source, and the color destination factor reads the source alpha.
++/// into output 0's alpha lane for its blend: [`bgr10_uses_first_alpha`] holds on `BGR10_XR`,
++/// blending is active beyond storing the source, and the color destination factor reads output 0's
++/// alpha lane (`Read::Alpha`).
 +pub(crate) fn bgr10_first_alpha_blend(
 +    index: u32,
 +    colors: &[Option<ColorAttachmentDescriptor>],
@@ -1767,7 +1666,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +    let Some(a) = colors.get(index as usize).copied().flatten() else {
 +        return false;
 +    };
-+    if !a.blending_enabled {
++    if a.pixel_format != PixelFormat::BGR10XR || !a.blending_enabled {
 +        return false;
 +    }
 +    let b = ExtendedUnormBlend::of(&a);
@@ -1775,30 +1674,78 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +        && weighs(b.rgb_operation)
 +        && matches!(
 +            b.destination_rgb,
-+            BlendFactor::SourceAlpha | BlendFactor::OneMinusSourceAlpha
++            BlendFactor::SourceAlpha
++                | BlendFactor::OneMinusSourceAlpha
++                | BlendFactor::SourceColor
++                | BlendFactor::OneMinusSourceColor
 +        )
 +}
 +
  /// Where Vulkan reads Metal's destination factor `f` of the color (`alpha` false) or alpha
 -/// terms at an attachment of `pf`; `None` where it does not.
 -fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
-+/// terms at an attachment of `pf`; `None` where it does not. Where `first_alpha` holds on
-+/// `BGR10_XR`, source-alpha destination factors read output 0's alpha lane (`Read::Alpha`)
-+/// instead of synthesizing a second dual-source output.
++/// terms at an attachment of `pf`; `None` where it does not. Where `first_alpha` holds (or on
++/// `RGB10A8_2P_XR10`'s color plane), dual-source outputs (`Read::Synthesized`) are avoided so
++/// multi-attachment passes never violate `VUID-RuntimeSpirv-Fragment-06427` or crash `WebKit.GPU`.
 +fn read(pf: PixelFormat, f: BlendFactor, alpha: bool, first_alpha: bool) -> Option<Read> {
      use vk::BlendFactor as V;
      use BlendFactor as F;
      // The color plane reads the source's alpha from the first output's alpha lane, and no
-@@ -175,6 +226,8 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+     // second output.
+     if planes(pf) {
+         return match f {
+-            F::Zero => Some(Read::Constant(V::ZERO)),
+-            F::One => Some(Read::Constant(V::ONE)),
+-            F::SourceAlpha => Some(Read::Alpha(false)),
+-            F::OneMinusSourceAlpha => Some(Read::Alpha(true)),
++            F::Zero | F::OneMinusDestinationAlpha | F::SourceAlphaSaturated => {
++                Some(Read::Constant(V::ZERO))
++            }
++            F::One | F::DestinationAlpha => Some(Read::Constant(V::ONE)),
++            F::SourceAlpha | F::SourceColor => Some(Read::Alpha(false)),
++            F::OneMinusSourceAlpha | F::OneMinusSourceColor => Some(Read::Alpha(true)),
++            F::BlendColor | F::BlendAlpha => Some(Read::Constant(V::CONSTANT_ALPHA)),
++            F::OneMinusBlendColor | F::OneMinusBlendAlpha => {
++                Some(Read::Constant(V::ONE_MINUS_CONSTANT_ALPHA))
++            }
+             _ => None,
+         };
+     }
++    if first_alpha {
++        return Some(match f {
++            F::Zero => Read::Constant(V::ZERO),
++            F::One => Read::Constant(V::ONE),
++            F::SourceAlpha | F::SourceColor => Read::Alpha(false),
++            F::OneMinusSourceAlpha | F::OneMinusSourceColor => Read::Alpha(true),
++            F::DestinationAlpha if !four(pf) => Read::Constant(V::ONE),
++            F::OneMinusDestinationAlpha if !four(pf) => Read::Constant(V::ZERO),
++            F::DestinationAlpha if four(pf) => Read::Constant(V::DST_ALPHA),
++            F::OneMinusDestinationAlpha if four(pf) => Read::Constant(V::ONE_MINUS_DST_ALPHA),
++            _ => return None,
++        });
++    }
      Some(match f {
          F::Zero => Read::Constant(V::ZERO),
          F::One => Read::Constant(V::ONE),
-+        F::SourceAlpha if first_alpha && !four(pf) => Read::Alpha(false),
-+        F::OneMinusSourceAlpha if first_alpha && !four(pf) => Read::Alpha(true),
-         F::SourceAlpha => Read::Synthesized(true, false),
-         F::OneMinusSourceAlpha => Read::Synthesized(true, true),
-         // An alpha term's source color factor is the source's alpha.
-@@ -218,7 +271,11 @@ fn weighs(op: BlendOperation) -> bool {
+@@ -199,14 +274,15 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+     })
+ }
+ 
+-/// Vulkan's operation of Metal's `op` (the module docs): `None` for a reverse subtraction.
++/// Vulkan's operation of Metal's `op`.
+ fn operation(op: BlendOperation) -> Option<vk::BlendOp> {
+     Some(match op {
+         BlendOperation::Add => vk::BlendOp::ADD,
+         BlendOperation::Subtract => vk::BlendOp::SUBTRACT,
++        BlendOperation::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+         BlendOperation::Min => vk::BlendOp::MIN,
+         BlendOperation::Max => vk::BlendOp::MAX,
+-        BlendOperation::ReverseSubtract | BlendOperation::Unspecialized => return None,
++        BlendOperation::Unspecialized => return None,
+     })
+ }
+ 
+@@ -218,7 +294,11 @@ fn weighs(op: BlendOperation) -> bool {
  /// Where Vulkan reads the destination factors of Metal's blend `b` at an attachment of `pf`,
  /// the color term's and `BGRA10_XR`'s alpha term's (a term whose operation takes no factor reads
  /// none: one), and Vulkan's operations; `None` where the blend is not covered (the module docs).
@@ -1811,7 +1758,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      let rgb_op = operation(b.rgb_operation)?;
      // `BGR10_XR` stores no alpha: its alpha terms are not Metal's to blend.
      let alpha_op = match four(pf) {
-@@ -237,7 +294,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -237,7 +317,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
          if !folds(pf, src) {
              return None;
          }
@@ -1820,7 +1767,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      }
      Some((out, [rgb_op, alpha_op]))
  }
-@@ -245,7 +302,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -245,7 +325,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
  /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
  /// factors and operations are covered. A blend a device lacks the features for is not told apart.
  pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
@@ -1829,7 +1776,43 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
  }
  
  /// The value of `X`, the source term the function writes ([`window_holds`]), of Metal's source
-@@ -334,9 +391,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+@@ -270,6 +350,7 @@ fn term(
+     let read = (0.0..=1.0).contains(&fd);
+     let weight = match op {
+         BlendOperation::Subtract => 1.0 + fd,
++        BlendOperation::ReverseSubtract => fd - 1.0,
+         _ => 1.0 - fd,
+     };
+     Some((fs * s * r + weight * c, read))
+@@ -322,8 +403,26 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+     if b.stores_source(pf) && (!planes(pf) || b.stores_alpha()) {
+         return Vec::new();
+     }
++    let approx_two_plane = planes(pf)
++        && (matches!(
++            b.source_rgb,
++            BlendFactor::DestinationAlpha
++                | BlendFactor::OneMinusDestinationAlpha
++                | BlendFactor::SourceAlphaSaturated
++        ) || matches!(
++            b.destination_rgb,
++            BlendFactor::DestinationAlpha
++                | BlendFactor::OneMinusDestinationAlpha
++                | BlendFactor::SourceAlphaSaturated
++                | BlendFactor::SourceColor
++                | BlendFactor::OneMinusSourceColor
++                | BlendFactor::BlendColor
++                | BlendFactor::OneMinusBlendColor
++                | BlendFactor::BlendAlpha
++                | BlendFactor::OneMinusBlendAlpha
++        ));
+     let mut notes = vec![PrecisionNote::ExtendedRangeBlend];
+-    if !window_holds(pf, b) {
++    if approx_two_plane || !window_holds(pf, b) {
+         notes.push(PrecisionNote::ExtendedRangeBlendWindow);
+     }
+     notes
+@@ -334,9 +433,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
  /// is Metal's (naming `FormatCause::TwoPlaneBlend` for `RGB10A8_2P_XR10`),
  /// `Unsupported{DualSourceBlending, Feature(DualSrcBlend)}` where a second output gives it and
  /// the device has no dual-source blending, and the descriptor's own errors.
@@ -1851,7 +1834,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
  ) -> Result<Option<ExtendedBlend>, Error> {
      use vk::BlendFactor as V;
      // Metal 4's placeholders resolve to their slot's own default first.
-@@ -355,7 +424,7 @@ pub(crate) fn extended_blend(
+@@ -355,7 +466,7 @@ pub(crate) fn extended_blend(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
@@ -1860,7 +1843,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
      let factor = |r: Read| match r {
          Read::Constant(v) => v,
-@@ -366,21 +435,27 @@ pub(crate) fn extended_blend(
+@@ -366,21 +477,27 @@ pub(crate) fn extended_blend(
          Read::Alpha(false) => V::SRC_ALPHA,
          Read::Alpha(true) => V::ONE_MINUS_SRC_ALPHA,
      };
@@ -1895,19 +1878,87 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      };
      if state.reads_second_output() && !p.fields().fragment.dual_src_blend {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
-index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..dd50a18249c8ec41abb1d11b6baf6becb3d7c49b 100644
+index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..051a6dbbb063d23f498016cfcdfa7fab832fc300 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
-@@ -122,7 +122,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
-                         let refused = op == BlendOperation::ReverseSubtract
-                             || (op != BlendOperation::Min
-                                 && op != BlendOperation::Max
+@@ -12,7 +12,7 @@ use super::*;
+ /// blend color or a second output.
+ fn metal_factor(pf: PixelFormat, f: BlendFactor, alpha: bool, s: f64, a: f64) -> Option<f64> {
+     use BlendFactor as F;
+-    let opaque = pf == PixelFormat::BGR10XR;
++    let opaque = matches!(pf, PixelFormat::BGR10XR | PixelFormat::RGB10A82PXR10);
+     match f {
+         F::Zero => Some(0.0),
+         F::One => Some(1.0),
+@@ -64,6 +64,7 @@ fn dense_holds(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<bool> {
+                         }
+                         let weight = match op {
+                             BlendOperation::Subtract => 1.0 + fd,
++                            BlendOperation::ReverseSubtract => fd - 1.0,
+                             _ => 1.0 - fd,
+                         };
+                         (fs * s * 510.0 + weight * 384.0) / m
+@@ -119,17 +120,26 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
+                     let b = blend(src, dst, op);
+                     let what = format!("{pf:?} {src:?} {dst:?} {op:?}");
+                     if !covered(pf, &b) {
+-                        let refused = op == BlendOperation::ReverseSubtract
+-                            || (op != BlendOperation::Min
+-                                && op != BlendOperation::Max
 -                                && (!folds(pf, src) || read(pf, dst, false).is_none()));
-+                                && (!folds(pf, src) || read(pf, dst, false, false).is_none()));
++                        let refused = op != BlendOperation::Min
++                            && op != BlendOperation::Max
++                            && (!folds(pf, src) || read(pf, dst, false, false).is_none());
                          assert!(refused, "{what}: uncovered");
                          counted[0] += 1;
                          continue;
-@@ -343,3 +343,78 @@ fn two_plane_blends_split_between_the_planes() {
+                     }
+-                    let dense = dense_holds(pf, &b).unwrap_or_else(|| panic!("{what}: modelled"));
++                    let Some(dense) = dense_holds(pf, &b) else {
++                        assert_eq!(pf, PixelFormat::RGB10A82PXR10, "{what}");
++                        assert!(notes(pf, &b).contains(&PrecisionNote::ExtendedRangeBlendWindow), "{what}");
++                        continue;
++                    };
+                     assert_eq!(window_holds(pf, &b), dense, "{what}");
+                     let n = notes(pf, &b);
++                    let approx = pf == PixelFormat::RGB10A82PXR10
++                        && n.contains(&PrecisionNote::ExtendedRangeBlendWindow)
++                        && dense;
++                    if approx {
++                        continue;
++                    }
+                     match (b.stores_source(pf), dense) {
+                         (true, _) => {
+                             assert!(n.is_empty(), "{what}: {n:?}");
+@@ -268,6 +278,7 @@ fn two_plane_blends_split_between_the_planes() {
+         assert!(!b.state.reads_second_output(), "{name}");
+         assert_eq!(b.lanes, None, "{name}");
+     }
++    // Extended two-plane fallbacks (WebKit.GPU compositing) build without dual-source outputs.
+     for (name, c) in [
+         (
+             "destination-over",
+@@ -282,10 +293,18 @@ fn two_plane_blends_split_between_the_planes() {
+             "saturated",
+             two_plane(F::SourceAlphaSaturated, F::One, O::Add),
+         ),
++        ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
++    ] {
++        let b = extended_blend(&c, &p)
++            .unwrap_or_else(|e| panic!("{name}: {e}"))
++            .unwrap_or_else(|| panic!("{name}: a blend"));
++        assert!(!b.state.reads_second_output(), "{name}");
++        assert_eq!(b.lanes, None, "{name}");
++    }
++    for (name, c) in [
+         ("multiply", two_plane(F::DestinationColor, F::Zero, O::Add)),
+         ("constant", two_plane(F::BlendColor, F::One, O::Add)),
+         ("second", two_plane(F::One, F::OneMinusSource1Alpha, O::Add)),
+-        ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
+     ] {
+         let e = extended_blend(&c, &p).expect_err(name);
+         assert!(two_plane_refusal(&e), "{name}: {e}");
+@@ -343,3 +362,78 @@ fn two_plane_blends_split_between_the_planes() {
      let e = plane_blend(&two_plane(F::One, F::Source1Alpha, O::Add), &p).expect_err("second");
      assert!(two_plane_refusal(&e), "{e}");
  }

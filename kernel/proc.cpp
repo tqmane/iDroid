@@ -30,6 +30,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "signals.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -828,6 +829,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
   pid_t hpid;
+  char target_comm[32] = {};
   {
     shm::Hold h(g->lock);
     if (gpid <= 0) {
@@ -837,6 +839,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;
+    snprintf(target_comm, sizeof target_comm, "%s", p->comm);
   }
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {
@@ -854,6 +857,11 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT) {
     ILOG(kMissing, "kill(self, %d): guest signal delivery not implemented", static_cast<int>(a[1]));
     return trap::Sys::ok();
+  }
+  if (sig == SIGKILL && gpid != self().pid && hpid > 1) {
+    logf("ikernel: pid %d (%s) sending SIGKILL to pid %d (%s host=%d): requesting thread dump",
+         self().pid, self().comm, gpid, target_comm, static_cast<int>(hpid));
+    if (::kill(hpid, kDumpSignal) == 0) usleep(60000);
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {

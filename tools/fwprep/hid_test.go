@@ -19,6 +19,7 @@ func assertHIDServices(t *testing.T, root *regNode) {
 		"buttons":       {0x0C, 0x01},
 		"accelerometer": {0xFF00, 0x03},
 		"motion":        {0xFF00, 0x09},
+		"orientation":   {0x20, 0x8A},
 	}
 	var platform *regNode
 	for _, c := range root.children {
@@ -51,39 +52,51 @@ func assertHIDServices(t *testing.T, root *regNode) {
 }
 
 func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
-	dt := &dtNode{
-		props: []dtProp{
-			{name: "name", value: []byte("device-tree\x00")},
-			{name: "model", value: []byte("iPad14,1\x00")},
-			{name: "target-sub-type", value: []byte("J310AP\x00")},
-		},
-		children: []*dtNode{
-			{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}},
-		},
-	}
-	reg := buildRegistry(dt)
-	assertUniqueRegNodeIDs(t, reg)
-	assertHIDServices(t, reg)
+	for _, tc := range []struct {
+		model   string
+		subType string
+	}{
+		{"iPhone14,7", "D27AP"},
+		{"iPad14,1", "J310AP"},
+	} {
+		dt := &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(tc.model + "\x00")},
+				{name: "target-sub-type", value: []byte(tc.subType + "\x00")},
+			},
+			children: []*dtNode{
+				{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}},
+				{props: []dtProp{{name: "name", value: []byte("bluetooth\x00")}}},
+			},
+		}
+		reg := buildRegistry(dt)
+		assertUniqueRegNodeIDs(t, reg)
+		assertHIDServices(t, reg)
+		if findRegNode(reg, "bluetooth") != nil {
+			t.Fatalf("%s: unemulated bluetooth DT node was not dropped", tc.model)
+		}
 
-	// Simulate an existing pre-upgrade registry.bin that only had touchscreen + buttons.
-	for _, drop := range []string{"stylus", "accelerometer", "motion"} {
-		dropRegNode(reg, drop)
+		// Simulate an existing pre-upgrade registry.bin that only had touchscreen + buttons.
+		for _, drop := range []string{"stylus", "accelerometer", "motion", "orientation"} {
+			dropRegNode(reg, drop)
+		}
+		regPath := filepath.Join(t.TempDir(), "registry.bin")
+		if err := os.WriteFile(regPath, serializeRegistry(reg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := sanitizeRegistryFile(regPath); err != nil {
+			t.Fatalf("%s sanitizeRegistryFile: %v", tc.model, err)
+		}
+		b, err := os.ReadFile(regPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repaired, err := deserializeRegistry(b)
+		if err != nil {
+			t.Fatalf("%s deserializeRegistry: %v", tc.model, err)
+		}
+		assertUniqueRegNodeIDs(t, repaired)
+		assertHIDServices(t, repaired)
 	}
-	regPath := filepath.Join(t.TempDir(), "registry.bin")
-	if err := os.WriteFile(regPath, serializeRegistry(reg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := sanitizeRegistryFile(regPath); err != nil {
-		t.Fatalf("sanitizeRegistryFile: %v", err)
-	}
-	b, err := os.ReadFile(regPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repaired, err := deserializeRegistry(b)
-	if err != nil {
-		t.Fatalf("deserializeRegistry: %v", err)
-	}
-	assertUniqueRegNodeIDs(t, repaired)
-	assertHIDServices(t, repaired)
 }

@@ -30,7 +30,15 @@ final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
     private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-refresh.log", "fwprep-registry.log"};
-    private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
+    private static final String[] SETTINGS = {
+        "ikernel.args", "ikernel.run", "gpu-host.args",
+        "root/System/Library/Caches/idroid/.refresh-stamp",
+        "root/System/Library/Caches/idroid/registry.version",
+        "root/System/Library/xpc/.launchd.pruned",
+        "root/private/var/log/idroid-installd.log",
+        "root/private/var/log/idroid-dns.log",
+        "root/private/var/log/irisind.log",
+    };
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
     };
@@ -50,7 +58,20 @@ final class LogShare {
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
-            for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
+            for (String name : SETTINGS) {
+                String entryName = name.startsWith("root/") ? "guest/" + new File(name).getName() : name;
+                tail(out, entryName, new File(home, name), LOG_TAIL);
+            }
+            File guestLogDir = new File(home, "root/private/var/log");
+            File[] guestLogs = guestLogDir.listFiles(File::isFile);
+            if (guestLogs != null) {
+                Arrays.sort(guestLogs);
+                for (File gf : guestLogs) {
+                    if (gf.getName().endsWith(".log") && !gf.getName().startsWith("idroid-") && !gf.getName().equals("irisind.log")) {
+                        tail(out, "guest/" + gf.getName(), gf, CRASH_TAIL);
+                    }
+                }
+            }
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }

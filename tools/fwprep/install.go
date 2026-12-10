@@ -215,19 +215,17 @@ func refreshRoot(root, firmware string) error {
 			treePath = filepath.Join(firmware, members.deviceTree)
 		}
 	}
+	fmt.Printf("refresh: root=%s firmware=%s resolvedTree=%q\n", root, firmware, treePath)
 	reg := filepath.Join(root, registryDir, registryFile)
 	keptTree := filepath.Join(root, registryDir, registryTree)
 	_, hasReg := os.Stat(reg)
 	_, hasKept := os.Stat(keptTree)
 	if treePath != "" || hasKept == nil || hasReg == nil {
-		if _, err := refreshRegistry(root, treePath); err != nil {
+		made, err := refreshRegistry(root, treePath)
+		if err != nil {
 			return fmt.Errorf("registry: %w", err)
 		}
-		if treePath == "" && hasKept != nil && hasReg == nil {
-			if err := sanitizeRegistryFile(reg); err != nil {
-				return fmt.Errorf("sanitize registry: %w", err)
-			}
-		}
+		fmt.Printf("refresh: registry updated=%v\n", made)
 	}
 	irisinLink := filepath.Join(root, "Applications/irisin.app")
 	if fi, err := os.Lstat(irisinLink); err == nil && fi.Mode()&os.ModeSymlink != 0 {

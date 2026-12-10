@@ -34,7 +34,7 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v7\n";
+    private static final String REFRESH_STAMP = "refresh-v8\n";
 
     private GuestFiles() { }
 
@@ -94,8 +94,13 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroy();
+                Log.w(TAG, "fwprep registry timed out");
+            } else {
+                Log.i(TAG, "fwprep registry exit=" + p.exitValue());
+                if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            }
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
         } catch (InterruptedException e) {
@@ -229,6 +234,7 @@ final class GuestFiles {
                 p.destroy();
                 return;
             }
+            Log.i(TAG, "fwprep refresh exit=" + p.exitValue());
             if (p.exitValue() != 0) {
                 Log.w(TAG, "fwprep refresh failed (files/fwprep-refresh.log)");
                 return;
