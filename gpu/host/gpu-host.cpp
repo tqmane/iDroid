@@ -83,6 +83,7 @@
 #include "RgfxQueuePublish.hpp"
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
+#include "RgfxSharedTextureNames.hpp"
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
@@ -1216,8 +1217,10 @@ class Host {
       case kRgfxAccelMethodFeatures:
         if (n_in != 0 || n_out != 3) return kIOReturnBadArgument;
         out[0] = word;
-        out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
-                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
+        out[1] = rgfxShtexKextWord(
+            kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
+                (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0),
+            features_ext_);
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
       case kRgfxAccelMethodDeviceInfo: {
@@ -1668,6 +1671,86 @@ class Host {
                                         [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; }),
                          b.writes.end());
         surface_changed_.notify_all();
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodSharedTextureExport: {
+        if (!(features_ext_ & RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES)) return kIOReturnUnsupported;
+        if (n_in != 3 || n_out != 1 || in[2] > UINT32_MAX) return kIOReturnBadArgument;
+        const uint64_t ctx = in[0], obj_id = in[1];
+        const uint32_t surface_id = static_cast<uint32_t>(in[2]);
+        if (!rgfxShtexIdInContext(ctx, obj_id)) return kIOReturnBadArgument;
+        uint64_t name = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context || c.context != ctx) return kIOReturnBadArgument;
+          if (shared_textures_.count(surface_id)) return kIOReturnExclusiveAccess;
+          if (shared_textures_.size() >= kRgfxSharedTextureNamesMax) return kIOReturnNoResources;
+          name = ++shared_texture_names_;
+          shared_textures_[surface_id] = SharedTextureToken{0, true};
+        }
+        std::vector<uint8_t> reply;
+        const int32_t r = post(bytes_of(rgfxSharedTextureNameMessage(obj_id, name)),
+                               RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+        const uint32_t status =
+            r == kIOReturnSuccess ? status_of(reply) : uint32_t{RGFX_STATUS_REFUSED};
+        const bool named = r == kIOReturnSuccess && status == RGFX_STATUS_OK;
+        bool kept = false;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          auto it = shared_textures_.find(surface_id);
+          if (it != shared_textures_.end()) {
+            if (named) {
+              it->second.name = name;
+              it->second.exporting = false;
+              kept = true;
+            } else {
+              shared_textures_.erase(it);
+            }
+          }
+        }
+        if (!kept) post(bytes_of(rgfxSharedTextureUnnameMessage(name)));
+        VERBOSE("context %u: shared texture %#llx exported on token %u as name %llu (status %u)",
+                c.context, (unsigned long long)obj_id, surface_id, (unsigned long long)name, status);
+        out[0] = status;
+        return r;
+      }
+      case kRgfxAccelMethodSharedTextureImport: {
+        if (!(features_ext_ & RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES)) return kIOReturnUnsupported;
+        if (n_in != 4 || n_out != 1 || rq.struct_out_max != sizeof(RgfxTextureDescriptor) ||
+            in[3] > UINT32_MAX)
+          return kIOReturnBadArgument;
+        const uint64_t ctx = in[0], obj_id = in[1], res_id = in[2];
+        const uint32_t surface_id = static_cast<uint32_t>(in[3]);
+        if (!rgfxShtexIdInContext(ctx, obj_id)) return kIOReturnBadArgument;
+        uint64_t name = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context || c.context != ctx) return kIOReturnBadArgument;
+          auto it = shared_textures_.find(surface_id);
+          if (it == shared_textures_.end() || it->second.name == 0) return kIOReturnNotReady;
+          name = it->second.name;
+        }
+        std::vector<uint8_t> reply;
+        const int32_t r = post(bytes_of(rgfxSharedTextureImportMessage(obj_id, name, res_id)),
+                               RGFX_EVT_SHARED_TEXTURE, &reply, nullptr, gone);
+        if (r == kIOReturnAborted) {
+          RgfxObjectDestroy destroy = {};
+          destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
+          destroy.obj_id = obj_id;
+          post(bytes_of(destroy));
+        }
+        if (r != kIOReturnSuccess) return r;
+        RgfxSharedTexture answer = {};
+        if (reply.size() < sizeof answer) return kIOReturnInternalError;
+        memcpy(&answer, reply.data(), sizeof answer);
+        out[0] = answer.status;
+        if (answer.status == RGFX_STATUS_OK) {
+          struct_out.resize(sizeof answer.desc);
+          memcpy(struct_out.data(), &answer.desc, sizeof answer.desc);
+        }
+        VERBOSE("context %u: shared texture %#llx imported from token %u name %llu (status %u)",
+                c.context, (unsigned long long)obj_id, surface_id, (unsigned long long)name,
+                answer.status);
         return kIOReturnSuccess;
       }
       default:
@@ -2476,6 +2559,16 @@ class Host {
   // A surface is gone from every process: its memory is given out again once no block names
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
   int32_t surface_gone(int fd, uint32_t surface) {
+    uint64_t unname = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = shared_textures_.find(surface);
+      if (it != shared_textures_.end()) {
+        unname = it->second.name;
+        shared_textures_.erase(it);
+      }
+    }
+    if (unname) post(bytes_of(rgfxSharedTextureUnnameMessage(unname)));
     std::unique_lock<std::mutex> hold(surface_lock_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     constexpr auto kGonePeerCheck = std::chrono::milliseconds(100);
@@ -2782,6 +2875,12 @@ class Host {
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
+  struct SharedTextureToken {
+    uint64_t name = 0;
+    bool exporting = false;
+  };
+  std::map<uint32_t, SharedTextureToken> shared_textures_;  // IOSurface token id -> shared texture name
+  uint64_t shared_texture_names_ = 0;                       // the last shared texture name given
   uint32_t display_context_ = 0;
   uint64_t display_queue_ = 0;  // its listen queue's id, 0 before the display's start
 

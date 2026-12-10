@@ -55,6 +55,8 @@ constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
 constexpr uint32_t kRgfxSelFeatures = 3;
+constexpr uint32_t kRgfxSelSharedTextureExport = 23;
+constexpr uint32_t kRgfxSelSharedTextureImport = 24;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
@@ -399,6 +401,14 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
              bumped, first_id, (unsigned long long)words[0], (unsigned long long)words[1]);
     }
   }
+  if (selector == kRgfxSelSharedTextureExport && op == gpulink::kMethod) {
+    if (in.size() != 3 || in[2] > UINT32_MAX) return kIOReturnBadArgument;
+    if (!iosurface::has_local(static_cast<uint32_t>(in[2]))) return kIOReturnNotOpen;
+  }
+  if (selector == kRgfxSelSharedTextureImport && op == gpulink::kMethod) {
+    if (in.size() != 4 || in[3] > UINT32_MAX) return kIOReturnBadArgument;
+    if (!iosurface::has_local(static_cast<uint32_t>(in[3]))) return kIOReturnNotOpen;
+  }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
@@ -433,6 +443,10 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
   if (rp.result != 0) return rp.result;
+  if (selector == kRgfxSelSharedTextureExport && op == gpulink::kMethod && in.size() == 3 &&
+      !out.empty() && out[0] == 0) {
+    iosurface::mark_shared_texture(static_cast<uint32_t>(in[2]));
+  }
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;

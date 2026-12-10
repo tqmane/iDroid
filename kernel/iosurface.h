@@ -64,4 +64,10 @@ void cpu_reads(uint32_t id);
 // Marks that the GPU wrote to surface `id` (advances its shared seed as IOSurface kext writes do).
 void bump_seed(uint32_t id);
 
+// For shared Metal textures (kRgfxAccelMethodSharedTextureExport / Import): whether this
+// process holds a mapping of token surface `id`, and marking `id` as naming a shared texture
+// so its final release notifies the GPU host to unname it.
+bool has_local(uint32_t id);
+void mark_shared_texture(uint32_t id);
+
 }  // namespace idroid::iosurface

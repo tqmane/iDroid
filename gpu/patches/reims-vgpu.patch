@@ -3517,7 +3517,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
+@@ -1939,6 +1940,9 @@ @implementation RgfxCmdBuffer {
  	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
  	// it encodes.
  	RgfxKept _kept;
@@ -3527,7 +3527,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// The IOSurface copies this buffer writes, written back to their surfaces' pages
  	// when it completes (RgfxIOSurface.h).
  	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
+@@ -2145,6 +2149,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3535,7 +3535,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
+@@ -2281,6 +2286,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3543,7 +3543,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
+@@ -2344,6 +2350,14 @@ - (void)commit
  	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
  	// held first (RgfxSerializer::postHeldCreates, publishVia).
  	std::atomic_thread_fence(std::memory_order_acquire);
@@ -3625,6 +3625,34 @@ index 4b20e9f0f96aa9b6a932790f675fae31be94e330..360720083235cd9958f8456d9db70331
  }
  
  } // namespace rgfx_profile
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index b860b8137f8995e64bd8dd60c0d067e9a5cc4fa3..2fcefb62d12fa6d607283747abc02ee22e6b56c0 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2437,6 +2437,23 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
+ 			continue;
+ 		}
+ 		done.push_back(s);
++		if (s->inPlace) {
++			continue;
++		}
++		// A process-private fallback copy (!shared) is unknown to the kext (rgfxIOSurfaceWritesPosted
++		// skipped it), so its GPU writes would otherwise never advance IOSurfaceGetSeed and other
++		// processes (such as backboardd compositing PencilKit tiles) would keep stale blank pixels.
++		// Locking here cannot wait on this buffer's own writes because the kext tracks none for it.
++		if (!s->shared) {
++			CopyWriteLock write(s->surface, true);
++			ViewLock g(s->lock);
++			if (write.held()) {
++				s->writeBack(&write);
++			} else {
++				s->writeBack();
++			}
++			continue;
++		}
+ 		ViewLock g(s->lock);
+ 		s->writeBack();
+ 	}
 diff --git a/guest/bundle/src/RgfxMetalDevice+Resources.mm b/guest/bundle/src/RgfxMetalDevice+Resources.mm
 index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0a19b380a 100644
 --- a/guest/bundle/src/RgfxMetalDevice+Resources.mm
@@ -3645,7 +3673,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +122,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -120,6 +122,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
  
  } // namespace
  
@@ -3684,7 +3712,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -297,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -297,6 +331,11 @@ @implementation RgfxMetalDevice (Resources)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
@@ -3696,7 +3724,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
-@@ -394,6 +433,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -394,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -3762,7 +3790,7 @@ diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDev
 index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2160,7 +2160,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -3775,7 +3803,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2179,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {
@@ -3785,7 +3813,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
  }
  
-@@ -2736,13 +2743,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2736,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
  	return nil;
  }
  
