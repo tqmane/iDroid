@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // BSD networking: AF_UNIX, AF_INET, AF_INET6, AF_ROUTE and PF_SYSTEM sockets; sockaddr,
-// msghdr/cmsghdr (SCM_RIGHTS, IP_PKTINFO, IPV6_PKTINFO) and sockopt translation between
-// 64-bit Darwin and 64-bit Linux/Android; connectx/disconnectx/sendmsg_x/recvmsg_x;
-// interface discovery via sysctl(CTL_NET, PF_ROUTE, 0, af, NET_RT_IFLIST/NET_RT_IFLIST2)
-// and SIOCGIF* ioctls (with UDP route probing fallback when Android SELinux restricts
-// NETLINK_ROUTE).
+// msghdr/cmsghdr (SCM_RIGHTS, IP_RECVDSTADDR, IP_RECVIF, IP_RECVTTL, IP_PKTINFO,
+// IPV6_PKTINFO, IPV6_HOPLIMIT) and sockopt translation between 64-bit Darwin and 64-bit
+// Linux/Android; XNU non-blocking AF_UNIX SOCK_DGRAM send semantics (ENOBUFS on full peer
+// receive queue); connectx/disconnectx/sendmsg_x/recvmsg_x; interface discovery via
+// sysctl(CTL_NET, PF_ROUTE, 0, af, NET_RT_IFLIST/NET_RT_IFLIST2) and SIOCGIF* ioctls (with
+// UDP route probing fallback when Android SELinux restricts NETLINK_ROUTE).
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
@@ -22,11 +24,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <mutex>
 #include <vector>
 
 #include "darwin.h"
@@ -56,6 +58,73 @@ constexpr int kDarwinAfLink = 18;
 constexpr int kDarwinAfInet6 = 30;
 constexpr int kDarwinAfSystem = 32;
 
+// Fork-safe spinlock (replaces std::mutex so multi-threaded processes calling fork() never
+// leave a child with a permanently locked mutex).
+struct SpinLock {
+  std::atomic<int> v{0};
+  void lock() {
+    while (v.exchange(1, std::memory_order_acquire)) sched_yield();
+  }
+  void unlock() { v.store(0, std::memory_order_release); }
+  void reset() { v.store(0, std::memory_order_relaxed); }
+};
+
+struct SpinHold {
+  SpinLock& l;
+  explicit SpinHold(SpinLock& l) : l(l) { l.lock(); }
+  ~SpinHold() { l.unlock(); }
+};
+
+// Lock-free per-fd socket kind & Darwin control-message request flags.
+//   g_fd_kind[fd]: 0 = unknown (probe lazily), 1 = non-AF_UNIX-SOCK_DGRAM, 2 = AF_UNIX SOCK_DGRAM.
+//   g_fd_cmsg_flags[fd]: tracks Darwin IP_RECVDSTADDR (7), IP_RECVIF (20), IP_PKTINFO (26),
+//     and RFC 2292 vs RFC 3542 IPv6 cmsg type numbering requested via setsockopt().
+constexpr int kFdCap = 4096;
+constexpr uint8_t kFdUnknown = 0;
+constexpr uint8_t kFdOther = 1;
+constexpr uint8_t kFdUnixDgram = 2;
+
+constexpr uint8_t kCmsgIpRecvDstAddr = 0x01;   // Darwin IP_RECVDSTADDR (7)
+constexpr uint8_t kCmsgIpRecvIf = 0x02;        // Darwin IP_RECVIF (20)
+constexpr uint8_t kCmsgIpPktInfo = 0x04;       // Darwin IP_PKTINFO (26)
+constexpr uint8_t kCmsgIpv6_2292Pkt = 0x08;    // Darwin IPV6_2292PKTINFO (19) vs IPV6_PKTINFO (46)
+constexpr uint8_t kCmsgIpv6_2292Hop = 0x10;    // Darwin IPV6_2292HOPLIMIT (20) vs IPV6_HOPLIMIT (47)
+
+std::atomic<uint8_t> g_fd_kind[kFdCap];
+std::atomic<uint8_t> g_fd_cmsg_flags[kFdCap];
+
+bool is_unix_dgram_fd(int fd) {
+  if (fd < 0) return false;
+  if (fd < kFdCap) {
+    uint8_t k = g_fd_kind[fd].load(std::memory_order_relaxed);
+    if (k == kFdOther) return false;
+    if (k == kFdUnixDgram) return true;
+  }
+  struct stat st{};
+  uint8_t k = kFdOther;
+  if (fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+    int dom = 0, typ = 0;
+    socklen_t dl = sizeof dom, tl = sizeof typ;
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) == 0 && dom == AF_UNIX &&
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &typ, &tl) == 0 && typ == SOCK_DGRAM) {
+      k = kFdUnixDgram;
+    }
+  }
+  if (fd < kFdCap) g_fd_kind[fd].store(k, std::memory_order_relaxed);
+  return k == kFdUnixDgram;
+}
+
+// On XNU (uipc_usrreq.c uipc_send), AF_UNIX SOCK_DGRAM sends never block when the peer's
+// receive queue is full: they immediately fail with ENOBUFS (55), whereas Linux's default
+// max_dgram_qlen=10 blocks forever in unix_dgram_sendmsg (freezing launchd during early boot
+// before logd drains /private/var/run/syslog).
+int unix_dgram_wouldblock_err(int fd, bool caller_dontwait) {
+  if (caller_dontwait) return d::EAGAIN_;
+  int fl = fcntl(fd, F_GETFL);
+  if (fl >= 0 && (fl & O_NONBLOCK)) return d::EAGAIN_;
+  return d::ENOBUFS_;
+}
+
 // Maps long host AF_UNIX paths (>= 108 bytes, e.g. deep iOS app-group container paths inside
 // Android's /data/user/0/<pkg>/files/root/...) to a short deterministic path in shm_dir() and
 // remembers the guest path so getsockname/getpeername can report it back.
@@ -64,7 +133,7 @@ struct UnixLongEntry {
   char short_host[108];
   char guest_path[256];
 };
-std::mutex g_unix_mu;
+SpinLock g_unix_lock;
 UnixLongEntry g_unix_map[64];
 int g_unix_next = 0;
 
@@ -84,448 +153,12 @@ void ensure_parent_dir(const char* host_path) {
   }
 }
 
-// Translates a guest Darwin sockaddr into a Linux sockaddr_storage. Returns 0 or a Darwin errno.
-int sockaddr_to_linux(uint64_t gaddr, uint32_t glen, sockaddr_storage* out, socklen_t* out_len,
-                      bool for_bind = false) {
-  *out = {};
-  *out_len = 0;
-  if (!gaddr || glen < 2) return d::EINVAL_;
-  if (glen > 256) glen = 256;
-  if (!vm::range_in_guest(gaddr, glen)) return d::EFAULT_;
-  uint8_t raw[256] = {};
-  memcpy(raw, gp<void>(gaddr), glen);
-  uint8_t family = raw[1];
-  // Callers occasionally pass sin_family in the 16-bit LE slot with sa_len == family (0x02 0x00).
-  if (family == 0 && raw[0] != 0) family = raw[0];
-
-  switch (family) {
-    case kDarwinAfUnspec: {
-      out->ss_family = AF_UNSPEC;
-      *out_len = sizeof(sa_family_t);
-      return 0;
-    }
-    case kDarwinAfInet: {
-      if (glen < 16) return d::EINVAL_;
-      auto* sin = reinterpret_cast<sockaddr_in*>(out);
-      sin->sin_family = AF_INET;
-      memcpy(&sin->sin_port, raw + 2, 2);
-      memcpy(&sin->sin_addr, raw + 4, 4);
-      *out_len = sizeof(sockaddr_in);
-      return 0;
-    }
-    case kDarwinAfInet6: {
-      if (glen < 28) return d::EINVAL_;
-      auto* sin6 = reinterpret_cast<sockaddr_in6*>(out);
-      sin6->sin6_family = AF_INET6;
-      memcpy(&sin6->sin6_port, raw + 2, 2);
-      memcpy(&sin6->sin6_flowinfo, raw + 4, 4);
-      memcpy(&sin6->sin6_addr, raw + 8, 16);
-      memcpy(&sin6->sin6_scope_id, raw + 24, 4);
-      *out_len = sizeof(sockaddr_in6);
-      return 0;
-    }
-    case kDarwinAfUnix: {
-      uint8_t slen = raw[0];
-      uint32_t limit = glen;
-      if (slen >= 2 && slen < limit) limit = slen;
-      char gpath_raw[256] = {};
-      if (limit > 2) {
-        size_t plen = limit - 2;
-        if (plen >= sizeof gpath_raw) plen = sizeof gpath_raw - 1;
-        memcpy(gpath_raw, raw + 2, plen);
-        gpath_raw[plen] = 0;
-      }
-      auto* sun = reinterpret_cast<sockaddr_un*>(out);
-      sun->sun_family = AF_UNIX;
-      if (!gpath_raw[0]) {
-        *out_len = sizeof(sa_family_t);
-        return 0;
-      }
-      char hpath[path::kMax], gnorm[path::kMax];
-      if (int e = path::resolve(gpath_raw, false, hpath, gnorm)) return e;
-      if (strlen(hpath) < sizeof(sun->sun_path)) {
-        if (for_bind) ensure_parent_dir(hpath);
-        snprintf(sun->sun_path, sizeof sun->sun_path, "%s", hpath);
-      } else {
-        const char* sdir = path::shm_dir();
-        mkdir(sdir, 0777);
-        uint64_t h = fnv64(gnorm);
-        snprintf(sun->sun_path, sizeof sun->sun_path, "%s/u-%016llx", sdir,
-                 static_cast<unsigned long long>(h));
-        std::lock_guard<std::mutex> lk(g_unix_mu);
-        int slot = -1;
-        for (int i = 0; i < 64; ++i) {
-          if (g_unix_map[i].hash == h) { slot = i; break; }
-        }
-        if (slot < 0) slot = g_unix_next++ % 64;
-        g_unix_map[slot].hash = h;
-        snprintf(g_unix_map[slot].short_host, sizeof g_unix_map[slot].short_host, "%s", sun->sun_path);
-        snprintf(g_unix_map[slot].guest_path, sizeof g_unix_map[slot].guest_path, "%s", gnorm);
-      }
-      *out_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + strlen(sun->sun_path) + 1);
-      return 0;
-    }
-    default:
-      return d::EAFNOSUPPORT_;
-  }
-}
-
-// Writes a Linux sockaddr into guest memory in Darwin format (`sa_len`, `sa_family`, ...).
-void sockaddr_to_darwin(const sockaddr_storage& ss, socklen_t slen, uint64_t gaddr, uint64_t glen_ptr) {
-  if (!glen_ptr || !vm::range_in_guest(glen_ptr, 4)) return;
-  uint32_t cap = 0;
-  memcpy(&cap, gp<void>(glen_ptr), 4);
-  uint8_t out[128] = {};
-  uint32_t dlen = 0;
-
-  if (ss.ss_family == AF_INET && slen >= sizeof(sockaddr_in)) {
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
-    dlen = 16;
-    out[0] = 16;
-    out[1] = kDarwinAfInet;
-    memcpy(out + 2, &sin->sin_port, 2);
-    memcpy(out + 4, &sin->sin_addr, 4);
-  } else if (ss.ss_family == AF_INET6 && slen >= sizeof(sockaddr_in6)) {
-    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-    dlen = 28;
-    out[0] = 28;
-    out[1] = kDarwinAfInet6;
-    memcpy(out + 2, &sin6->sin6_port, 2);
-    memcpy(out + 4, &sin6->sin6_flowinfo, 4);
-    memcpy(out + 8, &sin6->sin6_addr, 16);
-    memcpy(out + 24, &sin6->sin6_scope_id, 4);
-  } else if (ss.ss_family == AF_UNIX) {
-    const auto* sun = reinterpret_cast<const sockaddr_un*>(&ss);
-    const char* gpath = "";
-    char stripped[path::kMax] = {};
-    if (slen > offsetof(sockaddr_un, sun_path) && sun->sun_path[0]) {
-      size_t rl = strlen(path::root());
-      if (strncmp(sun->sun_path, path::root(), rl) == 0) {
-        gpath = sun->sun_path[rl] ? sun->sun_path + rl : "/";
-      } else {
-        std::lock_guard<std::mutex> lk(g_unix_mu);
-        for (const auto& e : g_unix_map) {
-          if (e.hash && strcmp(e.short_host, sun->sun_path) == 0) {
-            snprintf(stripped, sizeof stripped, "%s", e.guest_path);
-            gpath = stripped;
-            break;
-          }
-        }
-        if (!gpath[0]) gpath = sun->sun_path;
-      }
-    }
-    size_t plen = strlen(gpath);
-    if (plen > 103) plen = 103;
-    dlen = static_cast<uint32_t>(2 + plen + (plen ? 1 : 0));
-    out[0] = static_cast<uint8_t>(dlen);
-    out[1] = kDarwinAfUnix;
-    if (plen) memcpy(out + 2, gpath, plen + 1);
-  } else {
-    dlen = 2;
-    out[0] = 2;
-    out[1] = kDarwinAfUnspec;
-  }
-
-  if (gaddr && cap > 0 && vm::range_in_guest(gaddr, cap < dlen ? cap : dlen)) {
-    uint32_t copy_n = cap < dlen ? cap : dlen;
-    memobj::prepare_write(gaddr, copy_n);
-    memcpy(gp<void>(gaddr), out, copy_n);
-  }
-  memcpy(gp<void>(glen_ptr), &dlen, 4);
-}
-
-int msg_flags_to_linux(uint32_t df, bool is_send) {
-  int lf = is_send ? MSG_NOSIGNAL : 0;
-  if (df & 0x01) lf |= MSG_OOB;
-  if (df & 0x02) lf |= MSG_PEEK;
-  if (df & 0x04) lf |= MSG_DONTROUTE;
-  if (df & 0x08) lf |= MSG_EOR;
-  if (df & 0x40) lf |= MSG_WAITALL;
-  if (df & 0x80) lf |= MSG_DONTWAIT;
-  return lf;
-}
-
-uint32_t msg_flags_to_darwin(int lf) {
-  uint32_t df = 0;
-  if (lf & MSG_OOB) df |= 0x01;
-  if (lf & MSG_EOR) df |= 0x08;
-  if (lf & MSG_TRUNC) df |= 0x10;
-  if (lf & MSG_CTRUNC) df |= 0x20;
-  return df;
-}
-
-// Darwin 64-bit struct msghdr (48 bytes).
-struct DarwinMsghdr {
-  uint64_t msg_name;
-  uint32_t msg_namelen;
-  uint32_t pad0;
-  uint64_t msg_iov;
-  int32_t msg_iovlen;
-  uint32_t pad1;
-  uint64_t msg_control;
-  uint32_t msg_controllen;
-  int32_t msg_flags;
-};
-static_assert(sizeof(DarwinMsghdr) == 48);
-
-// Darwin 64-bit struct msghdr_x (56 bytes, used by sendmsg_x / recvmsg_x).
-struct DarwinMsghdrX {
-  DarwinMsghdr hdr;
-  uint64_t msg_datalen;
-};
-static_assert(sizeof(DarwinMsghdrX) == 56);
-
-// Darwin cmsghdr is 12 bytes (uint32_t cmsg_len, int32_t level, int32_t type) and 4-byte aligned.
-constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3u) & ~3u; }
-
-bool translate_cmsg_type_to_linux(int32_t dlevel, int32_t dtype, int* llevel, int* ltype) {
-  if (dlevel == 0xffff) {  // SOL_SOCKET
-    *llevel = SOL_SOCKET;
-    if (dtype == 0x01) { *ltype = SCM_RIGHTS; return true; }
-    if (dtype == 0x02) { *ltype = SO_TIMESTAMP; return true; }
-    return false;
-  }
-  if (dlevel == IPPROTO_IP) {
-    *llevel = IPPROTO_IP;
-    if (dtype == 26) { *ltype = IP_PKTINFO; return true; }
-    if (dtype == 24 || dtype == 4) { *ltype = IP_TTL; return true; }
-    if (dtype == 3) { *ltype = IP_TOS; return true; }
-    return false;
-  }
-  if (dlevel == IPPROTO_IPV6) {
-    *llevel = IPPROTO_IPV6;
-    if (dtype == 46 || dtype == 19 || dtype == 61) { *ltype = IPV6_PKTINFO; return true; }
-    if (dtype == 47 || dtype == 20 || dtype == 37) { *ltype = IPV6_HOPLIMIT; return true; }
-    if (dtype == 36 || dtype == 35) { *ltype = IPV6_TCLASS; return true; }
-    return false;
-  }
-  return false;
-}
-
-bool translate_cmsg_type_to_darwin(int llevel, int ltype, int32_t* dlevel, int32_t* dtype) {
-  if (llevel == SOL_SOCKET) {
-    *dlevel = 0xffff;
-    if (ltype == SCM_RIGHTS) { *dtype = 0x01; return true; }
-    if (ltype == SCM_CREDENTIALS) return false;
-    if (ltype == SO_TIMESTAMP) { *dtype = 0x02; return true; }
-    return false;
-  }
-  if (llevel == IPPROTO_IP) {
-    *dlevel = IPPROTO_IP;
-    if (ltype == IP_PKTINFO) { *dtype = 26; return true; }
-    if (ltype == IP_TTL || ltype == 12 /*IP_RECVTTL*/) { *dtype = 24; return true; }
-    if (ltype == IP_TOS) { *dtype = 3; return true; }
-    return false;
-  }
-  if (llevel == IPPROTO_IPV6) {
-    *dlevel = IPPROTO_IPV6;
-    if (ltype == IPV6_PKTINFO) { *dtype = 46; return true; }
-    if (ltype == IPV6_HOPLIMIT) { *dtype = 47; return true; }
-    if (ltype == IPV6_TCLASS) { *dtype = 36; return true; }
-    return false;
-  }
-  return false;
-}
-
-void cmsg_darwin_to_linux(uint64_t gctrl, uint32_t gclen, std::vector<uint8_t>* lbuf) {
-  lbuf->clear();
-  if (!gctrl || gclen < 12 || gclen > 65536 || !vm::range_in_guest(gctrl, gclen)) return;
-  const uint8_t* p = gp<uint8_t>(gctrl);
-  uint32_t off = 0;
-  while (off + 12 <= gclen) {
-    uint32_t clen;
-    int32_t dlevel, dtype;
-    memcpy(&clen, p + off, 4);
-    memcpy(&dlevel, p + off + 4, 4);
-    memcpy(&dtype, p + off + 8, 4);
-    if (clen < 12 || off + clen > gclen) break;
-    uint32_t payload = clen - 12;
-    int llevel = 0, ltype = 0;
-    if (translate_cmsg_type_to_linux(dlevel, dtype, &llevel, &ltype)) {
-      size_t space = CMSG_SPACE(payload);
-      size_t cur = lbuf->size();
-      lbuf->resize(cur + space, 0);
-      auto* ch = reinterpret_cast<cmsghdr*>(lbuf->data() + cur);
-      ch->cmsg_len = CMSG_LEN(payload);
-      ch->cmsg_level = llevel;
-      ch->cmsg_type = ltype;
-      if (payload) memcpy(CMSG_DATA(ch), p + off + 12, payload);
-    }
-    off += darwin_cmsg_align(clen);
-  }
-}
-
-uint32_t cmsg_linux_to_darwin(const msghdr& lmsg, uint64_t gctrl, uint32_t gcap, uint32_t* dflags_inout) {
-  if (!gctrl || gcap < 12 || !vm::range_in_guest(gctrl, gcap)) return 0;
-  memobj::prepare_write(gctrl, gcap);
-  uint8_t* dst = gp<uint8_t>(gctrl);
-  uint32_t written = 0;
-  for (cmsghdr* ch = CMSG_FIRSTHDR(const_cast<msghdr*>(&lmsg)); ch;
-       ch = CMSG_NXTHDR(const_cast<msghdr*>(&lmsg), ch)) {
-    if (ch->cmsg_len < CMSG_LEN(0)) break;
-    uint32_t payload = static_cast<uint32_t>(ch->cmsg_len - CMSG_LEN(0));
-    int32_t dlevel = 0, dtype = 0;
-    if (!translate_cmsg_type_to_darwin(ch->cmsg_level, ch->cmsg_type, &dlevel, &dtype)) continue;
-    uint32_t dlen = 12 + payload;
-    uint32_t aligned = darwin_cmsg_align(dlen);
-    if (written + dlen > gcap) {
-      *dflags_inout |= 0x20;  // MSG_CTRUNC
-      // Close any SCM_RIGHTS descriptors that could not be delivered.
-      if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS) {
-        int nfds = static_cast<int>(payload / sizeof(int));
-        for (int i = 0; i < nfds; ++i) {
-          int rfd;
-          memcpy(&rfd, CMSG_DATA(ch) + i * sizeof(int), sizeof(int));
-          if (rfd >= 0) close(rfd);
-        }
-      }
-      break;
-    }
-    uint32_t clear_n = (written + aligned <= gcap) ? aligned : (gcap - written);
-    memset(dst + written, 0, clear_n);
-    memcpy(dst + written, &dlen, 4);
-    memcpy(dst + written + 4, &dlevel, 4);
-    memcpy(dst + written + 8, &dtype, 4);
-    if (payload) memcpy(dst + written + 12, CMSG_DATA(ch), payload);
-    written += (written + aligned <= gcap) ? aligned : dlen;
-  }
-  return written;
-}
-
-ssize_t do_sendmsg_one(int fd, const DarwinMsghdr& dm, uint32_t dflags, int* out_derr) {
-  *out_derr = 0;
-  if (dm.msg_iovlen < 0 || dm.msg_iovlen > 1024) { *out_derr = d::EMSGSIZE_; return -1; }
-  if (dm.msg_iovlen > 0 && !vm::range_in_guest(dm.msg_iov, static_cast<uint64_t>(dm.msg_iovlen) * sizeof(iovec))) {
-    *out_derr = d::EFAULT_;
-    return -1;
-  }
-  sockaddr_storage ss{};
-  socklen_t sslen = 0;
-  if (dm.msg_name && dm.msg_namelen > 0) {
-    if (int e = sockaddr_to_linux(dm.msg_name, dm.msg_namelen, &ss, &sslen)) {
-      *out_derr = e;
-      return -1;
-    }
-  }
-  std::vector<uint8_t> ctrl;
-  if (dm.msg_control && dm.msg_controllen > 0) cmsg_darwin_to_linux(dm.msg_control, dm.msg_controllen, &ctrl);
-
-  msghdr lm{};
-  if (sslen > 0) {
-    lm.msg_name = &ss;
-    lm.msg_namelen = sslen;
-  }
-  lm.msg_iov = dm.msg_iovlen > 0 ? gp<iovec>(dm.msg_iov) : nullptr;
-  lm.msg_iovlen = static_cast<size_t>(dm.msg_iovlen);
-  if (!ctrl.empty()) {
-    lm.msg_control = ctrl.data();
-    lm.msg_controllen = ctrl.size();
-  }
-  ssize_t r = sendmsg(fd, &lm, msg_flags_to_linux(dflags, true));
-  if (r < 0) *out_derr = d::err(errno);
-  return r;
-}
-
-ssize_t do_recvmsg_one(int fd, DarwinMsghdr* dm, uint32_t dflags, int* out_derr) {
-  *out_derr = 0;
-  if (dm->msg_iovlen < 0 || dm->msg_iovlen > 1024) { *out_derr = d::EMSGSIZE_; return -1; }
-  if (dm->msg_iovlen > 0 && !vm::range_in_guest(dm->msg_iov, static_cast<uint64_t>(dm->msg_iovlen) * sizeof(iovec))) {
-    *out_derr = d::EFAULT_;
-    return -1;
-  }
-  auto* iov = dm->msg_iovlen > 0 ? gp<iovec>(dm->msg_iov) : nullptr;
-  sockaddr_storage ss{};
-  uint8_t ctrl[4096];
-  msghdr lm{};
-  if (dm->msg_name && dm->msg_namelen > 0) {
-    lm.msg_name = &ss;
-    lm.msg_namelen = sizeof ss;
-  }
-  lm.msg_iov = iov;
-  lm.msg_iovlen = static_cast<size_t>(dm->msg_iovlen);
-  if (dm->msg_control && dm->msg_controllen > 0) {
-    lm.msg_control = ctrl;
-    lm.msg_controllen = sizeof ctrl;
-  }
-  int lflags = msg_flags_to_linux(dflags, false);
-  ssize_t r = recvmsg(fd, &lm, lflags);
-  if (r < 0 && errno == EFAULT && dm->msg_iovlen > 0) {
-    bool hit = false;
-    for (int i = 0; i < dm->msg_iovlen; ++i)
-      hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-    if (hit) {
-      lm.msg_namelen = (dm->msg_name && dm->msg_namelen > 0) ? sizeof ss : 0;
-      lm.msg_controllen = (dm->msg_control && dm->msg_controllen > 0) ? sizeof ctrl : 0;
-      r = recvmsg(fd, &lm, lflags);
-    }
-  }
-  if (r < 0) {
-    *out_derr = d::err(errno);
-    return -1;
-  }
-  if (dm->msg_name && dm->msg_namelen > 0) {
-    uint32_t cap = dm->msg_namelen;
-    // Write translated sockaddr directly into dm->msg_name and update dm->msg_namelen.
-    uint64_t tmp_len_slot = 0;
-    (void)tmp_len_slot;
-    uint8_t sa_out[128] = {};
-    uint32_t dlen = 0;
-    if (ss.ss_family == AF_INET && lm.msg_namelen >= sizeof(sockaddr_in)) {
-      const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
-      dlen = 16;
-      sa_out[0] = 16;
-      sa_out[1] = kDarwinAfInet;
-      memcpy(sa_out + 2, &sin->sin_port, 2);
-      memcpy(sa_out + 4, &sin->sin_addr, 4);
-    } else if (ss.ss_family == AF_INET6 && lm.msg_namelen >= sizeof(sockaddr_in6)) {
-      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-      dlen = 28;
-      sa_out[0] = 28;
-      sa_out[1] = kDarwinAfInet6;
-      memcpy(sa_out + 2, &sin6->sin6_port, 2);
-      memcpy(sa_out + 4, &sin6->sin6_flowinfo, 4);
-      memcpy(sa_out + 8, &sin6->sin6_addr, 16);
-      memcpy(sa_out + 24, &sin6->sin6_scope_id, 4);
-    } else if (ss.ss_family == AF_UNIX) {
-      const auto* sun = reinterpret_cast<const sockaddr_un*>(&ss);
-      const char* gpath = "";
-      if (lm.msg_namelen > offsetof(sockaddr_un, sun_path) && sun->sun_path[0]) {
-        size_t rl = strlen(path::root());
-        gpath = (strncmp(sun->sun_path, path::root(), rl) == 0)
-                    ? (sun->sun_path[rl] ? sun->sun_path + rl : "/")
-                    : sun->sun_path;
-      }
-      size_t plen = strlen(gpath);
-      if (plen > 103) plen = 103;
-      dlen = static_cast<uint32_t>(2 + plen + (plen ? 1 : 0));
-      sa_out[0] = static_cast<uint8_t>(dlen);
-      sa_out[1] = kDarwinAfUnix;
-      if (plen) memcpy(sa_out + 2, gpath, plen + 1);
-    }
-    uint32_t ncopy = cap < dlen ? cap : dlen;
-    if (ncopy && vm::range_in_guest(dm->msg_name, ncopy)) {
-      memobj::prepare_write(dm->msg_name, ncopy);
-      memcpy(gp<void>(dm->msg_name), sa_out, ncopy);
-    }
-    dm->msg_namelen = dlen;
-  } else {
-    dm->msg_namelen = 0;
-  }
-
-  uint32_t df = msg_flags_to_darwin(lm.msg_flags);
-  if (dm->msg_control && dm->msg_controllen > 0 && lm.msg_controllen > 0) {
-    dm->msg_controllen = cmsg_linux_to_darwin(lm, dm->msg_control, dm->msg_controllen, &df);
-  } else {
-    dm->msg_controllen = 0;
-  }
-  dm->msg_flags = static_cast<int32_t>(df);
-  return r;
-}
-
 // ---- Host active address snapshot (getifaddrs + zero-packet UDP route probe) ---------------
 
 struct HostNetSnapshot {
   uint64_t at_sec = 0;
+  uint32_t host_lo_ifindex = 1;
+  uint32_t host_en_ifindex = 0;
   bool has_v4 = false;
   in_addr v4_addr{};
   in_addr v4_mask{};
@@ -534,7 +167,7 @@ struct HostNetSnapshot {
   in6_addr v6_addr{};
   in6_addr v6_mask{};
 };
-std::mutex g_snap_mu;
+SpinLock g_snap_lock;
 HostNetSnapshot g_snap;
 
 HostNetSnapshot current_net_snapshot() {
@@ -542,12 +175,13 @@ HostNetSnapshot current_net_snapshot() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   uint64_t now = static_cast<uint64_t>(ts.tv_sec);
   {
-    std::lock_guard<std::mutex> lk(g_snap_mu);
+    SpinHold lk(g_snap_lock);
     if (g_snap.at_sec && now - g_snap.at_sec < 2) return g_snap;
   }
 
   HostNetSnapshot s{};
   s.at_sec = now ? now : 1;
+  if (unsigned lo_idx = if_nametoindex("lo"); lo_idx > 0) s.host_lo_ifindex = lo_idx;
 
   struct ifaddrs* list = nullptr;
   if (getifaddrs(&list) == 0 && list) {
@@ -563,6 +197,9 @@ HostNetSnapshot current_net_snapshot() {
         else
           s.v4_mask.s_addr = htonl(0xffffff00u);
         s.v4_bcast.s_addr = (s.v4_addr.s_addr & s.v4_mask.s_addr) | ~s.v4_mask.s_addr;
+        if (ifa->ifa_name) {
+          if (unsigned idx = if_nametoindex(ifa->ifa_name); idx > 0) s.host_en_ifindex = idx;
+        }
       } else if (ifa->ifa_addr->sa_family == AF_INET6 && (!s.has_v6 || preferred)) {
         const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ifa->ifa_addr);
         if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
@@ -572,6 +209,9 @@ HostNetSnapshot current_net_snapshot() {
           s.v6_mask = reinterpret_cast<const sockaddr_in6*>(ifa->ifa_netmask)->sin6_addr;
         else
           memset(&s.v6_mask, 0xff, 8);
+        if (!s.host_en_ifindex && ifa->ifa_name) {
+          if (unsigned idx = if_nametoindex(ifa->ifa_name); idx > 0) s.host_en_ifindex = idx;
+        }
       }
     }
     freeifaddrs(list);
@@ -619,10 +259,578 @@ HostNetSnapshot current_net_snapshot() {
       close(fd);
     }
   }
+  if (!s.host_en_ifindex) {
+    static const char* const kCommonIfs[] = {"wlan0", "eth0", "wlan1"};
+    for (const char* name : kCommonIfs) {
+      if (unsigned idx = if_nametoindex(name); idx > 0) {
+        s.host_en_ifindex = idx;
+        break;
+      }
+    }
+  }
 
-  std::lock_guard<std::mutex> lk(g_snap_mu);
+  SpinHold lk(g_snap_lock);
   g_snap = s;
   return s;
+}
+
+uint32_t guest_ifindex_to_host(uint32_t gidx, bool for_multicast_or_linklocal) {
+  if (gidx == 0) return 0;
+  HostNetSnapshot s = current_net_snapshot();
+  if (gidx == 1) return s.host_lo_ifindex;
+  if (gidx == 2) return for_multicast_or_linklocal ? s.host_en_ifindex : 0;
+  return 0;
+}
+
+// Translates a guest Darwin sockaddr into a Linux sockaddr_storage. Returns 0 or a Darwin errno.
+int sockaddr_to_linux(uint64_t gaddr, uint32_t glen, sockaddr_storage* out, socklen_t* out_len,
+                      bool for_bind = false) {
+  *out = {};
+  *out_len = 0;
+  if (!gaddr || glen < 2) return d::EINVAL_;
+  if (glen > 256) glen = 256;
+  if (!vm::range_in_guest(gaddr, glen)) return d::EFAULT_;
+  uint8_t raw[256] = {};
+  memcpy(raw, gp<void>(gaddr), glen);
+  uint8_t family = raw[1];
+  // Callers occasionally pass sin_family in the 16-bit LE slot with sa_len == family (0x02 0x00).
+  if (family == 0 && raw[0] != 0) family = raw[0];
+
+  switch (family) {
+    case kDarwinAfUnspec: {
+      out->ss_family = AF_UNSPEC;
+      *out_len = sizeof(sa_family_t);
+      return 0;
+    }
+    case kDarwinAfInet: {
+      if (glen < 16) return d::EINVAL_;
+      auto* sin = reinterpret_cast<sockaddr_in*>(out);
+      sin->sin_family = AF_INET;
+      memcpy(&sin->sin_port, raw + 2, 2);
+      memcpy(&sin->sin_addr, raw + 4, 4);
+      *out_len = sizeof(sockaddr_in);
+      return 0;
+    }
+    case kDarwinAfInet6: {
+      if (glen < 28) return d::EINVAL_;
+      auto* sin6 = reinterpret_cast<sockaddr_in6*>(out);
+      sin6->sin6_family = AF_INET6;
+      memcpy(&sin6->sin6_port, raw + 2, 2);
+      memcpy(&sin6->sin6_flowinfo, raw + 4, 4);
+      memcpy(&sin6->sin6_addr, raw + 8, 16);
+      uint32_t scope = 0;
+      memcpy(&scope, raw + 24, 4);
+      if (scope != 0) {
+        bool need_scope = IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
+                          IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr);
+        scope = guest_ifindex_to_host(scope, need_scope);
+      }
+      sin6->sin6_scope_id = scope;
+      *out_len = sizeof(sockaddr_in6);
+      return 0;
+    }
+    case kDarwinAfUnix: {
+      uint8_t slen = raw[0];
+      uint32_t limit = glen;
+      if (slen >= 2 && slen < limit) limit = slen;
+      char gpath_raw[256] = {};
+      if (limit > 2) {
+        size_t plen = limit - 2;
+        if (plen >= sizeof gpath_raw) plen = sizeof gpath_raw - 1;
+        memcpy(gpath_raw, raw + 2, plen);
+        gpath_raw[plen] = 0;
+      }
+      auto* sun = reinterpret_cast<sockaddr_un*>(out);
+      sun->sun_family = AF_UNIX;
+      if (!gpath_raw[0]) {
+        *out_len = sizeof(sa_family_t);
+        return 0;
+      }
+      char hpath[path::kMax], gnorm[path::kMax];
+      if (int e = path::resolve(gpath_raw, false, hpath, gnorm)) return e;
+      if (strlen(hpath) < sizeof(sun->sun_path)) {
+        if (for_bind) ensure_parent_dir(hpath);
+        snprintf(sun->sun_path, sizeof sun->sun_path, "%s", hpath);
+      } else {
+        const char* sdir = path::shm_dir();
+        mkdir(sdir, 0777);
+        uint64_t h = fnv64(gnorm);
+        snprintf(sun->sun_path, sizeof sun->sun_path, "%s/u-%016llx", sdir,
+                 static_cast<unsigned long long>(h));
+        SpinHold lk(g_unix_lock);
+        int slot = -1;
+        for (int i = 0; i < 64; ++i) {
+          if (g_unix_map[i].hash == h) { slot = i; break; }
+        }
+        if (slot < 0) slot = g_unix_next++ % 64;
+        g_unix_map[slot].hash = h;
+        snprintf(g_unix_map[slot].short_host, sizeof g_unix_map[slot].short_host, "%s", sun->sun_path);
+        snprintf(g_unix_map[slot].guest_path, sizeof g_unix_map[slot].guest_path, "%s", gnorm);
+      }
+      *out_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + strlen(sun->sun_path) + 1);
+      return 0;
+    }
+    default:
+      return d::EAFNOSUPPORT_;
+  }
+}
+
+// Writes a Linux sockaddr into guest memory in Darwin format (`sa_len`, `sa_family`, ...).
+void sockaddr_to_darwin(const sockaddr_storage& ss, socklen_t slen, uint64_t gaddr, uint64_t glen_ptr) {
+  if (!glen_ptr || !vm::range_in_guest(glen_ptr, 4)) return;
+  uint32_t cap = 0;
+  memcpy(&cap, gp<void>(glen_ptr), 4);
+  uint8_t out[128] = {};
+  uint32_t dlen = 0;
+
+  if (ss.ss_family == AF_INET && slen >= sizeof(sockaddr_in)) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+    dlen = 16;
+    out[0] = 16;
+    out[1] = kDarwinAfInet;
+    memcpy(out + 2, &sin->sin_port, 2);
+    memcpy(out + 4, &sin->sin_addr, 4);
+  } else if (ss.ss_family == AF_INET6 && slen >= sizeof(sockaddr_in6)) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    dlen = 28;
+    out[0] = 28;
+    out[1] = kDarwinAfInet6;
+    memcpy(out + 2, &sin6->sin6_port, 2);
+    memcpy(out + 4, &sin6->sin6_flowinfo, 4);
+    memcpy(out + 8, &sin6->sin6_addr, 16);
+    uint32_t scope = sin6->sin6_scope_id;
+    if (scope != 0) scope = IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ? 1u : 2u;
+    memcpy(out + 24, &scope, 4);
+  } else if (ss.ss_family == AF_UNIX) {
+    const auto* sun = reinterpret_cast<const sockaddr_un*>(&ss);
+    const char* gpath = "";
+    char stripped[path::kMax] = {};
+    if (slen > offsetof(sockaddr_un, sun_path) && sun->sun_path[0]) {
+      size_t rl = strlen(path::root());
+      if (strncmp(sun->sun_path, path::root(), rl) == 0) {
+        gpath = sun->sun_path[rl] ? sun->sun_path + rl : "/";
+      } else {
+        SpinHold lk(g_unix_lock);
+        for (const auto& e : g_unix_map) {
+          if (e.hash && strcmp(e.short_host, sun->sun_path) == 0) {
+            snprintf(stripped, sizeof stripped, "%s", e.guest_path);
+            gpath = stripped;
+            break;
+          }
+        }
+        if (!gpath[0]) gpath = sun->sun_path;
+      }
+    }
+    size_t plen = strlen(gpath);
+    if (plen > 103) plen = 103;
+    dlen = static_cast<uint32_t>(2 + plen + (plen ? 1 : 0));
+    out[0] = static_cast<uint8_t>(dlen);
+    out[1] = kDarwinAfUnix;
+    if (plen) memcpy(out + 2, gpath, plen + 1);
+  } else {
+    dlen = 2;
+    out[0] = 2;
+    out[1] = kDarwinAfUnspec;
+  }
+
+  if (gaddr && cap > 0 && vm::range_in_guest(gaddr, cap < dlen ? cap : dlen)) {
+    uint32_t copy_n = cap < dlen ? cap : dlen;
+    memobj::prepare_write(gaddr, copy_n);
+    memcpy(gp<void>(gaddr), out, copy_n);
+  }
+  memobj::prepare_write(glen_ptr, 4);
+  memcpy(gp<void>(glen_ptr), &dlen, 4);
+}
+
+int msg_flags_to_linux(uint32_t df, bool is_send) {
+  int lf = is_send ? MSG_NOSIGNAL : 0;
+  if (df & 0x01) lf |= MSG_OOB;
+  if (df & 0x02) lf |= MSG_PEEK;
+  if (df & 0x04) lf |= MSG_DONTROUTE;
+  if (df & 0x08) lf |= MSG_EOR;
+  if (df & 0x40) lf |= MSG_WAITALL;
+  if (df & 0x80) lf |= MSG_DONTWAIT;
+  return lf;
+}
+
+uint32_t msg_flags_to_darwin(int lf) {
+  uint32_t df = 0;
+  if (lf & MSG_OOB) df |= 0x01;
+  if (lf & MSG_EOR) df |= 0x08;
+  if (lf & MSG_TRUNC) df |= 0x10;
+  if (lf & MSG_CTRUNC) df |= 0x20;
+  return df;
+}
+
+// Darwin 64-bit struct msghdr (48 bytes).
+struct DarwinMsghdr {
+  uint64_t msg_name;
+  uint32_t msg_namelen;
+  uint32_t pad0;
+  uint64_t msg_iov;
+  int32_t msg_iovlen;
+  uint32_t pad1;
+  uint64_t msg_control;
+  uint32_t msg_controllen;
+  int32_t msg_flags;
+};
+static_assert(sizeof(DarwinMsghdr) == 48);
+
+// Darwin 64-bit struct msghdr_x (56 bytes, used by sendmsg_x / recvmsg_x).
+struct DarwinMsghdrX {
+  DarwinMsghdr hdr;
+  uint64_t msg_datalen;
+};
+static_assert(sizeof(DarwinMsghdrX) == 56);
+
+// Darwin cmsghdr is 12 bytes (uint32_t cmsg_len, int32_t level, int32_t type) and 4-byte aligned.
+constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3u) & ~3u; }
+
+void build_darwin_sdl(uint8_t sdl[20], bool is_lo) {
+  memset(sdl, 0, 20);
+  uint16_t index = is_lo ? 1 : 2;
+  sdl[0] = 20;
+  sdl[1] = kDarwinAfLink;
+  memcpy(sdl + 2, &index, 2);
+  sdl[4] = is_lo ? 0x18 /*IFT_LOOP*/ : 0x06 /*IFT_ETHER*/;
+  sdl[5] = 3;
+  sdl[6] = is_lo ? 0 : 6;
+  sdl[7] = 0;
+  memcpy(sdl + 8, is_lo ? "lo0" : "en0", 3);
+  if (!is_lo) {
+    static const uint8_t kMac[6] = {0x02, 0x00, 0x5e, 0x10, 0x27, 0x01};
+    memcpy(sdl + 11, kMac, 6);
+  }
+}
+
+void cmsg_darwin_to_linux(uint64_t gctrl, uint32_t gclen, const sockaddr_storage* dst_sa,
+                          std::vector<uint8_t>* lbuf) {
+  lbuf->clear();
+  if (!gctrl || gclen < 12 || gclen > 65536 || !vm::range_in_guest(gctrl, gclen)) return;
+  const uint8_t* p = gp<uint8_t>(gctrl);
+  uint32_t off = 0;
+
+  auto append_linux_cmsg = [&](int llevel, int ltype, const void* data, size_t len) {
+    size_t space = CMSG_SPACE(len);
+    size_t cur = lbuf->size();
+    lbuf->resize(cur + space, 0);
+    auto* ch = reinterpret_cast<cmsghdr*>(lbuf->data() + cur);
+    ch->cmsg_len = CMSG_LEN(len);
+    ch->cmsg_level = llevel;
+    ch->cmsg_type = ltype;
+    if (len && data) memcpy(CMSG_DATA(ch), data, len);
+  };
+
+  while (off + 12 <= gclen) {
+    uint32_t clen;
+    int32_t dlevel, dtype;
+    memcpy(&clen, p + off, 4);
+    memcpy(&dlevel, p + off + 4, 4);
+    memcpy(&dtype, p + off + 8, 4);
+    if (clen < 12 || off + clen > gclen) break;
+    uint32_t payload = clen - 12;
+    const uint8_t* cdata = p + off + 12;
+
+    if (dlevel == 0xffff) {  // SOL_SOCKET
+      if (dtype == 0x01 && payload > 0) append_linux_cmsg(SOL_SOCKET, SCM_RIGHTS, cdata, payload);
+      else if (dtype == 0x02 && payload > 0) append_linux_cmsg(SOL_SOCKET, SO_TIMESTAMP, cdata, payload);
+    } else if (dlevel == IPPROTO_IP) {
+      if (dtype == 7 /*IP_RECVDSTADDR / IP_SENDSRCADDR*/ && payload >= 4) {
+        in_pktinfo pkt{};
+        memcpy(&pkt.ipi_spec_dst, cdata, 4);
+        append_linux_cmsg(IPPROTO_IP, IP_PKTINFO, &pkt, sizeof pkt);
+      } else if (dtype == 26 /*IP_PKTINFO*/ && payload >= sizeof(in_pktinfo)) {
+        in_pktinfo pkt{};
+        memcpy(&pkt, cdata, sizeof pkt);
+        bool mcast = dst_sa && dst_sa->ss_family == AF_INET &&
+                     IN_MULTICAST(ntohl(reinterpret_cast<const sockaddr_in*>(dst_sa)->sin_addr.s_addr));
+        pkt.ipi_ifindex = static_cast<int>(
+            guest_ifindex_to_host(static_cast<uint32_t>(pkt.ipi_ifindex), mcast));
+        append_linux_cmsg(IPPROTO_IP, IP_PKTINFO, &pkt, sizeof pkt);
+      } else if ((dtype == 24 || dtype == 4) && payload >= 1) {
+        int ttl = (payload >= 4) ? 0 : cdata[0];
+        if (payload >= 4) memcpy(&ttl, cdata, 4);
+        append_linux_cmsg(IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+      } else if (dtype == 3 && payload >= 1) {
+        int tos = (payload >= 4) ? 0 : cdata[0];
+        if (payload >= 4) memcpy(&tos, cdata, 4);
+        append_linux_cmsg(IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+      }
+    } else if (dlevel == IPPROTO_IPV6) {
+      if ((dtype == 46 || dtype == 19 || dtype == 61) && payload >= sizeof(in6_pktinfo)) {
+        in6_pktinfo pkt6{};
+        memcpy(&pkt6, cdata, sizeof pkt6);
+        bool need_if = false;
+        if (dst_sa && dst_sa->ss_family == AF_INET6) {
+          const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(dst_sa);
+          need_if = IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
+                    IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr);
+        }
+        pkt6.ipi6_ifindex = guest_ifindex_to_host(pkt6.ipi6_ifindex, need_if);
+        append_linux_cmsg(IPPROTO_IPV6, IPV6_PKTINFO, &pkt6, sizeof pkt6);
+      } else if ((dtype == 47 || dtype == 20 || dtype == 37) && payload >= 1) {
+        int hops = (payload >= 4) ? 0 : cdata[0];
+        if (payload >= 4) memcpy(&hops, cdata, 4);
+        append_linux_cmsg(IPPROTO_IPV6, IPV6_HOPLIMIT, &hops, sizeof hops);
+      } else if ((dtype == 36 || dtype == 35) && payload >= 1) {
+        int tc = (payload >= 4) ? 0 : cdata[0];
+        if (payload >= 4) memcpy(&tc, cdata, 4);
+        append_linux_cmsg(IPPROTO_IPV6, IPV6_TCLASS, &tc, sizeof tc);
+      }
+    }
+    off += darwin_cmsg_align(clen);
+  }
+}
+
+uint32_t cmsg_linux_to_darwin(int fd, const msghdr& lmsg, uint64_t gctrl, uint32_t gcap,
+                              uint32_t* dflags_inout) {
+  if (!gctrl || gcap < 12 || !vm::range_in_guest(gctrl, gcap)) return 0;
+  memobj::prepare_write(gctrl, gcap);
+  uint8_t* dst = gp<uint8_t>(gctrl);
+  uint32_t written = 0;
+  const uint8_t req = (fd >= 0 && fd < kFdCap)
+                          ? g_fd_cmsg_flags[fd].load(std::memory_order_relaxed)
+                          : 0;
+
+  auto emit = [&](int32_t dlevel, int32_t dtype, const void* payload_ptr, uint32_t payload_len) -> bool {
+    uint32_t dlen = 12 + payload_len;
+    uint32_t aligned = darwin_cmsg_align(dlen);
+    if (written + dlen > gcap) {
+      *dflags_inout |= 0x20;  // MSG_CTRUNC
+      return false;
+    }
+    uint32_t clear_n = (written + aligned <= gcap) ? aligned : (gcap - written);
+    memset(dst + written, 0, clear_n);
+    memcpy(dst + written, &dlen, 4);
+    memcpy(dst + written + 4, &dlevel, 4);
+    memcpy(dst + written + 8, &dtype, 4);
+    if (payload_len && payload_ptr) memcpy(dst + written + 12, payload_ptr, payload_len);
+    written += (written + aligned <= gcap) ? aligned : dlen;
+    return true;
+  };
+
+  for (cmsghdr* ch = CMSG_FIRSTHDR(const_cast<msghdr*>(&lmsg)); ch;
+       ch = CMSG_NXTHDR(const_cast<msghdr*>(&lmsg), ch)) {
+    if (ch->cmsg_len < CMSG_LEN(0)) break;
+    uint32_t payload = static_cast<uint32_t>(ch->cmsg_len - CMSG_LEN(0));
+    const uint8_t* cdata = CMSG_DATA(ch);
+
+    if (ch->cmsg_level == SOL_SOCKET) {
+      if (ch->cmsg_type == SCM_RIGHTS) {
+        int nfds = static_cast<int>(payload / sizeof(int));
+        for (int i = 0; i < nfds; ++i) {
+          int rfd = -1;
+          memcpy(&rfd, cdata + i * sizeof(int), sizeof(int));
+          if (rfd >= 0 && rfd < kFdCap) {
+            g_fd_kind[rfd].store(kFdUnknown, std::memory_order_relaxed);
+            g_fd_cmsg_flags[rfd].store(0, std::memory_order_relaxed);
+          }
+        }
+        if (!emit(0xffff, 0x01, cdata, payload)) {
+          for (int i = 0; i < nfds; ++i) {
+            int rfd = -1;
+            memcpy(&rfd, cdata + i * sizeof(int), sizeof(int));
+            if (rfd >= 0) close(rfd);
+          }
+          break;
+        }
+      } else if (ch->cmsg_type == SO_TIMESTAMP) {
+        if (!emit(0xffff, 0x02, cdata, payload)) break;
+      }
+    } else if (ch->cmsg_level == IPPROTO_IP) {
+      if (ch->cmsg_type == IP_PKTINFO && payload >= sizeof(in_pktinfo)) {
+        in_pktinfo pkt{};
+        memcpy(&pkt, cdata, sizeof pkt);
+        bool is_lo = (ntohl(pkt.ipi_addr.s_addr) >> 24) == 127 ||
+                     (ntohl(pkt.ipi_spec_dst.s_addr) >> 24) == 127;
+        uint8_t ip_bits = req & (kCmsgIpRecvDstAddr | kCmsgIpRecvIf | kCmsgIpPktInfo);
+        if (ip_bits == 0) ip_bits = kCmsgIpPktInfo;
+        if ((ip_bits & kCmsgIpRecvDstAddr) && !emit(IPPROTO_IP, 7, &pkt.ipi_addr, 4)) break;
+        if (ip_bits & kCmsgIpRecvIf) {
+          uint8_t sdl[20];
+          build_darwin_sdl(sdl, is_lo);
+          if (!emit(IPPROTO_IP, 20, sdl, sizeof sdl)) break;
+        }
+        if (ip_bits & kCmsgIpPktInfo) {
+          pkt.ipi_ifindex = is_lo ? 1 : 2;
+          if (!emit(IPPROTO_IP, 26, &pkt, sizeof pkt)) break;
+        }
+      } else if ((ch->cmsg_type == IP_TTL || ch->cmsg_type == 12 /*IP_RECVTTL*/) && payload >= 1) {
+        // XNU's IP_RECVTTL (24) delivers a 1-byte u_char (ip->ip_ttl), whereas Linux delivers int.
+        int ttl_int = cdata[0];
+        if (payload >= 4) memcpy(&ttl_int, cdata, 4);
+        uint8_t ttl_byte = static_cast<uint8_t>(ttl_int);
+        if (!emit(IPPROTO_IP, 24, &ttl_byte, 1)) break;
+      } else if (ch->cmsg_type == IP_TOS && payload >= 1) {
+        int tos_int = cdata[0];
+        if (payload >= 4) memcpy(&tos_int, cdata, 4);
+        uint8_t tos_byte = static_cast<uint8_t>(tos_int);
+        if (!emit(IPPROTO_IP, 3, &tos_byte, 1)) break;
+      }
+    } else if (ch->cmsg_level == IPPROTO_IPV6) {
+      if (ch->cmsg_type == IPV6_PKTINFO && payload >= sizeof(in6_pktinfo)) {
+        in6_pktinfo pkt6{};
+        memcpy(&pkt6, cdata, sizeof pkt6);
+        pkt6.ipi6_ifindex = IN6_IS_ADDR_LOOPBACK(&pkt6.ipi6_addr) ? 1u : 2u;
+        int32_t dtype = (req & kCmsgIpv6_2292Pkt) ? 19 : 46;
+        if (!emit(IPPROTO_IPV6, dtype, &pkt6, sizeof pkt6)) break;
+      } else if (ch->cmsg_type == IPV6_HOPLIMIT && payload >= 4) {
+        int32_t dtype = (req & kCmsgIpv6_2292Hop) ? 20 : 47;
+        if (!emit(IPPROTO_IPV6, dtype, cdata, 4)) break;
+      } else if (ch->cmsg_type == IPV6_TCLASS && payload >= 4) {
+        if (!emit(IPPROTO_IPV6, 36, cdata, 4)) break;
+      }
+    }
+  }
+  return written;
+}
+
+ssize_t do_sendmsg_one(int fd, const DarwinMsghdr& dm, uint32_t dflags, int* out_derr) {
+  *out_derr = 0;
+  if (dm.msg_iovlen < 0 || dm.msg_iovlen > 1024) { *out_derr = d::EMSGSIZE_; return -1; }
+  if (dm.msg_iovlen > 0 && !vm::range_in_guest(dm.msg_iov, static_cast<uint64_t>(dm.msg_iovlen) * sizeof(iovec))) {
+    *out_derr = d::EFAULT_;
+    return -1;
+  }
+  sockaddr_storage ss{};
+  socklen_t sslen = 0;
+  if (dm.msg_name && dm.msg_namelen > 0) {
+    if (int e = sockaddr_to_linux(dm.msg_name, dm.msg_namelen, &ss, &sslen)) {
+      *out_derr = e;
+      return -1;
+    }
+  }
+  std::vector<uint8_t> ctrl;
+  if (dm.msg_control && dm.msg_controllen > 0)
+    cmsg_darwin_to_linux(dm.msg_control, dm.msg_controllen, sslen > 0 ? &ss : nullptr, &ctrl);
+
+  msghdr lm{};
+  if (sslen > 0) {
+    lm.msg_name = &ss;
+    lm.msg_namelen = sslen;
+  }
+  lm.msg_iov = dm.msg_iovlen > 0 ? gp<iovec>(dm.msg_iov) : nullptr;
+  lm.msg_iovlen = static_cast<size_t>(dm.msg_iovlen);
+  if (!ctrl.empty()) {
+    lm.msg_control = ctrl.data();
+    lm.msg_controllen = ctrl.size();
+  }
+  const bool udgram = is_unix_dgram_fd(fd);
+  int lflags = msg_flags_to_linux(dflags, true) | (udgram ? MSG_DONTWAIT : 0);
+  ssize_t r = sendmsg(fd, &lm, lflags);
+  if (r < 0) {
+    if (udgram && (errno == EAGAIN || errno == EWOULDBLOCK))
+      *out_derr = unix_dgram_wouldblock_err(fd, (dflags & 0x80) != 0);
+    else
+      *out_derr = d::err(errno);
+  }
+  return r;
+}
+
+ssize_t do_recvmsg_one(int fd, DarwinMsghdr* dm, uint32_t dflags, int* out_derr) {
+  *out_derr = 0;
+  if (dm->msg_iovlen < 0 || dm->msg_iovlen > 1024) { *out_derr = d::EMSGSIZE_; return -1; }
+  if (dm->msg_iovlen > 0 && !vm::range_in_guest(dm->msg_iov, static_cast<uint64_t>(dm->msg_iovlen) * sizeof(iovec))) {
+    *out_derr = d::EFAULT_;
+    return -1;
+  }
+  auto* iov = dm->msg_iovlen > 0 ? gp<iovec>(dm->msg_iov) : nullptr;
+  sockaddr_storage ss{};
+  uint8_t ctrl[4096];
+  msghdr lm{};
+  if (dm->msg_name && dm->msg_namelen > 0) {
+    lm.msg_name = &ss;
+    lm.msg_namelen = sizeof ss;
+  }
+  lm.msg_iov = iov;
+  lm.msg_iovlen = static_cast<size_t>(dm->msg_iovlen);
+  if (dm->msg_control && dm->msg_controllen > 0) {
+    lm.msg_control = ctrl;
+    lm.msg_controllen = sizeof ctrl;
+  }
+  int lflags = msg_flags_to_linux(dflags, false);
+  ssize_t r = recvmsg(fd, &lm, lflags);
+  if (r < 0 && errno == EFAULT && dm->msg_iovlen > 0) {
+    bool hit = false;
+    for (int i = 0; i < dm->msg_iovlen; ++i)
+      hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
+    if (hit) {
+      lm.msg_namelen = (dm->msg_name && dm->msg_namelen > 0) ? sizeof ss : 0;
+      lm.msg_controllen = (dm->msg_control && dm->msg_controllen > 0) ? sizeof ctrl : 0;
+      r = recvmsg(fd, &lm, lflags);
+    }
+  }
+  if (r < 0) {
+    *out_derr = d::err(errno);
+    return -1;
+  }
+  if (dm->msg_name && dm->msg_namelen > 0) {
+    uint32_t cap = dm->msg_namelen;
+    uint8_t sa_out[128] = {};
+    uint32_t dlen = 0;
+    if (ss.ss_family == AF_INET && lm.msg_namelen >= sizeof(sockaddr_in)) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+      dlen = 16;
+      sa_out[0] = 16;
+      sa_out[1] = kDarwinAfInet;
+      memcpy(sa_out + 2, &sin->sin_port, 2);
+      memcpy(sa_out + 4, &sin->sin_addr, 4);
+    } else if (ss.ss_family == AF_INET6 && lm.msg_namelen >= sizeof(sockaddr_in6)) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+      dlen = 28;
+      sa_out[0] = 28;
+      sa_out[1] = kDarwinAfInet6;
+      memcpy(sa_out + 2, &sin6->sin6_port, 2);
+      memcpy(sa_out + 4, &sin6->sin6_flowinfo, 4);
+      memcpy(sa_out + 8, &sin6->sin6_addr, 16);
+      uint32_t scope = sin6->sin6_scope_id;
+      if (scope != 0) scope = IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ? 1u : 2u;
+      memcpy(sa_out + 24, &scope, 4);
+    } else if (ss.ss_family == AF_UNIX) {
+      const auto* sun = reinterpret_cast<const sockaddr_un*>(&ss);
+      const char* gpath = "";
+      char stripped[path::kMax] = {};
+      if (lm.msg_namelen > offsetof(sockaddr_un, sun_path) && sun->sun_path[0]) {
+        size_t rl = strlen(path::root());
+        if (strncmp(sun->sun_path, path::root(), rl) == 0) {
+          gpath = sun->sun_path[rl] ? sun->sun_path + rl : "/";
+        } else {
+          SpinHold lk(g_unix_lock);
+          for (const auto& e : g_unix_map) {
+            if (e.hash && strcmp(e.short_host, sun->sun_path) == 0) {
+              snprintf(stripped, sizeof stripped, "%s", e.guest_path);
+              gpath = stripped;
+              break;
+            }
+          }
+          if (!gpath[0]) gpath = sun->sun_path;
+        }
+      }
+      size_t plen = strlen(gpath);
+      if (plen > 103) plen = 103;
+      dlen = static_cast<uint32_t>(2 + plen + (plen ? 1 : 0));
+      sa_out[0] = static_cast<uint8_t>(dlen);
+      sa_out[1] = kDarwinAfUnix;
+      if (plen) memcpy(sa_out + 2, gpath, plen + 1);
+    }
+    uint32_t ncopy = cap < dlen ? cap : dlen;
+    if (ncopy && vm::range_in_guest(dm->msg_name, ncopy)) {
+      memobj::prepare_write(dm->msg_name, ncopy);
+      memcpy(gp<void>(dm->msg_name), sa_out, ncopy);
+    }
+    dm->msg_namelen = dlen;
+  } else {
+    dm->msg_namelen = 0;
+  }
+
+  uint32_t df = msg_flags_to_darwin(lm.msg_flags);
+  if (dm->msg_control && dm->msg_controllen > 0 && lm.msg_controllen > 0) {
+    dm->msg_controllen = cmsg_linux_to_darwin(fd, lm, dm->msg_control, dm->msg_controllen, &df);
+  } else {
+    dm->msg_controllen = 0;
+  }
+  dm->msg_flags = static_cast<int32_t>(df);
+  return r;
 }
 
 // ---- NET_RT_IFLIST (3) & NET_RT_IFLIST2 (6) builder ----------------------------------------
@@ -821,13 +1029,15 @@ bool map_sockopt(int32_t dlevel, int32_t dname, int* llevel, int* lname) {
       case 2: *lname = IP_HDRINCL; return true;
       case 3: *lname = IP_TOS; return true;
       case 4: *lname = IP_TTL; return true;
+      case 7: *lname = IP_PKTINFO; return true;   // Darwin IP_RECVDSTADDR (synthesized via IP_PKTINFO)
       case 9: *lname = IP_MULTICAST_IF; return true;
       case 10: *lname = IP_MULTICAST_TTL; return true;
       case 11: *lname = IP_MULTICAST_LOOP; return true;
       case 12: *lname = IP_ADD_MEMBERSHIP; return true;
       case 13: *lname = IP_DROP_MEMBERSHIP; return true;
+      case 20: *lname = IP_PKTINFO; return true;  // Darwin IP_RECVIF (synthesized via IP_PKTINFO)
       case 24: *lname = IP_RECVTTL; return true;
-      case 26: *lname = IP_PKTINFO; return true;
+      case 26: *lname = IP_PKTINFO; return true;  // Darwin IP_PKTINFO / IP_RECVPKTINFO
       default: return false;
     }
   }
@@ -851,6 +1061,28 @@ bool map_sockopt(int32_t dlevel, int32_t dname, int* llevel, int* lname) {
   return false;
 }
 
+int read_opt_int(uint64_t gval, uint32_t glen) {
+  if (!gval || glen == 0) return 0;
+  if (glen == 1) return *gp<uint8_t>(gval);
+  if (glen == 2) {
+    uint16_t v = 0;
+    memcpy(&v, gp<void>(gval), 2);
+    return v;
+  }
+  int32_t v = 0;
+  memcpy(&v, gp<void>(gval), 4);
+  return v;
+}
+
+void update_fd_cmsg_flags(int fd, uint8_t set_mask, uint8_t clear_mask) {
+  if (fd < 0 || fd >= kFdCap) return;
+  uint8_t cur = g_fd_cmsg_flags[fd].load(std::memory_order_relaxed);
+  for (;;) {
+    uint8_t next = static_cast<uint8_t>((cur & ~clear_mask) | set_mask);
+    if (g_fd_cmsg_flags[fd].compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+  }
+}
+
 Sys do_setsockopt(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int32_t dlevel = static_cast<int32_t>(a[1]);
@@ -866,6 +1098,84 @@ Sys do_setsockopt(const uint64_t* a) {
     // IP_BOUND_IF, IPV6_BOUND_IF, TCP_NOTSENT_LOWAT, ...): accept quietly.
     return Sys::ok();
   }
+
+  // Track Darwin IP_RECVDSTADDR (7), IP_RECVIF (20), and IP_PKTINFO (26) per-fd so recvmsg()
+  // emits the exact Darwin cmsghdr format(s) requested (required by mDNSResponder).
+  if (dlevel == IPPROTO_IP && (dname == 7 || dname == 20 || dname == 26)) {
+    uint8_t bit = (dname == 7) ? kCmsgIpRecvDstAddr
+                               : ((dname == 20) ? kCmsgIpRecvIf : kCmsgIpPktInfo);
+    int on = read_opt_int(gval, glen) != 0 ? 1 : 0;
+    if (on) update_fd_cmsg_flags(fd, bit, 0);
+    else update_fd_cmsg_flags(fd, 0, bit);
+    uint8_t all = (fd >= 0 && fd < kFdCap)
+                      ? (g_fd_cmsg_flags[fd].load(std::memory_order_relaxed) &
+                         (kCmsgIpRecvDstAddr | kCmsgIpRecvIf | kCmsgIpPktInfo))
+                      : static_cast<uint8_t>(on);
+    int want_pktinfo = all ? 1 : 0;
+    setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &want_pktinfo, sizeof want_pktinfo);
+    return Sys::ok();
+  }
+
+  if (dlevel == IPPROTO_IPV6 && (dname == 19 || dname == 46 || dname == 61)) {
+    if (dname == 19) update_fd_cmsg_flags(fd, kCmsgIpv6_2292Pkt, 0);
+    else update_fd_cmsg_flags(fd, 0, kCmsgIpv6_2292Pkt);
+    int on = read_opt_int(gval, glen) != 0 ? 1 : 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof on);
+    return Sys::ok();
+  }
+  if (dlevel == IPPROTO_IPV6 && (dname == 20 || dname == 37 || dname == 47)) {
+    if (dname == 20) update_fd_cmsg_flags(fd, kCmsgIpv6_2292Hop, 0);
+    else update_fd_cmsg_flags(fd, 0, kCmsgIpv6_2292Hop);
+    int on = read_opt_int(gval, glen) != 0 ? 1 : 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof on);
+    return Sys::ok();
+  }
+
+  // Translate guest interface index (1=lo0, 2=en0) and BSD 0.0.0.index multicast conventions,
+  // and tolerate Android multicast restrictions so unicast DNS sockets never abort setup.
+  if (dlevel == IPPROTO_IP && dname == 9 /*IP_MULTICAST_IF*/ && glen >= 4) {
+    in_addr ia{};
+    memcpy(&ia, gp<void>(gval), 4);
+    uint32_t host_order = ntohl(ia.s_addr);
+    if (host_order != 0 && (host_order & 0xff000000u) == 0) {
+      ip_mreqn mr{};
+      mr.imr_ifindex = static_cast<int>(guest_ifindex_to_host(host_order, true));
+      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mr, sizeof mr);
+    } else {
+      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
+    }
+    return Sys::ok();
+  }
+  if (dlevel == IPPROTO_IP && (dname == 12 /*IP_ADD_MEMBERSHIP*/ || dname == 13 /*IP_DROP_MEMBERSHIP*/) &&
+      glen >= 8) {
+    ip_mreqn mr{};
+    memcpy(&mr.imr_multiaddr, gp<uint8_t>(gval), 4);
+    in_addr iface{};
+    memcpy(&iface, gp<uint8_t>(gval) + 4, 4);
+    uint32_t host_order = ntohl(iface.s_addr);
+    if (host_order != 0 && (host_order & 0xff000000u) == 0)
+      mr.imr_ifindex = static_cast<int>(guest_ifindex_to_host(host_order, true));
+    else
+      mr.imr_address = iface;
+    setsockopt(fd, IPPROTO_IP, lname, &mr, sizeof mr);
+    return Sys::ok();
+  }
+  if (dlevel == IPPROTO_IPV6 && dname == 9 /*IPV6_MULTICAST_IF*/ && glen >= 4) {
+    uint32_t gidx = 0;
+    memcpy(&gidx, gp<void>(gval), 4);
+    int hidx = static_cast<int>(guest_ifindex_to_host(gidx, true));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &hidx, sizeof hidx);
+    return Sys::ok();
+  }
+  if (dlevel == IPPROTO_IPV6 && (dname == 12 /*IPV6_JOIN_GROUP*/ || dname == 13 /*IPV6_LEAVE_GROUP*/) &&
+      glen >= sizeof(ipv6_mreq)) {
+    ipv6_mreq mr6{};
+    memcpy(&mr6, gp<void>(gval), sizeof mr6);
+    mr6.ipv6mr_interface = guest_ifindex_to_host(mr6.ipv6mr_interface, true);
+    setsockopt(fd, IPPROTO_IPV6, lname, &mr6, sizeof mr6);
+    return Sys::ok();
+  }
+
   if (llevel == SOL_SOCKET && (lname == SO_SNDTIMEO || lname == SO_RCVTIMEO) && glen >= 16) {
     int64_t sec = 0;
     int32_t usec = 0;
@@ -881,9 +1191,20 @@ Sys do_setsockopt(const uint64_t* a) {
     setsockopt(fd, llevel, lname, &ms, sizeof ms);
     return Sys::ok();
   }
-  if (setsockopt(fd, llevel, lname, glen ? gp<void>(gval) : nullptr, glen) != 0) {
-    // Non-fatal advisory failures (e.g. buffer caps or IP_TOS on AF_UNIX/eventfd) succeed for
-    // SOL_SOCKET buffer/keepalive hints; real errors on multicast/v6only report through.
+
+  // BSD callers often pass 1-byte u_char values for TTL/loop/hops options; widen to 4-byte int
+  // for integer IPPROTO_IP / IPPROTO_IPV6 / SOL_SOCKET options so Linux ipv6_setsockopt accepts them.
+  int widened = 0;
+  const void* opt_ptr = glen ? gp<void>(gval) : nullptr;
+  uint32_t opt_len = glen;
+  if (glen > 0 && glen < 4 && (llevel == IPPROTO_IP || llevel == IPPROTO_IPV6 || llevel == SOL_SOCKET) &&
+      lname != IP_OPTIONS) {
+    widened = read_opt_int(gval, glen);
+    opt_ptr = &widened;
+    opt_len = sizeof widened;
+  }
+
+  if (setsockopt(fd, llevel, lname, opt_ptr, opt_len) != 0) {
     if (errno == ENOTSOCK || errno == EOPNOTSUPP || errno == ENOPROTOOPT) return Sys::ok();
     return Sys::fail(d::err(errno));
   }
@@ -907,6 +1228,7 @@ Sys do_getsockopt(const uint64_t* a) {
   auto write_i32 = [&](int32_t v) {
     uint32_t n = cap < 4 ? cap : 4;
     if (n) memcpy(gp<void>(gval), &v, n);
+    memobj::prepare_write(glenp, 4);
     memcpy(gp<void>(glenp), &n, 4);
     return Sys::ok();
   };
@@ -928,6 +1250,7 @@ Sys do_getsockopt(const uint64_t* a) {
       memcpy(xu + 12, &gid, 4);
       uint32_t n = cap < sizeof xu ? cap : static_cast<uint32_t>(sizeof xu);
       if (n) memcpy(gp<void>(gval), xu, n);
+      memobj::prepare_write(glenp, 4);
       memcpy(gp<void>(glenp), &n, 4);
       return Sys::ok();
     }
@@ -936,6 +1259,13 @@ Sys do_getsockopt(const uint64_t* a) {
     }
     if (cap) memset(gp<void>(gval), 0, cap);
     return Sys::ok();
+  }
+
+  if (dlevel == IPPROTO_IP && (dname == 7 || dname == 20 || dname == 26)) {
+    uint8_t bit = (dname == 7) ? kCmsgIpRecvDstAddr
+                               : ((dname == 20) ? kCmsgIpRecvIf : kCmsgIpPktInfo);
+    uint8_t fl = (fd >= 0 && fd < kFdCap) ? g_fd_cmsg_flags[fd].load(std::memory_order_relaxed) : 0;
+    return write_i32((fl & bit) ? 1 : 0);
   }
 
   if (dlevel == 0xffff && dname == 0x1020) {  // SO_NREAD
@@ -978,6 +1308,7 @@ Sys do_getsockopt(const uint64_t* a) {
       memcpy(gp<uint8_t>(gval) + 8, &usec, 4);
       memcpy(gp<uint8_t>(gval) + 12, &pad, 4);
       uint32_t outl = 16;
+      memobj::prepare_write(glenp, 4);
       memcpy(gp<void>(glenp), &outl, 4);
       return Sys::ok();
     }
@@ -994,11 +1325,80 @@ Sys do_getsockopt(const uint64_t* a) {
   }
   uint32_t n = sl < cap ? static_cast<uint32_t>(sl) : cap;
   if (n) memcpy(gp<void>(gval), buf, n);
+  memobj::prepare_write(glenp, 4);
   memcpy(gp<void>(glenp), &n, 4);
   return Sys::ok();
 }
 
 }  // namespace
+
+void net_reset_after_fork() {
+  g_unix_lock.reset();
+  g_snap_lock.reset();
+  for (auto& k : g_fd_kind) k.store(kFdUnknown, std::memory_order_relaxed);
+}
+
+void net_fd_set(int fd, bool is_unix_dgram) {
+  if (fd >= 0 && fd < kFdCap) {
+    g_fd_kind[fd].store(is_unix_dgram ? kFdUnixDgram : kFdOther, std::memory_order_relaxed);
+    g_fd_cmsg_flags[fd].store(0, std::memory_order_relaxed);
+  }
+}
+
+void net_fd_reset(int fd) {
+  if (fd >= 0 && fd < kFdCap) {
+    g_fd_kind[fd].store(kFdUnknown, std::memory_order_relaxed);
+    g_fd_cmsg_flags[fd].store(0, std::memory_order_relaxed);
+  }
+}
+
+void net_fd_dup(int oldfd, int newfd) {
+  if (newfd < 0 || newfd >= kFdCap) return;
+  if (oldfd >= 0 && oldfd < kFdCap) {
+    g_fd_kind[newfd].store(g_fd_kind[oldfd].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_fd_cmsg_flags[newfd].store(g_fd_cmsg_flags[oldfd].load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  } else {
+    net_fd_reset(newfd);
+  }
+}
+
+bool net_write_unix_dgram(int fd, const void* buf, size_t len, Sys* out) {
+  if (!is_unix_dgram_fd(fd)) return false;
+  ssize_t r = send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+  if (r >= 0) {
+    *out = Sys::ok(static_cast<uint64_t>(r));
+    return true;
+  }
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    *out = Sys::fail(unix_dgram_wouldblock_err(fd, false));
+    return true;
+  }
+  *out = Sys::fail(d::err(errno));
+  return true;
+}
+
+bool net_writev_unix_dgram(int fd, const iovec* iov, int iovcnt, Sys* out) {
+  if (!is_unix_dgram_fd(fd)) return false;
+  if (iovcnt < 0 || iovcnt > 1024) {
+    *out = Sys::fail(d::EINVAL_);
+    return true;
+  }
+  msghdr lm{};
+  lm.msg_iov = const_cast<iovec*>(iov);
+  lm.msg_iovlen = static_cast<size_t>(iovcnt);
+  ssize_t r = sendmsg(fd, &lm, MSG_NOSIGNAL | MSG_DONTWAIT);
+  if (r >= 0) {
+    *out = Sys::ok(static_cast<uint64_t>(r));
+    return true;
+  }
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    *out = Sys::fail(unix_dgram_wouldblock_err(fd, false));
+    return true;
+  }
+  *out = Sys::fail(d::err(errno));
+  return true;
+}
 
 // Handles CTL_NET (4), PF_ROUTE (17) sysctls (NET_RT_DUMP=1, NET_RT_FLAGS=2, NET_RT_IFLIST=3,
 // NET_RT_IFLIST2=6).
@@ -1030,6 +1430,7 @@ bool net_sysctl(const int* name, unsigned nlen, uint64_t oldp, uint64_t oldlenp,
     // Add headroom so callers allocating exact size + second pass never hit ENOMEM if an
     // address appears between calls.
     uint64_t padded = total + 256;
+    memobj::prepare_write(oldlenp, 8);
     memcpy(gp<void>(oldlenp), &padded, 8);
     *out = Sys::ok();
     return true;
@@ -1039,6 +1440,7 @@ bool net_sysctl(const int* name, unsigned nlen, uint64_t oldp, uint64_t oldlenp,
     return true;
   }
   if (cap < total) {
+    memobj::prepare_write(oldlenp, 8);
     memcpy(gp<void>(oldlenp), &total, 8);
     *out = Sys::fail(d::ENOMEM_);
     return true;
@@ -1047,6 +1449,7 @@ bool net_sysctl(const int* name, unsigned nlen, uint64_t oldp, uint64_t oldlenp,
     memobj::prepare_write(oldp, total);
     memcpy(gp<void>(oldp), data.data(), total);
   }
+  memobj::prepare_write(oldlenp, 8);
   memcpy(gp<void>(oldlenp), &total, 8);
   *out = Sys::ok();
   return true;
@@ -1057,8 +1460,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   (void)fd;
   if (((cmd >> 8) & 0xff) != 'i') return false;
 
-  // SIOCGIFCONF (0xc00c6924): { int32_t ifc_len; pad32; uint64_t ifc_buf } (Wait: on 64-bit
-  // Darwin struct ifconf is #pragma pack(4): int ifc_len (4 B) + union ifcu_buf (8 B) = 12 B!).
+  // SIOCGIFCONF (0xc00c6924): on 64-bit Darwin struct ifconf is #pragma pack(4):
+  // int ifc_len (4 B) + union ifcu_buf (8 B) = 12 B.
   if (cmd == 0xc00c6924u || cmd == 0xc0106924u) {
     if (!arg || !vm::range_in_guest(arg, 12)) { *out = Sys::fail(d::EFAULT_); return true; }
     int32_t cap = 0;
@@ -1089,6 +1492,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       memcpy(gp<void>(buf), entries, static_cast<size_t>(ncopy));
     }
     int32_t out_len = buf ? ncopy : pos;
+    memobj::prepare_write(arg, 4);
     memcpy(gp<uint8_t>(arg), &out_len, 4);
     *out = Sys::ok();
     return true;
@@ -1101,7 +1505,6 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     return true;
   }
   if (sz < 20) {
-    // Unknown short 'i' ioctl: zero read outputs and succeed if advisory, else ENOTTY.
     if (cmd & 0x40000000u) {
       memobj::prepare_write(arg, sz);
       memset(gp<void>(arg), 0, sz);
@@ -1207,7 +1610,9 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
 
       if (ddom == kDarwinAfSystem) {
         if (dproto == 1) {  // SYSPROTO_EVENT
-          *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+          int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+          if (fd >= 0) net_fd_set(fd, false);
+          *out = host(fd);
           return true;
         }
         if (dproto == 2) {  // SYSPROTO_CONTROL
@@ -1219,6 +1624,8 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
           int keep = fcntl(fds[1], F_DUPFD_CLOEXEC, 900);
           close(fds[1]);
           if (keep < 0) { close(fds[0]); *out = Sys::fail(d::EMFILE_); return true; }
+          net_fd_set(fds[0], true);
+          net_fd_set(keep, true);
           *out = Sys::ok(static_cast<uint64_t>(fds[0]));
           return true;
         }
@@ -1234,6 +1641,8 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
         int keep = fcntl(fds[1], F_DUPFD_CLOEXEC, 900);
         close(fds[1]);
         if (keep < 0) { close(fds[0]); *out = Sys::fail(d::EMFILE_); return true; }
+        net_fd_set(fds[0], true);
+        net_fd_set(keep, true);
         *out = Sys::ok(static_cast<uint64_t>(fds[0]));
         return true;
       }
@@ -1271,6 +1680,7 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
         int zero = 0;
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
       }
+      net_fd_set(fd, ldom == AF_UNIX && ltype == SOCK_DGRAM);
       *out = Sys::ok(static_cast<uint64_t>(fd));
       return true;
     }
@@ -1284,6 +1694,8 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
       if (!a[3] || !vm::range_in_guest(a[3], 8)) { *out = Sys::fail(d::EFAULT_); return true; }
       int fds[2];
       if (socketpair(AF_UNIX, ltype, 0, fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      net_fd_set(fds[0], ltype == SOCK_DGRAM);
+      net_fd_set(fds[1], ltype == SOCK_DGRAM);
       memobj::prepare_write(a[3], 8);
       memcpy(gp<void>(a[3]), fds, 8);
       *out = Sys::ok();
@@ -1298,10 +1710,6 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
-      // On Android unprivileged processes cannot bind privileged ports < 1024 (e.g. mDNSResponder
-      // binding port 53 when testing local listener; 5353 is >= 1024 and succeeds). If an AF_UNIX
-      // socket file already lingered from a killed daemon, unlink stale socket only when EADDRINUSE
-      // and a connect probe returns ECONNREFUSED.
       int r = bind(fd, reinterpret_cast<sockaddr*>(&ss), sl);
       if (r != 0 && errno == EADDRINUSE && ss.ss_family == AF_UNIX) {
         const auto* sun = reinterpret_cast<const sockaddr_un*>(&ss);
@@ -1347,6 +1755,7 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::err(errno));
         return true;
       }
+      net_fd_set(r, false);
       if (a[1] && a[2]) sockaddr_to_darwin(ss, sl, a[1], a[2]);
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
@@ -1435,7 +1844,10 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
     case B_sendto:
     case B_sendto_nocancel: {
       int fd = static_cast<int>(a[0]);
-      int lflags = msg_flags_to_linux(static_cast<uint32_t>(a[3]), true);
+      uint32_t dflags = static_cast<uint32_t>(a[3]);
+      const bool udgram = is_unix_dgram_fd(fd);
+      int lflags = msg_flags_to_linux(dflags, true) | (udgram ? MSG_DONTWAIT : 0);
+      ssize_t r;
       if (a[4] && a[5] > 0) {
         sockaddr_storage ss{};
         socklen_t sl = 0;
@@ -1443,10 +1855,18 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
           *out = Sys::fail(e);
           return true;
         }
-        *out = host(sendto(fd, gp<void>(a[1]), a[2], lflags, reinterpret_cast<sockaddr*>(&ss), sl));
+        r = sendto(fd, gp<void>(a[1]), a[2], lflags, reinterpret_cast<sockaddr*>(&ss), sl);
+      } else {
+        r = send(fd, gp<void>(a[1]), a[2], lflags);
+      }
+      if (r < 0) {
+        if (udgram && (errno == EAGAIN || errno == EWOULDBLOCK))
+          *out = Sys::fail(unix_dgram_wouldblock_err(fd, (dflags & 0x80) != 0));
+        else
+          *out = Sys::fail(d::err(errno));
         return true;
       }
-      *out = host(send(fd, gp<void>(a[1]), a[2], lflags));
+      *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
     }
 
@@ -1472,7 +1892,10 @@ bool net_call(Ctx&, int n, const uint64_t* a, Sys* out) {
       }
       if (want_addr) {
         if (sl > 0) sockaddr_to_darwin(ss, sl, a[4], a[5]);
-        else if (vm::range_in_guest(a[5], 4)) memset(gp<void>(a[5]), 0, 4);
+        else if (vm::range_in_guest(a[5], 4)) {
+          memobj::prepare_write(a[5], 4);
+          memset(gp<void>(a[5]), 0, 4);
+        }
       }
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;

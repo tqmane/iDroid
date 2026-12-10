@@ -38,7 +38,7 @@ import java.util.zip.ZipFile;
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v5\n";
+    private static final String REFRESH_STAMP = "refresh-v6\n";
 
     private GuestFiles() { }
 
@@ -80,9 +80,20 @@ final class GuestFiles {
             } catch (IOException ignored) {
             }
         }
+        cleanStaleRunSockets(root);
         shallowFramebuffer(root);
         syncDns(c, root);
         ensureSystemState(c, root, hasInstaller, hasIrisin);
+    }
+
+    private static void cleanStaleRunSockets(File root) {
+        File runDir = new File(root, "private/var/run");
+        if (!runDir.isDirectory()) return;
+        String[] names = {"syslog", "mDNSResponder", "vpncontrol.sock", "lockdown.sock"};
+        for (String name : names) {
+            File f = new File(runDir, name);
+            if (f.exists() && !f.isDirectory()) f.delete();
+        }
     }
 
     /**

@@ -47,6 +47,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool net_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
+void net_reset_after_fork();
+void net_fd_set(int fd, bool is_unix_dgram);
+void net_fd_reset(int fd);
+void net_fd_dup(int oldfd, int newfd);
+bool net_write_unix_dgram(int fd, const void* buf, size_t len, Sys* out);
+bool net_writev_unix_dgram(int fd, const iovec* iov, int iovcnt, Sys* out);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -152,11 +158,17 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char image[path::kMax];
   if (disk_node(host_path, &raw, &rdev, image)) {
     int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
+    if (fd >= 0) net_fd_set(fd, false);
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
-  if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kAudioDevice)) {
+    int fd = hostlink::audio_open(lflags & O_CLOEXEC);
+    if (fd >= 0) net_fd_set(fd, false);
+    return host(fd);
+  }
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0) net_fd_set(fd, false);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -259,8 +271,16 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: {
+      int r = fcntl(fd, F_DUPFD, static_cast<int>(arg));
+      if (r >= 0) net_fd_dup(fd, r);
+      return host(r);
+    }
+    case 67: {
+      int r = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+      if (r >= 0) net_fd_dup(fd, r);
+      return host(r);
+    }
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -765,6 +785,7 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
+  net_reset_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
@@ -896,6 +917,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
+      if (Sys sr; net_write_unix_dgram(static_cast<int>(a[0]), gp<void>(a[1]), a[2], &sr))
+        return sr;
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -912,9 +935,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+    case B_guarded_write_np: {
+      if (Sys sr; net_write_unix_dgram(static_cast<int>(a[0]), gp<void>(a[2]), a[3], &sr))
+        return sr;
+      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+    }
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+    case B_guarded_writev_np: {
+      if (Sys sr; net_writev_unix_dgram(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3]), &sr))
+        return sr;
+      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+    }
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -939,6 +970,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
       }
+      if (Sys sr; net_writev_unix_dgram(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), &sr))
+        return sr;
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
     }
     case B_guarded_close_np:
@@ -946,6 +979,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
       kevent::on_close(fd);
+      net_fd_reset(fd);
       return host(close(fd));
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
@@ -959,10 +993,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
-    case B_dup2:
-      if (static_cast<int>(a[1]) == kLogFd) return Sys::fail(d::EBADF_);
-      return host(dup2(static_cast<int>(a[0]), static_cast<int>(a[1])));
+    case B_dup: {
+      int oldfd = static_cast<int>(a[0]);
+      int r = dup(oldfd);
+      if (r >= 0) net_fd_dup(oldfd, r);
+      return host(r);
+    }
+    case B_dup2: {
+      int oldfd = static_cast<int>(a[0]), newfd = static_cast<int>(a[1]);
+      if (newfd == kLogFd) return Sys::fail(d::EBADF_);
+      if (oldfd != newfd) kevent::on_close(newfd);
+      int r = dup2(oldfd, newfd);
+      if (r >= 0) net_fd_dup(oldfd, r);
+      return host(r);
+    }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;

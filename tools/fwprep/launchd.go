@@ -17,7 +17,7 @@ import (
 // launchdDisabledAppExtensions, or launchdCoreKeepLabels changes so existing
 // roots automatically re-prune from launchd.plist.orig on the next `fwprep data`
 // or `fwprep refresh`.
-const launchdPruneVersion = "p1-2-v6\n"
+const launchdPruneVersion = "p1-2-v7\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -95,6 +95,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.DumpBasebandCrash",
 	"com.apple.mobile.lockdown",
 	"com.apple.terminusd",
+	"com.apple.PurpleReverseProxy",
+	"com.apple.ftp-proxy-embedded",
+	"com.apple.bootpd",
+	"com.apple.racoon",
 
 	// Pure telemetry, analytics, and diagnostic uploaders.
 	"com.apple.osanalytics.osanalyticshelper",
@@ -437,6 +441,14 @@ func pruneLaunchdDoc(doc map[string]any) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			if label == "com.apple.mDNSResponder.reloaded" {
+				// Launch mDNSResponder eagerly so udsserver_init() binds /var/run/mDNSResponder
+				// directly without launchd socket-activation proxy or localhost getaddrinfo deadlock.
+				delete(job, "Sockets")
+				job["RunAtLoad"] = true
+				job["KeepAlive"] = true
+				continue
+			}
 			if launchdCoreKeepLabels[label] {
 				continue
 			}
@@ -448,6 +460,7 @@ func pruneLaunchdDoc(doc map[string]any) {
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
+			delete(job, "Sockets")
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {

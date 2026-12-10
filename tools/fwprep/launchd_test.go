@@ -160,3 +160,75 @@ func TestPruneLaunchdKeepsWidgetAndNetworkDaemons(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneLaunchdMDNSResponderAndSocketProxies(t *testing.T) {
+	lds := map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist": map[string]any{
+			"Label":   "com.apple.mDNSResponder.reloaded",
+			"Program": "/usr/sbin/mDNSResponder",
+			"Sockets": map[string]any{
+				"Listeners": map[string]any{"SockPathName": "/var/run/mDNSResponder"},
+			},
+			"MachServices": map[string]any{"com.apple.dnssd.service": true},
+		},
+		"/System/Library/LaunchDaemons/com.apple.PurpleReverseProxy.plist": map[string]any{
+			"Label":   "com.apple.PurpleReverseProxy",
+			"Program": "/usr/libexec/PurpleReverseProxy",
+			"Sockets": map[string]any{
+				"notify": map[string]any{"SockNodeName": "localhost", "SockServiceName": "1083"},
+			},
+		},
+		"/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist": map[string]any{
+			"Label":   "com.apple.ftp-proxy-embedded",
+			"Program": "/usr/libexec/ftp-proxy",
+		},
+		"/System/Library/LaunchDaemons/bootps.plist": map[string]any{
+			"Label":   "com.apple.bootpd",
+			"Program": "/usr/libexec/bootpd",
+		},
+		"/System/Library/LaunchDaemons/com.apple.racoon.plist": map[string]any{
+			"Label":   "com.apple.racoon",
+			"Program": "/usr/sbin/racoon",
+		},
+		"/System/Library/LaunchDaemons/com.apple.customondemand.plist": map[string]any{
+			"Label":        "com.apple.customondemand",
+			"Program":      "/usr/libexec/customondemand",
+			"RunAtLoad":    true,
+			"Sockets":      map[string]any{"Listeners": map[string]any{}},
+			"MachServices": map[string]any{"com.apple.customondemand": true},
+		},
+	}
+	doc := map[string]any{"LaunchDaemons": lds}
+	pruneLaunchdDoc(doc)
+
+	mdnsRaw, ok := lds["/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"]
+	if !ok {
+		t.Fatal("mDNSResponder was removed")
+	}
+	mdns := mdnsRaw.(map[string]any)
+	if _, hasSock := mdns["Sockets"]; hasSock {
+		t.Error("mDNSResponder kept launchd Sockets")
+	}
+	if mdns["RunAtLoad"] != true || mdns["KeepAlive"] != true {
+		t.Errorf("mDNSResponder RunAtLoad=%v KeepAlive=%v", mdns["RunAtLoad"], mdns["KeepAlive"])
+	}
+	if _, hasMach := mdns["MachServices"]; !hasMach {
+		t.Error("mDNSResponder lost MachServices")
+	}
+
+	for _, key := range []string{
+		"/System/Library/LaunchDaemons/com.apple.PurpleReverseProxy.plist",
+		"/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist",
+		"/System/Library/LaunchDaemons/bootps.plist",
+		"/System/Library/LaunchDaemons/com.apple.racoon.plist",
+	} {
+		if _, exists := lds[key]; exists {
+			t.Errorf("%s should have been pruned", key)
+		}
+	}
+
+	custom := lds["/System/Library/LaunchDaemons/com.apple.customondemand.plist"].(map[string]any)
+	if _, hasSock := custom["Sockets"]; hasSock {
+		t.Error("non-core daemon kept Sockets")
+	}
+}
