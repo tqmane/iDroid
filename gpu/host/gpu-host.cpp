@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "device.h"
+
 // gpu-host: the GPU's host process for ikernel's guests.
 //
 //   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET

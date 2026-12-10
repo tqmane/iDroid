@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Guest paths: the guest's "/" is the rootfs directory on the host. Symbolic links are
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).

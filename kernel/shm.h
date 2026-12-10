@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Kernel memory shared by every guest process: one memfd mapped by the first ikernel
 // process before anything else and inherited by fork at the same address, so pointers
 // into it are valid in every process. Holds the IPC tables, messages and the process

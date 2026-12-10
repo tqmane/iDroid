@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Contended dispatch_sync across a hierarchy of serial queues targeting a shared
 // dispatch_workloop_t: exercises iOS 27 libdispatch's intermediate-owner discovery
 // (fflags=0x388) when a waiter blocks on a child queue whose uncontended sync owner is

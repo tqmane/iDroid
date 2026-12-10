@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Runs a guest test program (tests/guest, build/guest) on the device with a GPU's host of
 # its own beside it, next to whatever system runs there: its own ikernel, host, socket and
 # scratch directory, all of this build (build/android, build/gpu), the root read as it is.

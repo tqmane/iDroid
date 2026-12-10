@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Runs the guest tests that check themselves (each prints "done" when everything held) on
 # the device, one ikernel per test, and the host-side tests. Needs scripts/build.sh and
 # scripts/build-guest.sh to have run. Stops a system booted with scripts/boot.sh; with
@@ -6,7 +8,7 @@
 # on (scripts/run.sh).
 #   scripts/test-guest.sh [test...]
 cd "$(dirname "$0")/.."
-TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona portchurn devid workgroup remapshare sendonce rwlock}"
+TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce rwlock}"
 failed=0
 for t in $TESTS; do
   if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then

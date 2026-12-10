@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Memory entries come and go: far more are made than the kernel's table holds, each
 // released again (its port deallocated, its mapping removed), and one stays mapped
 // without a port and must keep its contents throughout.

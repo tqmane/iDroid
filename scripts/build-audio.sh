@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the guest audio driver (guest/audio: a CoreAudio server plug-in, arm64e, iOS SDK)
 # into build/guest-audio/iDroidAudio.driver, the bundle as it goes into the root's
 # /Library/Audio/Plug-Ins/HAL (scripts/install-audio.sh puts it there).

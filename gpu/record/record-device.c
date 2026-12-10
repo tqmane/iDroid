@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /* Records what a guest's driver reads of reims-vgpu's graphics device before it opens a
  * context, on the host this runs on: the registers a driver's start reads and the device info
  * the host wrote into the region. ikernel answers a guest's Metal bundle from the record where

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // vm_remap without copy: the same pages at two addresses. AttributeGraph grows its table
 // this way (a new region four times the size, the old one remapped at its start) and goes
 // on using pointers into the old region, so a write at either address has to be read at

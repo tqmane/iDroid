@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # tools/panel.py against the panel link of the device ANDROID_SERIAL names, forwarded to
 # another local port than the one tools/panel.py uses (27042): for a second device beside
 # the one that port belongs to.

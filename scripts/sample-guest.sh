@@ -1,4 +1,6 @@
 #!/system/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Waits until guest program NAME uses more than TICKS CPU ticks, then samples it for 3 s
 # with simpleperf (cpu-clock) and prints the hottest file offsets.
 #   sh sample-guest.sh NAME [TICKS] [WAIT_SECONDS]

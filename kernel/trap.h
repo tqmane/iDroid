@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Trap dispatch: every guest `svc #0x80` arrives here (SIGSYS from seccomp).
 //
 // x16 selects the call, as XNU's handle_svc does:

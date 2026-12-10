@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // clonefile of a file and of a directory tree (how the system apps are installed), and
 // the extended stat.
 #include <fcntl.h>

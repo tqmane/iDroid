@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A small lock for kernel tables, usable from the trap handler (guest code never
 // holds it, so a guest thread cannot be interrupted while holding it).
 #pragma once

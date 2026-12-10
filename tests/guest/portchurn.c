@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Kernel objects that come and go must give their ports back: more threads, semaphores
 // and short-lived processes than the kernel's port table has room for at once.
 #include <mach/mach.h>

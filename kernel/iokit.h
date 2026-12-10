@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // IOKit, as the kernel side of IOKitLib sees it: the registry (loaded from
 // /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 // properties in binary and XML form, iterators and user-client connections.

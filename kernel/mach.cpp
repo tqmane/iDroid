@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Mach traps. P1: one process; port names are handed out but messages are not routed
 // yet (P2 brings the shared port space and real IPC).
 #include <sched.h>

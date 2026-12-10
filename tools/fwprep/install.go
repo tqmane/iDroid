@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -10,24 +12,38 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+const deviceTreeDir = "Firmware/all_flash/" // in the IPSW; the download keeps the base name
+
 type firmwareMembers struct {
-	system     string
-	cryptex    string
-	deviceTree string
+	ipswSize       int64
+	system         string
+	systemSize     uint64
+	cryptex        string
+	cryptexSize    uint64
+	deviceTree     string
+	deviceTreeSize uint64
 }
 
-// The IPSW's members the app downloads (FirmwareDownload.java), for the iPhone (iPhone14,7)
-// and iPad (iPad14,1) builds on 27.2.1 (24B156).
+// The IPSWs and the members of them the app downloads (FirmwareDownload.java), with their
+// unpacked sizes, for the iPhone (iPhone14,7) and iPad (iPad14,1) builds on 27.2.1 (24B156).
 var knownFirmwares = []firmwareMembers{
 	{
-		system:     "141-10327-223.dmg.aea",
-		cryptex:    "141-09773-235.dmg.aea",
-		deviceTree: "DeviceTree.d27ap.im4p",
+		ipswSize:       11435790353,
+		system:         "141-10327-223.dmg.aea",
+		systemSize:     8388608000,
+		cryptex:        "141-09773-235.dmg.aea",
+		cryptexSize:    2415919104,
+		deviceTree:     "DeviceTree.d27ap.im4p",
+		deviceTreeSize: 51568,
 	},
 	{
-		system:     "141-10472-224.dmg.aea",
-		cryptex:    "141-09336-234.dmg.aea",
-		deviceTree: "DeviceTree.j310ap.im4p",
+		ipswSize:       11076975641,
+		system:         "141-10472-224.dmg.aea",
+		systemSize:     8053063680,
+		cryptex:        "141-09336-234.dmg.aea",
+		cryptexSize:    2415919104,
+		deviceTree:     "DeviceTree.j310ap.im4p",
+		deviceTreeSize: 40079,
 	},
 }
 
@@ -40,30 +56,71 @@ func resolveFirmwareMembers(dir string) (firmwareMembers, error) {
 	return knownFirmwares[0], fmt.Errorf("no known DeviceTree.*.im4p in %s", dir)
 }
 
-// install makes a root ikernel boots out of the downloaded members, in `root`, which must
-// not exist yet or be what an interrupted install left (it is started over).
+// install makes a root ikernel boots out of the downloaded members (or a seekable local IPSW),
+// in `root`, which must not exist yet or be what an interrupted install left (it is started over).
 func install(args []string) error {
 	fl := flag.NewFlagSet("install", flag.ExitOnError)
 	firmware := fl.String("firmware", "", "directory of the downloaded members")
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
+	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
+	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
 	}
-	members, err := resolveFirmwareMembers(*firmware)
-	if err != nil {
-		return err
-	}
 	img := func(name string) string { return filepath.Join(*firmware, name) }
+	open := func(name string) (*image, error) { return openImage(img(name)) }
+	var members firmwareMembers
+	if *local {
+		if err := os.MkdirAll(*firmware, 0700); err != nil {
+			return err
+		}
+		source := os.Stdin
+		if *socket != "" {
+			var err error
+			source, err = receiveFirmwareFD(*socket)
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+		}
+		archive, err := openLocalIPSW(source)
+		if err != nil {
+			return err
+		}
+		members = archive.fw
+		tree, err := archive.tree()
+		if err != nil {
+			return err
+		}
+		// Keep the tiny device tree separate; large AEA members are never copied.
+		if err := os.WriteFile(img(members.deviceTree)+".local", tree, 0600); err != nil {
+			return err
+		}
+		defer os.Remove(img(members.deviceTree) + ".local")
+		open = func(name string) (*image, error) {
+			r, size, err := archive.section(name)
+			if err != nil {
+				return nil, err
+			}
+			return openImageSource(img(name), r, size)
+		}
+	} else {
+		var err error
+		members, err = resolveFirmwareMembers(*firmware)
+		if err != nil {
+			return err
+		}
+	}
 	if err := os.RemoveAll(*root); err != nil {
 		return err
 	}
 
 	// The System volume, with what restore leaves of the Data volume under private/var.
 	step("system")
-	im, err := openImage(img(members.system))
+	im, err := open(members.system)
 	if err != nil {
 		return err
 	}
@@ -76,7 +133,7 @@ func install(args []string) error {
 
 	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
 	step("cryptex")
-	im, err = openImage(img(members.cryptex))
+	im, err = open(members.cryptex)
 	if err != nil {
 		return err
 	}
@@ -87,7 +144,7 @@ func install(args []string) error {
 	}
 
 	step("cache")
-	if err := prepareCache(filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"),
+	if err := prepareCache(filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"), HostOptions(),
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
@@ -97,7 +154,11 @@ func install(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
 		return err
 	}
-	if err := makeRegistry(img(members.deviceTree), reg); err != nil {
+	treePath := img(members.deviceTree)
+	if *local {
+		treePath += ".local"
+	}
+	if err := makeRegistry(treePath, reg); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
 
@@ -112,7 +173,7 @@ func install(args []string) error {
 			return err
 		}
 	}
-	if !*keep {
+	if !*keep && !*local {
 		for _, name := range []string{members.system, members.cryptex} {
 			os.Remove(img(name))
 			os.Remove(img(name) + ".key")
@@ -148,8 +209,9 @@ func cleanIconServicesCaches(root string) {
 // refreshRoot repairs an already-unpacked root in place after an APK upgrade: regenerates
 // registry.bin from DeviceTree.*.im4p (or sanitizes the existing registry.bin if firmware/
 // was removed), removes any legacy /Applications/irisin.app symlink, clears any previously
-// corrupted IconServices caches, re-prunes launchd.plist from launchd.plist.orig, updates
-// iDroid/Irisin launchd jobs, and refreshes disabled.plist.
+// corrupted IconServices caches, ensures QuartzCore global graphics preferences, re-prunes
+// launchd.plist from launchd.plist.orig, updates iDroid/Irisin launchd jobs, and refreshes
+// disabled.plist.
 func refreshRoot(root, firmware string) error {
 	reg := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
 	rebuilt := false
@@ -176,6 +238,9 @@ func refreshRoot(root, firmware string) error {
 		os.Remove(irisinLink)
 	}
 	cleanIconServicesCaches(root)
+	if err := ensureGraphicsPreferences(root); err != nil {
+		return err
+	}
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}

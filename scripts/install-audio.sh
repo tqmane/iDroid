@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Puts the speaker's driver (guest/audio, built by scripts/build-audio.sh) where the phone's
 # audio server looks for drivers that are not Apple's: /Library/Audio/Plug-Ins/HAL in the
 # root on the device (IDROID_TARGET as for scripts/device.sh). Without it iOS has no audio

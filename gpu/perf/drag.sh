@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # drag.sh [home|settings|flick|ends]: drags between Home Screen pages (or scrolls Settings; flick:
 # flings the pages, a tenth of a second each way with the finger off in between; ends: flings
 # three times one way and three times back, past the last page and the first) and prints

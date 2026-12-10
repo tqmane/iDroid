@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // CFURL's getattrlist for a directory (common 0xd03fde0d, dir 0x5, file 0x1, options 0x25):
 // dump the reply to compare with macOS.
 #include <stdio.h>

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES CXX ASM)
 
@@ -22,6 +24,7 @@ add_executable(ikernel
   kernel/commpage.cpp
   kernel/path.cpp
   kernel/signals.cpp
+  kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp

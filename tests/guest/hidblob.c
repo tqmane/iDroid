@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Prints the serialized form (IOHIDEventCreateData) of digitizer events, the bytes an
 // IOHIDEventService queue carries: one line per variant, to compare.
 #include <CoreFoundation/CoreFoundation.h>

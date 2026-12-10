@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Guest threads: pthreads (bsdthread_create/terminate) and the workqueue
 // (workq_kernreturn), each a host thread running guest code natively.
 #pragma once

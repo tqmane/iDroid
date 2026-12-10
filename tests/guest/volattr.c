@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // getattrlist of volume attributes: variable-length data (names) must come after every
 // fixed field, whatever mix is asked for (MobileInstallation asks for the mount point,
 // the UUID and the file system's type name).

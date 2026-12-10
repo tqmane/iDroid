@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Pushes ikernel and the guest test programs to the device and runs one:
 #   scripts/run.sh [--log trap,missing] /usr/local/bin/hello [args...]
 # ANDROID_SERIAL selects the device (default: the emulator), IDROID_TARGET whose firmware

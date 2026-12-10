@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // P1 exit test: Foundation, GCD and the run loop from the firmware.
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>

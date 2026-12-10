@@ -30,7 +30,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
 | `gpu/host/` | `gpu-host` |
-| `gpu/bundle/compat/` | headers the iOS SDK lacks, for the bundle's build |
+| `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
 | `gpu/perf/` | frame rate measurement |
@@ -51,10 +51,10 @@ Besides what the top-level README lists:
   1.4.295), Android 16;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
-  `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`;
-- the firmware's shared cache as it is in the IPSW
-  (`work/fw/24B156-iPhone14,7/24B156__iPhone14,7/dyld_shared_cache_arm64e`), for the link
-  stub of the private IOGPU framework.
+  `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
+
+The build needs no firmware: the private IOGPU framework the bundle links against is
+`gpu/bundle/compat/IOGPU.framework/IOGPU.tbd`, a stub naming the one class it takes.
 
 ## In the app
 

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Development boot with hardware rendering: iOS from /data/local/tmp/idroid as adb's shell
 # user, as scripts/boot.sh boots it, with the GPU's host (gpu-host, build/gpu) beside it.
 #   scripts/boot-gpu.sh [ikernel options]       the system with --gpu on gpu-host's socket
@@ -34,8 +36,12 @@ adb shell "sh $M/kill-fast.sh; [ -f $M/host.pid ] && kill \$(cat $M/host.pid) 2>
 # Core Animation without its offline pipeline manifest: one of its pipelines reads the alpha
 # plane of the framebuffer it draws into, which metal2vulkan refuses on this GPU (no
 # VK_EXT_attachment_feedback_loop_layout), and a pipeline that fails there aborts backboardd.
-# And without compressed images kept as their GPU stores them: an iOS device makes a texture
-# over such bytes (newTextureWithBytesNoCopy:length:descriptor:deallocator:), this one cannot.
+# And without compressed images, AGX 16x16 framebuffer/drawable compression, or lossy textures:
+# iOS devices wrap IOSurfaces in AGX tile-compressed formats ('&b38' / '&BG8'), which a linear
+# Vulkan buffer-backed texture cannot map.
+# And without luma-boost framebuffer-fetch or compute backdrop capture: luma_boost_lph requires
+# feedback-loop layout on 2-plane targets and backdrop_capture_compute_tile_lph uses unsupported
+# StorageElement compute descriptors; Core Animation falls back to standard render passes.
 # And no GPU for cameracaptured: it compiles some 470 video pipelines as it starts, and a few of
 # them end Adreno's shader compiler (a null pointer in libllvm-qgl), in the host's process.
 # And SwiftUI's RenderBox on the CPU: its shaders read the attachment they draw into (framebuffer
@@ -45,7 +51,7 @@ adb shell "sh $M/kill-fast.sh; [ -f $M/host.pid ] && kill \$(cat $M/host.pid) 2>
 # threadgroup memory and barriers for it, and on Adreno one such pass over the screen takes
 # 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame: one
 # frame in seven took over 16 ms, one in twenty with the render passes, the same picture.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env RGFX_SOFT_PIPELINE_REFUSAL=1"
+GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 --guest-env CA_DISABLE_LOSSY_TEXTURES=1 --guest-env CA_DISABLE_LUMA_BOOST=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env RGFX_SOFT_PIPELINE_REFUSAL=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

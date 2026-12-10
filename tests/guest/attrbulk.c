@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Dumps getattrlistbulk records for a directory with fts's attribute set, and walks it
 // with fts: compare the output with the same program on macOS.
 #include <fcntl.h>

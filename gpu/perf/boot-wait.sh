@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # boot-wait.sh [ikernel options]: boots with the GPU and the frame log, brings the app to the
 # front, waits until the Home Screen has drawn, wakes the panel and unlocks.
 #   IDROID_TARGET=shell (default)  scripts/boot-gpu.sh boots, which takes the options

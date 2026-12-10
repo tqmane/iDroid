@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // How long one of Core Animation's own compute kernels takes on the GPU, by itself: the
 // kernel is taken from QuartzCore's shader library in the root, given textures of a size and
 // format and zeroed buffers for whatever else it asks, and dispatched as the compositor

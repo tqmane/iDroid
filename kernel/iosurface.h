@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // IOSurface, as IOSurface.framework's client sees the kernel (IOSurfaceRootUserClient):
 // surfaces are files beside the guest root that every process maps by id, a table of them
 // sits in the shared arena. Each file starts with one page of state shared by all clients

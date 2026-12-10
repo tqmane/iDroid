@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Makes what the restore process leaves on a device and the firmware image does not carry:
 # the Data volume's directories, the disk, the persona manifest, a finished Setup
 # Assistant, no lock screen, the daemons of missing hardware off. That is `fwprep data`

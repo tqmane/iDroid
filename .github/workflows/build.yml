@@ -62,9 +62,10 @@ jobs:
           restore-keys: |
             cargo-reims-android-
 
-      - name: Install Rust target aarch64-linux-android
+      - name: Install Rust toolchain and target aarch64-linux-android
         run: |
           cd work/src/reims-vgpu
+          rustup toolchain install
           rustup target add aarch64-linux-android
           rustc --version
 
@@ -94,11 +95,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 27.1
+      - name: Select Xcode 27
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
+          if [ -d /Applications/Xcode_27.2.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          elif [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
             sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
           else
             latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
@@ -113,27 +116,15 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      - name: Install ipsw
-        run: command -v ipsw >/dev/null 2>&1 || brew install blacktop/tap/ipsw
-
       - name: Test and build host fwprep
         run: |
           (cd tools/fwprep && go test -v ./...)
           scripts/build-fwprep.sh host
 
-      - name: Cache extracted IOGPU framework image
-        uses: actions/cache@v4
-        with:
-          path: build/gpu/bundle/fw-image/IOGPU
-          key: iogpu-24B156-v1
-
-      - name: Extract IOGPU framework image
-        run: scripts/extract-iogpu.sh
-
       - name: Clone GPU sources and build iOS guest components
         run: |
           scripts/gpu-sources.sh
-          scripts/build-gpu.sh bundle
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
           scripts/build-audio.sh
           scripts/build-installer.sh
 
@@ -173,12 +164,14 @@ jobs:
           path: build/guest-irisin
           key: irisin-rootless-${{ steps.irisin-ref.outputs.sha }}-${{ hashFiles('scripts/build-irisin.sh') }}
 
-      - name: Select Xcode 27.1
+      - name: Select Xcode 27
         if: steps.irisin-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
+          if [ -d /Applications/Xcode_27.2.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          elif [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
             sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
           else
             latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
@@ -228,6 +221,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -308,6 +303,8 @@ jobs:
             echo "=== Verifying $apk (expected package: $pkg) ==="
             badging="$("$BT/aapt2" dump badging "$apk")"
             echo "$badging" | grep -F "package: name='$pkg'"
+            xmltree="$("$BT/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)"
+            echo "$xmltree" | grep -F "${pkg}.logs"
             listing="$(unzip -l "$apk")"
             for required in \
               "lib/arm64-v8a/libikernel.so" \
@@ -321,7 +318,9 @@ jobs:
               "assets/audio/iDroidAudio.driver/iDroidAudio" \
               "assets/installer/idroid-installd" \
               "assets/irisin/var/jb/Applications/irisin.app/irisin" \
-              "assets/irisin/var/jb/usr/libexec/irisind"; do
+              "assets/irisin/var/jb/usr/libexec/irisind" \
+              "assets/LICENSE" \
+              "assets/NOTICES.txt"; do
               echo "$listing" | grep -F "$required" >/dev/null || {
                 echo "MISSING $required in $apk" >&2
                 exit 1

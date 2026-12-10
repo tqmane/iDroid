@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SplashBoard's write of a launch image or an app's snapshot, alone: a picture in an IOSurface
 // made a CGImage as UIKit makes one of a snapshot (UICreateCGImageFromIOSurface), written by
 // ImageIO as an ATX file (ASTC 4x4 blocks), linear and, as SplashBoard keeps them, in the GPU's

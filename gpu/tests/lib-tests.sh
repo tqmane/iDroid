@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Runs the library's own tests, built for Android, on a device, one process per test (as
 # nextest runs them).
 #   gpu/tests/lib-tests.sh SERIAL BUILD_JSON OUT_DIR [JOBS] [ONLY_BINARY_PREFIX]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // More dispatch workloops alive at once than the kernel has kqueues: each runs one block
 // and then sits idle, where it must not hold a kqueue (installcoordinationd keeps one per
 // promise).

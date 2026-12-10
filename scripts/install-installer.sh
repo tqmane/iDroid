@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Puts the app installer's daemon (guest/installer, built by scripts/build-installer.sh) into
 # the root on the device, /usr/libexec/idroid-installd (IDROID_TARGET as for
 # scripts/device.sh). Its launchd job is `fwprep job`'s, which scripts/prepare-data.sh runs.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // proc_info: the queries about this process that libSystem, libdispatch and Foundation
 // make about themselves.
 #include <unistd.h>

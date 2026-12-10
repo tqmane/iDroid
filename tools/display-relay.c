@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The display link's relay (kernel/display_link.h): carries the link's packets, with the file
 // descriptors they hold, between a host that cannot connect to the app's socket and the app.
 // The host makes a socket pair and runs this as the app's user with one end inherited:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A port in several port sets: CFRunLoop puts its wake-up port into the set of every mode,
 // so a message has to wake a receiver on any of them, and leaving one set must leave the
 // others alone.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 import android.app.Activity;
@@ -41,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
     /** The panel's shape until the first frame says otherwise (iPhone14,7 / iPad14,1). */
+    private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = (float) DeviceConfig.PANEL_WIDTH / DeviceConfig.PANEL_HEIGHT;
     private static final int MAX_FINGERS = 5;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
@@ -130,7 +133,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void setLink(PanelLink link) {
-        this.link = link;
+        synchronized (lock) { this.link = link; }
+        onConnection(link, false);
     }
 
     void resetForRestart() {
@@ -157,8 +161,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceReady = true;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
         }
-        placeLayer();  // the layer's alpha before its first frame: hidden while iOS is not up
-        DisplayLink.surface(holder.getSurface());
+        DisplayLink.surface(this, holder.getSurface());
+        placeLayer();
+        if (requestedHz > 0) DisplayLink.frameRate(this, requestedHz);
         draw();
         keepMoving();
     }
@@ -171,7 +176,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        DisplayLink.surface(null);
+        DisplayLink.surface(this, null);
         if (ticking) {
             Choreographer.getInstance().removeFrameCallback(tick);
             ticking = false;
@@ -206,8 +211,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             h = Math.round(screen.height());
             alpha = shown(SystemClock.uptimeMillis());
         }
-        DisplayLink.alpha(alpha);
-        DisplayLink.panel(l, t, w, h, panelOn);
+        DisplayLink.alpha(this, alpha);
+        DisplayLink.panel(this, l, t, w, h, panelOn);
     }
 
     private void draw() {
@@ -232,7 +237,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             alpha = shown(SystemClock.uptimeMillis());
         }
-        DisplayLink.alpha(alpha);
+        DisplayLink.alpha(this, alpha);
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -354,7 +359,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     @Override
     public void onRefreshRate(int hz) {
-        DisplayLink.frameRate(hz);
+        requestedHz = hz;
+        DisplayLink.frameRate(this, hz);
         mainHandler.post(() -> {
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
@@ -378,8 +384,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
-    public void onConnection(boolean isConnected) {
+    public void onConnection(PanelLink source, boolean isConnected) {
         synchronized (lock) {
+            if (link != source) return;
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
             connected = isConnected;
@@ -597,7 +604,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 for (int i = 0; i < e.getPointerCount(); ++i) {
                     int f = fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
+                        send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));
                         pointerOfFinger[f] = -1;
                     }
                 }

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # The two upstream sources the GPU path is built from, each at the commit this tree was
 # made against, with this tree's changes on top (gpu/patches):
 #   reims-vgpu    the host library (Metal's commands carried out on Vulkan), the guest's

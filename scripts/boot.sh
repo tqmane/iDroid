@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Development boot: runs iOS from /data/local/tmp/idroid as adb's shell user (no app
 # involved; any ikernel option can be given), where logs and files are easy to reach.
 #   scripts/boot.sh [ikernel options]    # e.g. --log trap,missing --only SpringBoard

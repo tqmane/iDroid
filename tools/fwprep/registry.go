@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -386,6 +388,18 @@ func findRegNode(n *regNode, name string) *regNode {
 	return nil
 }
 
+func findRegNodeByClass(n *regNode, cls string) *regNode {
+	if n.class == cls {
+		return n
+	}
+	for _, c := range n.children {
+		if r := findRegNodeByClass(c, cls); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
 func dropRegNode(n *regNode, name string) {
 	kept := n.children[:0]
 	for _, c := range n.children {
@@ -397,6 +411,57 @@ func dropRegNode(n *regNode, name string) {
 	for _, c := range n.children {
 		dropRegNode(c, name)
 	}
+}
+
+// ensureIOMFBProps attaches IOMobileFramebufferShim to disp0 (when not yet present) and sets
+// the display capabilities QuartzCore's IOMFBDisplay::update_display_limits() queries so
+// backboardd allocates linear single-plane 'BGRA' (MTLPixelFormatBGRA8Unorm = 80) scanout
+// IOSurfaces rather than 16x16 AGX tile-compressed 2-plane XR10 ('&b38' / 'b3a8').
+func ensureIOMFBProps(root, tree *regNode, id *ids) {
+	var iomfb *regNode
+	if root != nil {
+		iomfb = findRegNodeByClass(root, "IOMobileFramebufferShim")
+	}
+	if iomfb == nil && tree != nil {
+		iomfb = findRegNodeByClass(tree, "IOMobileFramebufferShim")
+	}
+	if iomfb == nil && tree != nil && id != nil {
+		if disp0 := findRegNode(tree, "disp0"); disp0 != nil {
+			iomfb = &regNode{
+				name:   "disp0",
+				class:  "IOMobileFramebufferShim",
+				chain:  append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...),
+				planes: 1,
+				id:     id.take(),
+				props: vDict{
+					{"IOClass", vStr("IOMobileFramebufferShim")},
+					{"IOProviderClass", vStr("AppleARMIODevice")},
+					{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")},
+				},
+			}
+			disp0.children = append(disp0.children, iomfb)
+		}
+	}
+	if iomfb == nil {
+		return
+	}
+	iomfb.props.set("IOMFBDisplayExternal", vBool(false))
+	// When IOMFBSupportsICC is omitted, IOMFBDisplay defaults supports_icc (+0x7608) to true
+	// and CA::WindowServer::Display::surface_format() forces 2-plane 'b3a8' whenever
+	// MobileGestalt reports universal-buffer-compression.
+	iomfb.props.set("IOMFBSupportsICC", vBool(false))
+	// IOMFBDisplay enables framebuffer compression (+0x77c8 bit 12 = 0x1000) unless
+	// IOMFBMaxSrcPixels["IOMFBCompressionSupport"] is explicitly 0/false. Note: leave
+	// IOMFBRGBMultiPlaneSupportKey untouched (default true) so deep-color paths never rewrite
+	// 'b3a8' into unsupported single-plane 'w40a' (MTLPixelFormatBGRA10_XR = 552).
+	var maxSrc vDict
+	if cur, idx := iomfb.props.get("IOMFBMaxSrcPixels"); idx >= 0 {
+		if d, ok := cur.(vDict); ok {
+			maxSrc = d
+		}
+	}
+	maxSrc.set("IOMFBCompressionSupport", vNum(0))
+	iomfb.props.set("IOMFBMaxSrcPixels", maxSrc)
 }
 
 // sanitizeDeviceTree normalizes the IODeviceTree subtree for single-Data-volume, single-display
@@ -563,12 +628,8 @@ func buildRegistry(dt *dtNode) *regNode {
 
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := findRegNode(tree, "disp0"); disp0 != nil {
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
-	}
+	ensureIOMFBProps(nil, tree, id)
+
 	platform := &regNode{name: prof.subType, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
 		props: vDict{{"IOPlatformSerialNumber", vStr(prof.serial)},
@@ -823,9 +884,11 @@ func sanitizeRegistryFile(path string) error {
 		return err
 	}
 	nextID := &ids{maxRegNodeID(root) + 1}
-	if tree := findRegNode(root, "device-tree"); tree != nil {
+	tree := findRegNode(root, "device-tree")
+	if tree != nil {
 		sanitizeDeviceTree(tree, nextID)
 	}
+	ensureIOMFBProps(root, tree, nextID)
 	return writeAtomic(path, serializeRegistry(root), 0o644)
 }
 

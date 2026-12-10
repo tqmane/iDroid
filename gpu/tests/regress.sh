@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # On the device: ikernel's own guest tests with and without a GPU's host beside them, and the
 # Metal device test with no GPU and with the record.
 #   scripts/test-gpu.sh --script gpu/tests/regress.sh

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // mincore as XNU answers it: mapped and touched memory is in core, a hole succeeds and
 // reports 0, only an address outside the user range fails. And what depends on it:
 // libsqlite3 checks an FTS tokenizer's function pointers with mincore before it takes

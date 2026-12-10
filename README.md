@@ -34,8 +34,13 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Requirements
 
-- An arm64 Android device with Armv8.3 (LSE, RCpc, JSCVT, PAuth), Linux 5.13 or later,
-  8 GB of memory and 50 GB of free storage. The emulator works too, drawing on the CPU.
+- An arm64 Android device with LSE atomics, Linux 5.13 or later (5.10 where the processor
+  has no pointer authentication: 5.13 is for turning its keys off), 8 GB of memory and
+  50 GB of free storage. RCpc, JSCVT and pointer authentication (Armv8.3) are not required:
+  the shared cache's authenticated branches and loads are rewritten to plain ones when it
+  is prepared (and LDAPR to LDAR where the processor has no RCpc), and where the processor
+  lacks them, ikernel does what is left of them in software when they trap
+  (experimental). The emulator works too, drawing on the CPU.
 - To build: a Mac with Xcode (the iOS SDK builds the parts that run inside iOS), the
   Android SDK (platform 36, build-tools) and NDK 29, CMake and Ninja, a JDK, Go and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`); for the scripts that
@@ -48,22 +53,9 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Getting started
 
-There is no prebuilt app yet. Build it:
-
-```sh
-scripts/build.sh            # ikernel                -> build/android/ikernel
-scripts/build-audio.sh      # the speaker's driver   -> build/guest-audio
-scripts/build-installer.sh  # the IPA installer      -> build/guest-installer
-scripts/build-apk.sh        # the Android app        -> build/apk/idroid.apk
-```
-
-`build-apk.sh` also builds `tools/fwprep` for Android (with Go) and packs what is built of
-the rest; without a part it says what the app will lack. With `scripts/gpu-sources.sh` and
-`scripts/build-gpu.sh` run before, the app draws with the GPU
-([Hardware rendering](#hardware-rendering)).
-
-Install `build/apk/idroid.apk` and open it. Until the device is set up, the app opens a
-first-run guide (`SetupActivity`) that:
+Download the latest `iDroid-*.apk` from [Releases](https://github.com/tiann/iDroid/releases)
+(built with hardware rendering), install it and open it. Until the device is set up, the
+app opens a first-run guide (`SetupActivity`) that:
 
 1. checks the processor, kernel, memory and free storage, and probes the GPU;
 2. has the user lift Android's limit on an app's child processes ("phantom processes": 32
@@ -83,6 +75,22 @@ a minute and end at the Home Screen: there is no lock screen (the Android device
 own), the screen stays on, and the side button does not lock. iOS keeps running while the
 app is in the background; force-stopping the app ends it.
 
+### Building
+
+To build the app yourself:
+
+```sh
+scripts/build.sh            # ikernel                -> build/android/ikernel
+scripts/build-audio.sh      # the speaker's driver   -> build/guest-audio
+scripts/build-installer.sh  # the IPA installer      -> build/guest-installer
+scripts/build-apk.sh        # the Android app        -> build/apk/idroid.apk
+```
+
+`build-apk.sh` also builds `tools/fwprep` for Android (with Go) and packs what is built of
+the rest; without a part it says what the app will lack. With `scripts/gpu-sources.sh` and
+`scripts/build-gpu.sh` run before, the app draws with the GPU
+([Hardware rendering](#hardware-rendering)).
+
 ### From a computer
 
 `scripts/demo.sh` installs the app over adb and opens it; `scripts/demo.sh stop` stops
@@ -91,8 +99,8 @@ the app: the System volume is copied from `/data/local/tmp/idroid/root` (the app
 debuggable, so `run-as` can write its data directory) and a new Data volume is made from
 `work/rootfs/private/var`. Every run writes the IOKit registry from
 `work/fw/dt/d27ap.dtree` and brings the Data volume's preparation (`fwprep data`) up to
-date. It also lifts
-the child-process limit with `device_config`; that setting is the device's and stays.
+date. It also lifts the child-process limit with `device_config`; that setting is the
+device's and stays.
 `demo.sh` leaves `files/setup-by-script` beside the root, and the app then boots without
 the guide; `files/setup-ignore-space` lets the guide go on without the free storage it
 asks for.
@@ -290,15 +298,38 @@ iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LL
 
 This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names
 of system calls and MIG routines taken from the tables in Apple's open-source XNU;
-`gpu/bundle/compat/` declares a few calls and records as those sources give them.
-
-`gpu/patches/` holds changes to reims-vgpu and metal2vulkan, which are their authors'
-under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches carry
-those licenses.
+`gpu/bundle/compat/` declares a few calls and records as those sources give them, and
+names one class of the firmware's IOGPU framework, for the link.
 
 The Android robot in the app's icon and boot picture is reproduced or modified from work
 created and shared by Google and used according to terms described in the
 [Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
 The apple is the project's own drawing.
 
-No license has been chosen for this repository yet.
+## License
+
+Copyright (C) 2026 the iDroid authors (each commit's author, in the git history).
+
+iDroid is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version ([LICENSE](LICENSE)). It is
+distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source
+file names its license on its first line (`SPDX-License-Identifier`).
+
+As section 7(e) of the GPL allows, the license grants no rights under trademark law to
+the name "iDroid" or to the project's picture: a changed version takes a name and an icon
+of its own ([TRADEMARKS.md](TRADEMARKS.md)).
+
+Other people's work in the repository and in the app stays under its own license:
+
+- `gpu/patches/` holds changes to reims-vgpu and metal2vulkan, which are their authors'
+  under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
+  `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
+  (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
+  sources at the commits `scripts/gpu-sources.sh` pins, with these patches.
+- `tools/fwprep/aea/` is blacktop's, under the MIT license
+  ([its LICENSE](tools/fwprep/aea/LICENSE)).
+
+Contributions are under the license of the files they change, signed off under the
+Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).

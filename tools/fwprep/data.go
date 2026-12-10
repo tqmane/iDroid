@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -75,15 +77,16 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	// (what a configuration profile would leave), not in com.apple.springboard.plist, which
 	// SpringBoard rewrites.
 	managed := filepath.Join(v, "Managed Preferences/mobile")
+	if err := os.MkdirAll(managed, 0o755); err != nil {
+		return err
+	}
 	if lockscreen {
 		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else {
-		if err := os.MkdirAll(managed, 0o755); err != nil {
-			return err
-		}
-		if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
-			return err
-		}
+	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+		return err
+	}
+	if err := ensureGraphicsPreferences(root); err != nil {
+		return err
 	}
 	if err := stageSystemApps(root); err != nil {
 		return err
@@ -98,6 +101,43 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
+}
+
+// ensureGraphicsPreferences writes QuartzCore's global switches into both Managed Preferences
+// (mobile & root, highest CFPreferences precedence) and the system/user .GlobalPreferences.plist
+// files (preserving any existing user keys) so every guest process allocates linear uncompressed
+// IOSurfaces and backboardd composites into an 8-bit single-plane 'BGRA' framebuffer instead of
+// AGX 16x16 compressed 2-plane XR10 ('&b38' / 'b3a8').
+func ensureGraphicsPreferences(root string) error {
+	targets := []string{
+		"private/var/Managed Preferences/mobile/.GlobalPreferences.plist",
+		"private/var/Managed Preferences/root/.GlobalPreferences.plist",
+		"Library/Preferences/.GlobalPreferences.plist",
+		"private/var/root/Library/Preferences/.GlobalPreferences.plist",
+		"private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
+	}
+	for _, rel := range targets {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		prefs := map[string]any{}
+		if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+			if _, err := plist.Unmarshal(b, &prefs); err != nil || prefs == nil {
+				prefs = map[string]any{}
+			}
+		}
+		prefs["CAEnableDeepFramebuffer"] = false
+		prefs["CAEnableIOSurfaceCompression"] = false
+		prefs["CAEnableFramebufferCompression"] = false
+		if err := writePlist(path, prefs); err != nil {
+			return err
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A child that is killed (SIGKILL: it never runs again) must be noticed: its parent's
 // kqueue gets NOTE_EXIT and wait4 reports the signal.
 #include <signal.h>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The link between ikernel and the GPU's host process (--gpu SOCKET): a guest process's calls
 // on reims-vgpu's accelerator client, carried as they are to the process that holds the device
 // and does the accelerator kext's part for it (the control ring, the region's blocks, the

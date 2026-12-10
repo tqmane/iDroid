@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Builds a guest process image: the shared cache, the commpages, the main executable and
 // the initial stack dyld expects (KernelArgs).
 #pragma once

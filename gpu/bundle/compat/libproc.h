@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
 // The iOS SDK has no <libproc.h>; libSystem exports its calls all the same. The one call the
 // bundle makes and the records it fills, as XNU's bsd/sys/proc_info.h lays them out.
 #ifndef IDROID_COMPAT_LIBPROC_H_

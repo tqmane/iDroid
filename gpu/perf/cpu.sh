@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # cpu.sh [SECONDS]: how much CPU the system's processes (ikernel's and the host) used over
 # SECONDS (5), by program, with the programs started meanwhile; the whole phone's; and how far
 # the phone holds its processors' clocks down (it does when warm). A system just booted is

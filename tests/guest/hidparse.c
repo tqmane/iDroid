@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Feeds IOKit the bytes ikernel's digitizer puts in its event queue and prints what the
 // event system makes of them.
 #include <CoreFoundation/CoreFoundation.h>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The display link: the panel's pictures as the buffers the GPU drew them into, handed to the
 // program that shows them with no copy. The GPU's host process draws each presented frame into
 // an AHardwareBuffer (a Vulkan swapchain image) and sends the buffer's handle; the Android app

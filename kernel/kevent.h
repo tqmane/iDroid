@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // kqueue/kevent: knotes for mach ports and port sets, timers, user events and file
 // descriptors (through a host epoll), on plain kqueues and on the process's workqueue
 // kqueue, whose events are delivered to workqueue threads (WQ_FLAG_THREAD_KEVENT).

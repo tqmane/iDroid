@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The Metal device of this process: its class and what it says of itself.
 //   metaldev        exit 0 where there is a device, 1 where MTLCreateSystemDefaultDevice is nil
 #import <Foundation/Foundation.h>

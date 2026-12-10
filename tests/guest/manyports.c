@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A message on each of several thousand ports, sent faster than the receiver is told of
 // them: every one must still be heard of (a dispatch source per port counts them). The
 // kernel keeps a bounded list of ports with news for a process; what does not fit in it

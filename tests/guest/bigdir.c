@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A directory with more entries than one getattrlistbulk buffer holds: every record must
 // lie inside the buffer, every name must come back once, and fts (removefile) must be
 // able to walk and delete it.

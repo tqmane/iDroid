@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
 // to the SoC; here both end at a TCP socket on the loopback interface, where host programs
 // (the Android app showing the screen, a tool beside it) take the frames the framebuffer
@@ -10,7 +12,7 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say).
 // Client to server, 20 bytes each:
-//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up), f32 x,
+//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
 //   when the touch changes that follow happened: u32 'IDTM', u64 nanoseconds of the
 //     host's monotonic clock (CLOCK_MONOTONIC, which Android's input events are stamped
@@ -43,7 +45,8 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected } kind;
+  int source;  // panel connection that owns the contact until lift or disconnect
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down
   float x, y;     // touch
   uint64_t time_ns;  // touch: when, on the host's monotonic clock (0: now)

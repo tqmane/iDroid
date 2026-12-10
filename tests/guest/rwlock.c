@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // pthread read-write locks under contention: lockers that have to wait do it in the kernel
 // (psynch_rw_rdlock, psynch_rw_wrlock) and the last holder to leave wakes them
 // (psynch_rw_unlock). Writers keep a counter that only they change, in two steps a reader

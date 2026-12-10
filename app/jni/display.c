@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The app's end of the display link (kernel/display_link.h): the panel's pictures arrive as
 // AHardwareBuffers the GPU drew into, and each becomes the buffer of a layer over the panel's
 // view (a child of its surface), which SurfaceFlinger composes or scans out as it is. Nothing

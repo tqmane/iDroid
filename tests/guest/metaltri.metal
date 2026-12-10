@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // metaltri's shaders: a triangle whose corners and colour come from the shader itself or from
 // buffers, and a compute kernel from one buffer into another. And metalfetch's.
 #include <metal_stdlib>

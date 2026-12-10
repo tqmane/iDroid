@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the Android app (app/) into build/apk/idroid.apk (IDROID_DEVICE=iphone, default) or
 # build/apk-ipad/idroid-ipad.apk (IDROID_DEVICE=ipad) with the SDK's command line tools (no Gradle).
 # When IDROID_REQUIRE_FULL=1 is set, every optional layer (GPU, fwprep, audio, installer, Irisin)
@@ -13,6 +15,19 @@ if [ -f "$SDK/platforms/android-36/android.jar" ]; then
   JAR="$SDK/platforms/android-36/android.jar"
 else
   JAR="$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
+fi
+
+# The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
+# it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
+# is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
+# VERSION_CODE give them.
+if [ -z "$VERSION_NAME" ]; then
+  VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')"
+  [ -n "$VERSION_NAME" ] || VERSION_NAME="0.2-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+fi
+if [ -z "$VERSION_CODE" ]; then
+  VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
+  [ -n "$VERSION_CODE" ] && [ "$VERSION_CODE" -ge 3 ] || VERSION_CODE=3
 fi
 
 case "$DEVICE" in
@@ -44,7 +59,7 @@ rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen/dev/idroid/panel"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
 
 if [ "$DEVICE" = ipad ]; then
-  mkdir -p "$O/ipad-res/values" "$O/ipad-res/values-zh" "$O/ipad-res/values-ja"
+  mkdir -p "$O/ipad-res/values" "$O/ipad-res/values-zh" "$O/ipad-res/values-ja" "$O/ipad-res/xml"
   cat > "$O/ipad-res/values/ipad_strings.xml" << 'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
@@ -60,6 +75,8 @@ if [ "$DEVICE" = ipad ]; then
     <string name="vm_notification_title">iPadOS is running</string>
     <string name="first_boot_start">Start iPadOS</string>
     <string name="ipa_target">Install in iPadOS</string>
+    <string name="local_hint">Select the original iPad mini (6th gen) 27.2.1 IPSW from local storage. Small Apple key requests may still be needed.</string>
+    <string name="about_body">iDroid runs the system of an iPad, iPadOS, inside an Android app, directly on this device\'s processor.</string>
 </resources>
 XML
   cat > "$O/ipad-res/values-zh/ipad_strings.xml" << 'XML'
@@ -73,6 +90,8 @@ XML
     <string name="vm_notification_title">iPadOS 正在运行</string>
     <string name="first_boot_start">启动 iPadOS</string>
     <string name="ipa_target">安装到 iPadOS</string>
+    <string name="local_hint">从本地存储选择原版 iPad mini（第 6 代）27.2.1 IPSW 固件包（仍可能向 Apple 请求少量解密密钥）。</string>
+    <string name="about_body">iDroid 在 Android 应用里直接用这台设备的处理器运行 iPad 的系统 iPadOS。</string>
 </resources>
 XML
   cat > "$O/ipad-res/values-ja/ipad_strings.xml" << 'XML'
@@ -90,11 +109,19 @@ XML
     <string name="vm_notification_title">iPadOS を実行中</string>
     <string name="first_boot_start">iPadOS を起動</string>
     <string name="ipa_target">iPadOS にインストール</string>
+    <string name="local_hint">端末内の iPad mini（第6世代）27.2.1 用 IPSW ファイルを選択してください（復号鍵取得のため少量の通信が必要な場合があります）。</string>
+    <string name="about_body">iDroid は iPad のシステムである iPadOS を Android アプリ内で、この端末のプロセッサ上で直接実行します。</string>
 </resources>
 XML
+  sed 's/android:targetPackage="dev.idroid.panel"/android:targetPackage="dev.idroid.panel.ipad"/' \
+    app/res/xml/shortcuts.xml > "$O/ipad-res/xml/shortcuts.xml"
+  sed -e 's/android:authorities="dev.idroid.panel.logs"/android:authorities="dev.idroid.panel.ipad.logs"/' \
+      -e 's/android:taskAffinity="dev.idroid.panel.settings"/android:taskAffinity="dev.idroid.panel.ipad.settings"/' \
+    app/AndroidManifest.xml > "$O/AndroidManifest.xml"
   "$BT/aapt2" compile --dir "$O/ipad-res" -o "$O/ipad-res.zip"
-  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml \
+  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" \
     --rename-manifest-package dev.idroid.panel.ipad --custom-package dev.idroid.panel \
+    --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
     --java "$O/gen" -R "$O/ipad-res.zip" "$O/res.zip"
   cat > "$O/gen/dev/idroid/panel/DeviceConfig.java" << 'JAVA'
 package dev.idroid.panel;
@@ -116,7 +143,7 @@ final class DeviceConfig {
 JAVA
 else
   "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
-    "$O/res.zip"
+    --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
   cat > "$O/gen/dev/idroid/panel/DeviceConfig.java" << 'JAVA'
 package dev.idroid.panel;
 
@@ -179,6 +206,23 @@ fi
 if [ -f build/android/fwprep ]; then
   cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
   (cd "$O" && zip -q base.apk lib/arm64-v8a/libfwprep.so)
+  if command -v go >/dev/null; then
+    # The licenses of what it links, Go's and the modules' (the module cache writes a capital
+    # as "!" and the small letter), for the settings' license page (SettingsActivity).
+    MODS="$(go env GOMODCACHE)"
+    mkdir -p "$O/assets"
+    {
+      echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+      go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
+        dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
+        lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
+        echo "== $mod $ver"
+        if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://pkg.go.dev/$mod@$ver)"; fi
+        echo
+      done
+    } > "$O/assets/NOTICES.txt"
+    (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+  fi
 else
   require_or_warn "no build/android/fwprep: the app cannot prepare a downloaded firmware"
 fi
@@ -207,6 +251,10 @@ else
   require_or_warn "no build/guest-irisin: Irisin will not be preinstalled"
 fi
 
+# The app's own license, for the settings' license page.
+mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
+(cd "$O" && zip -q base.apk assets/LICENSE)
+
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 KS="${KEYSTORE:-app/debug.keystore}"
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
@@ -216,3 +264,4 @@ if [ -n "$COPY_APK" ]; then
   cp "$OUT_APK" "$COPY_APK"
 fi
 ls -lh "$OUT_APK"
+echo "build-apk.sh: $DEVICE version $VERSION_NAME ($VERSION_CODE)"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Times the kernel's basic operations, to compare places ikernel runs (as adb's shell
 // user, inside the Android app): milliseconds for a fixed count of each.
 #include <fcntl.h>

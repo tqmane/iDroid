@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Kernel-object MIG services: messages sent to the task, host and thread ports are
 // requests to the kernel. P1 answers them synchronously inside mach_msg (the reply is
 // written into the caller's receive buffer).

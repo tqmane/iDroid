@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds ikernel for Android arm64 into build/android (iphone) or build/android-ipad (ipad).
 set -e
 cd "$(dirname "$0")/.."

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // What a daemon does to act for a user's persona and to keep keychain items:
 //  - a voucher with a persona (bank attribute), adopted through libdispatch, makes that
 //    the thread's current persona, and dropping it gives the process's back;
@@ -6,9 +8,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <mach/mach.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
@@ -19,6 +24,7 @@ voucher_t voucher_copy_with_persona_mach_voucher(mach_voucher_t);
 voucher_t voucher_adopt(voucher_t);
 uid_t voucher_get_current_persona(void);
 int sandbox_container_path_for_pid(pid_t, char* buffer, size_t size);
+int _sandbox_in_a_container(void);
 int sandbox_check(pid_t pid, const char* operation, int type, ...);
 int sandbox_init_with_parameters(const char* profile, uint64_t flags, const char* const parameters[], char** errorbuf);
 
@@ -34,7 +40,13 @@ static mach_voucher_t persona_voucher(uint32_t persona) {
   return kr ? MACH_VOUCHER_NULL : kv;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc >= 3 && strcmp(argv[1], "--check-container") == 0) {
+    char cpath[1024] = {};
+    int r = sandbox_container_path_for_pid(getpid(), cpath, sizeof cpath);
+    int in_c = _sandbox_in_a_container();
+    return (r == 0 && in_c == 1 && strcmp(cpath, argv[2]) == 0) ? 0 : 1;
+  }
   int bad = 0;
   uid_t mine = voucher_get_current_persona();
   enum { kOther = 1001 };
@@ -84,12 +96,29 @@ int main(void) {
   printf("unwrap as another class: %s\n", kr2 ? "refused" : "accepted");
   bad += kr2 == 0;
 
-  // Nobody is in a sandbox container: the path comes back empty, not untouched.
+  // Uncontainerized process: sandbox_container_path_for_pid fails with ENOTSUP (matching
+  // XNU) and _sandbox_in_a_container() is 0; a containerized child reports its container path.
   char path[1024];
   memset(path, 0xEE, sizeof path);
+  errno = 0;
   int sr = sandbox_container_path_for_pid(getpid(), path, sizeof path);
-  printf("sandbox container path: %d, '%s'\n", sr, path[0] == (char)0xEE ? "<not written>" : path);
-  bad += sr != 0 || path[0] != 0;
+  int se = errno;
+  int in_c = _sandbox_in_a_container();
+  printf("sandbox container path: ret %d errno %d in_container %d\n", sr, se, in_c);
+  bad += sr != -1 || se != ENOTSUP || in_c != 0;
+  {
+    const char* want = "/private/var/mobile/Containers/Data/Application/00000000-0000-0000-0000-000000000001";
+    char env_home[256];
+    snprintf(env_home, sizeof env_home, "CFFIXED_USER_HOME=%s", want);
+    char* cargv[] = {"/usr/local/bin/persona", "--check-container", (char*)want, NULL};
+    char* cenvp[] = {env_home, NULL};
+    pid_t cpid = 0;
+    int sp = posix_spawn(&cpid, cargv[0], NULL, NULL, cargv, cenvp);
+    int wst = 0;
+    int cok = (sp == 0 && waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+    printf("containerized child: %s\n", cok ? "ok" : "FAIL");
+    bad += !cok;
+  }
 
   // sandbox_check with no operation asks whether a process is sandboxed. This program has
   // no profile and launchd has none; nothing is denied (profiles are not evaluated). Once

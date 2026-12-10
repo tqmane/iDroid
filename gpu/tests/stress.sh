@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # On the device: the triangle test three times in a row, four at once, one killed in flight
 # and one after it, against one host.
 #   scripts/test-gpu.sh --script gpu/tests/stress.sh

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The host's end of the display link (kernel/display_link.h): the window the library presents
 // the panel's pictures into, and each picture's way to the app as the buffer it was drawn in.
 //

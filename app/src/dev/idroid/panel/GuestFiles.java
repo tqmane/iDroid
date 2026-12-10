@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 import android.content.Context;
@@ -22,13 +24,13 @@ import java.util.zip.ZipFile;
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root whenever the package changes, so that they are always of the package's build: the
  * speaker's driver (guest/audio, scripts/build-audio.sh), the app installer's daemon
- * (guest/installer, scripts/build-installer.sh), and preinstalled Irisin (assets/irisin/var/jb,
- * built from tqmane/Irisin with FLAVOR=rootless), along with their launchd jobs and in-place
- * registry / launchd repairs across APK upgrades.
+ * (guest/installer, scripts/build-installer.sh), preinstalled Irisin (assets/irisin/var/jb,
+ * built from tqmane/Irisin with FLAVOR=rootless), Managed Preferences for an uncompressed
+ * 8-bit BGRA framebuffer, and in-place registry / launchd repairs across APK upgrades.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v3\n";
+    private static final String REFRESH_STAMP = "refresh-v4\n";
 
     private GuestFiles() { }
 
@@ -70,7 +72,50 @@ final class GuestFiles {
             } catch (IOException ignored) {
             }
         }
+        shallowFramebuffer(root);
         ensureSystemState(c, root, hasInstaller, hasIrisin);
+    }
+
+    /**
+     * Ensures Managed Preferences disable QuartzCore's deep XR10 framebuffer and AGX 16x16
+     * IOSurface / framebuffer compression on both mobile and root domains before launchd boots,
+     * even on Data volumes prepared by older builds.
+     */
+    private static void shallowFramebuffer(File root) {
+        String[] rels = {
+            "private/var/Managed Preferences/mobile/.GlobalPreferences.plist",
+            "private/var/Managed Preferences/root/.GlobalPreferences.plist",
+        };
+        String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\">\n<dict>\n"
+                + "\t<key>CAEnableDeepFramebuffer</key>\n\t<false/>\n"
+                + "\t<key>CAEnableIOSurfaceCompression</key>\n\t<false/>\n"
+                + "\t<key>CAEnableFramebufferCompression</key>\n\t<false/>\n"
+                + "</dict>\n</plist>\n";
+        for (String rel : rels) {
+            File f = new File(root, rel);
+            try {
+                if (f.exists()) {
+                    String s = new String(readAll(f), StandardCharsets.ISO_8859_1);
+                    if (s.contains("CAEnableDeepFramebuffer")
+                            && s.contains("CAEnableIOSurfaceCompression")
+                            && s.contains("CAEnableFramebufferCompression")) {
+                        continue;
+                    }
+                }
+                if (!f.getParentFile().isDirectory()) mkdir0755(f.getParentFile());
+                File fresh = new File(f.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(fresh)) {
+                    out.write(plist.getBytes(StandardCharsets.UTF_8));
+                }
+                chmod(fresh, 0644);
+                if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+                chmod(f, 0644);
+            } catch (IOException e) {
+                Log.w(TAG, "cannot set managed graphics preferences", e);
+            }
+        }
     }
 
     private static void mkdir0755(File dir) {

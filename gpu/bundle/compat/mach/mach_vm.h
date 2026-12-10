@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
 // The iOS SDK's <mach/mach_vm.h> is one #error line; libsystem_kernel exports the calls all the
 // same. The ones the bundle makes, declared as XNU's mach_vm.defs gives them.
 #ifndef IDROID_COMPAT_MACH_VM_H_

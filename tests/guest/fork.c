@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // fork(): the child runs on as a copy (its own pid, the parent's memory), then becomes
 // another program with execv; the parent reaps both.
 #include <stdio.h>

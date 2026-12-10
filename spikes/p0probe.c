@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // P0 probe: what the host lets a fork-per-process, native-execution XNU personality do.
 // Build: $NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang -O2 -static p0probe.c
 #define _GNU_SOURCE

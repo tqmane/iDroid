@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Policy, accounting and diagnostics calls: jetsam (memorystatus), coalitions, personas,
 // I/O policy, work intervals, ledgers, audit sessions, stackshots... They configure
 // kernel subsystems that do not exist here; each answers what a system with the feature

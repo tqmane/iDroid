@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Logging that is safe to call from the trap handler: formats into a stack buffer and
 // writes it with one write(2). No allocation.
 #pragma once

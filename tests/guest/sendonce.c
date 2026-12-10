@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A send-once right given up unused: its port gets MACH_NOTIFY_SEND_ONCE (msgh_id 71),
 // whether the right went by mach_port_deallocate or by mach_port_mod_refs. Core Animation's
 // render server answers a commit's sync request this way, and UIKit reports a scene as

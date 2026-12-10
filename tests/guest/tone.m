@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Plays a sine tone through the audio server, as an app would (an audio session, then
 // AVAudioEngine's output unit): what comes out of the phone's speaker device.
 //   tone [SECONDS_BEFORE [SECONDS [HZ]]]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Entering guest code and coming back on a signal or fast userspace svc trampoline.
 //
 // A guest thread is a host thread that has jumped into guest code. Rewritten `svc #0x80`

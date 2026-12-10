@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
 #   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
 #
@@ -9,12 +11,12 @@
 #           working copy names its toolchain) with that toolchain's aarch64-linux-android
 #           target; the first build takes a long while.
 #   bundle  reims-vgpu's guest Metal bundle for iOS (arm64e), out of its tree:
-#           build/gpu/bundle/reims-graphics.bundle. Needs the iOS SDK and, for the link stub
-#           of the private IOGPU framework (the SDK ships none), the firmware's shared cache
-#           and `ipsw` (IOGPU_IMAGE names an image extracted already).
+#           build/gpu/bundle/reims-graphics.bundle. Needs the iOS SDK; the private IOGPU
+#           framework, which the SDK lacks, is linked against gpu/bundle/compat's stub.
 #   host    gpu-host (gpu/host), against the library: build/gpu/host/bin (or build/gpu/host-ipad/bin
 #           when IDROID_DEVICE=ipad), with the library and its helper beside it as they go to the
-#           device.
+#           device (the library is looked for in ../lib, and beside the host, where an app's
+#           package has it).
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
 set -eu
@@ -79,23 +81,14 @@ build_bundle() {
     echo "compiled: $(grep -c '^ok' "$OBJ/status.txt") ok, $(grep -c '^FAIL' "$OBJ/status.txt" || true) failed (logs in $OBJ)"
     ! grep -q '^FAIL' "$OBJ/status.txt"
 
-    # The private IOGPU framework's link stub, made from the firmware's own image: the device
-    # class's superclass is a link-time dependency, bound two-level so dyld loads IOGPU with
-    # the bundle.
-    local IOGPU=${IOGPU_IMAGE:-$OUT/fw-image/IOGPU}
-    if [ ! -f "$IOGPU" ]; then
-        local CACHE=${IDROID_CACHE:-$REPO/work/fw/24B156-iPhone14,7/24B156__iPhone14,7/dyld_shared_cache_arm64e}
-        ipsw dyld extract "$CACHE" IOGPU -o "$OUT/fw-image" > /dev/null
-    fi
-    mkdir -p "$OUT/fw/IOGPU.framework"
-    xcrun tapi stubify "$IOGPU" -o "$OUT/fw/IOGPU.framework/IOGPU.tbd"
-
+    # IOGPU, private (no SDK has it): the device class's superclass is a link-time
+    # dependency, bound two-level so dyld loads IOGPU with the bundle; compat's stub names it.
     local B=$OUT/reims-graphics.bundle WIRE
     rm -rf "$B"; mkdir -p "$B"
     xcrun clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc \
         -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
         -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
-        -F "$OUT/fw" -framework IOGPU "$OBJ"/*.o -o "$B/reims-graphics"
+        -F "$COMPAT" -framework IOGPU "$OBJ"/*.o -o "$B/reims-graphics"
     WIRE=$(sed -n 's/^#define RGFX_VERSION \([0-9][0-9]*\)$/\1/p' \
         "$RVG/crates/reims-vgpu-graphics/include/reims_graphics_wire.h")
     # iOS bundles are flat: the plist and the executable side by side.

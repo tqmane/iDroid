@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The app installer: puts the apps the Android side unpacked from IPA files into iOS,
 // and registers preinstalled Irisin (/private/var/jb/Applications/irisin.app) into an
 // MCMAppContainer asynchronously after SpringBoard's Home Screen is already up.

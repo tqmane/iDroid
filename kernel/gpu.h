@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The GPU: an accelerator service Metal finds (IOAcceleratorES) and the user clients of
 // reims-vgpu's guest Metal bundle on it (/System/Library/Extensions/reims-graphics.bundle,
 // class RgfxMetalDevice), with ikernel in the place of that project's guest kext.

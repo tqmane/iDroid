@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Work groups and thread policies, as CoreAudio uses them when the audio server starts:
 // a work group is a work interval in the kernel with a port that names it (libdispatch
 // traps if the port does not answer as one), and thread_policy_get's "default" flag tells

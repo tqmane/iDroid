@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "threads.h"
 
 #include <linux/futex.h>

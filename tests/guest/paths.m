@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Prints every way a guest can learn a path, to catch host paths leaking in.
 #import <Foundation/Foundation.h>
 #include <fcntl.h>

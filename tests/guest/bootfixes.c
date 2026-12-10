@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Regression tests for kernel fixes made during first-boot optimization:
 //  - PROC_PIDPATHINFO returns 0 (matching XNU) while writing the path, and is thread-safe;
 //  - chflags/fchflags persist via stat/fstat/getattrlist(ATTR_CMN_FLAGS), and

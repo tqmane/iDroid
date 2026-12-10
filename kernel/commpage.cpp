@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The commpages: the read-write one at 0xFFFFFC000 and the read-only one at 0xFFFFF4000
 // (layout version 1). Offsets from xnu osfmk/arm/cpu_capabilities.h.
 #include <sys/auxv.h>

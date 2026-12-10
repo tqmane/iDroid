@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The way a client talks to a daemon over XPC, many times over: a few messages that want
 // no answer, then one that waits for its reply. Every message must be received: after the
 // last one the client sends nothing more, so a message whose arrival goes unnoticed

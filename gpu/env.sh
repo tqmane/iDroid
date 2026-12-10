@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Sourced by the GPU scripts (bash): where things are, and the NDK's compilers for Android
 # arm64 as cargo and the C builds want them.
 #   IDROID_GPU_SRC  the directory holding the reims-vgpu and metal2vulkan working copies,

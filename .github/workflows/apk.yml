@@ -1,0 +1,123 @@
+# Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
+# the IPA installer) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
+# artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
+# once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
+#
+# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
+# project's key, so a build installs over the last one. Without it (pull requests from forks)
+# a key made for the run signs it; a tag will not be released that way.
+name: APK
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      - name: Toolchains
+        run: |
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      # reims-vgpu's build (Rust) is most of the time: its dependencies and its target directory
+      # are kept between runs, per pinned sources and patches.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: gpu-
+
+      - name: GPU sources
+        run: |
+          scripts/gpu-sources.sh
+          cd work/src/reims-vgpu
+          rustup toolchain install   # the one its rust-toolchain.toml names
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+      - name: Speaker driver and IPA installer (iOS)
+        run: |
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+      - name: GPU library, Metal bundle, host
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
+          else
+            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
+          fi
+
+      - name: APK
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          # Every part is in it: build-apk.sh only warns about a missing one.
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          NAME=iDroid-${GITHUB_REF_NAME//\//-}
+          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG=$GITHUB_REF_NAME
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --clobber
+          else
+            gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
+              --verify-tag
+          fi

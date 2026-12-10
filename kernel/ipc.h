@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Mach IPC: ports, port sets, rights in the task's name space, messages and their
 // queues, mk_timer ports. One task for now (P1); everything is reachable through ids
 // rather than pointers so the tables can move to memory shared between processes (P2).

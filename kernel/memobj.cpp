@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "memobj.h"
 
 #include <fcntl.h>
@@ -275,10 +277,9 @@ int new_backing(uint64_t len, int* index, bool immutable) {
   return fd;
 }
 
-// Bulk copy from guest memory into a zeroed destination buffer via process_vm_readv:
-// readable contiguous spans copy in a single syscall; any unreadable page (e.g. a file
-// mapping past its EOF) is skipped and stays zero without faulting the kernel.
-void safe_copy_from_guest(void* dst, uint64_t src, uint64_t len, int log_idx) {
+// Copy readable spans in bulk. The caller decides which faults leave zero-filled pages.
+template <typename Fault>
+int read_guest_bytes(void* dst, uint64_t src, uint64_t len, Fault fault) {
   const pid_t self = getpid();
   uint64_t off = 0;
   while (off < len) {
@@ -288,22 +289,20 @@ void safe_copy_from_guest(void* dst, uint64_t src, uint64_t len, int log_idx) {
     ssize_t got = process_vm_readv(self, &local, 1, &remote, 1, 0);
     if (got > 0) {
       off += static_cast<uint64_t>(got);
-      if (off < len) {
-        // Partial read stopped at an unreadable host page; advance past it.
-        uint64_t skip = kHostPage - (off & (kHostPage - 1));
-        if (skip > len - off) skip = len - off;
-        ILOG(kVm, "memory entry %d: page %#llx unreadable, left zero", log_idx,
-             (unsigned long long)(src + off));
-        off += skip;
-      }
-    } else {
-      uint64_t skip = kHostPage - (off & (kHostPage - 1));
-      if (skip > len - off) skip = len - off;
-      ILOG(kVm, "memory entry %d: page %#llx unreadable, left zero", log_idx,
-           (unsigned long long)(src + off));
-      off += skip;
+      continue;
     }
+    if (int kr = fault(src + off, got < 0 ? errno : EFAULT); kr) return kr;
+    off += std::min(len - off, kHostPage - (off & (kHostPage - 1)));
   }
+  return 0;
+}
+
+void safe_copy_from_guest(void* dst, uint64_t src, uint64_t len, int log_idx) {
+  read_guest_bytes(dst, src, len, [&](uint64_t addr, int) {
+    ILOG(kVm, "memory entry %d: page %#llx unreadable, left zero", log_idx,
+         (unsigned long long)addr);
+    return 0;
+  });
 }
 
 // One line of /proc/self/maps: the host mapping containing an address.
@@ -314,47 +313,58 @@ struct MapInfo {
   char path[path::kMax];
 };
 
-// Streaming /proc/self/maps lookup with early exit once lo > addr (no 4 MiB mmap).
-bool map_info(uint64_t addr, MapInfo* out) {
+thread_local char g_maps_chunk[64 << 10];
+thread_local char g_maps_line[1024];
+
+// Streams host mappings from the first one intersecting or following addr.
+template <typename Visit>
+void visit_maps(uint64_t addr, Visit visit) {
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  static thread_local char chunk[64 << 10];
-  static thread_local char line[1024];
+  if (fd < 0) return;
   size_t ll = 0;
-  bool found = false, past = false;
+  bool done = false;
   ssize_t got;
   auto parse_line = [&]() {
-    line[ll] = 0;
+    g_maps_line[ll] = 0;
     ll = 0;
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;
-    if (sscanf(line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4) return;
-    if (lo > addr) { past = true; return; }
-    if (addr >= lo && addr < hi) {
-      out->lo = lo;
-      out->hi = hi;
-      out->offset = off;
-      out->prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
-                  (perms[2] == 'x' ? PROT_EXEC : 0);
-      out->shared = perms[3] == 's';
-      const char* p = line + pos;
-      while (*p == ' ') ++p;
-      snprintf(out->path, sizeof out->path, "%s", p);
-      found = true;
-    }
+    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
+      return;
+    if (hi <= addr) return;
+    int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+               (perms[2] == 'x' ? PROT_EXEC : 0);
+    done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
   };
-  while (!found && !past && (got = read(fd, chunk, sizeof chunk)) > 0) {
-    for (ssize_t i = 0; i < got && !found && !past; ++i) {
-      if (chunk[i] != '\n') {
-        if (ll < sizeof line - 1) line[ll++] = chunk[i];
+  while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
+    for (ssize_t i = 0; i < got && !done; ++i) {
+      if (g_maps_chunk[i] != '\n') {
+        if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[i];
         continue;
       }
       parse_line();
     }
   }
-  if (!found && !past && ll > 0) parse_line();
+  if (!done && ll > 0) parse_line();
   close(fd);
+}
+
+bool map_info(uint64_t addr, MapInfo* out) {
+  bool found = false;
+  visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char* p) {
+    if (lo <= addr) {
+      out->lo = lo;
+      out->hi = hi;
+      out->offset = off;
+      out->prot = prot;
+      out->shared = shared;
+      while (*p == ' ') ++p;
+      snprintf(out->path, sizeof out->path, "%s", p);
+      found = true;
+    }
+    return false;
+  });
   return found;
 }
 
@@ -370,6 +380,110 @@ bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
     }
   }
   return false;
+}
+
+// A host VMA can cover multiple adjacent CoW records. Every byte must be logically writable.
+bool writable_cow_range(uint64_t addr, uint64_t end) {
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  LocalGuard lg;
+  while (addr < end) {
+    uint64_t next = addr;
+    for (int i = 0; i < g_local_used; ++i) {
+      const LocalMap& m = g_local[i];
+      if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo <= addr && m.hi > addr) {
+        next = m.hi;
+        break;
+      }
+    }
+    if (next == addr) return false;
+    addr = next;
+  }
+  return true;
+}
+
+enum class CopyTarget { kBytes, kSplit, kSnapshot };
+
+int mapping_access_failure(uint64_t addr, int prot) {
+  // Free guest pages appear in the host's reserved range as PROT_NONE.
+  if (prot == PROT_NONE && vm::is_free(vm::round_down(addr), vm::kPage)) return 1;
+  return 2;  // KERN_PROTECTION_FAILURE
+}
+
+// Only one private mapping can be replaced by a snapshot. If the destination spans
+// mappings, check their write permissions before falling back to an in-place copy.
+int classify_copy_target(uint64_t dst, uint64_t size, CopyTarget* target) {
+  LocalMap local;
+  if (find_local_covering(dst, size, &local)) {
+    *target = local.shared ? CopyTarget::kBytes : CopyTarget::kSnapshot;
+    return 0;
+  }
+
+  uint64_t addr = dst, end = dst + size;
+  int kr = 1;  // KERN_INVALID_ADDRESS if no mapping covers the next byte
+  visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int prot, bool shared, const char*) {
+    if (lo > addr) return false;
+    if (addr == dst && end <= hi) {
+      *target = shared ? CopyTarget::kBytes : CopyTarget::kSnapshot;
+      kr = 0;
+      return false;
+    }
+    uint64_t next = std::min(hi, end);
+    if (!(prot & PROT_WRITE) && !writable_cow_range(addr, next)) {
+      kr = mapping_access_failure(addr, prot);
+      return false;
+    }
+    if (next == end) {
+      *target = CopyTarget::kSplit;
+      kr = 0;
+      return false;
+    }
+    addr = next;
+    return true;
+  });
+  return kr;
+}
+
+int stage_split_source(void* bytes, uint64_t src, uint64_t size) {
+  // Reuse the mapping lookup for repeated page faults in the same file-backed VMA.
+  uint64_t file_end = 0;
+  return read_guest_bytes(bytes, src, size, [&](uint64_t addr, int error) {
+    if (error != EFAULT) return error == ENOMEM ? 6 : 1;
+    if (addr < file_end) return 0;
+
+    MapInfo mi;
+    if (!map_info(addr, &mi)) return 1;
+    if (!(mi.prot & PROT_READ)) return mapping_access_failure(addr, mi.prot);
+    // Retain the existing zero-fill for faults within readable file mappings, including EOF.
+    if (mi.path[0] != '/') return 1;
+    file_end = mi.hi;
+    return 0;
+  });
+}
+
+int copy_split_destination(uint64_t src, uint64_t size, uint64_t dst) {
+  auto* bytes = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (bytes == MAP_FAILED) return 6;  // KERN_RESOURCE_SHORTAGE
+
+  // The source may extend past EOF or alias one of the destination's shared mappings.
+  // Read it all before writing any destination byte.
+  if (int kr = stage_split_source(bytes, src, size); kr) {
+    munmap(bytes, size);
+    return kr;
+  }
+  prepare_write(dst, size);
+  // A writable VMA can still fault if its backing file no longer covers the range.
+  const pid_t self = getpid();
+  uint64_t off = 0;
+  while (off < size) {
+    struct iovec target{reinterpret_cast<void*>(dst + off), size - off};
+    struct iovec snapshot{bytes + off, size - off};
+    ssize_t got = process_vm_readv(self, &target, 1, &snapshot, 1, 0);
+    if (got <= 0) break;
+    off += static_cast<uint64_t>(got);
+  }
+  munmap(bytes, size);
+  return off == size ? 0 : 1;  // KERN_INVALID_ADDRESS if the destination faults
 }
 
 // Atomically registers a transient write-guard for [addr, addr + len) so any concurrent
@@ -558,9 +672,14 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (!size) return 0;
   if (!vm::range_in_guest(src, size) || !vm::range_in_guest(dst, size)) return 1;
 
-  // Small, unaligned, or overlapping copies go straight to memmove.
-  if (size < kCowMinSize || (src & (vm::kPage - 1)) || (dst & (vm::kPage - 1)) ||
-      (size & (vm::kPage - 1)) || (src < dst + size && dst < src + size)) {
+  CopyTarget target = CopyTarget::kBytes;
+  if (size >= kCowMinSize && !((src | dst | size) & (vm::kPage - 1)) &&
+      (src + size <= dst || dst + size <= src)) {
+    if (int kr = classify_copy_target(dst, size, &target); kr) return kr;
+  }
+
+  if (target == CopyTarget::kSplit) return copy_split_destination(src, size, dst);
+  if (target == CopyTarget::kBytes) {
     prepare_write(dst, size);
     memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
     return 0;

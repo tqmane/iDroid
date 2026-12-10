@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 import android.content.Context;
@@ -36,7 +38,10 @@ final class FirmwareDownload {
             DEVICE = DeviceConfig.DEVICE, DEVICE_NAME = DeviceConfig.DEVICE_NAME;
     static final String URL_IPSW = DeviceConfig.URL_IPSW;
     private static final long IPSW_SIZE = DeviceConfig.IPSW_SIZE;
-    /** The members, with their sizes in the archive (a check, and the total before the archive is read). */
+    /**
+     * The members, with their sizes in the archive (a check, and the total before the archive is read).
+     * fwprep's install.go has them too, and the IPSW's size, for an IPSW on the device.
+     */
     static final String SYSTEM = DeviceConfig.SYSTEM, CRYPTEX = DeviceConfig.CRYPTEX,
             DEVICE_TREE = DeviceConfig.DEVICE_TREE;
     private static final String[] MEMBERS = {DEVICE_TREE, CRYPTEX, SYSTEM};

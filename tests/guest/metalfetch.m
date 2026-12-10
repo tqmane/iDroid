@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A fragment function that reads the attachment it draws into (framebuffer fetch), as Core
 // Animation's do, checked pixel by pixel.
 //   metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE]]]]]]]
@@ -21,6 +23,14 @@
 //               Animation's are, in place of Memoryless ones
 //       MIXED   1: between the reading draws, draws of a pipeline that writes colour 0 alone, as
 //               Core Animation's glass backgrounds do in the same pass
+//       NOSEED  1: with THREE, nothing writes the two scratch attachments first: the reading
+//               draws read what the pass does not load, as Core Animation's first draw does.
+//               The seeding draw writes zeros, so the expected pixels do not change where an
+//               unloaded attachment reads as zero (what an Apple GPU answers)
+//       BLEND   1: the reading pipelines blend, as Core Animation's do where a layer's edge is
+//               anti-aliased: colours 0 and 1 take the source plus the destination times one
+//               minus the source's alpha, and the functions write an alpha of one, so what the
+//               pass leaves does not change while the draw both blends and reads in place
 // One render pass (cleared, stored), the scissor set for each draw. Then the target is copied
 // to a texture the CPU reads. Prints the pixels that are not what Metal leaves; "done" where
 // none is.
@@ -59,6 +69,15 @@ int main(int argc, char** argv) {
     // MIXED: between the reading draws, draws of a pipeline that writes colour 0 alone, as Core
     // Animation's glass backgrounds do in the same pass.
     const BOOL mixed = argc > 12 && atoi(argv[12]);
+    // NOSEED: no draw writes the two scratch attachments before the reading draws, so the first
+    // read of each is of an attachment the pass does not load, as Core Animation's first draw
+    // reads them. The seeding draw writes zeros, so what the test expects is the same where an
+    // unloaded attachment reads as zero, which is what an Apple GPU answers.
+    const BOOL noseed = argc > 13 && atoi(argv[13]);
+    // BLEND: the reading pipelines blend while they read in place, as Core Animation's do at an
+    // anti-aliased edge. The functions write an alpha of one, so one minus it is zero and what
+    // the pass leaves is the source alone: the expected pixels do not change.
+    const BOOL blended = argc > 14 && atoi(argv[14]);
     const BOOL half = format == MTLPixelFormatRGBA16Float;
     if (!half && format != MTLPixelFormatBGRA8Unorm) return fail("formats 115 and 80 only", nil);
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -79,6 +98,18 @@ int main(int argc, char** argv) {
       if (three) {
         d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
         if (!short_pass) d.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
+      }
+      // The reading pipelines blend, where the mode asks: colour 2 is one channel, whose alpha
+      // the blend factor would read undefined, so it stays unblended.
+      const BOOL reading = [fragment hasPrefix:@"fetch"] || [fragment hasPrefix:@"carry"];
+      for (int i = 0; blended && reading && i < (three ? 2 : 1); ++i) {
+        d.colorAttachments[i].blendingEnabled = YES;
+        d.colorAttachments[i].rgbBlendOperation = MTLBlendOperationAdd;
+        d.colorAttachments[i].alphaBlendOperation = MTLBlendOperationAdd;
+        d.colorAttachments[i].sourceRGBBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[i].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[i].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        d.colorAttachments[i].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
       }
       NSError* e = nil;
       id<MTLRenderPipelineState> p = [device newRenderPipelineStateWithDescriptor:d error:&e];
@@ -148,12 +179,13 @@ int main(int argc, char** argv) {
       colour[i * 4 + 3] = 1;
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    printf("metalfetch: %lux%lu, format %lu, %dx%d cells%s%s%s%s%s\n", (unsigned long)width, (unsigned long)height,
-           (unsigned long)format, cells, cells,
+    printf("metalfetch: %lux%lu, format %lu, %dx%d cells%s%s%s%s%s%s%s\n", (unsigned long)width,
+           (unsigned long)height, (unsigned long)format, cells, cells,
            over_surface ? ", over a surface" : heaped ? ", in a heap" : "",
            three ? (short_pass ? ", three colours, two attached" : ", three attachments") : "",
            overlap ? ", overlapping triangles in one draw" : "",
-           plain ? ", private scratch" : "", mixed ? ", mixed with colour-0 draws" : "");
+           plain ? ", private scratch" : "", mixed ? ", mixed with colour-0 draws" : "",
+           noseed ? ", nothing written first" : "", blended ? ", the reading draws blend" : "");
     int bad_total = 0;
     for (int round = 0; round < rounds; ++round) {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -168,7 +200,7 @@ int main(int argc, char** argv) {
         rp.colorAttachments[i + 1].storeAction = MTLStoreActionDontCare;
       }
       id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-      if (three) {  // one draw over the whole target, which writes all three attachments
+      if (three && !noseed) {  // one draw over the whole target, which writes all three attachments
         [re setRenderPipelineState:fill];
         [re setFragmentBuffer:colours offset:0 atIndex:0];
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Plays a tone on the phone and listens to it on the audio link: the whole way from
 # AVAudioEngine through the audio server and the speaker's driver to this machine.
 # tests/guest/tone.m has to talk to the audio server, so it runs as a job of the booted

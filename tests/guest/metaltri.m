@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A triangle drawn by the Metal device and read back, and a compute kernel's output: the
 // first pixels and words a GPU makes for this process.
 //   metaltri        prints what each step gave; "done" where every value read back is right

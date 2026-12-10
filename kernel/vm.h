@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The guest's address space: the iOS user range, reserved in the host process at start,
 // at the addresses the guest knows. Guest pages are 16 KiB (iOS); the host may use 4 KiB.
 #pragma once

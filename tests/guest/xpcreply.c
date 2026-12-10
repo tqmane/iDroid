@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // XPC round trip inside one process: an anonymous listener answers; the client sends with
 // an async reply handler, then a sync one.
 #include <dispatch/dispatch.h>

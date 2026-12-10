@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds tools/fwprep (Go, with cgo for LZFSE), which prepares the firmware: the Android
 # program (build/android/fwprep: the app's libfwprep.so, and what scripts/prepare-data.sh
 # runs on the device) and this machine's (build/host/fwprep: the cache and the registry).

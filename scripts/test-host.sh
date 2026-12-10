@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds and runs the host-side tests (tests/host) on the device.
 set -e
 cd "$(dirname "$0")/.."

@@ -26,17 +26,19 @@
     <string name="device_body">iOS はこの端末の CPU 上で直接動作するため、以下の要件が必要です：</string>
     <string name="device_cpu">プロセッサ</string>
     <string name="device_cpu_ok">iOS が使用する命令セットに対応した 64 ビット ARM</string>
+    <string name="device_cpu_emulated">%1$s 非搭載: ソフトウェアでエミュレーションします。起動に少し時間がかかる場合があります。</string>
     <string name="device_cpu_bad">不足: %1$s（このプロセッサでは iOS を実行できません）</string>
     <string name="device_cpu_not64">64 ビット ARM プロセッサではないため実行できません。</string>
     <string name="device_kernel">Linux カーネル</string>
     <string name="device_kernel_ok">%1$s</string>
-    <string name="device_kernel_bad">%1$s: 5.13 以降が必要です。</string>
+    <string name="device_kernel_bad">%1$s: %2$s 以降が必要です。システムアップデートで更新される場合があります。</string>
     <string name="device_memory">メモリ</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s: 8 GB 以上を推奨します。動作が遅くなるか強制終了される場合があります。</string>
     <string name="device_storage">空きストレージ</string>
     <string name="device_storage_ok">空き %1$s</string>
     <string name="device_storage_low">空き %1$s: %2$s 必要です。容量を空けてから再チェックしてください。</string>
+    <string name="device_storage_local">空き %1$s: 端末内のローカル IPSW から展開可能です（ダウンロードには %2$s 必要）。</string>
     <string name="device_storage_installed">空き %1$s（ファームウェア展開済み）</string>
     <string name="device_unsupported">この端末では iOS を実行できません。</string>
 
@@ -125,4 +127,45 @@
     <string name="ipa_no_ios">先に iDroid の初期設定を完了してください。</string>
     <string name="ipa_no_space">空き容量不足: %1$s 必要です（空き %2$s）。</string>
     <string name="ipa_read_failed">%1$s を読み込めませんでした。</string>
+
+    <string name="local_open">ローカル IPSW を開く</string>
+    <string name="local_install">ローカル IPSW から展開しています</string>
+    <string name="local_cancel">展開をキャンセル</string>
+    <string name="local_hint">端末内の iPhone 14 用 IPSW ファイルを選択してください（復号鍵取得のため少量の通信が必要な場合があります）。</string>
+
+    <string name="settings_title">設定</string>
+    <string name="settings_version">バージョン %1$s</string>
+    <string name="settings_update">アップデートを確認</string>
+    <string name="settings_feedback">問題を報告</string>
+    <string name="settings_feedback_detail">端末情報を自動入力して GitHub Issue を開く</string>
+    <string name="settings_logs">ログを共有</string>
+    <string name="settings_logs_detail">iOS・GPU・セットアップのログを ZIP で出力</string>
+    <string name="logs_collecting">ログを収集しています…</string>
+    <string name="logs_failed">ログを収集できませんでした: %1$s</string>
+    <string name="settings_about">このアプリについて</string>
+    <string name="settings_licenses">ライセンス</string>
+    <string name="feedback_template">**発生した問題**\n\n\n**直前の操作**\n\n\n**期待される動作**\n\n\n**ログ**: iDroid の「設定 → ログを共有」で出力した ZIP をここに添付してください。\n\n**端末情報** (iDroid %1$s により自動入力)\n\n%2$s</string>
+    <string name="about_body">iDroid は iPhone のシステムである iOS を Android アプリ内で、この端末のプロセッサ上で直接実行します。</string>
+    <string name="about_site">Web サイト</string>
+    <string name="about_source">ソースコード</string>
+    <string name="about_releases">リリース一覧</string>
+    <string name="about_firmware">iOS ファームウェアは Apple のサーバーからダウンロードされ Apple のライセンスに基づいて利用される Apple のソフトウェアであり、iDroid 本体には一切含まれません。iDroid は Apple および Google と提携していません。</string>
+    <string name="about_trademark">iDroid の名称およびロゴはプロジェクトに帰属します（ソース内の TRADEMARKS.md を参照）。</string>
+    <string name="licenses_body">iDroid はフリーソフトウェアです。GNU General Public License バージョン 3（またはそれ以降）の条件の下で再頒布および改変が可能です。無保証で提供されます。</string>
+    <string name="licenses_gpl">GNU General Public License</string>
+    <string name="licenses_notices">コンポーネントのライセンス通知</string>
+    <string name="licenses_components">サードパーティ製コンポーネント</string>
+    <string name="licenses_robot">Android ロボット (Google)</string>
+    <string name="licenses_missing">このビルドには %1$s が含まれていません。</string>
+
+    <string name="update_title">iDroid %1$s が利用可能です（現在: %2$s）</string>
+    <string name="update_no_notes">リリースノートはありません。</string>
+    <string name="update_download">ダウンロード</string>
+    <string name="update_later">あとで</string>
+    <string name="update_skip">このバージョンをスキップ</string>
+    <string name="update_page">リリースページ</string>
+    <string name="update_checking">確認中…</string>
+    <string name="update_latest">バージョン %1$s は最新です</string>
+    <string name="update_available">バージョン %1$s が利用可能です</string>
+    <string name="update_failed">確認できませんでした: %1$s</string>
 </resources>

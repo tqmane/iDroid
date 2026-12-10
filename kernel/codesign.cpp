@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Code signatures of guest executables: the identifier, team ID and entitlements from the
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
 // verified; the firmware's binaries are all platform binaries.

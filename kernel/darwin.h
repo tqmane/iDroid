@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Darwin ABI values the kernel speaks to the guest, and conversions from Linux's.
 #pragma once
 #include <cerrno>

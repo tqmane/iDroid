@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -173,11 +175,11 @@ func TestPruneLaunchdCache(t *testing.T) {
 				"KeepAlive":    true,
 				"MachServices": map[string]any{"com.apple.springboard.services": true},
 			},
-			"/System/Library/LaunchDaemons/com.apple.dasd.plist": map[string]any{
-				"Label":        "com.apple.dasd",
+			"/System/Library/LaunchDaemons/com.apple.coreduetd.plist": map[string]any{
+				"Label":        "com.apple.coreduetd",
 				"RunAtLoad":    true,
 				"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
-				"MachServices": map[string]any{"com.apple.duetactivityscheduler": true},
+				"MachServices": map[string]any{"com.apple.coreduetd": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist": map[string]any{
 				"Label":     "com.apple.fairplayd.A2",
@@ -246,7 +248,7 @@ func TestPruneLaunchdCache(t *testing.T) {
 	}
 
 	for _, removedKey := range []string{
-		"/System/Library/LaunchDaemons/com.apple.dasd.plist",
+		"/System/Library/LaunchDaemons/com.apple.coreduetd.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
 		"/System/Library/LaunchDaemons/com.apple.studentd.plist",
 		"/System/Library/LaunchDaemons/com.apple.powerlog.extended.plist",
@@ -297,6 +299,59 @@ func assertUniqueRegNodeIDs(t *testing.T, root *regNode) {
 		}
 	}
 	walk(root, "")
+}
+
+func assertIOMFBProps(t *testing.T, root *regNode) {
+	t.Helper()
+	iomfb := findRegNodeByClass(root, "IOMobileFramebufferShim")
+	if iomfb == nil {
+		t.Fatal("missing IOMobileFramebufferShim node")
+	}
+	if v, i := iomfb.props.get("IOMFBDisplayExternal"); i < 0 || v != vBool(false) {
+		t.Fatalf("IOMFBDisplayExternal = %#v, want false", v)
+	}
+	if v, i := iomfb.props.get("IOMFBSupportsICC"); i < 0 || v != vBool(false) {
+		t.Fatalf("IOMFBSupportsICC = %#v, want false", v)
+	}
+	rawMax, i := iomfb.props.get("IOMFBMaxSrcPixels")
+	if i < 0 {
+		t.Fatal("missing IOMFBMaxSrcPixels on IOMobileFramebufferShim")
+	}
+	maxDict, ok := rawMax.(vDict)
+	if !ok {
+		t.Fatalf("IOMFBMaxSrcPixels is %T, want vDict", rawMax)
+	}
+	if v, j := maxDict.get("IOMFBCompressionSupport"); j < 0 || v != vNum(0) {
+		t.Fatalf("IOMFBCompressionSupport = %#v, want vNum(0)", v)
+	}
+	if _, j := iomfb.props.get("IOMFBRGBMultiPlaneSupportKey"); j >= 0 {
+		t.Fatal("IOMFBRGBMultiPlaneSupportKey must remain unset so 'b3a8' never maps to unsupported 'w40a'")
+	}
+}
+
+func assertGraphicsPreferences(t *testing.T, root string) {
+	t.Helper()
+	for _, rel := range []string{
+		"private/var/Managed Preferences/mobile/.GlobalPreferences.plist",
+		"private/var/Managed Preferences/root/.GlobalPreferences.plist",
+		"Library/Preferences/.GlobalPreferences.plist",
+		"private/var/root/Library/Preferences/.GlobalPreferences.plist",
+		"private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
+	} {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		var got map[string]any
+		if _, err := plist.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", rel, err)
+		}
+		for _, k := range []string{"CAEnableDeepFramebuffer", "CAEnableIOSurfaceCompression", "CAEnableFramebufferCompression"} {
+			if got[k] != false {
+				t.Fatalf("%s[%s] = %#v, want false", rel, k, got[k])
+			}
+		}
+	}
 }
 
 func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
@@ -373,6 +428,7 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 
 	reg := buildRegistry(dt)
 	assertUniqueRegNodeIDs(t, reg)
+	assertIOMFBProps(t, reg)
 	bin1 := serializeRegistry(reg)
 
 	// Verify exact OSSerializeBinary round-trip bijection.
@@ -384,6 +440,7 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 	if !bytes.Equal(bin1, bin2) {
 		t.Fatalf("OSSerializeBinary round-trip mismatch (%d vs %d bytes)", len(bin1), len(bin2))
 	}
+	assertIOMFBProps(t, roundTrip)
 
 	tree := findRegNode(roundTrip, "device-tree")
 	if tree == nil {
@@ -441,8 +498,8 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 	}
 
 	// Simulate an older root without firmware/ left on disk (dirty registry.bin + legacy
-	// /Applications/irisin.app symlink + corrupt IconServices store) and verify refreshRoot
-	// repairs it in place.
+	// /Applications/irisin.app symlink + corrupt IconServices store + pre-existing locale
+	// preferences) and verify refreshRoot repairs it in place while keeping existing keys.
 	root := t.TempDir()
 	regPath := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
 	if err := os.MkdirAll(filepath.Dir(regPath), 0o755); err != nil {
@@ -457,6 +514,9 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 	dropRegNode(tree, "core-brightness")
 	findRegNode(tree, "disp0").props.set("display-timing-info", vData(make([]byte, 32)))
 	findRegNode(tree, "chosen").props.set("chip-id", vData(u32(0x8110)))
+	iomfb := findRegNodeByClass(roundTrip, "IOMobileFramebufferShim")
+	iomfb.props.del("IOMFBSupportsICC")
+	iomfb.props.del("IOMFBMaxSrcPixels")
 	armIO := findRegNode(tree, "arm-io")
 	armIO.children = append(armIO.children,
 		&regNode{name: "dispext0", class: "IOService", chain: base, planes: 2, id: 999},
@@ -479,6 +539,16 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corruptIconStore, "store.index"), make([]byte, 65536), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	mobileGlobal := filepath.Join(root, "private/var/mobile/Library/Preferences/.GlobalPreferences.plist")
+	if err := os.MkdirAll(filepath.Dir(mobileGlobal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(mobileGlobal, map[string]any{
+		"AppleLocale":                  "ja_JP",
+		"CAEnableIOSurfaceCompression": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := refreshRoot(root, ""); err != nil {
 		t.Fatalf("refreshRoot: %v", err)
@@ -489,6 +559,19 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 	if _, err := os.Stat(corruptIconStore); !os.IsNotExist(err) {
 		t.Fatalf("corrupt IconServices store was not cleaned: %v", err)
 	}
+	assertGraphicsPreferences(t, root)
+	mgBytes, err := os.ReadFile(mobileGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mg map[string]any
+	if _, err := plist.Unmarshal(mgBytes, &mg); err != nil {
+		t.Fatal(err)
+	}
+	if mg["AppleLocale"] != "ja_JP" {
+		t.Fatalf("AppleLocale lost during ensureGraphicsPreferences: %#v", mg)
+	}
+
 	repairedBytes, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -498,6 +581,7 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 		t.Fatalf("deserialize repaired: %v", err)
 	}
 	assertUniqueRegNodeIDs(t, repaired)
+	assertIOMFBProps(t, repaired)
 	rtree := findRegNode(repaired, "device-tree")
 	if _, i := findRegNode(rtree, "product").props.get("multiuser-sessions"); i >= 0 {
 		t.Fatal("repaired registry still has multiuser-sessions")
@@ -555,6 +639,7 @@ func TestRealDeviceTreesIfPresent(t *testing.T) {
 			t.Fatalf("%s deserializeRegistry: %v", tc.label, err)
 		}
 		assertUniqueRegNodeIDs(t, root)
+		assertIOMFBProps(t, root)
 		tree := findRegNode(root, "device-tree")
 		for _, target := range []string{"product", "backlight", "core-brightness"} {
 			n := findRegNode(tree, target)
@@ -575,5 +660,6 @@ func TestRealDeviceTreesIfPresent(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertUniqueRegNodeIDs(t, root2)
+		assertIOMFBProps(t, root2)
 	}
 }

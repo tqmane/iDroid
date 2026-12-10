@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // One device number per volume, the same from stat, fstat and getattrlist: CoreFoundation
 // lists a directory by URL only if fstat's st_dev of the open directory equals the device
 // id getattrlist gave for it (else "not a directory"), and the feature-flag table built at

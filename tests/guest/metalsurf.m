@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // A Metal texture over an IOSurface, both ways: what the GPU draws into the surface a CPU
 // reads from the surface's own memory under its lock, and what a CPU writes there under a
 // lock the GPU reads. This is how the render server's pictures reach the display, and how

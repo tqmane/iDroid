@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // P2 test: posix_spawn, wait, and a Mach message between two processes through a port
 // the parent hands to the child as its bootstrap special port.
 #include <mach/mach.h>

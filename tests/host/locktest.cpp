@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Host test of shm::Lock (built for Android, run on the device): mutual exclusion across
 // processes, and recovery of a lock whose owner was killed while holding it.
 //   scripts/test-host.sh
