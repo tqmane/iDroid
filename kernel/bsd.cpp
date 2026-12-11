@@ -918,6 +918,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
+    case B_pwritev: case B_pwritev_nocancel:
+      return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
