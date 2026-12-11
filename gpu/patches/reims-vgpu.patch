@@ -926,6 +926,100 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  libc.workspace = true
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..c17208ae305a316910c6a6e8caaa7cabc43a86c2 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -239,8 +239,52 @@ fn main() -> Result<(), String> {
+     }
+     write_record(&steps, &out.join(RECORD))?;
+     let dir = std::env::var_os("RVG_METALLIB_DIR");
+-    if !cfg!(target_os = "macos") {
+-        let dir = dir.map_or_else(|| manifest.join(COMMITTED), PathBuf::from);
++    // iDroid: a Mac without Apple's Metal compiler takes the committed metallibs as any other host
++    // does, whose record `copy_checked` holds to these sources, and `RVG_COMMITTED_METALLIBS` asks
++    // for them by hand on a Mac that has one. An export is a build of Apple's compiler for the
++    // record's sake, so neither answers it: the exporter would otherwise report success with
++    // nothing written.
++    println!("cargo:rerun-if-env-changed=RVG_COMMITTED_METALLIBS");
++    if cfg!(target_os = "macos") {
++        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
++        // The compiler a Mac would run is what this script decides from, and its own file is the
++        // one path that names it without walking the Xcode tree: a selection that moves to an Xcode
++        // elsewhere shows up as a compiler path that is not there. The link `xcode-select` records
++        // the selection in would catch it too, and is deliberately not watched: it is a symlink into
++        // the tree, so cargo would scan every Xcode on every incremental build.
++        for path in ["/usr/bin/xcrun", "/usr/bin/xcode-select"] {
++            println!("cargo:rerun-if-changed={path}");
++        }
++        if let Some(compiler) = metal_compiler_path() {
++            println!("cargo:rerun-if-changed={}", compiler.display());
++        }
++    }
++    let exporting = std::env::var_os("RVG_METALLIB_EXPORT").is_some();
++    // The variable is the opt-in and nothing else: set, it takes the committed metallibs whether
++    // or not a compiler is installed here, which a Mac that has both is told.
++    let opted_in = std::env::var_os("RVG_COMMITTED_METALLIBS").is_some() && !exporting;
++    if !cfg!(target_os = "macos") || opted_in {
++        // `RVG_METALLIB_DIR` is a host's own directory and stays one wherever it is set; a Mac
++        // never reads it (its builds compile), so on the opt-in path the committed set is the
++        // subject, which is what the variable names.
++        let dir = match dir {
++            Some(dir) if !cfg!(target_os = "macos") => PathBuf::from(dir),
++            _ => manifest.join(COMMITTED),
++        };
++        // The diagnostic names the directory the build actually took, since more than one can be
++        // named: the variable's, this crate's committed set, or a Mac's, which is the committed
++        // one even where `RVG_METALLIB_DIR` is set.
++        if opted_in {
++            println!(
++                "cargo:warning=RVG_COMMITTED_METALLIBS takes the metallibs in {}{}",
++                dir.display(),
++                if cfg!(target_os = "macos") && have_metal_toolchain() {
++                    ", though this Mac's Xcode has a compiler that runs"
++                } else {
++                    ""
++                }
++            );
++        }
+         return copy_checked(&steps, &dir, &out);
+     }
+     if dir.is_some() {
+@@ -482,6 +526,34 @@ fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String>
+ }
+ 
+ /// Runs `xcrun -sdk macosx <tool...> <input> -o <output>`, failing on a non-zero exit.
++/// The path `xcrun -sdk macosx --find metal` names, where there is one: the compiler the
++/// compiled-by-Apple path would run, watched so a cached build cannot outlive it.
++fn metal_compiler_path() -> Option<PathBuf> {
++    let out = Command::new("xcrun")
++        .args(["--sdk", "macosx", "--find", "metal"])
++        .stderr(std::process::Stdio::null())
++        .output()
++        .ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
++    (!path.is_empty()).then(|| PathBuf::from(path))
++}
++
++/// Whether Apple's Metal compiler is installed *and runs*: `--find` alone names a path that a
++/// broken or half-selected toolchain also has, and the compiled-by-Apple path would then fail
++/// somewhere less legible than here. `metal --version` is the check; stderr is silent either way.
++fn have_metal_toolchain() -> bool {
++    Command::new("xcrun")
++        .args(["--sdk", "macosx", "metal", "--version"])
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .map(|status| status.success())
++        .unwrap_or(false)
++}
++
+ fn xcrun(tool: &[&str], input: &Path, output: &Path) -> Result<(), String> {
+     let mut cmd = Command::new("xcrun");
+     cmd.args(["-sdk", "macosx"])
 diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
 index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
 --- a/crates/reims-vgpu-vulkan/src/answer.rs

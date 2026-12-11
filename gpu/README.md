@@ -91,6 +91,13 @@ scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/bu
 scripts/demo.sh                 # installs the app and the firmware, and opens it
 ```
 
+On a Mac with the command line tools and no Xcode, `scripts/build-gpu.sh lib host` has no Metal
+compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALLIBS=1` in its
+environment takes the metallibs committed in the working copy instead, the path a Linux host always
+takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
+a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
+set, and the build says so, because those are the ones it then links.
+
 ## The development boot
 
 ```sh
