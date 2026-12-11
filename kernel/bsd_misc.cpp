@@ -70,7 +70,7 @@ PersonaTable* personas() {
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.
-      if (!identity::phone()) {
+      if (identity::watch()) {
         persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
         g_personas->n = 3;
       }

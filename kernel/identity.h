@@ -25,5 +25,6 @@ struct Identity {
 const Identity& get();
 // Whether the root is a phone's (the firmware iDroid was made for).
 bool phone();
+bool watch();
 
 }  // namespace idroid::identity

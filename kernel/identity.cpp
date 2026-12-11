@@ -65,4 +65,8 @@ const Identity& get() {
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
 
+// The watch's ways (its launchd's personas, its cache's own patch list) are a watch's, not
+// everything that is not a phone's: an iPad is a phone's for them.
+bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
+
 }  // namespace idroid::identity

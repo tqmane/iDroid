@@ -535,7 +535,12 @@ void map_shared_cache(const char* guest_dir) {
   }
   closedir(d);
   if (gpu::present()) {
-    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+    // The compositor's words are the phone cache's wherever the cache is the phone cache's:
+    // the iPads' 27.2.1 cache is the same build, and trying the known words first costs
+    // nothing where they do not match (a word that is neither patch nor original is left
+    // alone). The file is the fallback for caches with a patch list of their own (a watch's).
+    restore_metal_compositor();
+    restore_replaced_words(host);
   }
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
