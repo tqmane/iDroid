@@ -16,6 +16,11 @@
 # has the same address), then `fwprep install`, three minutes together. Nothing of the
 # firmware is kept after the run, neither as an artifact nor in a cache.
 #
+# `guest-build` builds those tests on a Mac, and the ABI tests (tests/abi) for the Mac as
+# well: it runs them on its own XNU and holds their records against the ones kept in
+# tests/abi/expected (scripts/test-abi.sh xnu). `guest` then holds ikernel's records against
+# the same ones (scripts/test-abi.sh), so every run compares ikernel with a real XNU.
+#
 # It then compares this ikernel with the one of the base (a pull request's target branch; the
 # commit before, on main) by the guest's timings of its basic operations, the two run in turn
 # on the same runner (scripts/bench-compare.py, which says when an operation counts as
@@ -145,6 +150,11 @@ jobs:
         run: |
           scripts/build-guest.sh
           rm -rf build/guest/*.dSYM
+      # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
+      - name: ABI tests on XNU
+        run: |
+          sw_vers -productVersion; uname -m
+          scripts/test-abi.sh xnu
       - uses: actions/upload-artifact@v7
         with:
           name: guest
@@ -199,6 +209,8 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: ABI tests, ikernel against XNU's records
+        run: scripts/test-abi.sh
       - name: Basic operations, base against head
         run: |
           scripts/bench-compare.py --summary "$GITHUB_STEP_SUMMARY" "$IDROID_LOCAL_DIR/root" \

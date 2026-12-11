@@ -65,7 +65,7 @@ emulation:
 | `tools/` | `panel.py` (panel/audio client), `display-relay.c`, `gen_logo.py`, `gen_*_names.py` |
 | `fw/` | Firmware analysis (`isa_census.py`) |
 | `scripts/` | Build, deploy, boot, test, and symbolication scripts (`device.sh` defines `IDROID_TARGET`) |
-| `tests/` | `tests/guest/` (arm64e iOS self-checking tests) and `tests/host/` (ikernel unit tests on device) |
+| `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests on device) |
 | `docs/` | Developer documentation (`architecture.md`, `building.md`, `development.md`, `gpu/`) |
 | `site/` | Project website ([idroid.run](https://idroid.run/)) |
 | `spikes/` | Host capability probes (`p0probe.c`) |
@@ -91,6 +91,8 @@ scripts/build-guest.sh              # tests/guest -> build/guest (needs iOS SDK)
 
 # Test & debug
 scripts/test-guest.sh [test...]     # self-checking guest + host tests
+scripts/test-abi.sh [test...]       # ABI tests: ikernel's answers against XNU's kept records
+scripts/test-abi.sh xnu|record      # on a Mac: check / rewrite those records from its XNU
 IDROID_TARGET=app scripts/test-guest.sh
 IDROID_TARGET=local scripts/test-guest.sh   # on arm64 Linux, no device or adb
 scripts/run.sh --log missing /usr/local/bin/foundation
@@ -138,4 +140,5 @@ Load only the document that matches your current task:
 | Hardware rendering (`reims-vgpu`, `metal2vulkan`, `gpu-host`, Metal bundle), GPU build/tests/FPS benchmarks, GPU debugging | [gpu/README.md](gpu/README.md) |
 | GPU root-cause analyses & driver workarounds (e.g. Adreno in-place attachment reads) | [docs/gpu/README.md](docs/gpu/README.md) |
 | Known user-facing bugs, device/kernel/CPU floors, GPU compatibility status | [KNOWN-ISSUES.md](KNOWN-ISSUES.md) |
+| Checking a kernel behavior against real XNU, adding an ABI test, listing a deviation | [tests/abi/README.md](tests/abi/README.md) |
 | License exceptions, DCO sign-off, clean-room policy, trademark rules | [CONTRIBUTING.md](CONTRIBUTING.md), [TRADEMARKS.md](TRADEMARKS.md) |

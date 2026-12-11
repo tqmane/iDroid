@@ -1303,21 +1303,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
-      // is in memory (any of the host's pages in it: touching one faults the guest's page). As XNU: any range inside the user address space succeeds, and pages
-      // nothing is mapped at report 0; only a range outside it is EINVAL. (libsqlite3
-      // checks callers' function pointers this way before it calls them.)
-      uint64_t lo = vm::round_down(a[0]), hi = vm::round_up(a[0] + a[1]);
-      if (hi < lo || !vm::range_in_guest(lo, hi - lo)) return Sys::fail(d::EINVAL_);
+      // is in memory (any of the host's pages in it: touching one faults the guest's page).
+      // As XNU (tests/abi/mincore.c): no address is refused, not even one no process can
+      // have; a page nothing is mapped at reads as MINCORE_ANONYMOUS (0x80) alone.
+      // (libsqlite3 checks callers' function pointers this way before it calls them.)
+      // A range whose end wraps, by its length or by the end's rounding to a page, is
+      // EINVAL; a vector that cannot be written is EFAULT, wherever the range is.
+      if (!a[1]) return Sys::ok();
+      uint64_t end = a[0] + a[1];
+      uint64_t lo = vm::round_down(a[0]), hi = vm::round_up(end);
+      if (end < a[0] || hi < end) return Sys::fail(d::EINVAL_);
       uint64_t pages = (hi - lo) / vm::kPage;
-      if (!vm::range_in_guest(a[2], pages)) return Sys::fail(d::EFAULT_);
+      // The bytes go out as XNU's copyout would write them: memory of the guest's that is
+      // not there, or not writable, is the caller's EFAULT and no fault of ikernel's (a
+      // copy-on-write snapshot is write-protected until written: memobj::prepare_write).
+      auto copy_out = [](uint64_t dst, const uint8_t* src, size_t n) {
+        if (!vm::range_in_guest(dst, n)) return false;
+        iovec local{const_cast<uint8_t*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+        auto write = [&] { return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n); };
+        return write() || (memobj::prepare_write(dst, n) && write());
+      };
+      uint8_t out[256];
+      size_t filled = 0;
+      uint64_t written = 0;
       long host_page = sysconf(_SC_PAGESIZE);
       uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);  // host pages in a guest page
       for (uint64_t i = 0; i < pages; ++i) {
         unsigned char hv[16] = {};
-        bool in = false;
-        if (per <= sizeof hv && ::mincore(reinterpret_cast<void*>(lo + i * vm::kPage), vm::kPage, hv) == 0)
-          for (uint64_t k = 0; k < per; ++k) in |= hv[k] & 1;
-        *gp<uint8_t>(a[2] + i) = in ? 1 : 0;
+        bool in = false, mapped = false;
+        // The allocator says whether the guest has anything there (the host has the whole of
+        // the guest's address space reserved, so it knows no hole).
+        // Each page by itself: a range may begin inside the guest's space and end past it.
+        uint64_t page = lo + i * vm::kPage;
+        if (per <= sizeof hv && vm::range_in_guest(page, vm::kPage) && !vm::is_free(page, vm::kPage)) {
+          // The host refuses a range with a hole in it: one of its pages at a time.
+          for (uint64_t k = 0; k < per; ++k) {
+            void* at = reinterpret_cast<void*>(page + k * static_cast<uint64_t>(host_page));
+            if (::mincore(at, static_cast<size_t>(host_page), hv + k) == 0) {
+              mapped = true;
+              in |= hv[k] & 1;
+            }
+          }
+        }
+        out[filled++] = mapped ? (in ? 1 : 0) : 0x80;
+        if (filled == sizeof out || i + 1 == pages) {
+          if (!copy_out(a[2] + written, out, filled)) return Sys::fail(d::EFAULT_);
+          written += filled;
+          filled = 0;
+        }
       }
       return Sys::ok();
     }

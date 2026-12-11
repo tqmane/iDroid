@@ -12,6 +12,7 @@ For GPU development boot, GPU tests, frame-rate measurement, and `gpu-host` debu
 scripts/build-guest.sh      # tests/guest -> build/guest (needs the iOS SDK)
 scripts/run.sh --log missing /usr/local/bin/foundation   # run one guest program under ikernel
 scripts/test-guest.sh       # run all self-checking guest and host tests
+scripts/test-abi.sh         # compare ikernel's answers with XNU's (tests/abi/README.md)
 scripts/test-audio.sh       # boot iOS, play a tone inside iOS, verify it on the audio link
 scripts/boot.sh [options]   # boot iOS as adb's shell user, outside the app (boot.sh stop to end)
 scripts/sym.sh 0x18053efd8  # resolve a guest address in the firmware's shared cache

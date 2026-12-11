@@ -394,7 +394,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     struct statfs hs{};
     statfs(host_path, &hs);
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
-    for (int b = 0; b < 31; ++b) {
+    // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
+    // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
+    // order from pairs of them).
+    static const uint8_t kVolOrder[] = {0, 1, 2, 3, 4, 23, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+                                        18, 19, 28, 29, 30, 20, 22, 21};
+    for (int b : kVolOrder) {
       if (!(rv & (1u << b))) continue;
       switch (1u << b) {
         case 0x1: o.put32(0x1a); break;

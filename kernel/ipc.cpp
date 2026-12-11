@@ -847,12 +847,11 @@ void kill_port(uint32_t id, bool wake_self) {
     if (e.dn_notify) {
       NotifyRef dn = e.dn_notify;
       e.dn_notify = {};
-      if (notify_alive(dn)) {
-        // The notification holds a reference of its own on the dead name (XNU's
-        // ipc_right_check): its receiver deallocates the name once for it.
-        e.dead_urefs++;
-        notify(dn, 72 /*MACH_NOTIFY_DEAD_NAME*/, name_of(idx));
-      }
+      // The notification holds a reference of its own on the dead name: its receiver
+      // deallocates the name once for it. The reference is there even when the port the
+      // notification would go to died first (tests/abi/deadname.c).
+      e.dead_urefs++;
+      if (notify_alive(dn)) notify(dn, 72 /*MACH_NOTIFY_DEAD_NAME*/, name_of(idx));
     }
   };
   auto kill_in_task = [&](uint32_t t) {
@@ -1900,6 +1899,16 @@ static Port* semaphore_port(uint32_t name) {
   return p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore ? &p : nullptr;
 }
 
+// What a name that is no semaphore is refused with (tests/abi/semaphore.c): no such name,
+// or a dead one, is KERN_INVALID_NAME; a name without a send right (a receive right
+// alone, a port set) KERN_INVALID_RIGHT; a send right to something else
+// KERN_INVALID_CAPABILITY.
+static uint64_t not_a_semaphore(uint32_t name) {
+  Entry* e = entry(name);
+  if (!e || e->port == kDead || e->dead_urefs) return 15;
+  return e->send_urefs ? 20 : 17;
+}
+
 uint64_t semaphore_destroy(uint32_t name) {
   IpcHold h;
   Port* p = semaphore_port(name);
@@ -1914,7 +1923,7 @@ uint64_t semaphore_destroy(uint32_t name) {
 uint64_t semaphore_signal(uint32_t name, bool all) {
   IpcHold h;
   Port* p = semaphore_port(name);
-  if (!p) return 15;  // KERN_INVALID_NAME
+  if (!p) return not_a_semaphore(name);
   if (all) {
     // Advance the broadcast generation (seqno is unused on kobject ports) so all current
     // waiters wake without leaving excess count behind for future waiters.
@@ -1947,7 +1956,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     {
       IpcHold h;
       p = semaphore_port(name);
-      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : 15 /*KERN_INVALID_NAME*/;
+      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
       if (waited && p->seqno != gen) return 0;
       if (p->kobj_data) {
         --p->kobj_data;
@@ -2180,10 +2189,11 @@ int port_insert_member(uint32_t name, uint32_t pset) {
   IpcHold h;
   Entry* e = entry(name);
   Entry* s = entry(pset);
-  if (!e || !s || !s->pset || !e->recv) return 15;
+  if (!e || !s) return 15;                // KERN_INVALID_NAME
+  if (!s->pset || !e->recv) return 17;    // KERN_INVALID_RIGHT
   Port& set = g->ports[s->port];
   Port& p = g->ports[e->port];
-  if (in_set(p, s->port)) return 0;
+  if (in_set(p, s->port)) return 11;      // KERN_ALREADY_IN_SET
   list_add(set.members, set.nmembers, set.cap_members, e->port);
   list_add(p.sets, p.nsets, p.cap_sets, s->port);
   if (p.head) wake(s->port);
@@ -2285,6 +2295,11 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
         e->port_gen = 0;
       }
       if (e->dead_urefs || e->port == kDead) {
+        // Only a send-possible request takes a name that is dead already, and is answered
+        // at once; a dead-name request for one is refused, whatever `sync`
+        // (tests/abi/deadname.c).
+        // Taking a request back (no port given) finds none there and is no error.
+        if (msgid == 72 && notify_name) return fail(4);  // KERN_INVALID_ARGUMENT
         if (nref) {
           e->dead_urefs++;  // the notification's own reference, as when the port dies later
           notify(nref, 72, name);
@@ -2331,7 +2346,7 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   switch (flavor) {
     case 1: out[0] = 1024; break;
     case 2:
-      out[0] = static_cast<int32_t>(p.nsets);  // mps_pset: how many sets contain it
+      out[0] = p.nsets > 0;  // mps_pset: whether a set contains it, not how many
       out[1] = static_cast<int32_t>(p.seqno);
       out[2] = static_cast<int32_t>(p.mscount); out[3] = 1024; out[4] = static_cast<int32_t>(p.count);
       out[6] = p.srights > 0; out[8] = static_cast<bool>(p.ns_notify); n = 10; break;
