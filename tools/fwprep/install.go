@@ -44,6 +44,11 @@ const phoneDevice = "iPhone14,7"
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	// iPad Pro M2 (11-inch 4th gen & 12.9-inch 6th gen), iPadOS 27.2.1 (24B156).
+	"iPad14,3": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "DeviceTree.j617ap.im4p", 49967},
+	"iPad14,4": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "DeviceTree.j618ap.im4p", 50849},
+	"iPad14,5": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "DeviceTree.j620ap.im4p", 52195},
+	"iPad14,6": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "DeviceTree.j621ap.im4p", 53094},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the

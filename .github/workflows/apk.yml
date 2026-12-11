@@ -10,7 +10,7 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, main2]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -119,12 +119,22 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
+      - uses: actions/cache@v6
+        id: sileo
+        with:
+          path: build/guest-sileo/jb.tar.gz
+          key: sileo-${{ hashFiles('scripts/build-sileo.sh') }}
+
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and shell (iOS)
         run: |
           scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-sh.sh
+      - name: Sileo and Procursus rootless bootstrap (dpkg/apt/CLI tools)
+        if: steps.sileo.outputs.cache-hit != 'true'
+        run: scripts/build-sileo.sh
       - name: GPU library, Metal bundle, host
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}

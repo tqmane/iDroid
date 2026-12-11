@@ -25,5 +25,9 @@ struct Identity {
 const Identity& get();
 // Whether the root is a phone's (the firmware iDroid was made for).
 bool phone();
+// Whether the root is an Apple Watch's (watchOS).
+bool watch();
+// Whether the root is an iPad's (iPadOS).
+bool ipad();
 
 }  // namespace idroid::identity

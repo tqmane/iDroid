@@ -29,8 +29,14 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
+    private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
+            STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
@@ -101,6 +107,14 @@ final class PanelLink {
             send(packet(TIME).putLong(nanos).putLong(0));
         }
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
+    synchronized void stylus(long nanos, int phase, int flags, float x, float y,
+                             float pressure, float altitudeDeg, float azimuthDeg) {
+        time(nanos);
+        send(packet(STYLUS_ATTR).putFloat(pressure).putFloat(altitudeDeg).putFloat(azimuthDeg).putInt(flags));
+        send(packet(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */

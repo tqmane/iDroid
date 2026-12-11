@@ -756,7 +756,7 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
   return p->persona;
 }
 

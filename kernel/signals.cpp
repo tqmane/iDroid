@@ -476,12 +476,42 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+void log_vma_for(const char* tag, uint64_t addr) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[4096];
+  char line[512];
+  size_t linelen = 0;
+  bool found = false;
+  for (ssize_t n; !found && (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        line[linelen] = 0;
+        unsigned long long lo = 0, hi = 0;
+        if (sscanf(line, "%llx-%llx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
+          logf("  %s VMA: %s", tag, line);
+          found = true;
+          break;
+        }
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  close(fd);
+  if (!found) logf("  %s VMA: <unmapped %#llx>", tag, (unsigned long long)addr);
+}
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
+  const uint64_t fault_addr = reinterpret_cast<uint64_t>(si->si_addr);
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
-       (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+       (unsigned long long)m.sp, (unsigned long long)fault_addr);
+  log_vma_for("pc", m.pc);
+  if (sig == SIGSEGV || sig == SIGBUS) log_vma_for("fault", fault_addr);
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,

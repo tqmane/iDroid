@@ -3,26 +3,34 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * This project's own files for iOS's side that the package carries as assets and puts into
+ * This project's own files for iOS/iPadOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
- * driver (guest/audio, scripts/build-audio.sh), which scripts/install-audio.sh puts there
- * from a computer, the installer and DNS daemons, and the optional camera provider.
- * The app also installs the managed preference for an 8-bit framebuffer.
+ * driver (guest/audio, scripts/build-audio.sh), the installer, DNS, and fallback shell daemons,
+ * the rootless Procursus bootstrap + Sileo archive (assets/sileo/jb.tar.gz), and the optional
+ * camera provider. The app also installs the managed preference for an 8-bit framebuffer.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
@@ -30,7 +38,7 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+        if (Device.current(c) == Device.WATCH) {  // the daemons and the driver are built for iOS/iPadOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root);
@@ -39,11 +47,295 @@ final class GuestFiles {
         }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        installSileoBootstrap(c, root);
+        ensureFallbackShell(root);
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root);
         registry(c, root);
         camera(c, root);
+    }
+
+    /**
+     * Unpacks the bundled Procursus rootless bootstrap (dpkg, apt, coreutils, dash/bash, CLI tools)
+     * and Sileo (assets/sileo/jb.tar.gz) into root/private/var/jb, preserving POSIX symlinks,
+     * hardlinks, and mode bits. Guarded by a stamp so user-installed packages and APT sources are
+     * preserved across boots and APK upgrades.
+     */
+    private static void installSileoBootstrap(Context c, File root) {
+        File jb = new File(root, "private/var/jb");
+        File stamp = new File(root, "System/Library/Caches/idroid/.sileo-stamp");
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            ZipEntry entry = apk.getEntry("assets/sileo/jb.tar.gz");
+            if (entry == null) return;
+            String want = entry.getCrc() + ":" + entry.getSize() + "\n";
+            if (new File(jb, "Applications/Sileo.app/Sileo").exists() && stamp.isFile()) {
+                try {
+                    String have = new String(readAll(stamp), StandardCharsets.UTF_8);
+                    if (want.equals(have)) return;
+                } catch (IOException ignored) {
+                }
+            }
+            if (!jb.isDirectory() && !jb.mkdirs()) {
+                Log.w(TAG, "cannot create " + jb);
+                return;
+            }
+            boolean hasUserDpkg = new File(jb, "var/lib/dpkg/status").isFile();
+            try (InputStream raw = apk.getInputStream(entry);
+                 GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
+                extractTar(gz, jb, hasUserDpkg);
+            }
+            File parent = stamp.getParentFile();
+            if (parent != null) parent.mkdirs();
+            try (OutputStream out = new FileOutputStream(stamp)) {
+                out.write(want.getBytes(StandardCharsets.UTF_8));
+            }
+            Log.i(TAG, "installed Sileo and Procursus rootless bootstrap into " + jb);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot install Sileo bootstrap", e);
+        }
+    }
+
+    /** POSIX ustar / PAX / GNU-LongName tar extractor preserving symlinks, hardlinks, and modes. */
+    private static void extractTar(InputStream in, File destRoot, boolean preserveUserState) throws IOException {
+        String rootCanon = destRoot.getCanonicalPath();
+        byte[] hdr = new byte[512];
+        byte[] buf = new byte[65536];
+        String nextPath = null;
+        String nextLink = null;
+        while (readFully(in, hdr)) {
+            if (allZero(hdr)) break;
+            String name = tarString(hdr, 0, 100);
+            String prefix = tarString(hdr, 345, 155);
+            if (!prefix.isEmpty()) name = prefix + "/" + name;
+            long mode = tarOctal(hdr, 100, 8);
+            long size = tarOctal(hdr, 124, 12);
+            byte type = hdr[156];
+            String link = tarString(hdr, 157, 100);
+
+            if (type == 'L' || type == 'K') {
+                String val = readTarText(in, size);
+                if (type == 'L') nextPath = val; else nextLink = val;
+                continue;
+            }
+            if (type == 'x' || type == 'g') {
+                String pax = readTarText(in, size);
+                if (type == 'x') {
+                    String[] parsed = parsePax(pax);
+                    if (parsed[0] != null) nextPath = parsed[0];
+                    if (parsed[1] != null) nextLink = parsed[1];
+                }
+                continue;
+            }
+
+            if (nextPath != null) { name = nextPath; nextPath = null; }
+            if (nextLink != null) { link = nextLink; nextLink = null; }
+            while (name.startsWith("./")) name = name.substring(2);
+            while (name.startsWith("/")) name = name.substring(1);
+            if (name.isEmpty() || name.equals(".")) {
+                skipTarPayload(in, size);
+                continue;
+            }
+
+            File dst = new File(destRoot, name);
+            String dstPath = dst.getPath();
+            if (name.contains("..") || !dstPath.startsWith(destRoot.getPath() + File.separator)) {
+                skipTarPayload(in, size);
+                continue;
+            }
+            if (preserveUserState && (name.equals("var/lib/dpkg/status")
+                    || name.startsWith("etc/apt/sources.list.d/")) && dst.exists()) {
+                skipTarPayload(in, size);
+                continue;
+            }
+
+            if (type == '5') {
+                dst.mkdirs();
+                chmod(dst, (int) mode);
+                skipTarPayload(in, size);
+            } else if (type == '2') {
+                File p = dst.getParentFile();
+                if (p != null) p.mkdirs();
+                deleteIfExists(dst);
+                try {
+                    Os.symlink(link, dst.getPath());
+                } catch (ErrnoException e) {
+                    Log.w(TAG, "tar symlink " + name + " -> " + link + ": " + e.getMessage());
+                }
+                skipTarPayload(in, size);
+            } else if (type == '1') {
+                String relLink = link;
+                while (relLink.startsWith("./")) relLink = relLink.substring(2);
+                while (relLink.startsWith("/")) relLink = relLink.substring(1);
+                File target = new File(destRoot, relLink);
+                File p = dst.getParentFile();
+                if (p != null) p.mkdirs();
+                deleteIfExists(dst);
+                try {
+                    if (target.getCanonicalPath().startsWith(rootCanon + File.separator)) {
+                        Os.link(target.getPath(), dst.getPath());
+                    }
+                } catch (ErrnoException | IOException e) {
+                    Log.w(TAG, "tar hardlink " + name + " -> " + link + ": " + e.getMessage());
+                }
+                skipTarPayload(in, size);
+            } else if (type == '0' || type == 0) {
+                File p = dst.getParentFile();
+                if (p != null) p.mkdirs();
+                deleteIfExists(dst);
+                File tmp = new File(dst.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    long rem = size;
+                    while (rem > 0) {
+                        int want = (int) Math.min(buf.length, rem);
+                        int n = in.read(buf, 0, want);
+                        if (n < 0) throw new EOFException("truncated tar entry " + name);
+                        out.write(buf, 0, n);
+                        rem -= n;
+                    }
+                }
+                chmod(tmp, (int) mode);
+                if (!tmp.renameTo(dst)) {
+                    tmp.delete();
+                    throw new IOException("cannot place " + dst);
+                }
+                long pad = (512 - (size % 512)) % 512;
+                skipExact(in, pad);
+            } else {
+                skipTarPayload(in, size);
+            }
+        }
+    }
+
+    private static void deleteIfExists(File f) {
+        try {
+            Files.deleteIfExists(f.toPath());
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void chmod(File f, int mode) {
+        if (mode <= 0) return;
+        try {
+            Os.chmod(f.getPath(), mode & 07777);
+        } catch (ErrnoException e) {
+            try {
+                Os.chmod(f.getPath(), mode & 0777);
+            } catch (ErrnoException ignored) {
+            }
+        }
+    }
+
+    private static boolean readFully(InputStream in, byte[] dst) throws IOException {
+        int off = 0;
+        while (off < dst.length) {
+            int n = in.read(dst, off, dst.length - off);
+            if (n < 0) return off > 0;
+            off += n;
+        }
+        return true;
+    }
+
+    private static boolean allZero(byte[] b) {
+        for (byte x : b) if (x != 0) return false;
+        return true;
+    }
+
+    private static String tarString(byte[] b, int off, int len) {
+        int end = off;
+        while (end < off + len && b[end] != 0) end++;
+        return new String(b, off, end - off, StandardCharsets.UTF_8);
+    }
+
+    private static long tarOctal(byte[] b, int off, int len) {
+        if ((b[off] & 0x80) != 0) {
+            long v = b[off] & 0x7f;
+            for (int i = 1; i < len; i++) v = (v << 8) | (b[off + i] & 0xff);
+            return v;
+        }
+        long v = 0;
+        int end = off + len;
+        while (off < end && (b[off] == ' ' || b[off] == 0)) off++;
+        while (off < end && b[off] >= '0' && b[off] <= '7') {
+            v = (v << 3) + (b[off] - '0');
+            off++;
+        }
+        return v;
+    }
+
+    private static String readTarText(InputStream in, long size) throws IOException {
+        byte[] data = new byte[(int) Math.min(size, 65536)];
+        if (data.length > 0 && !readFully(in, data)) throw new EOFException("truncated tar metadata");
+        if (size > data.length) skipExact(in, size - data.length);
+        long pad = (512 - (size % 512)) % 512;
+        skipExact(in, pad);
+        int end = data.length;
+        while (end > 0 && (data[end - 1] == 0 || data[end - 1] == '\n')) end--;
+        return new String(data, 0, end, StandardCharsets.UTF_8);
+    }
+
+    private static String[] parsePax(String pax) {
+        String path = null, link = null;
+        int i = 0, n = pax.length();
+        while (i < n) {
+            int sp = pax.indexOf(' ', i);
+            if (sp < 0) break;
+            int len;
+            try {
+                len = Integer.parseInt(pax.substring(i, sp));
+            } catch (NumberFormatException e) {
+                break;
+            }
+            if (len <= 0 || i + len > n) break;
+            String rec = pax.substring(sp + 1, i + len);
+            if (rec.endsWith("\n")) rec = rec.substring(0, rec.length() - 1);
+            int eq = rec.indexOf('=');
+            if (eq > 0) {
+                String k = rec.substring(0, eq), v = rec.substring(eq + 1);
+                if ("path".equals(k)) path = v;
+                else if ("linkpath".equals(k)) link = v;
+            }
+            i += len;
+        }
+        return new String[] {path, link};
+    }
+
+    private static void skipTarPayload(InputStream in, long size) throws IOException {
+        if (size <= 0) return;
+        long total = size + ((512 - (size % 512)) % 512);
+        skipExact(in, total);
+    }
+
+    private static void skipExact(InputStream in, long n) throws IOException {
+        byte[] tmp = new byte[4096];
+        while (n > 0) {
+            long s = in.skip(n);
+            if (s > 0) {
+                n -= s;
+            } else {
+                int r = in.read(tmp, 0, (int) Math.min(tmp.length, n));
+                if (r < 0) throw new EOFException("unexpected EOF while skipping tar data");
+                n -= r;
+            }
+        }
+    }
+
+    private static void ensureFallbackShell(File root) {
+        File helper = new File(root, "usr/libexec/idroid-sh");
+        if (!helper.exists()) return;
+        chmod(helper, 0755);
+        File jbBin = new File(root, "private/var/jb/bin");
+        jbBin.mkdirs();
+        for (String name : new String[] {"sh", "bash"}) {
+            File dst = new File(jbBin, name);
+            if (!Files.exists(dst.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Os.symlink("/usr/libexec/idroid-sh", dst.getPath());
+                } catch (ErrnoException e) {
+                    Log.w(TAG, "cannot link fallback shell " + dst, e);
+                }
+            }
+        }
     }
 
     private static void camera(Context c, File root) {
@@ -55,7 +347,7 @@ final class GuestFiles {
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();
             try {
-                out.write(lenses.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write(lenses.toString().getBytes(StandardCharsets.UTF_8));
                 file.finishWrite(out);
             } catch (IOException e) {
                 file.failWrite(out);
@@ -96,17 +388,17 @@ final class GuestFiles {
         File link = new File(root, "private/var/db/timezone/localtime");
         String target = "/var/db/timezone/zoneinfo/" + zone;
         try {
-            if (target.equals(android.system.Os.readlink(link.getPath()))) return;
-        } catch (android.system.ErrnoException e) {
+            if (target.equals(Os.readlink(link.getPath()))) return;
+        } catch (ErrnoException e) {
             // No link yet, or not a link: made below.
         }
         try {
             File fresh = new File(link.getPath() + ".new");
             fresh.delete();
             link.getParentFile().mkdirs();
-            android.system.Os.symlink(target, fresh.getPath());
-            android.system.Os.rename(fresh.getPath(), link.getPath());
-        } catch (android.system.ErrnoException e) {
+            Os.symlink(target, fresh.getPath());
+            Os.rename(fresh.getPath(), link.getPath());
+        } catch (ErrnoException e) {
             Log.w(TAG, "cannot set iOS's time zone", e);
         }
     }
@@ -140,24 +432,20 @@ final class GuestFiles {
     /**
      * Core Animation composites into an 8-bit framebuffer: a managed preference of the user,
      * CAEnableDeepFramebuffer false, which `fwprep data` writes into a Data volume it makes, and
-     * this into one made before. Without it the firmware's display (extended colour) gets a
-     * deep framebuffer, RGB10A8_2P_XR10 with its alpha in a plane of its own, whose pipelines
-     * read that plane in place, which a GPU without VK_EXT_attachment_feedback_loop_layout
-     * cannot (backboardd aborts), and whose 10-bit words the display shows as 8-bit ones.
-     * A file there with the key is left as it is.
+     * this into one made before.
      */
     private static void shallowFramebuffer(File root) {
         File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
         String key = "CAEnableDeepFramebuffer";
         try {
-            if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
+            if (f.exists() && new String(readAll(f), StandardCharsets.ISO_8859_1).contains(key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                     + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                     + "<plist version=\"1.0\">\n<dict>\n\t<key>" + key + "</key>\n\t<false/>\n</dict>\n</plist>\n";
             File fresh = new File(f.getPath() + ".new");
             try (OutputStream out = new FileOutputStream(fresh)) {
-                out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write(plist.getBytes(StandardCharsets.UTF_8));
             }
             fresh.setReadable(true, false);
             if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");

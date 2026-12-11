@@ -33,7 +33,25 @@ enum Device {
             new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
-            24_000_000_000L, 352f / 430f, 352);
+            24_000_000_000L, 352f / 430f, 352),
+    /** iPad Pro 11-inch (4th generation, M2, Wi-Fi), iPadOS 27.2.1 (24B156). */
+    IPAD_PRO_11("iPad14,3", "iPad Pro 11-inch (M2)", "iPadOS", "27.2.1", "24B156", "ipad11",
+            "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
+                    + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
+            11723832868L,
+            new String[] {"Firmware/all_flash/DeviceTree.j617ap.im4p", "141-09839-235.dmg.aea", "141-09563-224.dmg.aea"},
+            new long[] {49987L, 2415919104L, 8388608000L},
+            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1668f / 2388f, 1668),
+    /** iPad Pro 12.9-inch (6th generation, M2, Wi-Fi), iPadOS 27.2.1 (24B156). */
+    IPAD_PRO_12_9("iPad14,5", "iPad Pro 12.9-inch (M2)", "iPadOS", "27.2.1", "24B156", "ipad12",
+            "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
+                    + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
+            11723832868L,
+            new String[] {"Firmware/all_flash/DeviceTree.j620ap.im4p", "141-09839-235.dmg.aea", "141-09563-224.dmg.aea"},
+            new long[] {52215L, 2415919104L, 8388608000L},
+            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 2048f / 2732f, 2048);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, system, version, build;
@@ -97,7 +115,8 @@ enum Device {
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {"iPhone", "Apple Watch"}, {PHONE.system, system}};
+        String noun = this == WATCH ? "Apple Watch" : "iPad";
+        String[][] swaps = {{PHONE.name, name}, {"iPhone", noun}, {PHONE.system, system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);

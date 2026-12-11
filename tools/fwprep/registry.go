@@ -252,6 +252,23 @@ var watchFills = map[string][]byte{
 var watchAdded = map[string][]kv{
 	"chosen": {{"display-scale", vData(u32(2))}},
 }
+
+// iPad Pro M2 (T8112, @2x 264 ppi): keeps the same activation fuse properties as the phone
+// (in phoneAdded) with a 2x display scale and M2 chip-id fill.
+var ipadFills = map[string][]byte{
+	"chip-id": u32(0x8112),
+}
+var ipadAdded = map[string][]kv{
+	"chosen": {
+		{"display-scale", vData(u32(2))},
+		{"certificate-production-status", vData(u32(1))},
+		{"certificate-security-mode", vData(u32(1))},
+		{"effective-production-status-ap", vData(u32(0))},
+		{"effective-production-status-sep", vData(u32(1))},
+		{"effective-security-mode-ap", vData(u32(1))},
+		{"effective-security-mode-sep", vData(u32(1))},
+	},
+}
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -360,9 +377,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	id := &ids{0x100000100}
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
-	watch := strings.HasPrefix(cstr(m), "Watch")
+	modelStr := cstr(m)
+	watch := strings.HasPrefix(modelStr, "Watch")
+	ipad := strings.HasPrefix(modelStr, "iPad")
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
+	} else if ipad {
+		deviceFills, deviceAdded = ipadFills, ipadAdded
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
@@ -444,8 +465,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
-	// The motion sensors: the phone's (a watch's are not fed by anything yet).
+	// Apple Pencil stylus and motion sensors (iPhone and iPad; a watch has neither here).
 	if !watch {
+		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 	}
 
@@ -490,6 +512,21 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// iPad DeviceTree sets multiuser-sessions=1 on product (Shared iPad), which routes
+	// usermanagerd / SpringBoard down multi-user session setup instead of single-user boot,
+	// carries a placeholder display-timing-info on disp0, and declares external DisplayPort
+	// pipes with no IOMobileFramebufferShim attached.
+	if ipad {
+		if prod := find(tree, "product"); prod != nil {
+			prod.props.del("multiuser-sessions")
+		}
+		if disp0 := find(tree, "disp0"); disp0 != nil {
+			disp0.props.del("display-timing-info")
+		}
+		for _, ext := range []string{"dispext0", "dcpext", "dcpext-expert", "dart-dcpext", "dart-dispext0", "dp-audio1"} {
+			drop(tree, ext)
+		}
+	}
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
@@ -573,6 +610,17 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 // itself, as locationd looks it up: device motion on Apple's motion page (whose latest sample
 // locationd reads through IOHIDLib's FastPath) and the sensor page's device orientation. All
 // fed by the host's sensors.
+// Apple Pencil stylus digitizer service (HID Digitizers page 0x0D, Stylus 0x20 / Pen 0x02).
+func stylusService(id *ids) *regNode {
+	return hidService(id, "stylus", "Apple Pencil", 0x0D, 0x20, vDict{
+		{"DisplayIntegrated", vBool(true)},
+		{"DeviceUsagePairs", vArray{
+			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
+			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
+		}},
+	})
+}
+
 func motionServices(id *ids) []*regNode {
 	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
@@ -675,7 +723,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "5\n"
+const registryVersion = "6\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

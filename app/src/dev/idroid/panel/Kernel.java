@@ -68,10 +68,10 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
+        boolean watch = Device.current(c) == Device.WATCH;
         java.util.List<String> gpu = Gpu.start(c, home);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        if (!watch && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It

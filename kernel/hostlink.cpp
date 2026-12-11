@@ -48,6 +48,8 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -97,6 +99,7 @@ void* touch_main(void* arg) {
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
+  float pen_pressure = 0.f, pen_altitude = 90.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
@@ -137,6 +140,21 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);

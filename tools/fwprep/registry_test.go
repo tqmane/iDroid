@@ -282,3 +282,129 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 		t.Errorf("watch: %d motion services, want none", n)
 	}
 }
+
+func TestIPadProM2RegistryAndIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		model     string
+		wantW     int
+		wantH     int
+		wantTree  string
+		wantScale uint32
+	}{
+		{"iPad14,3", 1668, 2388, "DeviceTree.j617ap.im4p", 2},
+		{"iPad14,5", 2048, 2732, "DeviceTree.j620ap.im4p", 2},
+	} {
+		fw, ok := firmwares[tc.model]
+		if !ok {
+			t.Fatalf("firmwares missing %s", tc.model)
+		}
+		if fw.deviceTree != tc.wantTree {
+			t.Fatalf("%s: deviceTree %q, want %q", tc.model, fw.deviceTree, tc.wantTree)
+		}
+		p, ok := panels[tc.model]
+		if !ok || p[0] != tc.wantW || p[1] != tc.wantH || p[2] != 264 {
+			t.Fatalf("%s: panels=%v, want %dx%d@264", tc.model, p, tc.wantW, tc.wantH)
+		}
+
+		dt := &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(tc.model + "\x00")},
+				{name: "compatible", value: []byte("J617AP\x00" + tc.model + "\x00AppleARM\x00")},
+				{name: "target-type", value: []byte("J617\x00")},
+			},
+			children: []*dtNode{
+				{props: []dtProp{{name: "name", value: []byte("chosen\x00")}}},
+				{props: []dtProp{
+					{name: "name", value: []byte("product\x00")},
+					{name: "multiuser-sessions", value: u32(1)},
+				}},
+				{props: []dtProp{
+					{name: "name", value: []byte("disp0\x00")},
+					{name: "display-timing-info", value: u32(1)},
+				}},
+				{props: []dtProp{{name: "name", value: []byte("dispext0\x00")}}},
+				{props: []dtProp{{name: "name", value: []byte("dcpext\x00")}}},
+			},
+		}
+		reg := buildRegistry(dt, false)
+		var find func(*regNode, string) *regNode
+		find = func(n *regNode, name string) *regNode {
+			if n.name == name {
+				return n
+			}
+			for _, c := range n.children {
+				if r := find(c, name); r != nil {
+					return r
+				}
+			}
+			return nil
+		}
+		if prod := find(reg, "product"); prod != nil {
+			if _, idx := prod.props.get("multiuser-sessions"); idx >= 0 {
+				t.Fatalf("%s: multiuser-sessions should be removed", tc.model)
+			}
+		}
+		if disp0 := find(reg, "disp0"); disp0 != nil {
+			if _, idx := disp0.props.get("display-timing-info"); idx >= 0 {
+				t.Fatalf("%s: display-timing-info should be removed", tc.model)
+			}
+		}
+		if find(reg, "dispext0") != nil || find(reg, "dcpext") != nil {
+			t.Fatalf("%s: external display nodes should be dropped", tc.model)
+		}
+		chosen := find(reg, "chosen")
+		if chosen == nil {
+			t.Fatalf("%s: missing chosen node", tc.model)
+		}
+		scaleVal, idx := chosen.props.get("display-scale")
+		if idx < 0 || !bytes.Equal([]byte(scaleVal.(vData)), u32(tc.wantScale)) {
+			t.Fatalf("%s: display-scale=%v, want %d", tc.model, scaleVal, tc.wantScale)
+		}
+		if stylus := find(reg, "stylus"); stylus == nil {
+			t.Fatalf("%s: missing stylus HID service", tc.model)
+		}
+
+		dir := t.TempDir()
+		if err := writeIdentity(dir, dt); err != nil {
+			t.Fatal(err)
+		}
+		idBytes, err := os.ReadFile(filepath.Join(dir, identityFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		idStr := string(idBytes)
+		if !bytes.Contains(idBytes, []byte("hostname=iPad\n")) {
+			t.Fatalf("%s: identity missing hostname=iPad:\n%s", tc.model, idStr)
+		}
+		if !bytes.Contains(idBytes, []byte("machine="+tc.model+"\n")) {
+			t.Fatalf("%s: identity missing machine:\n%s", tc.model, idStr)
+		}
+	}
+}
+
+func TestStylusServicePresentOnPhoneAndAbsentOnWatch(t *testing.T) {
+	hasStylus := func(model string) bool {
+		dt := &dtNode{props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte(model + "\x00")},
+		}}
+		reg := buildRegistry(dt, false)
+		for _, c := range reg.children {
+			if c.class == "AppleARMPE" {
+				for _, s := range c.children {
+					if s.name == "stylus" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if !hasStylus("iPhone14,7") {
+		t.Fatal("iPhone14,7 should publish stylus HID service")
+	}
+	if hasStylus("Watch7,1") {
+		t.Fatal("Watch7,1 should not publish stylus HID service")
+	}
+}

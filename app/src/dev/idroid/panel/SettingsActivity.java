@@ -338,22 +338,88 @@ public final class SettingsActivity extends Activity {
     /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
+        Device guest = Device.current(c);
+        java.io.File home = Kernel.home(c);
         s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
+        s.append("- Guest: ").append(guest.name).append(" (").append(guest.model).append(", ")
+                .append(guest.system).append(' ').append(guest.version).append(' ').append(guest.build).append(")\n");
         s.append("- Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-                .append(" (").append(Build.DEVICE).append(")\n");
+                .append(" (").append(Build.DEVICE).append(", ").append(Build.BOARD).append(")\n");
         if (Build.VERSION.SDK_INT >= 31) s.append("- SoC: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');
         else s.append("- Hardware: ").append(Build.HARDWARE).append('\n');
-        s.append("- Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        s.append("- Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT)
+                .append(", patch ").append(Build.VERSION.SECURITY_PATCH).append(")\n");
         s.append("- ROM: ").append(Build.DISPLAY).append('\n');
+        s.append("- ABIs: ").append(String.join(", ", Build.SUPPORTED_ABIS)).append('\n');
         s.append("- Kernel: ").append(Setup.kernelRelease()).append('\n');
-        s.append("- Memory: ").append(Setup.bytes(Setup.totalMemory(c))).append('\n');
+        s.append("- Memory: ").append(Setup.bytes(Setup.totalMemory(c)))
+                .append(" (").append(Runtime.getRuntime().availableProcessors()).append(" cores)\n");
+        try {
+            android.os.StatFs st = new android.os.StatFs(home.getPath());
+            s.append("- Storage: ").append(Setup.bytes(st.getAvailableBytes()))
+                    .append(" free / ").append(Setup.bytes(st.getTotalBytes())).append(" total\n");
+        } catch (RuntimeException ignored) {
+        }
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        s.append("- Display: ").append(dm.widthPixels).append('x').append(dm.heightPixels)
+                .append(" (").append(dm.densityDpi).append(" dpi");
+        android.hardware.display.DisplayManager dman =
+                (android.hardware.display.DisplayManager) c.getSystemService(android.content.Context.DISPLAY_SERVICE);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) {
+            android.view.Display.Mode cur = disp.getMode();
+            s.append(", ").append(Math.round(cur.getRefreshRate())).append(" Hz");
+            android.view.Display.Mode[] modes = disp.getSupportedModes();
+            if (modes != null && modes.length > 1) {
+                s.append(", modes=");
+                for (int i = 0; i < modes.length; i++) {
+                    if (i > 0) s.append('/');
+                    s.append(Math.round(modes[i].getRefreshRate()));
+                }
+                s.append("Hz");
+            }
+        }
+        s.append(")\n");
+        StringBuilder styluses = new StringBuilder();
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice in = android.view.InputDevice.getDevice(id);
+            if (in == null) continue;
+            int src = in.getSources();
+            if ((src & (android.view.InputDevice.SOURCE_STYLUS | android.view.InputDevice.SOURCE_BLUETOOTH_STYLUS)) != 0) {
+                if (styluses.length() > 0) styluses.append(", ");
+                styluses.append(in.getName());
+            }
+        }
+        s.append("- Stylus: ").append(styluses.length() > 0 ? styluses : "none detected").append('\n');
         Setup.CpuCheck cpu = Setup.checkCpu();
         String missing = cpu.missingRequired;
         s.append("- CPU: ").append(missing == null ? "ok" : missing.isEmpty() ? "not arm64" : "missing " + missing)
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
         s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
-                .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
+                .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed")
+                .append(", panel port ").append(Kernel.panelPort).append('\n');
+        java.io.File root = new java.io.File(home, "root");
+        java.io.File appsDir = new java.io.File(root, "private/var/containers/Bundle/Application");
+        java.io.File[] apps = appsDir.listFiles(java.io.File::isDirectory);
+        boolean hasSileo = new java.io.File(root, "private/var/jb/Applications/Sileo.app/Sileo").exists();
+        int dpkgCount = countDpkgPackages(new java.io.File(root, "private/var/jb/var/lib/dpkg/status"));
+        s.append("- Packages: user apps=").append(apps != null ? apps.length : 0)
+                .append(", Sileo=").append(hasSileo ? "installed" : "absent")
+                .append(", dpkg=").append(dpkgCount).append('\n');
         return s.toString();
+    }
+
+    private static int countDpkgPackages(java.io.File status) {
+        if (!status.isFile()) return 0;
+        int n = 0;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(status), java.nio.charset.StandardCharsets.UTF_8))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (line.startsWith("Package: ")) n++;
+            }
+        } catch (IOException ignored) {
+        }
+        return n;
     }
 
     private String version() {

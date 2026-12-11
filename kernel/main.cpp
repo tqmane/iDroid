@@ -16,6 +16,7 @@
 #include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -87,7 +88,7 @@ int main(int argc, char** argv) {
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
-  envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  envs[nenv++] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
   envs[nenv++] = "HOME=/var/root";
   envs[nenv++] = "TMPDIR=/tmp/";
   int i = 1;
@@ -167,6 +168,13 @@ int main(int argc, char** argv) {
   }
   shm::init();
   battery::init();  // before the first fork: every guest process reads the same report
+  {
+    const auto& id = identity::get();
+    logf("ikernel: boot %s (%s, %s %s) panel %ux%u@%uppi refresh %dHz gpu %s prog %s",
+         id.machine, id.board, id.os_version, id.os_build,
+         id.panel_width, id.panel_height, id.panel_ppi, hostlink::g_refresh_hz,
+         gpu_host ? "host" : (gpu_record ? "record" : "cpu"), program);
+  }
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");

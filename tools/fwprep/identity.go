@@ -23,6 +23,8 @@ var panels = map[string][3]int{
 	"Watch7,1": {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
 	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
 	"Watch7,5": {410, 502, 338}, // Ultra 2
+	"iPad14,3": {1668, 2388, 264}, "iPad14,4": {1668, 2388, 264}, // iPad Pro 11-inch (M2)
+	"iPad14,5": {2048, 2732, 264}, "iPad14,6": {2048, 2732, 264}, // iPad Pro 12.9-inch (M2)
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
@@ -42,6 +44,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 	lines := []string{"machine=" + model, "board=" + cstr(c), "target_type=" + cstr(t)}
 	if strings.HasPrefix(model, "Watch") {
 		lines = append(lines, "hostname=Apple-Watch")
+	} else if strings.HasPrefix(model, "iPad") {
+		lines = append(lines, "hostname=iPad")
 	}
 	var sv struct {
 		ProductVersion      string

@@ -15,7 +15,9 @@ import java.io.RandomAccessFile;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -23,14 +25,29 @@ import java.util.zip.ZipOutputStream;
  * The logs, for a problem's report: one ZIP archive, shared with what the user picks (the
  * settings' "share the logs", SettingsActivity), through LogProvider. In it: this device and
  * app (SettingsActivity.device), what files/ holds, ikernel's log and those of the GPU's host
- * and the firmware's preparation, the debugging files beside them, this app's logcat and iOS's
- * crash reports. A log is its last LOG_TAIL bytes: ikernel's grows for as long as iOS runs.
+ * and the firmware's preparation, guest daemon and dpkg/apt logs, stamps/identity files, the
+ * debugging files beside them, this app's logcat and iOS's crash reports.
  */
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
-    private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
+    private static final String[] LOGS = {
+        "ikernel.log", "gpu-host.log", "gpu-probe.log",
+        "fwprep.log", "fwprep-job.log", "fwprep-registry.log",
+        "fwprep-refresh.log", "fwprep-camera.log",
+    };
+    private static final String[] SETTINGS = {
+        "ikernel.args", "ikernel.run", "gpu-host.args", "gpu-driver", "camera-capabilities.json",
+    };
+    private static final String[] GUEST_FILES = {
+        "root/System/Library/Caches/idroid/identity",
+        "root/System/Library/Caches/idroid/registry.version",
+        "root/System/Library/Caches/idroid/.sileo-stamp",
+        "root/System/Library/xpc/.launchd.pruned",
+        "root/private/var/log/idroid-installd.log",
+        "root/private/var/log/idroid-dns.log",
+        "root/private/var/jb/var/log/dpkg.log",
+    };
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
     };
@@ -47,14 +64,41 @@ final class LogShare {
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
         File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
         File home = Kernel.home(c);
+        File appFiles = c.getFilesDir();
+        Set<String> seen = new HashSet<>();
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
-            for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
-            for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
+            for (String name : LOGS) {
+                File f = new File(home, name);
+                if (!f.isFile() && !home.equals(appFiles)) f = new File(appFiles, name);
+                if (seen.add(name)) tail(out, name, f, LOG_TAIL);
+            }
+            for (String name : SETTINGS) {
+                File f = new File(home, name);
+                if (!f.isFile() && !home.equals(appFiles)) f = new File(appFiles, name);
+                if (seen.add(name)) tail(out, name, f, LOG_TAIL);
+            }
+            for (String rel : GUEST_FILES) {
+                String entryName = "guest/" + new File(rel).getName();
+                if (seen.add(entryName)) tail(out, entryName, new File(home, rel), CRASH_TAIL);
+            }
+            collectLogDir(out, new File(home, "root/private/var/log"), "guest/", seen);
+            collectLogDir(out, new File(home, "root/private/var/jb/var/log/apt"), "guest/apt/", seen);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }
         return zip;
+    }
+
+    private static void collectLogDir(ZipOutputStream out, File dir, String prefix, Set<String> seen) throws IOException {
+        File[] files = dir.listFiles(File::isFile);
+        if (files == null) return;
+        Arrays.sort(files);
+        for (File f : files) {
+            if (!f.getName().endsWith(".log")) continue;
+            String entry = prefix + f.getName();
+            if (seen.add(entry)) tail(out, entry, f, CRASH_TAIL);
+        }
     }
 
     /** The share sheet, for an archive collect made. */

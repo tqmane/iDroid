@@ -150,6 +150,9 @@ func migrateRegistry(dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
+		if !names[vStr("stylus")] {
+			services = append(services, nodeValue(stylusService(next)))
+		}
 		for _, n := range motionServices(&ids{}) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
