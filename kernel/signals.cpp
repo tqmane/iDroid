@@ -301,6 +301,7 @@ ThreadHost* thread_prepare() {
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
+  th->last_msg_id = th->last_msg_remote = th->last_msg_local = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -509,6 +510,8 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)fault_addr);
+  if (ThreadHost* th = current_thread(); th && (th->last_msg_id || th->last_msg_remote || th->last_msg_local))
+    logf("  last Mach message: id %#x remote %#x local %#x", th->last_msg_id, th->last_msg_remote, th->last_msg_local);
   log_vma_for("pc", m.pc);
   if (sig == SIGSEGV || sig == SIGBUS) log_vma_for("fault", fault_addr);
   for (int i = 0; i < 30; i += 4)
