@@ -445,7 +445,7 @@ Sys ulock_result(uint32_t op, int err, uint64_t value = 0) {
 }
 
 // psynch condition variables (pthread condvars over non-ulock mutexes). The userspace
-// side keeps the L/S/U sequence words; a signaller advances U before calling in. A
+// side keeps the L/S/U sequence words; an ordinary signaller advances U before calling in. A
 // waiter sleeps on U (a shared futex: process-shared condvars live in shared memory)
 // for the value it saw, so a signal that came first is never lost, and returns EINTR:
 // libpthread treats that as a wakeup and settles S itself (one waiter fewer).
@@ -475,6 +475,37 @@ Sys psynch_cvwait(const uint64_t* a) {
 
 Sys psynch_cvwake(uint64_t cv, bool all) {
   syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+  return Sys::ok(0);
+}
+
+Sys psynch_cvsignal(const uint64_t* a) {
+  if (!a[3]) return psynch_cvwake(a[0], false);
+
+  // We deliver directed signals as broadcasts. Unlike pthread_cond_broadcast,
+  // pthread_cond_signal_thread_np does not advance U before entering the kernel.
+  // Publish the signaller's L before waking: a waiter may have released its
+  // mutex and sampled U without having reached FUTEX_WAIT yet.
+  if (!vm::range_in_guest(a[0], 48)) return Sys::fail(d::EFAULT_);
+  uint32_t bits = 0;
+  iovec local{&bits, sizeof bits}, remote{reinterpret_cast<void*>(a[0] + 12), sizeof bits};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof bits) return Sys::fail(d::EFAULT_);
+  uint64_t u_addr = a[0] + (((bits >> 29) & 1) ? 24 : 32);
+  if ((u_addr & 3) || !vm::range_in_guest(u_addr, 4)) return Sys::fail(d::EFAULT_);
+  uint32_t* u = reinterpret_cast<uint32_t*>(u_addr);
+
+  uint32_t seen = static_cast<uint32_t>(a[2]);
+  uint32_t limit = static_cast<uint32_t>(a[1]) & ~0xffu;
+  for (int faults = 0; static_cast<int32_t>(limit - seen) > 0;) {
+    int r = idroid_guest_cas32(u, &seen, limit);
+    if (r > 0) break;
+    if (r < 0) {
+      // Retry briefly in case another thread concurrently restored a CoW snapshot page
+      // right before our fault reached memobj::on_write_fault().
+      if (++faults >= 3) return Sys::fail(d::EFAULT_);
+      sched_yield();
+    }
+  }
+  syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
   return Sys::ok(0);
 }
 
@@ -1508,7 +1539,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
     case B_psynch_cvwait: return psynch_cvwait(a);
-    case B_psynch_cvsignal: return psynch_cvwake(a[0], a[3] != 0);  // to a given thread: wake all
+    case B_psynch_cvsignal: return psynch_cvsignal(a);
     case B_psynch_cvbroad: return psynch_cvwake(a[0], true);
     case B_psynch_cvclrprepost: return Sys::ok(0);
     case B_psynch_rw_rdlock: return psynch_rw_lock(0, a);
