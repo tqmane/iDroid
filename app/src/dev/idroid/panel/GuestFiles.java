@@ -28,8 +28,8 @@ import java.util.zip.ZipFile;
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
  * driver (guest/audio, scripts/build-audio.sh), the app installer and DNS bridge daemons
- * (assets/daemons/{idroid-installd,idroid-dns}), preinstalled Irisin (assets/irisin/var/jb,
- * built from tqmane/Irisin with FLAVOR=rootless), the optional camera provider, Managed
+ * (assets/daemons/{idroid-installd,idroid-dns}), the rootless Procursus bootstrap and
+ * Sileo (assets/bootstrap/var/jb), the optional camera provider, Managed
  * Preferences for an uncompressed 8-bit BGRA framebuffer, and in-place IOKit registry /
  * launchd repairs across APK upgrades.
  */
@@ -45,35 +45,33 @@ final class GuestFiles {
         daemonJobs(c, root);
 
         String apkStamp = Kernel.apkBinaryStamp(c);
-        File irisinStamp = new File(root, "System/Library/Caches/idroid/.irisin-stamp");
-        File irisinBin = new File(root, "private/var/jb/usr/libexec/irisind");
-        boolean skipIrisinCopy = false;
-        if (irisinBin.exists() && irisinStamp.exists()) {
+        File bootstrapStamp = new File(root, "System/Library/Caches/idroid/.bootstrap-stamp");
+        File dpkgBin = new File(root, "private/var/jb/usr/bin/dpkg");
+        boolean skipBootstrapCopy = false;
+        if (dpkgBin.exists() && bootstrapStamp.exists()) {
             try {
-                String have = new String(readAll(irisinStamp), StandardCharsets.UTF_8);
+                String have = new String(readAll(bootstrapStamp), StandardCharsets.UTF_8);
                 if (apkStamp.equals(have)) {
-                    skipIrisinCopy = true;
+                    skipBootstrapCopy = true;
                 }
             } catch (IOException ignored) {
             }
         }
-        if (!skipIrisinCopy) {
-            if (copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0) {
-                mkdir0755(new File(root, "private/var/mobile"));
-                mkdir0755(new File(root, "private/var/mobile/Documents"));
-                mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+        if (!skipBootstrapCopy) {
+            if (copy(c, "assets/bootstrap/var/jb/", new File(root, "private/var/jb")) > 0) {
                 try {
-                    mkdir0755(irisinStamp.getParentFile());
-                    try (OutputStream out = new FileOutputStream(irisinStamp)) {
+                    mkdir0755(bootstrapStamp.getParentFile());
+                    try (OutputStream out = new FileOutputStream(bootstrapStamp)) {
                         out.write(apkStamp.getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (IOException ignored) {
                 }
             }
         }
+        removeLegacyIrisin(root);
 
         ensureFallbackShell(root);
-        ensureIrisinRuntimeDirs(root);
+        ensureBootstrapRuntimeDirs(root);
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
         ensureSystemState(c, root);
@@ -206,12 +204,35 @@ final class GuestFiles {
         }
     }
 
+
+    private static void deleteTree(File file) {
+        if (!file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteTree(child);
+        }
+        if (!file.delete()) Log.w(TAG, "cannot delete " + file);
+    }
+
+    private static void removeLegacyIrisin(File root) {
+        deleteTree(new File(root, "private/var/jb/Applications/irisin.app"));
+        for (String path : new String[] {
+                "private/var/jb/usr/libexec/irisind",
+                "private/var/jb/usr/libexec/irisin-install",
+                "private/var/jb/usr/bin/irisin-cli",
+                "private/var/jb/Library/LaunchDaemons/wiki.qaq.irisind.plist"}) {
+            File file = new File(root, path);
+            if (file.exists() && !file.delete()) Log.w(TAG, "cannot delete " + file);
+        }
+        deleteTree(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+    }
+
     /**
-     * Ensures Irisin's rootless dpkg database and temp directories exist with safe permissions
-     * so irisind / irisin-install can stage and install packages on fresh or upgraded roots.
+     * Ensures the rootless dpkg database and temp directories exist with safe permissions
+     * so dpkg, apt and Sileo can install packages on fresh or upgraded roots.
      */
-    private static void ensureIrisinRuntimeDirs(File root) {
-        if (!new File(root, "private/var/jb/usr/libexec/irisind").exists()) return;
+    private static void ensureBootstrapRuntimeDirs(File root) {
+        if (!new File(root, "private/var/jb/usr/bin/dpkg").exists()) return;
         File dpkg = new File(root, "private/var/jb/Library/dpkg");
         mkdir0755(dpkg);
         mkdir0755(new File(dpkg, "updates"));
@@ -412,7 +433,7 @@ final class GuestFiles {
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Enforces 0755 on directories and executables (0644 on data files) so group/other write
-     * bits are never set (required by Irisin's ExecutableAdmission / PeerAuthenticator).
+     * bits are never set (required for executables and maintainer scripts).
      */
     private static int copy(Context c, String prefix, File to) {
         int files = 0;
@@ -430,7 +451,10 @@ final class GuestFiles {
                 try (InputStream in = apk.getInputStream(e)) {
                     bytes = readAll(in);
                 }
-                int mode = isMachO(bytes) ? 0755 : 0644;
+                String assetName = e.getName().substring(prefix.length());
+                boolean toolPath = assetName.contains("/bin/") || assetName.contains("/sbin/") || assetName.contains("/libexec/")
+                        || assetName.matches(".*\\.(preinst|postinst|prerm|postrm)");
+                int mode = isMachO(bytes) || toolPath ? 0755 : 0644;
                 if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
                     chmod(f, mode);
                     continue;

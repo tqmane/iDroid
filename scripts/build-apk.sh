@@ -363,12 +363,15 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
 
-if [ -d build/guest-irisin/var/jb/Applications/irisin.app ]; then
-  mkdir -p "$O/assets/irisin/var"
-  cp -R build/guest-irisin/var/jb "$O/assets/irisin/var/"
-  (cd "$O" && zip -q -r base.apk assets/irisin)
+if [ ! -d build/guest-bootstrap/var/jb/Applications/Sileo.app ]; then
+  scripts/prepare-bootstrap.py || true
+fi
+if [ -d build/guest-bootstrap/var/jb/Applications/Sileo.app ]; then
+  mkdir -p "$O/assets/bootstrap/var"
+  cp -R build/guest-bootstrap/var/jb "$O/assets/bootstrap/var/"
+  (cd "$O" && zip -q -r base.apk assets/bootstrap)
 else
-  require_or_warn "no build/guest-irisin: Irisin will not be preinstalled"
+  require_or_warn "no build/guest-bootstrap: Sileo and dpkg will not be preinstalled"
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

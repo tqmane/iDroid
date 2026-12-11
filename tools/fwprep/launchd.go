@@ -550,6 +550,9 @@ func ownJobs(root string, lds map[string]any) bool {
 			lds[irisinJobKey] = wantIrisin
 			changed = true
 		}
+	} else if _, has := lds[irisinJobKey]; has {
+		delete(lds, irisinJobKey)
+		changed = true
 	}
 	return changed
 }

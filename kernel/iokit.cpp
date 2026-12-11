@@ -1793,13 +1793,12 @@ uint64_t num_of(const Value& d, const char* key) {
   // serialization keeps only the 64-bit payload, so a 1536.0 width arrives here as
   // 0x4098000000000000 rather than 1536. Convert payload bit patterns that are sane
   // positive doubles; genuine small integer payloads are denormal/zero as doubles and
-  // therefore keep the integer path below.
-  if (v->bits == 64) {
-    double real;
-    memcpy(&real, &v->num, 8);
-    if (std::isfinite(real) && real >= 1.0 && real < 4503599627370496.0)
-      return static_cast<uint64_t>(real);
-  }
+  // therefore keep the integer path below. The bit width is not a reliable discriminator:
+  // IOSurface clients hand the payload through integer-valued OSNumbers too.
+  double real;
+  memcpy(&real, &v->num, 8);
+  if (std::isfinite(real) && real >= 1.0 && real < 4503599627370496.0)
+    return static_cast<uint64_t>(real);
   return v->num;
 }
 
