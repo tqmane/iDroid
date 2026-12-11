@@ -19,6 +19,8 @@ import java.net.Socket;
  * the GPU's host (Gpu), started before them where the device has a GPU for it.
  */
 final class Kernel {
+    private static Context app;  // the application's, while a boot ran
+
     /** A stamp that changes when the APK's own binary does, for stale-file detection. */
     static String apkBinaryStamp(Context c) {
         try {
@@ -108,6 +110,8 @@ final class Kernel {
                     .start();
             panelPort = port;
             savePort(c, port);
+            app = c.getApplicationContext();
+            BootService.start(c);  // foreground: Android does not reclaim iOS's processes
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
@@ -220,12 +224,14 @@ final class Kernel {
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
+        if (app != null) BootService.stop(app);
     }
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         killAll();
         process = null;
+        if (app != null) BootService.stop(app);
     }
 
     /**
