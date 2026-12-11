@@ -4,6 +4,9 @@
     <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- The panel link is a TCP socket on the loopback interface. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The first-run guide: the firmware's download (DownloadService) and the checks. -->
@@ -60,11 +63,12 @@
             android:name="dev.idroid.panel.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- The running system: keeps the process, and iOS's processes with it, alive
+             in the background (BootService). -->
         <service
-            android:name="dev.idroid.panel.VmService"
+            android:name="dev.idroid.panel.BootService"
             android:exported="false"
-            android:stopWithTask="false"
-            android:foregroundServiceType="mediaPlayback|specialUse">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="virtual_machine" />

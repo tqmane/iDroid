@@ -1,9 +1,9 @@
-# Full build of iDroid (iPhone & iPad APKs) with all optional layers:
+# Full build of iDroid (iPhone, iPad mini and iPad Pro APKs) with all optional layers:
 #   - Hardware GPU acceleration (reims-vgpu + metal2vulkan + gpu-host + reims-graphics.bundle)
 #   - Firmware installer & registry builder (fwprep)
 #   - CoreAudio guest HAL plug-in (iDroidAudio.driver)
 #   - IPA installer & DNS-SD bridge daemons (idroid-installd, idroid-dns)
-#   - Preinstalled Irisin rootless package manager (https://github.com/tqmane/Irisin)
+#   - Preinstalled Sileo and a rootless Procursus dpkg/bootstrap payload
 name: Build APKs
 
 on:
@@ -28,7 +28,7 @@ env:
 
 jobs:
   gpu-android:
-    name: Build Android GPU host (iPhone & iPad)
+    name: Build Android GPU host and Turnip
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -69,14 +69,34 @@ jobs:
           rustup target add aarch64-linux-android
           rustc --version
 
-      - name: Build libreims_vgpu and gpu-host (iPhone & iPad)
+      - name: Build libreims_vgpu and gpu-host (iPhone, iPad mini, iPad Pro)
         run: |
           scripts/build-gpu.sh lib
           IDROID_DEVICE=iphone scripts/build-gpu.sh host
           IDROID_DEVICE=ipad scripts/build-gpu.sh host
+          IDROID_DEVICE=ipadpro scripts/build-gpu.sh host
+
+      - name: Cache Turnip driver output
+        uses: actions/cache@v4
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: turnip-driver-android-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.c', 'gpu/host/vulkan_shim.map', 'gpu/env.sh') }}
+
+      - name: Build Turnip and libadrenotools
+        if: steps.driver.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bison flex glslang-tools python3-pip
+          python3 -m pip install --user meson mako packaging pyyaml || \
+            python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          export PATH="$HOME/.local/bin:$PATH"
+          scripts/build-gpu.sh driver
 
       - name: Archive Android GPU host outputs
-        run: tar -czf gpu-android.tar.gz build/gpu/host build/gpu/host-ipad
+        run: tar -czf gpu-android.tar.gz build/gpu/host build/gpu/host-ipad build/gpu/host-ipadpro build/gpu/driver
 
       - name: Upload Android GPU host artifact
         uses: actions/upload-artifact@v4
@@ -125,13 +145,14 @@ jobs:
         run: |
           scripts/gpu-sources.sh
           JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+          scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-sh.sh
 
       - name: Archive iOS guest outputs
-        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer build/guest-dns build/guest-sh
+        run: tar -czf guest-ios.tar.gz build/gpu/bundle/reims-graphics.bundle build/guest-audio build/guest-installer build/guest-dns build/guest-sh build/camera
 
       - name: Upload iOS guest artifact
         uses: actions/upload-artifact@v4
@@ -141,82 +162,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  irisin:
-    name: Build Irisin (rootless)
-    runs-on: xcode-27
-    timeout-minutes: 90
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Resolve Irisin upstream commit
-        id: irisin-ref
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha="$(git ls-remote https://github.com/tqmane/Irisin.git refs/heads/main-4.0 | awk '{print $1}')"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Irisin main-4.0 HEAD: $sha"
-
-      - name: Cache built Irisin rootless payload
-        id: irisin-cache
-        uses: actions/cache@v4
-        with:
-          path: build/guest-irisin
-          key: irisin-rootless-${{ steps.irisin-ref.outputs.sha }}-${{ hashFiles('scripts/build-irisin.sh') }}
-
-      - name: Select Xcode 27
-        if: steps.irisin-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d /Applications/Xcode_27.2.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          elif [ -d /Applications/Xcode_27.1.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
-          else
-            latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
-            sudo xcode-select -s "$latest/Contents/Developer"
-          fi
-          xcodebuild -version
-          echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
-
-      - name: Install dpkg and ldid
-        if: steps.irisin-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          formulae=()
-          command -v dpkg-deb >/dev/null 2>&1 || formulae+=(dpkg)
-          command -v ldid >/dev/null 2>&1 || formulae+=(ldid)
-          if (( ${#formulae[@]} > 0 )); then
-            brew install "${formulae[@]}"
-          fi
-
-      - name: Build Irisin rootless payload
-        if: steps.irisin-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export DERIVED_DATA="$RUNNER_TEMP/irisin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
-          scripts/build-irisin.sh
-
-      - name: Archive Irisin rootless payload
-        run: tar -czf guest-irisin.tar.gz build/guest-irisin
-
-      - name: Upload Irisin artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: guest-irisin
-          path: guest-irisin.tar.gz
-          if-no-files-found: error
-          retention-days: 3
-
   package-apk:
     name: Package iPhone & iPad full APKs
-    needs: [gpu-android, guest-ios, irisin]
+    needs: [gpu-android, guest-ios]
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -262,7 +210,7 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
-      - name: Download prebuilt GPU, guest-ios and Irisin artifacts
+      - name: Download prebuilt GPU and iOS guest artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts-in
@@ -274,13 +222,12 @@ jobs:
           set -euo pipefail
           tar -xzf artifacts-in/gpu-android.tar.gz
           tar -xzf artifacts-in/guest-ios.tar.gz
-          tar -xzf artifacts-in/guest-irisin.tar.gz
           rm -rf artifacts-in
 
       - name: Build Android fwprep
         run: scripts/build-fwprep.sh android
 
-      - name: Build ikernel and package iPhone & iPad APKs (full configuration)
+      - name: Build ikernel and package iPhone, iPad mini and iPad Pro APKs (full configuration)
         shell: bash
         run: |
           set -euo pipefail
@@ -290,6 +237,9 @@ jobs:
           IDROID_DEVICE=ipad scripts/build.sh
           IDROID_DEVICE=ipad IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
 
+          IDROID_DEVICE=ipadpro scripts/build.sh
+          IDROID_DEVICE=ipadpro IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
+
       - name: Verify APK contents and manifest packages
         shell: bash
         run: |
@@ -298,8 +248,9 @@ jobs:
           mkdir -p dist
           cp build/apk/idroid-iphone.apk dist/idroid-iphone.apk
           cp build/apk-ipad/idroid-ipad.apk dist/idroid-ipad.apk
+          cp build/apk-ipadpro/idroid-ipadpro.apk dist/idroid-ipadpro.apk
 
-          for pair in "dist/idroid-iphone.apk:dev.idroid.panel" "dist/idroid-ipad.apk:dev.idroid.panel.ipad"; do
+          for pair in "dist/idroid-iphone.apk:dev.idroid.panel" "dist/idroid-ipad.apk:dev.idroid.panel.ipad" "dist/idroid-ipadpro.apk:dev.idroid.panel.ipadpro"; do
             apk="${pair%%:*}"
             pkg="${pair##*:}"
             echo "=== Verifying $apk (expected package: $pkg) ==="
@@ -316,13 +267,17 @@ jobs:
               "lib/arm64-v8a/libgpuhost.so" \
               "lib/arm64-v8a/libreims_vgpu.so" \
               "lib/arm64-v8a/libreims_vgpu_compile.so" \
+              "lib/arm64-v8a/libvulkan_freedreno.so" \
+              "lib/arm64-v8a/libidroid_vulkan.so" \
               "assets/gpu/reims-graphics.bundle/reims-graphics" \
               "assets/audio/iDroidAudio.driver/iDroidAudio" \
               "assets/daemons/idroid-installd" \
               "assets/daemons/idroid-dns" \
               "assets/daemons/idroid-sh" \
-              "assets/irisin/var/jb/Applications/irisin.app/irisin" \
-              "assets/irisin/var/jb/usr/libexec/irisind" \
+              "assets/camera/ISP.mediacapture" \
+              "assets/bootstrap/var/jb/Applications/Sileo.app/Sileo" \
+              "assets/bootstrap/var/jb/usr/bin/dpkg" \
+              "assets/bootstrap/var/jb/.procursus_strapped" \
               "assets/LICENSE" \
               "assets/NOTICES.txt"; do
               echo "$listing" | grep -F "$required" >/dev/null || {
@@ -332,7 +287,7 @@ jobs:
             done
           done
 
-          (cd dist && sha256sum idroid-iphone.apk idroid-ipad.apk > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum idroid-iphone.apk idroid-ipad.apk idroid-ipadpro.apk > SHA256SUMS && cat SHA256SUMS)
           ls -lh dist/
 
       - name: Upload iPhone APK
@@ -351,6 +306,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload iPad Pro APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-ipadpro-apk
+          path: dist/idroid-ipadpro.apk
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload combined APKs and SHA256SUMS
         uses: actions/upload-artifact@v4
         with:
@@ -358,6 +321,7 @@ jobs:
           path: |
             dist/idroid-iphone.apk
             dist/idroid-ipad.apk
+            dist/idroid-ipadpro.apk
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

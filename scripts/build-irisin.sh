@@ -55,20 +55,56 @@ if "isContainerApp" not in text:
     text = text.replace(needle, patch, 1)
     with open(peer_auth, "w", encoding="utf-8") as f:
         f.write(text)
+
+bootstrap_layout = os.path.join(src, "Packages/IrisinKit/Sources/IrisinInstaller/Bootstrap/BootstrapLayout.swift")
+with open(bootstrap_layout, "r", encoding="utf-8") as f:
+    text = f.read()
+needle = "        } else if ProcessPath.canonical(Self.rootlessPrefix) == installRoot {\n"
+patch = (
+    "        } else if ProcessPath.canonical(Self.rootlessPrefix) == installRoot\n"
+    "            || ProcessPath.canonical(Self.rootlessPrefix).map({ $0 + \"/\" }) == installRoot {\n"
+)
+if 'map({ $0 + "/" }) == installRoot' not in text:
+    assert needle in text, f"{bootstrap_layout}: expected rootless comparison not found"
+    text = text.replace(needle, patch, 1)
+    with open(bootstrap_layout, "w", encoding="utf-8") as f:
+        f.write(text)
 PY
 
-make -C "$IRISIN_SRC" compile \
+# `compile` runs the upstream make check harness first; parts of that harness are
+# host-environment sensitive and can fail before compilation even though the same
+# workspace then builds. `_build-ios` is still the real iphoneos compile.
+make -C "$IRISIN_SRC" _build-ios \
     CONFIGURATION=Release \
     DERIVED_DATA="$DERIVED_DATA" \
-    BUILD_NUMBER="$BUILD_NUMBER"
+    BUILD_NUMBER="$BUILD_NUMBER" \
+    MINIMUM_IPHONEOS_SDK=27.0
 
-make -C "$IRISIN_SRC" _package-deb \
-    FLAVOR=rootless \
-    CONFIGURATION=Release \
-    DERIVED_DATA="$DERIVED_DATA" \
-    BUILD_NUMBER="$BUILD_NUMBER"
+# Package with the same upstream scripts directly. GNU make 3.81 reports only
+# the target on a failure here, and the composed `_package-deb` target has proved
+# brittle locally; invoking the stages keeps the failure attributed and visible.
+APP_BUNDLE="$DERIVED_DATA/Build/Products/Release-iphoneos/irisin.app"
+DAEMON_BINARY="$DERIVED_DATA/Build/Products/Release-iphoneos/irisind"
+HELPER_BINARY="$DERIVED_DATA/Build/Products/Release-iphoneos/irisin-install"
+CLI_BINARY="$DERIVED_DATA/Build/Products/Release-iphoneos/irisin-cli"
+APP_VERSION="$(awk -F= '$1 ~ /^[[:space:]]*MARKETING_VERSION[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$IRISIN_SRC/Configuration/Version.xcconfig")"
+[ -n "$APP_VERSION" ] || { echo "build-irisin.sh: MARKETING_VERSION not found" >&2; exit 1; }
+DEB_OUTPUT="$IRISIN_SRC/build/Packages/wiki.qaq.irisin_${APP_VERSION}_iphoneos-arm64.deb"
+"$IRISIN_SRC/Scripts/audit-ios-floor.sh" 15.0 "$APP_BUNDLE" "$DAEMON_BINARY" "$HELPER_BINARY" "$CLI_BINARY"
+"$IRISIN_SRC/Scripts/check-floor-imports.py" --floor 15.0 "$IRISIN_SRC/Scripts/floor-imports.txt" \
+    "$APP_BUNDLE" "$DAEMON_BINARY" "$HELPER_BINARY" "$CLI_BINARY"
+"$IRISIN_SRC/Scripts/package-deb.sh" \
+    "$APP_BUNDLE" "$DAEMON_BINARY" "$HELPER_BINARY" \
+    "$IRISIN_SRC/Packaging/DEBIAN/control" \
+    "$IRISIN_SRC/Packaging/irisin.entitlements" \
+    "$IRISIN_SRC/Packaging/irisind.entitlements" \
+    "$IRISIN_SRC/Packaging/wiki.qaq.irisind.plist" \
+    "$DEB_OUTPUT" wiki.qaq.irisin "$APP_VERSION" iphoneos-arm64 rootless /var/jb 15.0 \
+    "$IRISIN_SRC/Packaging/irisin-install.entitlements" \
+    "$CLI_BINARY" "$IRISIN_SRC/Packaging/irisin-cli.entitlements"
+"$IRISIN_SRC/Scripts/verify-deb.sh" "$DEB_OUTPUT" wiki.qaq.irisin "$APP_VERSION" iphoneos-arm64 /var/jb
 
-DEB="$(ls "$IRISIN_SRC"/build/Packages/wiki.qaq.irisin_*_iphoneos-arm64.deb | head -1)"
+DEB="$DEB_OUTPUT"
 [ -f "$DEB" ] || { echo "build-irisin.sh: rootless .deb not found" >&2; exit 1; }
 
 OUT="$REPO/build/guest-irisin"

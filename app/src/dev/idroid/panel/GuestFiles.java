@@ -27,54 +27,127 @@ import java.util.zip.ZipFile;
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
- * driver (guest/audio, scripts/build-audio.sh), the app installer and DNS bridge daemons
- * (assets/daemons/{idroid-installd,idroid-dns}), preinstalled Irisin (assets/irisin/var/jb,
- * built from tqmane/Irisin with FLAVOR=rootless), Managed Preferences for an uncompressed
- * 8-bit BGRA framebuffer, and in-place IOKit registry / launchd repairs across APK upgrades.
+ * driver (guest/audio, scripts/build-audio.sh), the installer and DNS daemons, the
+ * optional camera provider, and the rootless Procursus bootstrap with Sileo
+ * (assets/bootstrap/var/jb). The app also installs the managed preference for an 8-bit
+ * framebuffer.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
-    private static final String REFRESH_STAMP = "refresh-v8\n";
+    private static final String REFRESH_STAMP = "refresh-v9\n";
 
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+            // fwprep's part of an update all the same: its daemon lists and the cache's code
+            // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
+            daemonJobs(c, root);
+            registry(c, root);
+            return;
+        }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        daemonJobs(c, root);
 
         String apkStamp = Kernel.apkBinaryStamp(c);
-        File irisinStamp = new File(root, "System/Library/Caches/idroid/.irisin-stamp");
-        File irisinBin = new File(root, "private/var/jb/usr/libexec/irisind");
-        boolean skipIrisinCopy = false;
-        if (irisinBin.exists() && irisinStamp.exists()) {
+        File bootstrapStamp = new File(root, "System/Library/Caches/idroid/.bootstrap-stamp");
+        File dpkgBin = new File(root, "private/var/jb/usr/bin/dpkg");
+        boolean skipBootstrapCopy = false;
+        if (dpkgBin.exists() && bootstrapStamp.exists()) {
             try {
-                String have = new String(readAll(irisinStamp), StandardCharsets.UTF_8);
+                String have = new String(readAll(bootstrapStamp), StandardCharsets.UTF_8);
                 if (apkStamp.equals(have)) {
-                    skipIrisinCopy = true;
+                    skipBootstrapCopy = true;
                 }
             } catch (IOException ignored) {
             }
         }
-        if (!skipIrisinCopy) {
-            if (copy(c, "assets/irisin/var/jb/", new File(root, "private/var/jb")) > 0) {
-                mkdir0755(new File(root, "private/var/mobile"));
-                mkdir0755(new File(root, "private/var/mobile/Documents"));
-                mkdir0755(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+        if (!skipBootstrapCopy) {
+            if (copy(c, "assets/bootstrap/var/jb/", new File(root, "private/var/jb")) > 0) {
                 try {
-                    mkdir0755(irisinStamp.getParentFile());
-                    try (OutputStream out = new FileOutputStream(irisinStamp)) {
+                    mkdir0755(bootstrapStamp.getParentFile());
+                    try (OutputStream out = new FileOutputStream(bootstrapStamp)) {
                         out.write(apkStamp.getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (IOException ignored) {
                 }
             }
         }
+        removeLegacyIrisin(root);
 
         ensureFallbackShell(root);
+        ensureBootstrapRuntimeDirs(root);
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
-        ensureSystemState(c, root);
+        timeZone(root);
         registry(c, root);
+        camera(c, root);
+    }
+
+    private static void camera(Context c, File root) {
+        File staging = new File(c.getFilesDir(), "camera-provider");
+        if (copy(c, "assets/camera/", staging) == 0) return;
+        try {
+            org.json.JSONObject lenses = CameraLink.capabilities(c);
+            File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
+            android.util.AtomicFile file = new android.util.AtomicFile(inventory);
+            FileOutputStream out = file.startWrite();
+            try {
+                out.write(lenses.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                file.finishWrite(out);
+            } catch (IOException e) {
+                file.failWrite(out);
+                throw e;
+            }
+            if (lenses.length() == 0) return;
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                Log.w(TAG, "Camera preparation timed out");
+            } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
+        } catch (IOException | android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
+            Log.w(TAG, "Cannot prepare camera", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * iOS's time zone, Android's: /var/db/timezone/localtime names the zone, as the firmware's
+     * own Settings writes it (a link into /var/db/timezone/zoneinfo, which tzinit points at the
+     * system's zone data). `fwprep data` makes a Data volume with UTC there; without this the
+     * status bar's clock is the phone's less its offset from UTC. Set at every boot, so that a
+     * zone Android changed to while iOS was off holds at the next. A zone the firmware's data
+     * does not have leaves the link as it is.
+     */
+    private static void timeZone(File root) {
+        String zone = java.util.TimeZone.getDefault().getID();
+        if (!zone.matches("[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")) return;
+        if (!new File(root, "usr/share/zoneinfo.default/" + zone).isFile()) {
+            Log.w(TAG, "iOS's zone data has no " + zone + ": its time zone stays as it is");
+            return;
+        }
+        File link = new File(root, "private/var/db/timezone/localtime");
+        String target = "/var/db/timezone/zoneinfo/" + zone;
+        try {
+            if (target.equals(android.system.Os.readlink(link.getPath()))) return;
+        } catch (android.system.ErrnoException e) {
+            // No link yet, or not a link: made below.
+        }
+        try {
+            File fresh = new File(link.getPath() + ".new");
+            fresh.delete();
+            link.getParentFile().mkdirs();
+            android.system.Os.symlink(target, fresh.getPath());
+            android.system.Os.rename(fresh.getPath(), link.getPath());
+        } catch (android.system.ErrnoException e) {
+            Log.w(TAG, "cannot set iOS's time zone", e);
+        }
     }
 
     /**
@@ -123,6 +196,115 @@ final class GuestFiles {
                     Log.w(TAG, "cannot link fallback shell " + dst, e);
                 }
             }
+        }
+        File jbUsrBin = new File(root, "private/var/jb/usr/bin");
+        mkdir0755(jbUsrBin);
+        File usrSh = new File(jbUsrBin, "sh");
+        if (!Files.exists(usrSh.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Os.symlink("/usr/libexec/idroid-sh", usrSh.getPath());
+            } catch (ErrnoException e) {
+                Log.w(TAG, "cannot link fallback shell " + usrSh, e);
+            }
+        }
+    }
+
+
+    private static void deleteTree(File file) {
+        if (!file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteTree(child);
+        }
+        if (!file.delete()) Log.w(TAG, "cannot delete " + file);
+    }
+
+    private static void removeLegacyIrisin(File root) {
+        deleteTree(new File(root, "private/var/jb/Applications/irisin.app"));
+        for (String path : new String[] {
+                "private/var/jb/usr/libexec/irisind",
+                "private/var/jb/usr/libexec/irisin-install",
+                "private/var/jb/usr/bin/irisin-cli",
+                "private/var/jb/Library/LaunchDaemons/wiki.qaq.irisind.plist"}) {
+            File file = new File(root, path);
+            if (file.exists() && !file.delete()) Log.w(TAG, "cannot delete " + file);
+        }
+        deleteTree(new File(root, "private/var/mobile/Documents/wiki.qaq.irisin"));
+    }
+
+    /**
+     * Ensures the rootless dpkg database and temp directories exist with safe permissions
+     * so dpkg, apt and Sileo can install packages on fresh or upgraded roots.
+     */
+    private static void ensureBootstrapRuntimeDirs(File root) {
+        if (!new File(root, "private/var/jb/usr/bin/dpkg").exists()) return;
+        File dpkg = new File(root, "private/var/jb/Library/dpkg");
+        mkdir0755(dpkg);
+        mkdir0755(new File(dpkg, "updates"));
+        mkdir0755(new File(dpkg, "info"));
+        mkdir0755(new File(dpkg, "triggers"));
+        mkdir0755(new File(root, "private/var/jb/tmp"));
+        mkdir0755(new File(root, "private/var/jb/var/lib/apt/lists/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/lib/apt/mirrors/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/cache/apt/archives/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/log/apt"));
+        File procursusStamp = new File(root, "private/var/jb/.procursus_strapped");
+        try {
+            if (!procursusStamp.exists() && procursusStamp.createNewFile()) chmod(procursusStamp, 0644);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot create Procursus bootstrap marker", e);
+        }
+        File status = new File(dpkg, "status");
+        try {
+            if (!status.exists() && status.createNewFile()) chmod(status, 0644);
+            String have = status.isFile() ? new String(readAll(status), StandardCharsets.UTF_8) : "";
+            if (!have.matches("(?ms).*^Package: firmware$.*")) {
+                String record = "Package: firmware\n"
+                        + "Essential: yes\n"
+                        + "Status: install ok installed\n"
+                        + "Priority: required\n"
+                        + "Section: System\n"
+                        + "Installed-Size: 0\n"
+                        + "Maintainer: iDroid\n"
+                        + "Architecture: iphoneos-arm64\n"
+                        + "Version: " + DeviceConfig.VERSION + "\n"
+                        + "Description: virtual package standing for iOS\n\n";
+                String separator = have.isEmpty() || have.endsWith("\n\n") ? "" : have.endsWith("\n") ? "\n" : "\n\n";
+                File fresh = new File(status.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(fresh)) {
+                    out.write((have + separator + record).getBytes(StandardCharsets.UTF_8));
+                }
+                chmod(fresh, 0644);
+                if (!fresh.renameTo(status)) throw new IOException("cannot put " + status + " in place");
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot create dpkg firmware record", e);
+        }
+    }
+
+    /**
+     * fwprep owns the job cache, which a firmware install replaces: `fwprep job` decides what
+     * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
+     * present) and changes nothing where it is current, so it runs before every boot.
+     */
+    private static void daemonJobs(Context c, File root) {
+        if (!new File(root, "System/Library/xpc/launchd.plist").exists()) return;
+        try {
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            if (!fwprep.exists()) {
+                Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
+                return;
+            }
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot register guest daemons", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -213,7 +395,8 @@ final class GuestFiles {
                 String jobs = new String(all, StandardCharsets.ISO_8859_1);
                 boolean okInstaller = !wantInstaller || jobs.contains("dev.idroid.installd");
                 boolean okDns = jobs.contains("dev.idroid.dns") == wantDns;
-                boolean okIrisin = !wantIrisin || jobs.contains("wiki.qaq.irisind");
+                boolean okIrisin = !wantIrisin
+                        || jobs.contains("/System/Library/LaunchDaemons/wiki.qaq.irisind.plist");
                 if (okInstaller && okDns && okIrisin) return;
             }
 
@@ -265,7 +448,7 @@ final class GuestFiles {
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Enforces 0755 on directories and executables (0644 on data files) so group/other write
-     * bits are never set (required by Irisin's ExecutableAdmission / PeerAuthenticator).
+     * bits are never set (required for executables and maintainer scripts).
      */
     private static int copy(Context c, String prefix, File to) {
         int files = 0;
@@ -283,7 +466,11 @@ final class GuestFiles {
                 try (InputStream in = apk.getInputStream(e)) {
                     bytes = readAll(in);
                 }
-                int mode = isMachO(bytes) ? 0755 : 0644;
+                String assetName = e.getName().substring(prefix.length());
+                if ("Library/dpkg/status".equals(assetName) && f.exists()) continue;
+                boolean toolPath = assetName.contains("/bin/") || assetName.contains("/sbin/") || assetName.contains("/libexec/")
+                        || assetName.matches(".*\\.(preinst|postinst|prerm|postrm)");
+                int mode = isMachO(bytes) || toolPath ? 0755 : 0644;
                 if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
                     chmod(f, mode);
                     continue;

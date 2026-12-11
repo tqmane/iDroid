@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "device.h"
-
 // gpu-host: the GPU's host process for ikernel's guests.
 //
 //   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET
@@ -65,6 +63,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -804,6 +803,15 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
+          if (h.type == kPresentCopied) {
+            std::lock_guard<std::mutex> hold(present_lock_);
+            auto pending = copies_.find(h.seqno);
+            if (pending != copies_.end()) {
+              pending->second = true;
+              copy_changed_.notify_all();
+            }
+            continue;
+          }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
@@ -978,6 +986,31 @@ class Host {
     if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
   }
 
+  // A pipeline the device would not make: what draws with it stays blank or garbled (a
+  // wallpaper, a widget), or its process aborts. Said without --verbose, with the client and
+  // the function, at most 64 times a run.
+  void pipeline_refused(const std::string& client, uint32_t type, const uint8_t* message, uint64_t size,
+                        uint32_t status) {
+    static std::atomic<uint32_t> refused{0};
+    uint32_t n = ++refused;
+    if (n > 64) return;
+    std::string name;
+    if (type == RGFX_CMD_RENDER_PIPELINE_CREATE && size >= sizeof(RgfxRenderPipelineCreate)) {
+      RgfxRenderPipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      if (m.fragment_name_offset <= size && m.fragment_name_len <= size - m.fragment_name_offset)
+        name.assign(reinterpret_cast<const char*>(message) + m.fragment_name_offset, m.fragment_name_len);
+    } else if (type == RGFX_CMD_COMPUTE_PIPELINE_CREATE && size >= sizeof(RgfxComputePipelineCreate)) {
+      RgfxComputePipelineCreate m;
+      memcpy(&m, message, sizeof m);
+      if (m.name_offset <= size && m.name_len <= size - m.name_offset)
+        name.assign(reinterpret_cast<const char*>(message) + m.name_offset, m.name_len);
+    }
+    say("pipeline refused: client %s, %s pipeline %s: status %u%s", client.c_str(),
+        type == RGFX_CMD_RENDER_PIPELINE_CREATE ? "render" : type == RGFX_CMD_COMPUTE_PIPELINE_CREATE ? "compute" : "other",
+        name.empty() ? "(unnamed)" : name.c_str(), status, n == 64 ? " (no more of these this run)" : "");
+  }
+
   static uint32_t status_of(const std::vector<uint8_t>& reply) {
     RgfxComplete complete = {};
     if (reply.size() < sizeof complete) return RGFX_STATUS_INVALID_ARGUMENT;
@@ -1064,6 +1097,7 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
+    surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1078,9 +1112,6 @@ class Host {
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
-    // Release shared surface blocks AFTER CONTEXT_CLOSE destroys all textures/buffers referencing
-    // them on reims-vgpu, preventing RGFX_STATUS_REFUSED (5) and leaked surface RAM regions.
-    surface_let_go_all(c);
     std::lock_guard<std::mutex> hold(lock_);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
     blocks.swap(c.blocks);
@@ -1345,7 +1376,7 @@ class Host {
         // the display show none (the framebuffer's surfaces go as the panel is turned off).
         bool asked = false;
         post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits");
+          if (!asked) asked = present_none("a block's release waits", release.offset);
           return false;
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
@@ -1481,6 +1512,13 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
+          RgfxTextureFromIOSurface texture;
+          memcpy(&texture, struct_in, sizeof texture);
+          constexpr uint32_t kShaderRead = 1;
+          if (texture.desc.usage == kShaderRead)
+            wait_for_surface_writers(c.context, texture.iosurface_id);
+        }
         int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
@@ -1494,6 +1532,16 @@ class Host {
           destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
           destroy.obj_id = obj_id;
           post(bytes_of(destroy));
+        }
+        // Only the device's own refusal: the reflection's status, not a transport error or an
+        // asker that went away.
+        if (reply_type == RGFX_EVT_PIPELINE_REFLECTION && r == kIOReturnSuccess) {
+          RgfxPipelineReflection reflection = {};
+          if (reply.size() >= sizeof reflection) {
+            memcpy(&reflection, reply.data(), sizeof reflection);
+            if (reflection.status != RGFX_PIPELINE_OK)
+              pipeline_refused(c.name, type, struct_in, size, reflection.status);
+          }
         }
         if (r != kIOReturnSuccess) return r;
         if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign) &&
@@ -2204,6 +2252,27 @@ class Host {
     return false;
   }
 
+  // A read-only IOSurface view can reach the compositor before another context's
+  // render pass finishes. The two queues do not order the first sample after that write.
+  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surfaces_.find(surface);
+      if (it == surfaces_.end()) return;
+      for (const auto& w : it->second.writes)
+        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+    }
+    if (writes.empty()) return;
+    std::unique_lock<std::mutex> queues(lock_);
+    const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
+      return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
+        return still_runs(w.first, w.second);
+      });
+    });
+    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+  }
+
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
   // in[7] bytes of the surface RAM from in[6]. A new block names them to the device, cached; a
   // block there is shared with the asker's context.
@@ -2351,7 +2420,7 @@ class Host {
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-      if (!asked) asked = present_none("a surface block's release waits");
+      if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
     hold.lock();
@@ -2626,11 +2695,8 @@ class Host {
   // one the CPU drew) is not asked for again until another was shown, and goes the caller's way.
   // Surface 0 is none: the display lets go of the one it showed.
   //
-  // `*copied` is 1 where the window's picture of the surface is in one of its images as this
-  // returns: the library drew it (its copy on the GPU is queued, ahead of whatever is committed
-  // from here on), so the display needs the surface no more. Presents come one at a time (the
-  // swaps' thread of the compositor's process), each after the picture of the one before, so an
-  // image that comes after this present's post is this present's.
+  // The library reports a window draw against the control-ring sequence number of the
+  // source it read. A late notice belongs to that present even if the surface ID is reused.
   int32_t present(uint32_t surface, uint64_t* copied) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
@@ -2638,31 +2704,33 @@ class Host {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
-    uint64_t before;
-    {
-      std::lock_guard<std::mutex> hold(present_lock_);
-      if (surface == refused_surface_) return kIOReturnUnsupported;
-      before = display_out_->drawn();
-      post_present(surface);
-      display_out_->note_presented();
-    }
-    if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
+    std::unique_lock<std::mutex> hold(present_lock_);
+    if (surface == refused_surface_) return kIOReturnUnsupported;
+    const uint64_t seqno = post_present(surface);
+    auto pending = copies_.emplace(seqno, false).first;
+    display_out_->note_presented();
+    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
+      *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
+    copies_.erase(pending);
     return kIOReturnSuccess;
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why) {
+  bool present_none(const char* why, uint64_t releasing = 0) {
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!shown_surface_) return false;
+    // A release can wait on other GPU work. Clearing an unrelated surface
+    // before its window copy would lose the last frame until the next swap.
+    if (releasing && shown_block_ && releasing != shown_block_) return false;
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     post_present(0);
     return true;
   }
 
-  void post_present(uint32_t surface) {  // present_lock_ held
+  uint64_t post_present(uint32_t surface) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
@@ -2674,11 +2742,13 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+    shown_block_ = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
+        shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
@@ -2688,6 +2758,8 @@ class Host {
     post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
+    shown_seqno_ = seqno;
+    return seqno;
   }
 
   // The control ring's answer `seqno`, where it is a present's (the service thread).
@@ -2698,6 +2770,8 @@ class Host {
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
     } else {
+      // A refused replacement leaves the previous surface on the display.
+      if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
@@ -2802,13 +2876,18 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
+  static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
+  std::condition_variable copy_changed_;
+  std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  uint64_t shown_seqno_ = 0;
+  uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
 
   std::mutex size_cache_lock_;
@@ -2857,11 +2936,41 @@ static void exit_on_sigterm() {
   }).detach();
 }
 
+// --driver DIR: Vulkan through the driver in DIR (libvulkan_freedreno.so, Mesa's Turnip) in
+// place of the device's own, where that is below metal2vulkan's floor. libidroid_vulkan.so
+// beside this program (vulkan_shim.c) is then the Vulkan loader the library opens: its soname is
+// libvulkan.so.1, the first name metal2vulkan's runtime opens, so loaded here first it is the
+// one the library finds; it opens the system's loader through libadrenotools, which has that
+// loader take the driver in DIR. The library's compile helpers, processes of their own that
+// open a device too, preload it (LD_PRELOAD), so they compile with the same driver.
+static bool use_driver(const char* dir) {
+  char exe[4096];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n <= 0) return false;
+  exe[n] = 0;
+  const char* slash = strrchr(exe, '/');
+  if (!slash) return false;
+  std::string here(exe, slash - exe + 1);
+  std::string shim = here + "libidroid_vulkan.so";
+  std::string driver(dir);
+  if (driver.empty() || driver.back() != '/') driver += '/';
+  setenv("IDROID_VULKAN_DRIVER_DIR", driver.c_str(), 1);
+  setenv("IDROID_VULKAN_HOOK_DIR", here.c_str(), 1);
+  setenv("LD_PRELOAD", shim.c_str(), 1);
+  if (!dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+    fprintf(stderr, "gpu-host: --driver: %s\n", dlerror());
+    return false;
+  }
+  fprintf(stderr, "gpu-host: Vulkan through the driver in %s\n", driver.c_str());
+  return true;
+}
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
-  uint32_t mode_width = IDROID_PANEL_WIDTH, mode_height = IDROID_PANEL_HEIGHT;
+  const char* driver = nullptr;
+  uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
@@ -2888,6 +2997,8 @@ int main(int argc, char** argv) {
       *value = 0;
       setenv(pair, value + 1, 1);
       free(pair);
+    } else if (!strcmp(argv[arg], "--driver") && arg + 1 < argc) {
+      driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else {
@@ -2896,7 +3007,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -2907,11 +3018,14 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
+            "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
   const char* path = argv[arg];
+  if (driver && !use_driver(driver)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;

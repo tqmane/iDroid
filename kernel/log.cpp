@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace idroid {
@@ -68,8 +69,14 @@ bool is_log_file(int fd, const char* path) {
 
 void vlogf(const char* fmt, va_list ap) {
   char buf[4608];
-  int n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
-  if (n < 0) return;
+  // The boot's milliseconds, so a slow boot's log says where the time went.
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  static const long long t0 = ts.tv_sec * 1000ll + ts.tv_nsec / 1000000;
+  int n = snprintf(buf, 24, "[%6lld] ", ts.tv_sec * 1000ll + ts.tv_nsec / 1000000 - t0);
+  int m = vsnprintf(buf + n, sizeof buf - 1 - n, fmt, ap);
+  if (m < 0) return;
+  n += m;
   if (n > static_cast<int>(sizeof buf) - 2) n = sizeof buf - 2;
   if (n == 0 || buf[n - 1] != '\n') buf[n++] = '\n';
   ssize_t ignored = write(kLogFd, buf, n);

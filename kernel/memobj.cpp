@@ -758,19 +758,6 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // The snapshot keeps the destination's protection, write-protected until it is written.
   const int snap_prot = dst_prot & ~PROT_WRITE;
 
-  // Never replace a MAP_SHARED destination mapping (such as IconServices' file-backed store
-  // creation buffer) or a non-writable range with a MAP_PRIVATE CoW snapshot: doing so unmaps
-  // the shared file without flushing any bytes to disk.
-  for (uint64_t p = dst; p < dst + size; ) {
-    MapInfo dmi;
-    if (!map_info(p, &dmi) || dmi.shared || !(logical_prot(p, dmi.prot) & PROT_WRITE) || dmi.hi <= p) {
-      prepare_write(dst, size);
-      memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
-      return 0;
-    }
-    p = dmi.hi;
-  }
-
   ensure_table();
 
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
@@ -812,11 +799,8 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
-  // Unprotect any partial overlap with an earlier CoW snapshot first so mi.prot reflects
-  // the true guest protection rather than temporary PROT_READ.
-  prepare_write(src, size);
   MapInfo mi;
-  if (map_info(src, &mi) && !mi.shared && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
+  if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
     int idx = -1;
     int fd = new_backing(size, &idx, /*immutable=*/true);
     if (fd >= 0) {
@@ -930,7 +914,6 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     bool guarded = false;
     int orig_prot = PROT_READ | PROT_WRITE;
     if (want_copy && len >= kCowMinSize) {
-      prepare_write(addr, len);
       MapInfo mi;
       if (map_info(addr, &mi) && mi.lo <= addr && addr + len <= mi.hi && !mi.shared && (mi.prot & PROT_READ)) {
         orig_prot = mi.prot;
@@ -1079,7 +1062,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!vm::range_in_guest(start, len)) return 1;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
-  prepare_write(start, len);
+  if (!copy) prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
@@ -1093,11 +1076,8 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     done = true;
   } else if (whole && mi.path[0] == '/') {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
-    // memory entry without copy, private otherwise; code stays executable. Open shared memory
-    // entries O_RDWR even when currently PROT_READ so Linux sets VM_MAYWRITE for later vm_protect.
-    int fd = -1;
-    if (mi.shared && !copy) fd = open(mi.path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) fd = open(mi.path, O_RDONLY | O_CLOEXEC);
+    // memory entry without copy, private otherwise; code stays executable.
+    int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = mi.prot;

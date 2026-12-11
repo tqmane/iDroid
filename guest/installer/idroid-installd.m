@@ -8,7 +8,7 @@
 //      already-installed bundles under /private/var/containers/Bundle/Application) so iOS 27's
 //      dyld never aborts embedded frameworks with "missing code signature".
 //   3. Signals kHomeReady on com.apple.springboard.finishedstartup and registers preinstalled
-//      Irisin (/private/var/jb/Applications/irisin.app).
+//      rootless apps such as Sileo under /private/var/jb/Applications.
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -18,7 +18,9 @@
 #include <mach-o/loader.h>
 #include <notify.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 @interface LSApplicationWorkspace : NSObject
@@ -465,6 +467,71 @@ static void fixRootOwnedBundlePermissions(NSString* rootPath) {
   }
 }
 
+
+static bool dpkgNeedsConfigure(void) {
+  FILE* f = fopen("/private/var/jb/Library/dpkg/status", "r");
+  if (!f) return false;
+  char line[256];
+  bool unpacked = false;
+  while (fgets(line, sizeof line, f)) {
+    if (strcmp(line, "Status: install ok unpacked\n") == 0) {
+      unpacked = true;
+      break;
+    }
+  }
+  fclose(f);
+  return unpacked;
+}
+
+static void configureBootstrapPackages(void) {
+  if (!dpkgNeedsConfigure() || access("/private/var/jb/usr/bin/dpkg", X_OK) != 0) return;
+  NSLog(@"configuring rootless bootstrap packages");
+  char* argv[] = {(char*)"/var/jb/usr/bin/dpkg", (char*)"--configure", (char*)"-a", NULL};
+  char* envp[] = {
+      (char*)"PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      (char*)"DEBIAN_FRONTEND=noninteractive",
+      (char*)"DPKG_FRONTEND_LOCKED=true",
+      (char*)"TERM=dumb",
+      NULL,
+  };
+  pid_t pid = 0;
+  int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+  if (rc != 0) {
+    NSLog(@"dpkg configure spawn failed: %s", strerror(rc));
+    return;
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  NSLog(@"dpkg configure exit %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static void removeLegacyIrisinRegistration(LSApplicationWorkspace* ws) {
+  // Skip the container lookup entirely once no Irisin payload remains: on this firmware a
+  // lookup for a bundle id that has never been registered aborts the caller instead of
+  // returning nil, which killed the installer right after the home-ready pass.
+  if (access("/private/var/jb/Applications/irisin.app/Info.plist", R_OK) != 0) return;
+  NSError* err = nil;
+  NSURL* bundle = nil;
+  @try {
+    bundle = [[NSClassFromString(@"MCMContainer") containerWithIdentifier:@"wiki.qaq.irisin" createIfNecessary:NO existed:NULL error:&err] url];
+  } @catch (__unused NSException* e) {
+    bundle = nil;
+  }
+  if (!bundle) return;
+  NSFileManager* fm = NSFileManager.defaultManager;
+  bool removed = false;
+  for (NSString* item in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
+    if ([item.pathExtension isEqualToString:@"app"]) {
+      [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:item] error:nil];
+      removed = true;
+    }
+  }
+  if (removed) {
+    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+    NSLog(@"removed legacy Irisin registration");
+  }
+}
+
 static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
   BOOL existed = NO;
   return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
@@ -629,7 +696,8 @@ static void watchHome(void) {
       NSLog(@"the Home Screen is up");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       @autoreleasepool {
-        ensureIrisin();
+        configureBootstrapPackages();
+        removeLegacyIrisinRegistration([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
         syncRootlessApps();
         repairInstalledApps();
       }
@@ -689,7 +757,15 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   if (apps.count != 1) return @"The IPA file does not have one app in it.";
   NSString* app = [payload stringByAppendingPathComponent:apps[0]];
   *name = [apps[0] stringByDeletingPathExtension];
-  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+  // Info.plist in either format, binary or XML (what some tools that decrypt an IPA write): the
+  // file's bytes through the parser that takes both, and its own words where it takes neither.
+  NSError* why = nil;
+  NSData* plist = [NSData dataWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"] options:0 error:&why];
+  NSDictionary* info = plist ? [NSPropertyListSerialization propertyListWithData:plist options:NSPropertyListImmutable
+                                                                         format:NULL error:&why] : nil;
+  if (![info isKindOfClass:NSDictionary.class])
+    return [NSString stringWithFormat:@"Its Info.plist cannot be read (%@).",
+                                      why.localizedDescription ?: @"it is not a dictionary"];
   NSString* bundleID = info[@"CFBundleIdentifier"], *exe = info[@"CFBundleExecutable"];
   if (![bundleID isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class])
     return @"Its Info.plist has no bundle identifier or executable.";

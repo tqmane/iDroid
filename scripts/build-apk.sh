@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds the Android app (app/) into build/apk/idroid.apk (IDROID_DEVICE=iphone, default) or
-# build/apk-ipad/idroid-ipad.apk (IDROID_DEVICE=ipad) with the SDK's command line tools (no Gradle).
+# Builds the Android app (app/) into build/apk/idroid.apk (IDROID_DEVICE=iphone, default),
+# build/apk-ipad/idroid-ipad.apk (IDROID_DEVICE=ipad), or
+# build/apk-ipadpro/idroid-ipadpro.apk (IDROID_DEVICE=ipadpro) with the SDK's command line tools (no Gradle).
 # When IDROID_REQUIRE_FULL=1 is set, every optional layer (GPU, fwprep, audio, installer, Irisin)
 # must be present or the build fails.
 set -e
@@ -47,12 +48,26 @@ case "$DEVICE" in
     COPY_APK=""
     EXTRA_CFLAGS="-DIDROID_IPAD=1"
     ;;
+  ipadpro)
+    O="build/apk-ipadpro"
+    IKERNEL="build/android-ipadpro/ikernel"
+    GPU_HOST_DIR="build/gpu/host-ipadpro"
+    OUT_APK="$O/idroid-ipadpro.apk"
+    COPY_APK=""
+    EXTRA_CFLAGS="-DIDROID_IPAD_PRO=1"
+    ;;
   *)
-    echo "build-apk.sh: unknown IDROID_DEVICE '$DEVICE' (expected iphone or ipad)" >&2
+    echo "build-apk.sh: unknown IDROID_DEVICE '$DEVICE' (expected iphone, ipad or ipadpro)" >&2
     exit 2
     ;;
 esac
 
+# The kernel is built where it is missing or older than its sources: packaging a stale one
+# ships none of its fixes (the apk carries the kernel, and a running system only picks a new
+# one up on the versioned reboot).
+if [ ! -f "$IKERNEL" ] || [ -n "$(find kernel -name '*.cpp' -o -name '*.h' -newer "$IKERNEL" 2>/dev/null | head -1)" ]; then
+  IDROID_DEVICE="$DEVICE" scripts/build.sh || { echo "build-apk.sh: the kernel's build failed" >&2; exit 1; }
+fi
 [ -f "$IKERNEL" ] || { echo "build-apk.sh: missing $IKERNEL (run IDROID_DEVICE=$DEVICE scripts/build.sh)" >&2; exit 1; }
 
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen/dev/idroid/panel"
@@ -141,6 +156,89 @@ final class DeviceConfig {
     private DeviceConfig() { }
 }
 JAVA
+elif [ "$DEVICE" = ipadpro ]; then
+  mkdir -p "$O/ipad-res/values" "$O/ipad-res/values-zh" "$O/ipad-res/values-ja" "$O/ipad-res/xml"
+  cat > "$O/ipad-res/values/ipad_strings.xml" << 'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iDroid (iPad Pro)</string>
+    <string name="status_first_boot">Starting iPadOS for the first time</string>
+    <string name="status_failed">iPadOS did not start</string>
+    <string name="welcome_title">Welcome to iDroid (iPad Pro)</string>
+    <string name="welcome_body">iDroid runs the system of an iPad, iPadOS, inside this app.\n\nBefore the first start the app checks this device, then downloads the iPadOS firmware from Apple\'s servers (about %1$s) and prepares it. The firmware is Apple\'s software: by downloading it you agree to use it under Apple\'s license.\n\nThis takes a while once. You can leave the app during the download.</string>
+    <string name="firmware_title">iPadOS firmware</string>
+    <string name="firmware_body">iPadOS %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
+    <string name="notification_title">Downloading the iPadOS firmware</string>
+    <string name="notification_title_install">Preparing the iPadOS firmware</string>
+    <string name="vm_notification_title">iPadOS is running</string>
+    <string name="first_boot_start">Start iPadOS</string>
+    <string name="ipa_target">Install in iPadOS</string>
+    <string name="local_hint">Select the original iPad Pro (12.9-inch, 6th gen) 27.2.1 IPSW from local storage. Small Apple key requests may still be needed.</string>
+    <string name="about_body">iDroid runs the system of an iPad, iPadOS, inside an Android app, directly on this device\'s processor.</string>
+</resources>
+XML
+  cat > "$O/ipad-res/values-zh/ipad_strings.xml" << 'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iDroid (iPad Pro)</string>
+    <string name="status_first_boot">正在首次启动 iPadOS</string>
+    <string name="status_failed">iPadOS 没有启动</string>
+    <string name="welcome_title">欢迎使用 iDroid (iPad Pro)</string>
+    <string name="firmware_title">iPadOS 固件</string>
+    <string name="vm_notification_title">iPadOS 正在运行</string>
+    <string name="first_boot_start">启动 iPadOS</string>
+    <string name="ipa_target">安装到 iPadOS</string>
+    <string name="local_hint">从本地存储选择原版 iPad Pro（12.9 英寸，第 6 代）27.2.1 IPSW 固件包（仍可能向 Apple 请求少量解密密钥）。</string>
+    <string name="about_body">iDroid 在 Android 应用里直接用这台设备的处理器运行 iPad 的系统 iPadOS。</string>
+</resources>
+XML
+  cat > "$O/ipad-res/values-ja/ipad_strings.xml" << 'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iDroid (iPad Pro)</string>
+    <string name="status_first_boot">iPadOS を初回起動しています</string>
+    <string name="status_failed">iPadOS を起動できませんでした</string>
+    <string name="welcome_title">iDroid (iPad Pro) へようこそ</string>
+    <string name="welcome_body">iDroid は iPad のシステムである iPadOS をこのアプリ内で直接実行します。\n\n初回起動の前に端末の互換性を確認し、Apple のサーバーから iPadOS ファームウェア（約 %1$s）をダウンロードして展開します。ファームウェアは Apple のソフトウェアであり、ダウンロードすることで Apple のライセンス条件に同意したものとみなされます。\n\n初回のみ時間がかかりますが、ダウンロード中は他のアプリに切り替えても構いません。</string>
+    <string name="firmware_title">iPadOS ファームウェア</string>
+    <string name="firmware_body">%3$s 向け iPadOS %1$s (%2$s) を Apple のサーバーから必要な部分のみダウンロードします（計 %4$s）。</string>
+    <string name="notification_title">iPadOS ファームウェアをダウンロード中</string>
+    <string name="notification_title_install">iPadOS ファームウェアを準備中</string>
+    <string name="vm_notification_title">iPadOS を実行中</string>
+    <string name="first_boot_start">iPadOS を起動</string>
+    <string name="ipa_target">iPadOS にインストール</string>
+    <string name="local_hint">端末内の iPad Pro（12.9インチ・第6世代）27.2.1 用 IPSW ファイルを選択してください（復号鍵取得のため少量の通信が必要な場合があります）。</string>
+    <string name="about_body">iDroid は iPad のシステムである iPadOS を Android アプリ内で、この端末のプロセッサ上で直接実行します。</string>
+</resources>
+XML
+  sed 's/android:targetPackage="dev.idroid.panel"/android:targetPackage="dev.idroid.panel.ipadpro"/' \
+    app/res/xml/shortcuts.xml > "$O/ipad-res/xml/shortcuts.xml"
+  sed -e 's/android:authorities="dev.idroid.panel.logs"/android:authorities="dev.idroid.panel.ipadpro.logs"/' \
+      -e 's/android:taskAffinity="dev.idroid.panel.settings"/android:taskAffinity="dev.idroid.panel.ipadpro.settings"/' \
+    app/AndroidManifest.xml > "$O/AndroidManifest.xml"
+  "$BT/aapt2" compile --dir "$O/ipad-res" -o "$O/ipad-res.zip"
+  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/AndroidManifest.xml" \
+    --rename-manifest-package dev.idroid.panel.ipadpro --custom-package dev.idroid.panel \
+    --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+    --java "$O/gen" -R "$O/ipad-res.zip" "$O/res.zip"
+  cat > "$O/gen/dev/idroid/panel/DeviceConfig.java" << 'JAVA'
+package dev.idroid.panel;
+
+final class DeviceConfig {
+    static final String APP_PACKAGE = "dev.idroid.panel.ipadpro";
+    static final String VERSION = "27.2.1", BUILD = "24B156", DEVICE = "iPad14,5", DEVICE_NAME = "iPad Pro (12.9-inch, 6th gen)";
+    static final String URL_IPSW = "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
+            + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw";
+    static final long IPSW_SIZE = 11723832868L;
+    static final String SYSTEM = "141-09563-224.dmg.aea", CRYPTEX = "141-09839-235.dmg.aea",
+            DEVICE_TREE = "Firmware/all_flash/DeviceTree.j620ap.im4p";
+    static final long[] SIZES = {52215L, 2415919104L, 8388608000L};
+    static final long[] WEIGHTS = {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L};
+    static final int PANEL_WIDTH = 2048, PANEL_HEIGHT = 2732, PANEL_PORT = 27046;
+    static final String GPU_SOCKET = "@dev.idroid.panel.ipadpro.gpu";
+    private DeviceConfig() { }
+}
+JAVA
 else
   "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
     --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
@@ -194,13 +292,30 @@ if [ -f "$GPU_HOST_DIR/bin/gpu-host" ] && [ -d build/gpu/bundle/reims-graphics.b
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" "$GPU_HOST_DIR/bin/reims-vgpu-compile"
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+  # The watch's (build-gpu.sh bundle), where it is built.
+  if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-watch"
+    cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
+  fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d "$O/assets/gpu-watch" ] && echo assets/gpu-watch))
+  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
+  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
+  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+    cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
+    DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
+    (cd "$O" && zip -q base.apk $DRIVER_LIBS)
+  else
+    require_or_warn "no build/gpu/driver: no Turnip where the device's driver is below the floor"
+  fi
 else
   require_or_warn "no $GPU_HOST_DIR or build/gpu/bundle: the app will draw on the CPU"
 fi
 
-if [ ! -f build/android/fwprep ] && command -v go >/dev/null; then
+# fwprep carries the firmware-member table, so a stale build silently rejects a newly
+# added target even when the APK's downloader fetched it correctly. Go's cache makes a
+# no-change rebuild cheap; always tie the packaged binary to the current source.
+if command -v go >/dev/null; then
   scripts/build-fwprep.sh android
 fi
 if [ -f build/android/fwprep ]; then
@@ -226,7 +341,34 @@ if [ -f build/android/fwprep ]; then
 else
   require_or_warn "no build/android/fwprep: the app cannot prepare a downloaded firmware"
 fi
-
+# The licenses of Turnip and libadrenotools, where the package carries them (above).
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+  mkdir -p "$O/assets"
+  cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
+if [ -f build/camera/ISP.mediacapture ]; then
+  mkdir -p "$O/assets/camera"
+  cp build/camera/ISP.mediacapture "$O/assets/camera/"
+  (cd "$O" && zip -q base.apk assets/camera/ISP.mediacapture)
+else
+  echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
+fi
+# The licenses of Turnip and libadrenotools, where the package carries them (above).
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+  mkdir -p "$O/assets"
+  cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
+if [ -f build/camera/ISP.mediacapture ]; then
+  mkdir -p "$O/assets/camera"
+  cp build/camera/ISP.mediacapture "$O/assets/camera/"
+  (cd "$O" && zip -q base.apk assets/camera/ISP.mediacapture)
+else
+  echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
+fi
+# The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
+# (app/src/.../GuestFiles.java).
 if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
   mkdir -p "$O/assets/audio"
   cp -R build/guest-audio/iDroidAudio.driver "$O/assets/audio/"
@@ -245,12 +387,15 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
 
-if [ -d build/guest-irisin/var/jb/Applications/irisin.app ]; then
-  mkdir -p "$O/assets/irisin/var"
-  cp -R build/guest-irisin/var/jb "$O/assets/irisin/var/"
-  (cd "$O" && zip -q -r base.apk assets/irisin)
+if [ ! -d build/guest-bootstrap/var/jb/Applications/Sileo.app ]; then
+  scripts/prepare-bootstrap.py || true
+fi
+if [ -d build/guest-bootstrap/var/jb/Applications/Sileo.app ]; then
+  mkdir -p "$O/assets/bootstrap/var"
+  cp -R build/guest-bootstrap/var/jb "$O/assets/bootstrap/var/"
+  (cd "$O" && zip -q -r base.apk assets/bootstrap)
 else
-  require_or_warn "no build/guest-irisin: Irisin will not be preinstalled"
+  require_or_warn "no build/guest-bootstrap: Sileo and dpkg will not be preinstalled"
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

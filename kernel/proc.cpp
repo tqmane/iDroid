@@ -5,9 +5,9 @@
 #include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
-#include "memobj.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -30,7 +30,6 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
-#include "signals.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -50,8 +49,10 @@ constexpr int kMaxProcs = 512;
 pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::volume_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;
@@ -273,10 +274,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
-  memobj::reset_local();
   iosurface::reset();
   gpu::reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -526,7 +526,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (pa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
       int type, which;
       uint32_t port;
@@ -582,7 +582,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
       if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if ((type == 0 || type == 3) && fd >= 0 && fd < 1024) keep[fd] = true;
+      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -712,19 +712,15 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
-void clear_assumed_identity() { t_assumed_by = 0; }
-
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
-  if (uid == kAuthIdNone || uid == 0xffffffffu) {
+  if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
   if (assumed()) return d::EPERM_;
-  t_cred = self().cred;
-  t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kAuthIdNone && gid != 0xffffffffu) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  t_cred = {uid, uid, uid, gid, gid, gid};
   t_assumed_by = self().pid;
   return 0;
 }
@@ -759,7 +755,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -829,7 +827,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
   pid_t hpid;
-  char target_comm[32] = {};
   {
     shm::Hold h(g->lock);
     if (gpid <= 0) {
@@ -839,7 +836,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;
-    snprintf(target_comm, sizeof target_comm, "%s", p->comm);
   }
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {
@@ -857,11 +853,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT) {
     ILOG(kMissing, "kill(self, %d): guest signal delivery not implemented", static_cast<int>(a[1]));
     return trap::Sys::ok();
-  }
-  if (sig == SIGKILL && gpid != self().pid && hpid > 1) {
-    logf("ikernel: pid %d (%s) sending SIGKILL to pid %d (%s host=%d): requesting thread dump",
-         self().pid, self().comm, gpid, target_comm, static_cast<int>(hpid));
-    if (::kill(hpid, kDumpSignal) == 0) usleep(60000);
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {

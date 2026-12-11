@@ -364,9 +364,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_semaphore_create: {
       // policy, value
       // The new right is the caller's only one: hand it over (MOVE_SEND).
-      int32_t value = arg<int32_t>(rq, 4);
-      if (value < 0) {
-        n = r.simple(18 /*KERN_INVALID_VALUE*/);
+      // The policies are FIFO (0), LIFO (2), prepost (4) and the two together.
+      int32_t policy = arg<int32_t>(rq, 0), value = arg<int32_t>(rq, 4);
+      if (value < 0 || (policy & ~6)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
       uint32_t name = ipc::semaphore_create(value), disp = MACH_MSG_TYPE_MOVE_SEND;

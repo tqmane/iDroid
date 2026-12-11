@@ -9,75 +9,36 @@ import (
 	"os"
 )
 
-type localMemberSpec struct {
+type ipswMember struct {
 	name   string
 	size   uint64
 	stored bool
 }
 
-func membersForFirmware(fw firmwareMembers) []localMemberSpec {
-	return []localMemberSpec{
-		{deviceTreeDir + fw.deviceTree, fw.deviceTreeSize, false},
-		{fw.cryptex, fw.cryptexSize, true},
-		{fw.system, fw.systemSize, true},
-	}
-}
-
-// Default iPhone14,7 member table kept addressable for unit tests.
-var localMembers = membersForFirmware(knownFirmwares[0])
-
 type localIPSW struct {
-	source   io.ReaderAt
-	size     int64
-	fw       firmwareMembers
-	treeName string
-	members  map[string]*zip.File
+	source  io.ReaderAt
+	size    int64
+	members map[string]*zip.File
+	tree_   string // the device tree's member
 }
 
-func openLocalIPSW(f *os.File) (*localIPSW, error) {
+func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, fmt.Errorf("local IPSW must be seekable: %w", err)
 	}
-	for _, fw := range knownFirmwares {
-		if size == fw.ipswSize {
-			return parseLocalIPSWFor(f, size, fw, membersForFirmware(fw))
-		}
+	if size != fw.ipswSize {
+		return nil, fmt.Errorf("wrong IPSW size: %d (expected %d)", size, fw.ipswSize)
 	}
-	return nil, fmt.Errorf("wrong IPSW size: %d (expected %d for iPhone 14 or %d for iPad mini 6)",
-		size, knownFirmwares[0].ipswSize, knownFirmwares[1].ipswSize)
+	return parseLocalIPSW(f, size, fw.members())
 }
-
-func parseLocalIPSW(source io.ReaderAt, size int64) (*localIPSW, error) {
-	// Try localMembers first (used by unit tests), then any other known firmware variant.
-	firstErr := error(nil)
-	if a, err := parseLocalIPSWFor(source, size, knownFirmwares[0], localMembers); err == nil {
-		return a, nil
-	} else {
-		firstErr = err
-	}
-	for i := 1; i < len(knownFirmwares); i++ {
-		fw := knownFirmwares[i]
-		if a, err := parseLocalIPSWFor(source, size, fw, membersForFirmware(fw)); err == nil {
-			return a, nil
-		}
-	}
-	return nil, firstErr
-}
-
-func parseLocalIPSWFor(source io.ReaderAt, size int64, fw firmwareMembers, specs []localMemberSpec) (*localIPSW, error) {
+func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
 	z, err := zip.NewReader(source, size)
 	if err != nil {
 		return nil, err
 	}
-	a := &localIPSW{
-		source:   source,
-		size:     size,
-		fw:       fw,
-		treeName: specs[0].name,
-		members:  map[string]*zip.File{},
-	}
-	for _, m := range specs {
+	a := &localIPSW{source, size, map[string]*zip.File{}, members[0].name}
+	for _, m := range members {
 		for _, f := range z.File {
 			if f.Name != m.name {
 				continue
@@ -97,7 +58,6 @@ func parseLocalIPSWFor(source io.ReaderAt, size int64, fw firmwareMembers, specs
 	}
 	return a, nil
 }
-
 func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	f := a.members[name]
 	if f == nil || f.Method != zip.Store {
@@ -110,9 +70,8 @@ func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	}
 	return io.NewSectionReader(a.source, off, n), n, nil
 }
-
 func (a *localIPSW) tree() ([]byte, error) {
-	f := a.members[a.treeName]
+	f := a.members[a.tree_]
 	r, err := f.Open()
 	if err != nil {
 		return nil, err

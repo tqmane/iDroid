@@ -17,8 +17,10 @@ func assertHIDServices(t *testing.T, root *regNode) {
 		"touchscreen":   {0x0D, 0x04},
 		"stylus":        {0x0D, 0x20},
 		"buttons":       {0x0C, 0x01},
-		"accelerometer": {0xFF00, 0x03},
-		"motion":        {0xFF00, 0x09},
+		"accel":         {0xFF00, 0x03},
+		"gyro":          {0xFF00, 0x09},
+		"compass":       {0xFF00, 0x0A},
+		"devicemotion":  {0xFF0C, 0x05},
 		"orientation":   {0x20, 0x8A},
 	}
 	var platform *regNode
@@ -58,6 +60,7 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 	}{
 		{"iPhone14,7", "D27AP"},
 		{"iPad14,1", "J310AP"},
+		{"iPad14,5", "J620AP"},
 	} {
 		dt := &dtNode{
 			props: []dtProp{
@@ -70,7 +73,7 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 				{props: []dtProp{{name: "name", value: []byte("bluetooth\x00")}}},
 			},
 		}
-		reg := buildRegistry(dt)
+		reg := buildRegistry(dt, false)
 		assertUniqueRegNodeIDs(t, reg)
 		assertHIDServices(t, reg)
 		if findRegNode(reg, "bluetooth") != nil {
@@ -78,7 +81,7 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 		}
 
 		// Simulate an existing pre-upgrade registry.bin that only had touchscreen + buttons.
-		for _, drop := range []string{"stylus", "accelerometer", "motion", "orientation"} {
+		for _, drop := range []string{"stylus", "accel", "gyro", "orientation"} {
 			dropRegNode(reg, drop)
 		}
 		regPath := filepath.Join(t.TempDir(), "registry.bin")
@@ -98,5 +101,14 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 		}
 		assertUniqueRegNodeIDs(t, repaired)
 		assertHIDServices(t, repaired)
+		for _, sensor := range []string{"accel", "gyro", "orientation"} {
+			n := findRegNode(repaired, sensor)
+			if n == nil {
+				t.Fatalf("%s: missing %s after sanitizeRegistryFile", tc.model, sensor)
+			}
+			if v, i := n.props.get("SensorPropertyReportingState"); i < 0 || v != vNum(1) {
+				t.Fatalf("%s %s: SensorPropertyReportingState = %#v, want 1", tc.model, sensor, v)
+			}
+		}
 	}
 }

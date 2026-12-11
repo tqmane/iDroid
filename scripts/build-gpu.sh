@@ -19,6 +19,15 @@
 #           package has it).
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
+#   driver  what gpu-host --driver takes, where the device's own driver is below metal2vulkan's
+#           floor (Qualcomm's for the Adreno 740: no shaderInt64): Mesa's Turnip built for Android
+#           on KGSL, libidroid_vulkan.so (gpu/host/vulkan_shim.c) and libadrenotools' hooks, in
+#           build/gpu/driver, which build-apk.sh packs beside the host. Needs Meson, Python's mako,
+#           packaging and pyyaml, flex, bison, glslangValidator and a compiler for this machine
+#           (Mesa builds tools of its own with it), and CMake. TURNIP=FILE takes a
+#           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
+#           Mesa it was built from, and the copyright notices and terms of what is built into
+#           it), which LICENSES.txt carries in place of those this build collects.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -79,7 +88,7 @@ build_bundle() {
     wait
     sort "$OBJ/status.txt" | grep FAIL || true
     echo "compiled: $(grep -c '^ok' "$OBJ/status.txt") ok, $(grep -c '^FAIL' "$OBJ/status.txt" || true) failed (logs in $OBJ)"
-    ! grep -q '^FAIL' "$OBJ/status.txt"
+    ! grep -q '^FAIL' "$OBJ/status.txt" || exit 1
 
     # IOGPU, private (no SDK has it): the device class's superclass is a link-time
     # dependency, bound two-level so dyld loads IOGPU with the bundle; compat's stub names it.
@@ -96,6 +105,24 @@ build_bundle() {
     : > "$B/wire-version-$WIRE"
     codesign --force --sign - "$B"
     echo "built $B (wire $WIRE)"
+    # The watch's: the same objects linked once more and marked as watchOS's. The watchOS SDK
+    # has no Metal, IOKit or IOSurface to build against; the watch's firmware has all three
+    # under the same names, less two constants of Metal that compat/watch defines.
+    local W=$GPU_OUT/bundle-watch/reims-graphics.bundle
+    rm -rf "$W"; mkdir -p "$W"
+    xcrun clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc -Os -Wall -Werror \
+        -c "$COMPAT/watch/RgfxWatchCompat.m" -o "$OBJ/watch-compat.obj"
+    xcrun clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc \
+        -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
+        -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
+        -F "$COMPAT" -framework IOGPU "$OBJ"/*.o "$OBJ/watch-compat.obj" -o "$W/reims-graphics.ios"
+    xcrun vtool -set-build-version watchos "${WATCHOS_MIN:-27.0}" "${WATCHOS_MIN:-27.0}" -replace \
+        -output "$W/reims-graphics" "$W/reims-graphics.ios"
+    rm "$W/reims-graphics.ios"
+    sed -e 's/MacOSX/WatchOS/' "$SRC/Info.plist" > "$W/Info.plist"
+    : > "$W/wire-version-$WIRE"
+    codesign --force --sign - "$W"
+    echo "built $W"
 }
 
 build_host() {
@@ -104,6 +131,9 @@ build_host() {
     if [ "$DEVICE" = ipad ]; then
         H=$GPU_OUT/host-ipad
         EXTRA_CXXFLAGS="-DIDROID_IPAD=1"
+    elif [ "$DEVICE" = ipadpro ]; then
+        H=$GPU_OUT/host-ipadpro
+        EXTRA_CXXFLAGS="-DIDROID_IPAD_PRO=1"
     fi
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
@@ -126,6 +156,131 @@ build_record() {
     echo "built $H/bin/record-device"
 }
 
+# Runs a command with its output in a log of its own, and that log's end on the terminal where it
+# fails: a CI run shows why, the log keeps the rest.
+logged() {
+    local log=$1
+    shift
+    "$@" > "$log" 2>&1 || {
+        tail -n 60 "$log"
+        echo "build-gpu.sh: failed: $1 (the whole output: $log)" >&2
+        return 1
+    }
+}
+
+build_driver() {
+    local D=$GPU_OUT/driver A=$GPU_OUT/adrenotools
+    mkdir -p "$D"
+    logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
+    logged "$A-ninja.log" ninja -C "$A"
+    for hook in main_hook hook_impl file_redirect_hook gsl_alloc_hook; do
+        "$NDK_BIN/llvm-strip" -o "$D/lib$hook.so" "$A/src/hook/lib$hook.so"
+    done
+    # The shim, its one symbol exported (the C++ runtime it links stays its own), named
+    # libvulkan.so.1: gpu-host.cpp (use_driver) says why.
+    "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+        -I "$GPU_SRC/libadrenotools/include" -c "$REPO/gpu/host/vulkan_shim.c" -o "$A/vulkan_shim.o"
+    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" \
+        -Wl,-soname,libvulkan.so.1 -Wl,--version-script,"$REPO/gpu/host/vulkan_shim.map" \
+        -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
+        -landroid -ldl -llog -static-libstdc++
+    "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
+    if [ -n "${TURNIP:-}" ]; then
+        if [ ! -s "${TURNIP_NOTICES:-}" ]; then
+            echo "TURNIP=$TURNIP needs TURNIP_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            exit 1
+        fi
+        cp "$TURNIP" "$D/libvulkan_freedreno.so"
+    else
+        build_turnip "$D"
+    fi
+    {
+        if [ -n "${TURNIP:-}" ]; then
+            echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
+            cat "$TURNIP_NOTICES"; echo
+        else
+            echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
+            cat "$GPU_SRC/mesa/docs/license.rst"; echo
+            turnip_notices
+        fi
+        echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
+        echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+    } > "$D/LICENSES.txt"
+    echo "built $D"
+}
+
+# The copyright notices of every source and header built into Turnip (each object's, as `ninja -t
+# deps` lists them), the licenses they name (SPDX) and those licenses' texts, out of Mesa's
+# licenses/ (MIT for most; Apache-2.0 for a few, some of them MIT as well; GPL-2.0 with the Linux
+# syscall note for a kernel interface header, which the note keeps out of the program it is used
+# in), and the terms of those that name none but carry their own (scripts/source-terms.py: MIT's
+# variants, and BSD's for xxHash and Berkeley SoftFloat).
+turnip_notices() {
+    local B=$GPU_OUT/mesa/build L=$GPU_SRC/mesa/licenses
+    local files
+    files=$( (cd "$B" && ninja -t deps) | awk '/^    /{print $1}' | sort -u | grep -v -e "^$NDK" -e '^/usr/')
+    echo "-- The copyright notices of the sources built into it:"
+    (cd "$B" && echo "$files" | xargs grep -h -i -E '^[[:space:]/*#;-]*copyright' 2>/dev/null) |
+        sed -E 's/^[[:space:]/*#;-]*//; s/[[:space:]]+$//' | sort -u
+    echo
+    echo "-- The licenses they name:"
+    (cd "$B" && echo "$files" | xargs grep -h -o -E 'SPDX-License-Identifier: *[A-Za-z0-9.+ ()-]+' 2>/dev/null) |
+        sed -E 's/SPDX-License-Identifier: *//; s/[[:space:]]+$//' | sort | uniq -c | sort -rn
+    echo
+    for text in MIT Apache-2.0 GPL-2.0-only exceptions/Linux-Syscall-Note; do
+        if [ ! -f "$L/$text" ]; then
+            echo "turnip_notices: Mesa has no $L/$text" >&2
+            exit 1
+        fi
+        echo "-- $text"; cat "$L/$text"; echo
+    done
+    echo "-- The terms of the sources that name no license but carry their own:"
+    (cd "$B" && echo "$files" | python3 "$REPO/scripts/source-terms.py")
+}
+
+# Turnip, Mesa's Vulkan driver for the Adreno, as an Android HAL module (what the system's loader
+# loads, here through libadrenotools) on KGSL, Qualcomm's kernel driver, the one Android
+# kernels have.
+# Built with -Dandroid-strict=false. By default Mesa on Android only advertises the KHR
+# extensions that the targeted Android release (platform-sdk-version) knows about. That rule is
+# for a system driver; this one is only ever loaded by gpu-host. With the filter on, Turnip hid
+# VK_KHR_maintenance8, metal2vulkan fell back to a 256-way switch for every texture sample at a
+# computed offset, and Mesa's compiler never finished cameracaptured's kernels, which froze the
+# screen (docs/gpu/adreno-740-turnip.md).
+build_turnip() {
+    local M=$GPU_OUT/mesa
+    mkdir -p "$M"
+    cat > "$M/cross.txt" <<CROSS
+[binaries]
+ar = '$NDK_BIN/llvm-ar'
+c = ['$NDK_BIN/aarch64-linux-android33-clang']
+cpp = ['$NDK_BIN/aarch64-linux-android33-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+c_ld = '$NDK_BIN/ld.lld'
+cpp_ld = '$NDK_BIN/ld.lld'
+strip = '$NDK_BIN/llvm-strip'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$M/no-pkgconfig', 'pkg-config']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'
+CROSS
+    [ -f "$M/build/build.ninja" ] || rm -rf "$M/build"
+    [ -d "$M/build" ] || logged "$M/setup.log" meson setup "$M/build" "$GPU_SRC/mesa" \
+        --cross-file "$M/cross.txt" -Dbuildtype=release -Db_ndebug=true -Dplatforms=android \
+        -Dplatform-sdk-version=33 -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
+        -Dgallium-drivers= -Dvideo-codecs= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+        -Degl=disabled -Dzstd=disabled -Dandroid-strict=false
+    # Setup is skipped for a build directory that exists, and one from before this option was
+    # added still has the filter: set the option there too.
+    logged "$M/configure.log" meson configure "$M/build" -Dandroid-strict=false
+    logged "$M/ninja.log" ninja -C "$M/build" src/freedreno/vulkan/libvulkan_freedreno.so
+    "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
+}
+
 [ $# -gt 0 ] || set -- lib bundle host
 for part in "$@"; do
     case "$part" in
@@ -133,6 +288,7 @@ for part in "$@"; do
         bundle) build_bundle ;;
         host) build_host ;;
         record) build_record ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record)" >&2; exit 2 ;;
+        driver) build_driver ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver)" >&2; exit 2 ;;
     esac
 done

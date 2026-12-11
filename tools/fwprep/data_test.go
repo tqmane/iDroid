@@ -237,8 +237,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex"]; !ok {
 		t.Fatalf("default MercuryPosterExtension was unexpectedly removed")
 	}
-	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; ok {
-		t.Fatalf("disabled PhotosPosterProvider was not removed from AppExtensions")
+	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
+		t.Fatalf("PhotosPosterProvider was removed from AppExtensions: a chosen poster needs its extension")
 	}
 	lds := got["LaunchDaemons"].(map[string]any)
 
@@ -249,9 +249,6 @@ func TestPruneLaunchdCache(t *testing.T) {
 
 	for _, removedKey := range []string{
 		"/System/Library/LaunchDaemons/com.apple.coreduetd.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
-		"/System/Library/LaunchDaemons/com.apple.studentd.plist",
-		"/System/Library/LaunchDaemons/com.apple.powerlog.extended.plist",
 	} {
 		if _, ok := lds[removedKey]; ok {
 			t.Fatalf("%s was not removed from LaunchDaemons", removedKey)
@@ -426,7 +423,7 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 		},
 	}
 
-	reg := buildRegistry(dt)
+	reg := buildRegistry(dt, false)
 	assertUniqueRegNodeIDs(t, reg)
 	assertIOMFBProps(t, reg)
 	bin1 := serializeRegistry(reg)
@@ -627,7 +624,7 @@ func TestRealDeviceTreesIfPresent(t *testing.T) {
 			t.Skipf("%s not present on this host", tc.path)
 		}
 		out := filepath.Join(t.TempDir(), "registry.bin")
-		if err := makeRegistry(tc.path, out); err != nil {
+		if err := makeRegistry(tc.path, out, false); err != nil {
 			t.Fatalf("%s makeRegistry: %v", tc.label, err)
 		}
 		b, err := os.ReadFile(out)

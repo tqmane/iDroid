@@ -8,7 +8,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(IDROID_IPAD "Build ikernel for iPad14,1 (iPadOS 27.2.1)" OFF)
-if(IDROID_IPAD)
+option(IDROID_IPAD_PRO "Build ikernel for iPad14,5 (iPadOS 27.2.1)" OFF)
+if(IDROID_IPAD_PRO)
+  add_compile_definitions(IDROID_IPAD_PRO=1)
+elseif(IDROID_IPAD)
   add_compile_definitions(IDROID_IPAD=1)
 endif()
 
@@ -23,11 +26,13 @@ add_executable(ikernel
   kernel/loader.cpp
   kernel/commpage.cpp
   kernel/path.cpp
+  kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
+  kernel/bsd_fd.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
