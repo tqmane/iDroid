@@ -127,6 +127,75 @@ static bool sliceHasValidCodeSignature(const uint8_t* slice, size_t len) {
   return false;
 }
 
+
+static void derAppendTLV(NSMutableData* dst, uint8_t tag, const void* body, size_t len) {
+  [dst appendBytes:&tag length:1];
+  if (len < 128) {
+    uint8_t b = (uint8_t)len;
+    [dst appendBytes:&b length:1];
+  } else if (len < 256) {
+    uint8_t hdr[2] = {0x81, (uint8_t)len};
+    [dst appendBytes:hdr length:2];
+  } else {
+    uint8_t hdr[3] = {0x82, (uint8_t)((len >> 8) & 0xff), (uint8_t)(len & 0xff)};
+    [dst appendBytes:hdr length:3];
+  }
+  if (len > 0) [dst appendBytes:body length:len];
+}
+
+static NSData* derUTF8(NSString* str) {
+  NSData* b = [str dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+  NSMutableData* out = [NSMutableData dataWithCapacity:b.length + 4];
+  derAppendTLV(out, 0x0c, b.bytes, b.length);
+  return out;
+}
+
+static NSData* derPair(NSString* key, NSData* valDer) {
+  NSMutableData* body = [NSMutableData data];
+  [body appendData:derUTF8(key)];
+  [body appendData:valDer];
+  NSMutableData* seq = [NSMutableData dataWithCapacity:body.length + 4];
+  derAppendTLV(seq, 0x30, body.bytes, body.length);
+  return seq;
+}
+
+// Encodes Apple CSSLOT_DER_ENTITLEMENTS (0xfade7172) for a third-party ad-hoc signed app.
+static NSData* buildDerEntitlementsBlob(NSString* ident) {
+  NSString* appId = [NSString stringWithFormat:@"IDROID0000.%@", ident];
+  uint8_t trueVal = 0xff;
+  NSMutableData* boolTrue = [NSMutableData data];
+  derAppendTLV(boolTrue, 0x01, &trueVal, 1);
+
+  NSData* kcgElem = derUTF8(appId);
+  NSMutableData* kcgSeq = [NSMutableData data];
+  derAppendTLV(kcgSeq, 0x30, kcgElem.bytes, kcgElem.length);
+
+  NSMutableData* pairs = [NSMutableData data];
+  [pairs appendData:derPair(@"application-identifier", derUTF8(appId))];
+  [pairs appendData:derPair(@"com.apple.developer.team-identifier", derUTF8(@"IDROID0000"))];
+  [pairs appendData:derPair(@"get-task-allow", boolTrue)];
+  [pairs appendData:derPair(@"keychain-access-groups", kcgSeq)];
+
+  NSMutableData* dict = [NSMutableData data];
+  derAppendTLV(dict, 0x31, pairs.bytes, pairs.length);
+
+  uint8_t verOne = 1;
+  NSMutableData* outerBody = [NSMutableData data];
+  derAppendTLV(outerBody, 0x02, &verOne, 1);
+  [outerBody appendData:dict];
+
+  NSMutableData* derPayload = [NSMutableData data];
+  derAppendTLV(derPayload, 0x30, outerBody.bytes, outerBody.length);
+
+  uint32_t blobLen = 8 + (uint32_t)derPayload.length;
+  NSMutableData* blob = [NSMutableData dataWithLength:blobLen];
+  uint8_t* p = (uint8_t*)blob.mutableBytes;
+  writeBE32(p + 0, 0xfade7172u);  // CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
+  writeBE32(p + 4, blobLen);
+  memcpy(p + 8, derPayload.bytes, derPayload.length);
+  return blob;
+}
+
 // Builds an ad-hoc signed thin ARM64 Mach-O from `slice` (len bytes), returning signed bytes
 // or nil if the file cannot be signed.
 static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString* ident) {
@@ -170,6 +239,12 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
       }
     } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
       sigCmdOff = off;
+    } else if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
+      const struct encryption_info_command_64* enc = (const struct encryption_info_command_64*)lc;
+      if (enc->cryptid != 0) {
+        NSLog(@"warning: Mach-O (%@) has FairPlay LC_ENCRYPTION_INFO_64 cryptid=%u (encrypted App Store IPA cannot execute without decryption)",
+              ident, enc->cryptid);
+      }
     }
     off += lc->cmdsize;
   }
@@ -211,14 +286,17 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
 
   bool addEnts = (mh->filetype == MH_EXECUTE);
   NSData* entsBlob = nil;
+  NSData* derEntsBlob = nil;
   if (addEnts) {
     NSString* xml = [NSString stringWithFormat:
         @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
          "<plist version=\"1.0\">\n<dict>\n"
-         "\t<key>application-identifier</key>\n\t<string>0000000000.%@</string>\n"
+         "\t<key>application-identifier</key>\n\t<string>IDROID0000.%@</string>\n"
+         "\t<key>com.apple.developer.team-identifier</key>\n\t<string>IDROID0000</string>\n"
          "\t<key>get-task-allow</key>\n\t<true/>\n"
-         "</dict>\n</plist>\n", ident];
+         "\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>IDROID0000.%@</string>\n\t</array>\n"
+         "</dict>\n</plist>\n", ident, ident];
     NSData* xmlBytes = [xml dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t ebLen = 8 + (uint32_t)xmlBytes.length;
     NSMutableData* eb = [NSMutableData dataWithLength:ebLen];
@@ -227,21 +305,25 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
     writeBE32(ep + 4, ebLen);
     memcpy(ep + 8, xmlBytes.bytes, xmlBytes.length);
     entsBlob = eb;
+    derEntsBlob = buildDerEntitlementsBlob(ident);
   }
 
-  uint32_t nSpecialSlots = addEnts ? 5 : 0;
-  uint32_t nCodeSlots = (codeLimit + 4095u) / 4096u;
+  const uint32_t pageShift = 14u;  // 16384-byte ARM64 iOS pages
+  const uint32_t pageSize = 1u << pageShift;
+  uint32_t nSpecialSlots = addEnts ? 7 : 0;
+  uint32_t nCodeSlots = (codeLimit + pageSize - 1u) / pageSize;
   uint32_t cdHeaderSize = 88;  // CS_CodeDirectory v0x20400 (execSegBase/Limit/Flags included)
   uint32_t identOff = cdHeaderSize;
   uint32_t hashesOff = (identOff + identLen + 15u) & ~15u;
   uint32_t hashOff = hashesOff + nSpecialSlots * 32u;
   uint32_t cdLen = hashOff + nCodeSlots * 32u;
 
-  uint32_t blobCount = addEnts ? 2 : 1;
+  uint32_t blobCount = addEnts ? 3 : 1;
   uint32_t sbHeaderSize = 12 + blobCount * 8;
   uint32_t cdOffsetInSB = (sbHeaderSize + 15u) & ~15u;
   uint32_t entsOffsetInSB = (cdOffsetInSB + cdLen + 15u) & ~15u;
-  uint32_t sbTotalLen = addEnts ? (entsOffsetInSB + (uint32_t)entsBlob.length) : (cdOffsetInSB + cdLen);
+  uint32_t derOffsetInSB = addEnts ? ((entsOffsetInSB + (uint32_t)entsBlob.length + 15u) & ~15u) : 0;
+  uint32_t sbTotalLen = addEnts ? (derOffsetInSB + (uint32_t)derEntsBlob.length) : (cdOffsetInSB + cdLen);
   uint32_t sigDataSize = (sbTotalLen + 15u) & ~15u;
 
   // Update __LINKEDIT and LC_CODE_SIGNATURE before hashing pages 0..codeLimit so page 0's
@@ -270,7 +352,10 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
   if (addEnts) {
     writeBE32(sb + 20, 5u);        // CSSLOT_ENTITLEMENTS
     writeBE32(sb + 24, entsOffsetInSB);
+    writeBE32(sb + 28, 7u);        // CSSLOT_DER_ENTITLEMENTS
+    writeBE32(sb + 32, derOffsetInSB);
     memcpy(sb + entsOffsetInSB, entsBlob.bytes, entsBlob.length);
+    memcpy(sb + derOffsetInSB, derEntsBlob.bytes, derEntsBlob.length);
   }
 
   uint8_t* cd = sb + cdOffsetInSB;
@@ -286,7 +371,7 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
   cd[36] = 32;                     // SHA-256 digest length
   cd[37] = 2;                      // CS_HASHTYPE_SHA256
   cd[38] = 0;                      // platform
-  cd[39] = 12;                     // 2^12 = 4096-byte pages
+  cd[39] = (uint8_t)pageShift;     // 2^14 = 16384-byte pages
   writeBE32(cd + 40, 0);           // spare2
   writeBE32(cd + 44, 0);           // scatterOffset
   writeBE32(cd + 48, 0);           // teamOffset
@@ -303,14 +388,15 @@ static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString*
 
   memcpy(cd + identOff, identCStr, identLen);
 
-  // Special slot -5 (entitlements hash) if entitlements were embedded.
+  // Special slots -5 (XML entitlements) and -7 (DER entitlements).
   if (addEnts) {
     CC_SHA256(entsBlob.bytes, (CC_LONG)entsBlob.length, cd + hashOff - 5 * 32);
+    CC_SHA256(derEntsBlob.bytes, (CC_LONG)derEntsBlob.length, cd + hashOff - 7 * 32);
   }
   // Code page hashes across [0, codeLimit).
   for (uint32_t p = 0; p < nCodeSlots; ++p) {
-    uint32_t pOff = p * 4096u;
-    uint32_t pLen = (codeLimit - pOff) < 4096u ? (codeLimit - pOff) : 4096u;
+    uint32_t pOff = p * pageSize;
+    uint32_t pLen = (codeLimit - pOff) < pageSize ? (codeLimit - pOff) : pageSize;
     CC_SHA256(buf + pOff, (CC_LONG)pLen, cd + hashOff + p * 32u);
   }
   return out;

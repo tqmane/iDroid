@@ -69,11 +69,12 @@ final class MotionSensors implements SensorEventListener {
             if (rate != null) manager.registerListener(motion, rate, at, handler);
             if (userAcceleration != null) manager.registerListener(motion, userAcceleration, at, handler);
         } else if (sensor == ORIENTATION) {
-            if (gravity == null) return;
-            if (micros[sensor] != 0) manager.unregisterListener(orientation);
             micros[sensor] = us;
             held = 0;
-            if (us != 0) manager.registerListener(orientation, gravity, SensorManager.SENSOR_DELAY_UI, handler);
+            if (us != 0) {
+                held = displayOrientation;
+                link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
+            }
         } else {
             if (sensors[sensor] == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(this, sensors[sensor]);
@@ -154,7 +155,24 @@ final class MotionSensors implements SensorEventListener {
     // a phone held for reading leans back a long way. Lying (0.9 g across the screen): face up
     // or down. In between: what it was.
     private final Sensor gravity;
+    private int displayOrientation = 1;  // UIDeviceOrientation synced to Android's display rotation
     private int held;  // what was sent last; 0: none since it was turned on
+
+    /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
+    synchronized void setDisplayQuarterTurns(int q) {
+        int orient;
+        switch (q & 3) {
+            case 1:  orient = 3; break;  // LandscapeLeft (90 deg CCW)
+            case 2:  orient = 2; break;  // PortraitUpsideDown (180 deg)
+            case 3:  orient = 4; break;  // LandscapeRight (90 deg CW)
+            default: orient = 1; break;  // Portrait
+        }
+        displayOrientation = orient;
+        if (micros[ORIENTATION] != 0 && held != orient) {
+            held = orient;
+            link.sensor(System.nanoTime(), ORIENTATION, orient, 0, 0);
+        }
+    }
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {

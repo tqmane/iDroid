@@ -72,7 +72,10 @@ final class GuestFiles {
             if (new File(jb, "Applications/Sileo.app/Sileo").exists() && stamp.isFile()) {
                 try {
                     String have = new String(readAll(stamp), StandardCharsets.UTF_8);
-                    if (want.equals(have)) return;
+                    if (want.equals(have)) {
+                        ensureSileoRuntimeDirs(root, jb);
+                        return;
+                    }
                 } catch (IOException ignored) {
                 }
             }
@@ -90,6 +93,7 @@ final class GuestFiles {
             try (OutputStream out = new FileOutputStream(stamp)) {
                 out.write(want.getBytes(StandardCharsets.UTF_8));
             }
+            ensureSileoRuntimeDirs(root, jb);
             Log.i(TAG, "installed Sileo and Procursus rootless bootstrap into " + jb);
         } catch (IOException e) {
             Log.w(TAG, "cannot install Sileo bootstrap", e);
@@ -317,6 +321,79 @@ final class GuestFiles {
                 if (r < 0) throw new EOFException("unexpected EOF while skipping tar data");
                 n -= r;
             }
+        }
+    }
+
+
+    /**
+     * Ensures Sileo / APT / dpkg runtime directories exist and are writable by mobile (uid 501),
+     * fixes legacy procursus.sources suite lines, and updates any container-installed Sileo
+     * giveMeRoot binary to a direct exec wrapper.
+     */
+    private static void ensureSileoRuntimeDirs(File root, File jb) {
+        String[] dirs = {
+            "var/lib/apt",
+            "var/lib/apt/lists",
+            "var/lib/apt/lists/partial",
+            "var/lib/apt/sileolists",
+            "var/lib/apt/sileolists/partial",
+            "var/cache/apt",
+            "var/cache/apt/archives",
+            "var/cache/apt/archives/partial",
+            "var/log/apt",
+            "etc/apt/sources.list.d",
+            "Library/dpkg",
+            "Library/dpkg/info",
+            "Library/dpkg/updates",
+            "Library/dpkg/triggers",
+            "tmp",
+        };
+        for (String rel : dirs) {
+            File dir = new File(jb, rel);
+            dir.mkdirs();
+            try {
+                Os.chmod(dir.getPath(), 0777);
+            } catch (Exception ignored) {
+            }
+        }
+        File procursus = new File(jb, "etc/apt/sources.list.d/procursus.sources");
+        if (procursus.isFile()) {
+            try {
+                String txt = new String(readAll(procursus), StandardCharsets.UTF_8);
+                if (txt.contains("Suites: iphoneos-arm64/1900")) {
+                    txt = txt.replace("Suites: iphoneos-arm64/1900", "Suites: 1900");
+                    try (OutputStream out = new FileOutputStream(procursus)) {
+                        out.write(txt.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        byte[] wrapper = "#!/var/jb/bin/sh\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
+        File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
+        writeGiveMeRootWrapper(jbGmr, wrapper);
+        File appsDir = new File(root, "private/var/containers/Bundle/Application");
+        File[] containers = appsDir.listFiles();
+        if (containers != null) {
+            for (File cDir : containers) {
+                File gmr = new File(cDir, "Sileo.app/giveMeRoot");
+                if (gmr.exists()) writeGiveMeRootWrapper(gmr, wrapper);
+            }
+        }
+    }
+
+    private static void writeGiveMeRootWrapper(File file, byte[] wrapper) {
+        if (!file.getParentFile().isDirectory()) return;
+        try {
+            if (file.isFile() && file.length() == wrapper.length) {
+                byte[] existing = readAll(file);
+                if (Arrays.equals(existing, wrapper)) return;
+            }
+            try (OutputStream out = new FileOutputStream(file)) {
+                out.write(wrapper);
+            }
+            Os.chmod(file.getPath(), 0755);
+        } catch (Exception ignored) {
         }
     }
 

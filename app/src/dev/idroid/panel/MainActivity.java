@@ -3,6 +3,8 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.res.Configuration;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -34,6 +36,14 @@ public final class MainActivity extends Activity {
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private HomeReady homeReady;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { }
+        @Override public void onDisplayRemoved(int displayId) { }
+        @Override public void onDisplayChanged(int displayId) {
+            if (panel != null) panel.syncRotation();
+        }
+    };
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
@@ -62,6 +72,7 @@ public final class MainActivity extends Activity {
             finish();
             return;
         }
+        displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
@@ -261,8 +272,16 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (panel != null) panel.syncRotation();
+    }
+
+    @Override
     protected void onStart() {
         super.onStart();
+        if (displayManager != null) displayManager.registerDisplayListener(displayListener, volumeHandler);
+        if (panel != null) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();
@@ -377,6 +396,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (camera != null) { camera.close(); camera = null; }
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);

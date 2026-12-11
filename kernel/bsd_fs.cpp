@@ -214,13 +214,16 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
-    static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
+#ifndef __ANDROID__
+    static std::atomic<bool> g_ficlone_unsupported{false};
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
       if (ioctl(out, 0x40049409 /*FICLONE*/, in) == 0) cloned = true;
-      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS ||
+               errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
+#endif
     if (!cloned) {
       off_t left = st.st_size;
       while (left > 0 && !e) {
@@ -835,7 +838,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       d::apply_guest_mode(st, fd >= 0 ? nullptr : hp, fd, follow);
       int k = n == B_fchownat ? 2 : 1;
       uint32_t uid = static_cast<uint32_t>(a[k]), gid = static_cast<uint32_t>(a[k + 1]);
-      if (proc::cred().euid != 0 && ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
+      bool in_jb = (fd < 0 && (strstr(hp, "/private/var/jb/") != nullptr || strstr(hp, "/var/jb/") != nullptr));
+      if (!in_jb && proc::cred().euid != 0 && ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }

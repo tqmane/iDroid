@@ -27,7 +27,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:screenOrientation="portrait"
+            android:screenOrientation="fullUser"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -44,12 +44,12 @@
             android:label="@string/settings_title"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:taskAffinity="dev.idroid.panel.settings"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="fullUser" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="fullUser" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

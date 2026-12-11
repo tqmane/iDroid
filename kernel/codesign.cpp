@@ -192,11 +192,15 @@ Sys csops(Ctx&, const uint64_t* a) {
   uint64_t uaddr = a[2], usize = a[3];
   char gpath[256];
   if (!proc::path_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
+  const bool is_user_app = strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+                           strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
   switch (ops) {
-    case 0: {  // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,
-               // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
-               // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
-      uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
+    case 0: {  // STATUS: platform binaries carry full platform flags; third-party user apps
+               // must NOT carry CS_PLATFORM_BINARY / CS_DYLD_PLATFORM / CS_REQUIRE_LV so dyld
+               // allows loading their embedded third-party frameworks and dylibs.
+      uint32_t flags = is_user_app
+          ? (0x1 | 0x2 | 0x4000 | 0x20000000)  // CS_VALID | CS_ADHOC | CS_ENTITLEMENTS_VALIDATED | CS_SIGNED
+          : (0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000);
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }
@@ -229,6 +233,9 @@ Sys csops(Ctx&, const uint64_t* a) {
         const char* base = strrchr(gpath, '/');
         id = base && base[1] ? base + 1 : gpath;
       }
+      if (!id[0] && ops == 14 && is_user_app) {
+        id = "IDROID0000";
+      }
       if (!id[0]) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);
       uint32_t idlen = static_cast<uint32_t>(strlen(id)) + 1, len = idlen + 8;
@@ -240,8 +247,8 @@ Sys csops(Ctx&, const uint64_t* a) {
       memcpy(reinterpret_cast<uint8_t*>(uaddr) + 8, id, idlen);
       return Sys::ok();
     }
-    case 17: {  // VALIDATION_CATEGORY: platform
-      uint32_t cat = 1;
+    case 17: {  // VALIDATION_CATEGORY: platform (1) for system, development (3) for user apps
+      uint32_t cat = is_user_app ? 3 : 1;
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &cat, 4);
       return Sys::ok();
     }

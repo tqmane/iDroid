@@ -120,19 +120,21 @@ bool local(uint32_t id, Local* out) {
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // IOSurface reports dimensions in pixels, even when one element stores a tile.
+// Always round row strides to 64 bytes (matching RgfxIOSurface placeInPlace alignment on Adreno)
+// even when a client such as PencilKit, VideoToolbox, or CoreGraphics specifies an unaligned stride.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
                  uint64_t& stride, uint64_t& size) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
-  if (!stride) {
-    uint64_t row_bytes;
-    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
-  }
-  uint64_t extent;
+  uint64_t row_bytes = 0;
+  if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
+  uint64_t base_stride = std::max(stride, row_bytes);
+  if (base_stride > UINT64_MAX - 63) return false;
+  stride = align(base_stride, 64);
+  uint64_t extent = 0;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (!size) size = extent;
-  return extent <= size;
+  if (size < extent) size = extent;
+  return true;
 }
 
 // Fills in what the creator left out, the way IOSurface derives it.
@@ -140,6 +142,11 @@ bool layout(Props& p) {
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
+  if (p.pixel_format == 0x62336138 && !p.plane_count) {  // 'b3a8' (2-plane 10-bit XR + 8-bit alpha)
+    p.plane_count = 2;
+    p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
+    p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
+  }
   bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
                   p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
   if (biplanar && !p.plane_count) {
@@ -153,18 +160,25 @@ bool layout(Props& p) {
     uint64_t at = 0;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
+      if (!pl.width) pl.width = p.width;
+      if (!pl.height) pl.height = p.height;
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      if (!pl.bytes_per_element) {
+        if (p.pixel_format == 0x62336138) {
+          pl.bytes_per_element = (i == 0) ? 4 : 1;
+        } else {
+          pl.bytes_per_element = 1;
+        }
+      }
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
                        pl.bytes_per_row, pl.size)) return false;
-      if (!pl.offset && i) pl.offset = align(at, 64);
+      pl.offset = (i == 0) ? align(pl.offset, 64) : align(std::max(pl.offset, at), 64);
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
-    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
+    if (p.alloc_size < at) p.alloc_size = at;
+    p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
     if (!p.bytes_per_element) {
@@ -437,6 +451,36 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
            (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
       return 0;
     }
+    case 1: {  // release(id)
+      if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
+      Local l;
+      if (!local(id, &l)) return kIOReturnNotFound;
+      detach(id);
+      drop_global(id);
+      return 0;
+    }
+    case 2: case 3: {  // lock / unlock fallback when called via externalMethod instead of trap
+      uint32_t id = 0, options = 0;
+      if (struct_in.size() >= 8) {
+        memcpy(&id, struct_in.data(), 4);
+        memcpy(&options, struct_in.data() + 4, 4);
+      } else if (!in.empty()) {
+        id = static_cast<uint32_t>(in[0]);
+        if (in.size() >= 2) options = static_cast<uint32_t>(in[1]);
+      } else {
+        return kIOReturnBadArgument;
+      }
+      Local l;
+      if (!local(id, &l)) return kIOReturnNotFound;
+      const bool read_only = (options & 1) != 0;
+      if (selector == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      const uint32_t seed = (selector == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      if (!out.empty()) out[0] = seed;
+      struct_out.resize(4);
+      memcpy(struct_out.data(), &seed, 4);
+      return 0;
+    }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
@@ -496,7 +540,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      uint32_t seed = (index == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
@@ -567,6 +611,31 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 void cpu_reads(uint32_t id) {
   Local l;
   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+}
+
+void bump_seed(uint32_t id) {
+  Local l;
+  if (local(id, &l)) {
+    word(l, kStSeed)->fetch_add(1, std::memory_order_acq_rel);
+    return;
+  }
+  Props p;
+  bool in_ram;
+  uint64_t ram_at;
+  {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (!s) return;
+    s->refs++;
+    p = s->p;
+    in_ram = s->in_ram;
+    ram_at = s->ram_at;
+  }
+  if (attach(id, p.alloc_size, false, &l, in_ram, ram_at)) {
+    word(l, kStSeed)->fetch_add(1, std::memory_order_acq_rel);
+    detach(id);
+  }
+  drop_global(id);
 }
 
 }  // namespace idroid::iosurface

@@ -86,7 +86,7 @@ if [ ! -f "$APT_SOURCES_D/procursus.sources" ]; then
     cat > "$APT_SOURCES_D/procursus.sources" << 'EOF'
 Types: deb
 URIs: https://apt.procurs.us/
-Suites: iphoneos-arm64/1900
+Suites: 1900
 Components: main
 EOF
 fi
@@ -115,6 +115,24 @@ fi
 exit 0
 EOF
     chmod 0755 "$JB/usr/bin/uicache"
+fi
+
+# 5b. Pre-create APT / Sileo state directories with 0777 so mobile (uid 501) can sync repos
+#     and update lists/cache without setuid-root, and replace giveMeRoot with a direct exec
+#     wrapper because Sileo.app runs from /private/var/containers/Bundle/Application/<UUID>
+#     where the stock giveMeRoot parent-path check and setuid(0) fail.
+for d in var/lib/apt/lists/partial var/lib/apt/sileolists/partial var/cache/apt/archives/partial var/log/apt tmp; do
+    mkdir -p "$JB/$d"
+done
+chmod 0777 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/partial" \
+           "$JB/var/lib/apt/sileolists" "$JB/var/lib/apt/sileolists/partial" \
+           "$JB/var/cache/apt" "$JB/var/cache/apt/archives" "$JB/var/cache/apt/archives/partial" \
+           "$JB/var/log/apt" "$JB/etc/apt/sources.list.d" "$JB/Library/dpkg" \
+           "$JB/Library/dpkg/info" "$JB/Library/dpkg/updates" "$JB/Library/dpkg/triggers" "$JB/tmp" 2>/dev/null || true
+
+if [ -f "$JB/Applications/Sileo.app/giveMeRoot" ]; then
+    printf '#!/var/jb/bin/sh\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
+    chmod 0755 "$JB/Applications/Sileo.app/giveMeRoot"
 fi
 
 # 6. On macOS, ensure Sileo's main binary carries ad-hoc XML+DER signature if unsigned.
