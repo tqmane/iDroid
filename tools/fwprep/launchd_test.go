@@ -108,17 +108,16 @@ func TestEnsureOwnJobsNoCache(t *testing.T) {
 	}
 }
 
-func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
+func TestPruneLaunchdKeepsWidgetAndNetworkServices(t *testing.T) {
 	keptOnDemand := []string{
 		"com.apple.chronod",
-	}
-	prunedBlockers := []string{
 		"com.apple.linkd",
 		"com.apple.siriappintentsd",
 		"com.apple.remoteappintentsd",
 		"com.apple.liveactivitiesd",
 		"com.apple.symptomsd",
 	}
+	prunedBlockers := []string{}
 	lds := map[string]any{}
 	for _, label := range append(append([]string{}, keptOnDemand...), prunedBlockers...) {
 		lds["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
@@ -152,7 +151,10 @@ func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	preDisabled := map[string]any{"com.apple.chronod": true}
+	preDisabled := map[string]any{}
+	for _, label := range keptOnDemand {
+		preDisabled[label] = true
+	}
 	if err := writePlist(filepath.Join(dir, "disabled.plist"), preDisabled); err != nil {
 		t.Fatal(err)
 	}
@@ -167,8 +169,10 @@ func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
 	if _, err := plist.Unmarshal(raw, &after); err != nil {
 		t.Fatal(err)
 	}
-	if _, still := after["com.apple.chronod"]; still {
-		t.Error("com.apple.chronod remained in disabled.plist")
+	for _, label := range keptOnDemand {
+		if _, still := after[label]; still {
+			t.Errorf("%s remained in disabled.plist", label)
+		}
 	}
 	for _, label := range prunedBlockers {
 		if after[label] != true {

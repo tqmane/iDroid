@@ -264,6 +264,11 @@ var launchdDisabledLabels = []string{
 //	com.apple.chronod: WidgetKit's timelines. Without it no widget has an entry to draw, and
 //	the Home Screen's and Today View's widgets stay blank (the GPU is not the cause: SwiftUI's
 //	RenderBox draws them on the CPU, RB_DISABLE_GPU=1). Started on demand only (no RunAtLoad).
+//	com.apple.liveactivitiesd, com.apple.linkd, com.apple.siriappintentsd and
+//	com.apple.remoteappintentsd are the AppIntents services widgets need to resolve their
+//	controls and timelines; without them widget extensions either hang until chronod's
+//	watchdog or crash while constructing a nil intent reference. com.apple.symptomsd is the
+//	reachability broker CFNetwork asks before WebKit starts useful networking.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -271,6 +276,11 @@ var launchdReenabledLabels = []string{
 	"com.apple.dasd",
 	"com.apple.assistantd",
 	"com.apple.chronod",
+	"com.apple.liveactivitiesd",
+	"com.apple.linkd",
+	"com.apple.siriappintentsd",
+	"com.apple.remoteappintentsd",
+	"com.apple.symptomsd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -393,6 +403,9 @@ func pruneLaunchdDoc(doc map[string]any) {
 		disabled := make(map[string]bool, len(launchdDisabledLabels))
 		for _, l := range launchdDisabledLabels {
 			disabled[l] = true
+		}
+		for _, l := range launchdReenabledLabels {
+			delete(disabled, l)
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
