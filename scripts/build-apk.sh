@@ -301,7 +301,10 @@ else
   require_or_warn "no $GPU_HOST_DIR or build/gpu/bundle: the app will draw on the CPU"
 fi
 
-if [ ! -f build/android/fwprep ] && command -v go >/dev/null; then
+# fwprep carries the firmware-member table, so a stale build silently rejects a newly
+# added target even when the APK's downloader fetched it correctly. Go's cache makes a
+# no-change rebuild cheap; always tie the packaged binary to the current source.
+if command -v go >/dev/null; then
   scripts/build-fwprep.sh android
 fi
 if [ -f build/android/fwprep ]; then
