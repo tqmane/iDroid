@@ -79,6 +79,21 @@ if [ -f "$DPKG_DIR/status" ] && ! grep -q '^Package: org\.coolstar\.sileo$' "$DP
     } >> "$DPKG_DIR/status"
 fi
 
+# 3b. Record virtual system packages expected by Procursus/Chariz/Havoc dependencies.
+if [ -f "$DPKG_DIR/status" ]; then
+    append_virtual_pkg() {
+        local pkg="$1" ver="$2" desc="$3"
+        if ! grep -qxF "Package: ${pkg}" "$DPKG_DIR/status"; then
+            printf '\nPackage: %s\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n'                 "$pkg" "$ver" "$desc" >> "$DPKG_DIR/status"
+        fi
+    }
+    append_virtual_pkg "firmware" "27.2.1" "Virtual iOS firmware version package"
+    append_virtual_pkg "cy+os.ios" "27.2.1" "Virtual iOS operating system package"
+    append_virtual_pkg "cy+cpu.arm64" "0" "Virtual arm64 CPU architecture package"
+    append_virtual_pkg "org.swift.libswift" "5.0" "Virtual Swift runtime package"
+    append_virtual_pkg "libkrw0-plugin" "1.0" "Virtual libkrw plugin placeholder"
+fi
+
 # 4. Ensure default rootless APT sources include Procursus and Chariz/Havoc if absent.
 APT_SOURCES_D="$JB/etc/apt/sources.list.d"
 mkdir -p "$APT_SOURCES_D"

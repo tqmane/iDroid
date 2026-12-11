@@ -1294,20 +1294,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_madvise: {
       // MADV_ZERO (11): exactly [addr, addr+len) reads as zeroes afterwards (xzm relies
       // on it). Whole host pages inside the range are dropped (anonymous private memory
-      // comes back zero); the rest is cleared by hand.
+      // comes back zero); the rest is cleared through copy_out so PROT_NONE or unmapped
+      // guard pages (e.g. WebKit bmalloc) never trigger a host SIGSEGV.
       if (a[2] == 11 && a[1]) {
         uint64_t lo = a[0], hi = a[0] + a[1];
         if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
+        auto zero_guest = [](uint64_t dst, uint64_t n) {
+          static const uint8_t zeros[65536] = {};
+          while (n) {
+            const size_t chunk = static_cast<size_t>((n < sizeof zeros ? n : sizeof zeros));
+            if (!copy_out(dst, zeros, chunk)) break;
+            dst += chunk;
+            n -= chunk;
+          }
+        };
         memobj::prepare_write(lo, a[1]);
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
         if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
+          uint8_t probe = 0;
+          const bool dropped = madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) == 0;
+          const bool readable = copy_in(&probe, plo, 1);
+          if (readable && (!dropped || probe != 0))
+            zero_guest(plo, phi - plo);
+          if (plo > lo) zero_guest(lo, plo - lo);
+          if (hi > phi) zero_guest(phi, hi - phi);
         } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          zero_guest(lo, a[1]);
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how

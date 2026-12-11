@@ -1023,12 +1023,14 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
     const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+    const bool b3a8 = lay.pixel_format == 0x62336138 && lay.plane_count == 2 &&
+                      lay.planes[0].bytes_per_element == 4;  // RGB10A8_2P_XR10 (iPad Pro swapchain)
     const uint64_t bpp = rgba16f ? 8 : 4;
     const uint64_t row_bytes = uint64_t{w} * bpp;
     uint64_t tail_rows = 0;
     const bool valid_layout =
-        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        w && h && w <= 8192 && h <= 8192 && (rgba16f || b3a8 || lay.bytes_per_element == 4) &&
+        (lay.plane_count == 0 || b3a8) && lay.element_width == 1 && lay.element_height == 1 &&
         lay.bytes_per_row >= row_bytes &&
         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;

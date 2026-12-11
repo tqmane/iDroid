@@ -369,6 +369,7 @@ final class GuestFiles {
             } catch (IOException ignored) {
             }
         }
+        ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
         byte[] wrapper = "#!/var/jb/bin/sh\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
         File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
         writeGiveMeRootWrapper(jbGmr, wrapper);
@@ -379,6 +380,35 @@ final class GuestFiles {
                 File gmr = new File(cDir, "Sileo.app/giveMeRoot");
                 if (gmr.exists()) writeGiveMeRootWrapper(gmr, wrapper);
             }
+        }
+    }
+
+    private static void ensureSileoVirtualPackages(File statusFile) {
+        if (!statusFile.isFile()) return;
+        try {
+            String txt = new String(readAll(statusFile), StandardCharsets.UTF_8);
+            String[][] pkgs = {
+                {"firmware", "27.2.1", "Virtual iOS firmware version package"},
+                {"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
+                {"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
+                {"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
+                {"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
+            };
+            StringBuilder add = new StringBuilder();
+            for (String[] pkg : pkgs) {
+                if (!txt.contains("Package: " + pkg[0] + "\n")) {
+                    add.append("\nPackage: ").append(pkg[0])
+                       .append("\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: ")
+                       .append(pkg[1])
+                       .append("\nDescription: ").append(pkg[2]).append("\n");
+                }
+            }
+            if (add.length() > 0) {
+                try (OutputStream out = new FileOutputStream(statusFile, true)) {
+                    out.write(add.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (IOException ignored) {
         }
     }
 

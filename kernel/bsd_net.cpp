@@ -877,15 +877,21 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
+      // Network.framework / NSURLSession retries QUIC (UDP:443) path migration
+      // indefinitely without NECP flow registrations, stalling Cloudflare-fronted
+      // HTTPS clients (Sileo, WebKit, etc.) until timeout/offline. Let TCP win.
+      if (!e) {
+        uint16_t port = 0;
+        if (dst.storage.ss_family == AF_INET)
+          port = reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port;
+        else if (dst.storage.ss_family == AF_INET6)
+          port = reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port;
+        if (port == htons(443)) {
+          int type;
+          socklen_t length = sizeof type;
+          if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
+            e = d::err(ENETUNREACH);
+        }
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
