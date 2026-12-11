@@ -75,6 +75,8 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
+  uint64_t dyld_info_addr;         // dyld's all_image_info in this process, or 0
+  uint64_t dyld_info_size;
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
 };
@@ -250,6 +252,15 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  *addr = p->dyld_info_addr;
+  *size = p->dyld_info_size;
+  return true;
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -312,6 +323,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  {
+    shm::Hold h(g->lock);
+    self().dyld_info_addr = dyld.dyld_info_addr;
+    self().dyld_info_size = dyld.dyld_info_size;
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {

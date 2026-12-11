@@ -46,6 +46,8 @@ int32_t ppid_of(int32_t pid);
 inline constexpr int32_t kProcessGroup = 1;
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
+// dyld's all_image_info location in a live process (false: no such process).
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 int32_t host_pid_of(int32_t pid);  // -1: no such process
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.

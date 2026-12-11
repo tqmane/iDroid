@@ -15,6 +15,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +62,30 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+
+// process_vm_* give a failure instead of the SIGSEGV a plain dereference raises when a
+// guest madvise range covers an unmapped hole. MADV_ZERO is common on WebKit/JavaScriptCore
+// paths whose VM layout does not exactly match XNU's, so a raw byte probe can kill the whole
+// process inside ikernel before the guest ever sees an error.
+bool safe_read_byte(uint64_t addr, uint8_t* value) {
+  iovec local{value, 1}, remote{reinterpret_cast<void*>(addr), 1};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == 1;
+}
+
+void safe_zero_range(uint64_t addr, uint64_t len) {
+  alignas(64) static const uint8_t zeros[4096] = {};
+  uint64_t end = addr + len;
+  while (addr < end) {
+    uint64_t n = std::min<uint64_t>(sizeof zeros - (addr & 4095), end - addr);
+    iovec local{const_cast<uint8_t*>(zeros), n}, remote{reinterpret_cast<void*>(addr), n};
+    ssize_t written = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
+    if (written <= 0) {
+      addr = (addr + 4096) & ~4095ull;
+      continue;
+    }
+    addr += static_cast<uint64_t>(written);
+  }
+}
 
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
@@ -1220,13 +1245,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memobj::prepare_write(lo, a[1]);
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
         if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
+          uint8_t first = 0;
+          bool dropped = madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) == 0;
+          bool verified = dropped && safe_read_byte(plo, &first) && first == 0;
+          if (!verified) safe_zero_range(plo, phi - plo);
+          safe_zero_range(lo, plo - lo);
+          safe_zero_range(phi, hi - phi);
         } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          safe_zero_range(lo, a[1]);
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how

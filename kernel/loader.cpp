@@ -589,6 +589,20 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint64_t vmaddr = rd<uint64_t>(c + 24) + slide, vmsize = rd<uint64_t>(c + 32);
       uint64_t fileoff = rd<uint64_t>(c + 40), filesize = rd<uint64_t>(c + 48);
       uint32_t initprot = rd<uint32_t>(c + 60);
+      if (filetype == 7) {
+        uint32_t nsects = rd<uint32_t>(c + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= size; ++s) {
+          const uint8_t* sect = c + 72 + s * 80;
+          char sectname[17] = {}, segname[17] = {};
+          memcpy(sectname, sect, 16);
+          memcpy(segname, sect + 16, 16);
+          if (!strcmp(sectname, "__all_image_info") &&
+              (!strcmp(segname, "__DATA") || !strcmp(segname, "__DATA_CONST"))) {
+            out->dyld_info_addr = rd<uint64_t>(sect + 32) + slide;
+            out->dyld_info_size = rd<uint64_t>(sect + 40);
+          }
+        }
+      }
       if (vmsize && vmaddr >= vm::kGuestLo) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
         uint64_t mapped = 0;
