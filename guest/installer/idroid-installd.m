@@ -506,6 +506,10 @@ static void configureBootstrapPackages(void) {
 }
 
 static void removeLegacyIrisinRegistration(LSApplicationWorkspace* ws) {
+  // Skip the container lookup entirely once no Irisin payload remains: on this firmware a
+  // lookup for a bundle id that has never been registered aborts the caller instead of
+  // returning nil, which killed the installer right after the home-ready pass.
+  if (access("/private/var/jb/Applications/irisin.app/Info.plist", R_OK) != 0) return;
   NSError* err = nil;
   NSURL* bundle = nil;
   @try {
