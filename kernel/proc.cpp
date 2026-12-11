@@ -330,10 +330,15 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     // /usr/lib/dyld is only the loader image here. The dyld that owns the process's
     // all-image state is the one prelinked into the shared cache; reporting the
     // standalone section makes clients follow pointers into its unused reservation.
-    if (!loader::cache_dyld_info(&info_addr, &info_size)) {
+    bool from_cache = loader::cache_dyld_info(&info_addr, &info_size);
+    if (!from_cache) {
       info_addr = dyld.dyld_info_addr;
       info_size = dyld.dyld_info_size;
     }
+    static std::atomic<bool> s_dyld_info_logged{false};
+    if (!s_dyld_info_logged.exchange(true, std::memory_order_relaxed))
+      logf("ikernel: dyld all-image info %#llx+%#llx (%s)", (unsigned long long)info_addr,
+           (unsigned long long)info_size, from_cache ? "shared cache" : "standalone dyld");
     shm::Hold h(g->lock);
     self().dyld_info_addr = info_addr;
     self().dyld_info_size = info_size;
