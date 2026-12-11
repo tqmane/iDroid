@@ -934,6 +934,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
+    case B_pipe2: {
+      // Darwin's pipe2(fildes, flags) passes flags in a[1] and returns the pair in x0/x1
+      // just like pipe(2); libsystem_kernel stores them into fildes in user space.
+      int flags = static_cast<int>(a[1]);
+      if (flags & ~(d::O_NONBLOCK_ | d::O_CLOEXEC_ | d::O_CLOFORK_)) {
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
+      int lflags = ((flags & d::O_NONBLOCK_) ? O_NONBLOCK : 0) |
+                   ((flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
+      int fds[2];
+      if (pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
+      return true;
+    }
     case B_poll: case B_poll_nocancel: {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);

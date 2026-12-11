@@ -1092,6 +1092,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       return host(dup2(from, to));
     }
+    case B_dup3: {
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]);
+      if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
+      if (from == to) return Sys::fail(d::EINVAL_);
+      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+        kevent::fd_closed(to);
+        net_fd_closed(to);
+      }
+      return host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+    }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;
