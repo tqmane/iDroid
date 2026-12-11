@@ -200,6 +200,8 @@ final class MotionSensors implements SensorEventListener {
             }
             if (now == held) return;
             held = now;
+            android.util.Log.i("iDroid", "orientation " + now + ": gravity " + x + " " + y + " " + z
+                    + (landscapeNatural ? " (landscape-natural)" : ""));
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
         }
 

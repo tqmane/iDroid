@@ -61,7 +61,15 @@ final class Kernel {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         panelPort = savedPort(c);  // of a system an earlier app process booted
-        if (panelAnswers()) return State.RUNNING;
+        if (panelAnswers()) {
+            // A system that outlives the app that booted it still runs that app's kernel:
+            // an update is no update until it boots again. Its stamp is the booting app's;
+            // another's means the kernel, the guest's drivers and the GPU's host are the
+            // old ones whatever this binary says.
+            if (lines(bootStampFile(c)).equals(java.util.Collections.singletonList(apkBinaryStamp(c))))
+                return State.RUNNING;
+            android.util.Log.i("iDroid", "the running system is another version's: booting again");
+        }
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -110,6 +118,7 @@ final class Kernel {
                     .start();
             panelPort = port;
             savePort(c, port);
+            writeStamp(c);
             app = c.getApplicationContext();
             BootService.start(c);  // foreground: Android does not reclaim iOS's processes
             Log.i(TAG, "booted: " + ikernel);
@@ -314,6 +323,18 @@ final class Kernel {
     /** The port the device's running system was booted with: kept for a later app process. */
     private static File portFile(Context c) {
         return new File(home(c), "panel.port");
+    }
+
+    private static File bootStampFile(Context c) {
+        return new File(home(c), "booted.stamp");
+    }
+
+    private static void writeStamp(Context c) {
+        try (java.io.FileWriter w = new java.io.FileWriter(bootStampFile(c))) {
+            w.write(apkBinaryStamp(c) + "\n");
+        } catch (IOException e) {
+            // The next boot reads none and boots again: safe, at one boot's cost.
+        }
     }
 
     private static int savedPort(Context c) {
