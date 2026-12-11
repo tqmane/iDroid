@@ -33,6 +33,7 @@
 #include "signals.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::iokit {
 namespace {
 
@@ -2196,6 +2197,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
       }
+      logf("ikernel: HID queue opened by pid %d (%s) usagePage=%#x usage=%#x", getpid(), g_exe_path,
+           h->usage_page, h->usage);
       replay_orientation_if_ready(*h);
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
