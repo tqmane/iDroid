@@ -209,6 +209,20 @@ void restore_metal_compositor() {
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+  // On M2 iPad Pro (iPad14,5, universal-buffer-compression == true), QuartzCore's
+  // swapchain format selector (0x18434d020) forces 2-plane 10-bit XR10 ('b3a8')
+  // before reaching the CAEnableDeepFramebuffer check at 0x18434d128, causing
+  // severe Adreno slowdown (13-21 FPS), HDR white-out, and landscape blend glitches.
+  // Turn tbz w0, #0, #0x18434d128 into an unconditional b #0x18434d128 so
+  // CAEnableDeepFramebuffer: false selects 8-bit BGRA on iPad Pro just like iPhone 14.
+  constexpr uint64_t kBypassDeepFbCheck = 0x18434d118;
+  constexpr uint32_t kTbzToDeepFbCheck = 0x36000080;  // tbz w0, #0, #0x18434d128
+  constexpr uint32_t kBranchToDeepFb = 0x14000004;    // b   #0x18434d128
+  if (vm::range_in_guest(kBypassDeepFbCheck, 4) &&
+      *reinterpret_cast<uint32_t*>(kBypassDeepFbCheck) == kTbzToDeepFbCheck) {
+    if (!vm::write_code(kBypassDeepFbCheck, &kBranchToDeepFb, 4))
+      fatal("cache code at %#llx: %s", (unsigned long long)kBypassDeepFbCheck, strerror(errno));
+  }
 }
 
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the

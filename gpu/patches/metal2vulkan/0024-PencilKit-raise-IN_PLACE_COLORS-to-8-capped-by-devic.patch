@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:33:43 +0000
+Subject: [PATCH] PencilKit: raise IN_PLACE_COLORS to 8 (capped by device) and
+ split TRIANGLE_STRIP fetch draws
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     |  34 ++--
+ crates/metal2vulkan-runtime/src/bound.rs      |   3 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  13 +-
+ crates/metal2vulkan-runtime/src/pass.rs       |   2 +-
+ crates/metal2vulkan-runtime/src/render.rs     |   3 +
+ .../src/render_encoder.rs                     | 151 ++++++++++++++----
+ .../metal2vulkan-runtime/src/render_pass.rs   |  30 ++--
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |   2 +-
+ crates/metal2vulkan/src/pipeline/link.rs      |   2 +-
+ 9 files changed, 173 insertions(+), 67 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index b23a0e640..9c6ce5ea3 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -382,7 +382,7 @@ impl Arrays {
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, planes, inputs): (bool, bool, u32),
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+@@ -1118,7 +1118,7 @@ impl Made {
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, planes, inputs): (bool, bool, u32),
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings();
+         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
+@@ -1158,10 +1158,10 @@ impl Made {
+             }?;
+         }
+         // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
+-        if inputs {
++        if inputs > 0 {
+             // SAFETY: the device is live.
+             let made = unsafe {
+-                with_inputs_layout(|info| {
++                with_inputs_layout_of(inputs, |info| {
+                     supported(device, info, INPUT_ATTACHMENT_SET)?;
+                     device
+                         .create_descriptor_set_layout(info, None)
+@@ -1387,15 +1387,25 @@ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+ /// inputs alone (`crate::render_pass`). Input attachments are not updated after bind: a pass
+ /// writes its set before its first draw that reads it, and its command buffer keeps the set until
+ /// it retires (`crate::bound`).
++#[allow(dead_code)]
+ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
+-    let bindings: [_; IN_PLACE_COLORS as usize] = std::array::from_fn(|binding| {
+-        vk::DescriptorSetLayoutBinding::default()
+-            .binding(binding as u32)
+-            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+-            .descriptor_count(1)
+-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+-    });
+-    let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; IN_PLACE_COLORS as usize];
++    with_inputs_layout_of(IN_PLACE_COLORS, f)
++}
++
++pub(crate) fn with_inputs_layout_of<R>(
++    count: u32,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
++    let bindings: Vec<_> = (0..count)
++        .map(|binding| {
++            vk::DescriptorSetLayoutBinding::default()
++                .binding(binding)
++                .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
++                .descriptor_count(1)
++                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
++        })
++        .collect();
++    let flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; count as usize];
+     let mut binding_flags =
+         vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+     let info = vk::DescriptorSetLayoutCreateInfo::default()
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index d452ac7c6..0d2549ecc 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -57,7 +57,6 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use ash::vk;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+-use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ /// The sets of a pool.
+@@ -99,7 +98,7 @@ impl Kind {
+             ),
+             Kind::Inputs => (
+                 vk::DescriptorType::INPUT_ATTACHMENT,
+-                IN_PLACE_COLORS,
++                core.in_place_colors,
+                 (core.arrays.inputs_layout()).expect("a device that takes input sets has set 3"),
+             ),
+         }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 960f43237..15e8a94f6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -287,6 +287,8 @@ pub(crate) struct Core {
+     /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
+     /// so a draw's reads answer its own earlier fragments as Metal's do.
+     pub(crate) raster_order: bool,
++    /// Number of in-place input attachment bindings on set 3 (`0` when `feedback_loop`).
++    pub(crate) in_place_colors: u32,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -842,7 +844,13 @@ impl Device {
+         let planes = translator.profile().second_planes();
+         // A device without the attachment feedback loop reads a colour attachment at the
+         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
+-        let inputs = !capabilities.feedback_loop;
++        let inputs = if capabilities.feedback_loop {
++            0
++        } else {
++            metal2vulkan::pipeline::IN_PLACE_COLORS
++                .min(properties.properties.limits.max_per_stage_descriptor_input_attachments)
++                .min(properties.properties.limits.max_descriptor_set_input_attachments)
++        };
+         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
+         // queues' family, its push limit holds the window, and its limits the second-plane array
+         // where `planes`.
+@@ -1011,6 +1019,7 @@ impl Device {
+             calibrated,
+             feedback_loop: capabilities.feedback_loop,
+             raster_order: capabilities.raster_order,
++            in_place_colors: inputs,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+@@ -1825,7 +1834,7 @@ unsafe fn objects(
+     device: &ash::Device,
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+-    (window, buffers, planes, inputs): (u32, bool, bool, bool),
++    (window, buffers, planes, inputs): (u32, bool, bool, u32),
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 1520ed1f2..fd1f5e85b 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1346,7 +1346,7 @@ impl Pass {
+         // of one subpass takes, as its subpass's own input attachment in a pass of the own inputs
+         // form, and the same in one of the no inputs form (`crate::render_pass`).
+         if !core.feedback_loop {
+-            let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
++            let bound = core.in_place_colors as usize;
+             for t in pass.colors.iter_mut().take(bound).flatten() {
+                 if crate::render_pass::own_input(t) {
+                     t.layout = vk::ImageLayout::GENERAL;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 5aa73fe8a..85ca5b0a7 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2003,6 +2003,9 @@ fn lowered_content(
+         inputs.two_plane_handles = chroma.plane_handles;
+     }
+     if let Some(inputs) = keys.fragment_inputs.as_mut() {
++        inputs
++            .input_attachments
++            .retain(|&color, _| color < core.in_place_colors);
+         inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
+         inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
+         inputs.srgb_storage = encoded(Stage::Fragment, srgb[1]);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d2d1e5347..351a6c818 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -143,7 +143,7 @@ use metal2vulkan::metal::{
+     TriangleFillMode, Winding,
+ };
+ use metal2vulkan::pipeline::{
+-    in_place_word, PrecisionNote, Stage, INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
++    in_place_word, PrecisionNote, Stage, INPUT_ATTACHMENT_SET, IN_PLACE,
+ };
+ use std::sync::atomic::Ordering::Relaxed;
+ use std::sync::Arc;
+@@ -2550,8 +2550,9 @@ impl RenderCommandEncoder {
+             // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
+             // where the pass renders it as its own input, in the general layout it renders it in;
+             // the others stay unwritten, as no read takes them (a partially bound binding).
++            let in_place_bound = core.in_place_colors as usize;
+             let mut infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
+-                .take(IN_PLACE_COLORS as usize)
++                .take(in_place_bound)
+                 .enumerate()
+                 .filter_map(|(color, t)| {
+                     let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
+@@ -2563,7 +2564,7 @@ impl RenderCommandEncoder {
+                 .collect();
+             let metal = self.pass.colors.len();
+             for (j, t) in self.pass.planes.iter().enumerate() {
+-                if metal + j >= IN_PLACE_COLORS as usize {
++                if metal + j >= in_place_bound {
+                     break;
+                 }
+                 if crate::render_pass::own_input(t) {
+@@ -3629,37 +3630,88 @@ impl RenderCommandEncoder {
+         // Restart before the list to store and reload the attachments. On Adreno 750 this
+         // avoids black edges on in-place reads, without copying attachments per triangle.
+         // Skip draws whose shaders can observe the split or whose results prevent it.
++        let is_list = topology == vk::PrimitiveTopology::TRIANGLE_LIST;
++        let is_strip = topology == vk::PrimitiveTopology::TRIANGLE_STRIP;
++        let planes_in_place = draws.planes_fetched.is_empty()
++            || (draws.planes_fetched.iter()).all(|&c| {
++                let Some(Some(t)) = self.pass.colors.get(c as usize) else {
++                    return false;
++                };
++                let hazard = t.texture.hazard_id();
++                (self.pass.planes.iter().enumerate()).any(|(j, p)| {
++                    p.texture.hazard_id() == hazard
++                        && self.pass.colors.len() + j < self.core.in_place_colors as usize
++                        && crate::render_pass::own_input(p)
++                })
++            });
+         let separate_fetch_triangles = self.own_inputs()
+             && !self.core.raster_order
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+             && !self.results.has_segment()
+-            && topology == vk::PrimitiveTopology::TRIANGLE_LIST
++            && (is_list || is_strip)
+             && !restart
+             && instances.is_some_and(|[count, _]| count == 1)
+             && !draws.in_place_colors.is_empty()
+-            && draws.planes_fetched.is_empty()
++            && planes_in_place
+             && !draws.patches
+             && !draws.reads_primitive_id
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
+         if separate_fetch_triangles {
++            let set_strip_step_winding = |enc: &mut Self, saved: Winding, odd: bool| {
++                let want = match (saved, odd) {
++                    (w, false) => w,
++                    (Winding::Clockwise, true) => Winding::CounterClockwise,
++                    (Winding::CounterClockwise, true) => Winding::Clockwise,
++                };
++                if enc.winding != want {
++                    enc.winding = want;
++                    enc.dirty |= FRONT;
++                }
++            };
+             match call {
+-                Call::Direct { vertex_start, vertex_count }
+-                    if !draws.reads_draw_bases
+-                        && vertex_count > 3
+-                        && vertex_count.is_multiple_of(3)
+-                        && vertex_start.checked_add(vertex_count).is_some() =>
++                Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } if !draws.reads_draw_bases
++                    && vertex_count > 3
++                    && (!is_list || vertex_count.is_multiple_of(3))
++                    && vertex_start.checked_add(vertex_count).is_some() =>
+                 {
+                     self.order_fetch_split()?;
+-                    for offset in (0..vertex_count).step_by(3) {
+-                        self.draw(
+-                            (topology, restart),
+-                            Call::Direct {
+-                                vertex_start: vertex_start + offset,
+-                                vertex_count: 3,
+-                            },
+-                            instances,
+-                        )?;
++                    if is_list {
++                        for offset in (0..vertex_count).step_by(3) {
++                            self.draw(
++                                (topology, restart),
++                                Call::Direct {
++                                    vertex_start: vertex_start + offset,
++                                    vertex_count: 3,
++                                },
++                                instances,
++                            )?;
++                        }
++                    } else {
++                        let saved_winding = self.winding;
++                        let mut res = Ok(());
++                        for step in 0..(vertex_count - 2) {
++                            set_strip_step_winding(self, saved_winding, step & 1 == 1);
++                            res = self.draw(
++                                (topology, restart),
++                                Call::Direct {
++                                    vertex_start: vertex_start + step,
++                                    vertex_count: 3,
++                                },
++                                instances,
++                            );
++                            if res.is_err() {
++                                break;
++                            }
++                        }
++                        if self.winding != saved_winding {
++                            self.winding = saved_winding;
++                            self.dirty |= FRONT;
++                        }
++                        res?;
+                     }
+                     return Ok(());
+                 }
+@@ -3667,27 +3719,56 @@ impl RenderCommandEncoder {
+                     index_count,
+                     indices,
+                     base_vertex,
+-                } if index_count > 3 && index_count.is_multiple_of(3) =>
++                } if index_count > 3 && (!is_list || index_count.is_multiple_of(3)) =>
+                 {
+                     let size = match indices.index_type {
+                         IndexType::UInt16 => 2,
+                         IndexType::UInt32 => 4,
+                     };
+                     self.order_fetch_split()?;
+-                    for offset in (0..index_count).step_by(3) {
+-                        let indices = IndexBuffer {
+-                            offset: indices.offset + u64::from(offset) * size,
+-                            ..indices
+-                        };
+-                        self.draw(
+-                            (topology, restart),
+-                            Call::Indexed {
+-                                index_count: 3,
+-                                indices,
+-                                base_vertex,
+-                            },
+-                            instances,
+-                        )?;
++                    if is_list {
++                        for offset in (0..index_count).step_by(3) {
++                            let indices = IndexBuffer {
++                                offset: indices.offset + u64::from(offset) * size,
++                                ..indices
++                            };
++                            self.draw(
++                                (topology, restart),
++                                Call::Indexed {
++                                    index_count: 3,
++                                    indices,
++                                    base_vertex,
++                                },
++                                instances,
++                            )?;
++                        }
++                    } else {
++                        let saved_winding = self.winding;
++                        let mut res = Ok(());
++                        for step in 0..(index_count - 2) {
++                            set_strip_step_winding(self, saved_winding, step & 1 == 1);
++                            let indices = IndexBuffer {
++                                offset: indices.offset + u64::from(step) * size,
++                                ..indices
++                            };
++                            res = self.draw(
++                                (topology, restart),
++                                Call::Indexed {
++                                    index_count: 3,
++                                    indices,
++                                    base_vertex,
++                                },
++                                instances,
++                            );
++                            if res.is_err() {
++                                break;
++                            }
++                        }
++                        if self.winding != saved_winding {
++                            self.winding = saved_winding;
++                            self.dirty |= FRONT;
++                        }
++                        res?;
+                     }
+                     return Ok(());
+                 }
+@@ -4831,7 +4912,7 @@ impl RenderCommandEncoder {
+         if shared.next().is_some() {
+             return None;
+         }
+-        let color = (self.pass.colors.iter().take(IN_PLACE_COLORS as usize))
++        let color = (self.pass.colors.iter().take(self.core.in_place_colors as usize))
+             .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
+         let a = &target.attachment;
+         let d = texture.descriptor();
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 41b5a11b5..4fde41028 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -55,7 +55,6 @@ use crate::error::Error;
+ use crate::pass::{Pass, Target};
+ use crate::reaper::{Free, Job};
+ use ash::vk;
+-use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::sync::{Arc, Mutex, Weak};
+ 
+ /// The most render pass objects the device keeps for its recent passes.
+@@ -133,22 +132,27 @@ impl Shape {
+     /// The object a pipeline of `form` is made against, of the own inputs form where `inputs`,
+     /// else of the no inputs form: its attachments loaded and stored, the colours of the own
+     /// inputs form in the general layout, and the rest in the attachment layout.
++    #[cfg(test)]
+     pub(crate) fn of(form: &Form, inputs: bool) -> Shape {
++        Self::of_bound(form, inputs.then_some(4))
++    }
++
++    pub(crate) fn of_bound(form: &Form, bound: Option<usize>) -> Shape {
+         let mut attachments = Vec::new();
+         let ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+-        let layout = match inputs {
+-            true => vk::ImageLayout::GENERAL,
+-            false => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+-        };
+-        let colors: Vec<Option<u32>> = (form.colors.iter())
+-            .map(|&format| {
++        let colors: Vec<Option<u32>> = (form.colors.iter().enumerate())
++            .map(|(i, &format)| {
++                let layout = match bound.is_some_and(|b| i < b) {
++                    true => vk::ImageLayout::GENERAL,
++                    false => vk::ImageLayout::ATTACHMENT_OPTIMAL,
++                };
+                 (format != vk::Format::UNDEFINED).then(|| {
+                     attachments.push(Described::color(format, form.samples, ops, layout));
+                     attachments.len() as u32 - 1
+                 })
+             })
+             .collect();
+-        let inputs = inputs.then(|| colors[..colors.len().min(IN_PLACE_COLORS as usize)].to_vec());
++        let inputs = bound.map(|b| colors[..colors.len().min(b)].to_vec());
+         let format = match form.depth {
+             vk::Format::UNDEFINED => form.stencil,
+             depth => depth,
+@@ -507,7 +511,7 @@ impl RenderPasses {
+             return Ok(held);
+         }
+         compat.retain(|c| c.object.strong_count() > 0);
+-        let made = Shape::of(form, inputs).make(core)?;
++        let made = Shape::of_bound(form, inputs.then_some(core.in_place_colors as usize)).make(core)?;
+         compat.push(Compat {
+             form: form.clone(),
+             inputs,
+@@ -577,8 +581,8 @@ pub(crate) fn own_input(t: &Target) -> bool {
+ 
+ /// Whether `pass` renders through the own inputs form: each colour attachment (including any
+ /// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
+-pub(crate) fn own_inputs(pass: &Pass) -> bool {
+-    let bound = IN_PLACE_COLORS as usize;
++pub(crate) fn own_inputs(core: &Core, pass: &Pass) -> bool {
++    let bound = core.in_place_colors as usize;
+     let metal = pass.colors.len();
+     let colors_ok = (pass.colors.iter().take(bound)).flatten().all(own_input);
+     let planes_ok = (pass.planes.iter().enumerate())
+@@ -800,8 +804,8 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         )
+     });
+     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+-    let inputs = own_inputs(pass);
+-    let bound = colors.len().min(IN_PLACE_COLORS as usize);
++    let inputs = own_inputs(core, pass);
++    let bound = colors.len().min(core.in_place_colors as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+     let mut kept = lock(&passes.kept);
+     let shape = Shape {
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index ecc34d18a..c8946e479 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -272,7 +272,7 @@ mod on_device {
+             // SAFETY: the device is live and made at the floor.
+             let buffers = core.translator.profile().binds_kernel_buffers();
+             let planes = core.translator.profile().second_planes();
+-            let inputs = !core.feedback_loop;
++            let inputs = core.in_place_colors;
+             let made = (buffers, planes, inputs);
+             let second = unsafe { Arrays::new(&core.device, &counters, made) }
+                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 67921404c..45a0609fb 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -944,7 +944,7 @@ pub const INPUT_ATTACHMENT_SET: u32 = 3;
+ /// (`VariantKey::input_attachments`): colours 0 to 3. Four is Vulkan's least
+ /// `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments`, so every device
+ /// holds them and no limit decides it; a colour past them is read as without the input.
+-pub const IN_PLACE_COLORS: u32 = 4;
++pub const IN_PLACE_COLORS: u32 = 8;
+ 
+ /// Bit 31 of a word a consumer pushes for an in-place read (`StageInterface::in_place_colors`,
+ /// `StageInterface::in_place_textures`): set, the read takes the input attachment of its colour
+-- 
+2.39.5
+

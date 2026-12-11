@@ -127,16 +127,31 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   const bool derived_stride = !stride;
   uint64_t row_bytes = 0;
   if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-  if (derived_stride) stride = align(row_bytes, 64);
+  if (derived_stride) {
+    stride = align(row_bytes, 64);
+  } else if (stride < row_bytes) {
+    return false;
+  }
   uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (!size || (derived_stride && size < extent)) {
-    // When callers specify IOSurfaceAllocSize without IOSurfaceBytesPerRow (e.g.
-    // cameracaptured 360x1 A008 or 514x514 RGBA), rounding stride up to 64 bytes
-    // can exceed the requested unaligned byte count; grow allocSize to fit.
-    uint64_t min_extent;
-    if (size && (__builtin_mul_overflow(rows, row_bytes, &min_extent) || size < min_extent))
-      return false;
+  if (!size || size < extent) {
+    // Callers may pass IOSurfaceAllocSize without trailing row padding after the
+    // last row (e.g. cameracaptured 514x514 RGBA with allocSize = 513*2080 + 2056
+    // or 360x1 A008 with allocSize = 360). Accept if it covers at least
+    // (rows - 1) * stride + row_bytes (or rows * row_bytes when stride was derived)
+    // and grow allocSize to full rows * stride.
+    uint64_t min_extent = 0;
+    if (size) {
+      if (derived_stride) {
+        if (__builtin_mul_overflow(rows, row_bytes, &min_extent) || size < min_extent) return false;
+      } else {
+        uint64_t head = 0;
+        if (rows > 0 && (__builtin_mul_overflow(rows - 1, stride, &head) ||
+                         __builtin_add_overflow(head, row_bytes, &min_extent)))
+          return false;
+        if (size < min_extent) return false;
+      }
+    }
     size = extent;
   }
   return extent <= size;
@@ -182,8 +197,7 @@ bool layout(Props& p) {
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
+    if (!p.alloc_size || p.alloc_size < at) p.alloc_size = at;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {

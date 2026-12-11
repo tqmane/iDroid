@@ -239,6 +239,36 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+uint32_t thread_info(int32_t flavor, int32_t* out, uint32_t cap) {
+  memset(out, 0, cap * 4);
+  switch (flavor) {
+    case 3: {  // THREAD_BASIC_INFO (10 integer_t = 40 bytes)
+      int32_t v[10] = {};
+      v[5] = 1;  // policy = POLICY_TIMESHARE
+      v[6] = 1;  // run_state = TH_STATE_RUNNING
+      uint32_t n = cap < 10 ? cap : 10;
+      memcpy(out, v, n * 4);
+      return n;
+    }
+    case 10:  // THREAD_SCHED_TIMESHARE_INFO (5 integer_t)
+    case 11: {  // THREAD_SCHED_RR_INFO (5 integer_t)
+      int32_t v[5] = {63 /*max_priority*/, 31 /*base_priority*/, 31 /*cur_priority*/, 0, 0};
+      uint32_t n = cap < 5 ? cap : 5;
+      memcpy(out, v, n * 4);
+      return n;
+    }
+    case 12: {  // THREAD_SCHED_FIFO_INFO (4 integer_t)
+      int32_t v[4] = {63 /*max_priority*/, 31 /*base_priority*/, 0, 0};
+      uint32_t n = cap < 4 ? cap : 4;
+      memcpy(out, v, n * 4);
+      return n;
+    }
+    default:
+      ILOG(kMissing, "thread_info flavor %d: zeroes", flavor);
+      return cap > 32 ? 32 : cap;
+  }
+}
+
 
 }  // namespace
 
@@ -680,6 +710,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
+    case gen::MIG_thread_info: {
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t cnt = arg<uint32_t>(rq, 4);
+      if (cnt > 32) cnt = 32;  // THREAD_INFO_MAX
+      uint32_t got = thread_info(flavor, buf, cnt);
+      uint8_t payload[4 + 32 * 4];
+      memcpy(payload, &got, 4);
+      memcpy(payload + 4, buf, got * 4);
+      n = r.simple(KERN_SUCCESS, payload, 4 + got * 4);
       return 0;
     }
     case gen::MIG_thread_policy_get: {
