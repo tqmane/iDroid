@@ -20,8 +20,9 @@
 //   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
 //     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the portrait panel);
-//   device orientation & gravity: u32 'IDOR', u32 usage (1 portrait, 2 portrait_upside_down,
-//     3 landscape_left, 4 landscape_right), i32 gx, i32 gy, i32 gz (IOFixed 16.16 in G's);
+//   device orientation & gravity: u32 'IDOR', u32 Apple motion orientation usage (0x65
+//     portrait, 0x66 upside down, 0x67/0x68 landscape, 0x69/0x6a face up/down),
+//     i32 gx, i32 gy, i32 gz (IOFixed 16.16 in G's);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.

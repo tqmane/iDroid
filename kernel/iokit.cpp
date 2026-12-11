@@ -1235,7 +1235,7 @@ std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
-struct { uint32_t usage; int32_t gx, gy, gz; uint32_t seq; uint64_t accel_ts; } g_last_orient{1, 0, -64225, -9830, 0, 0};
+struct { uint32_t usage; int32_t gx, gy, gz; uint32_t seq; uint64_t accel_ts; } g_last_orient{0x65, 0, -64225, -9830, 0, 0};
 
 // The service of a node (made on first use), or of a usage page / usage pair. Lock held.
 HidService* hid_service(int node) {
@@ -1683,7 +1683,7 @@ void start_motion_stream() {
 }
 
 void emit_device_orientation(HidService& d, uint32_t usage, int32_t = 0, int32_t = 0, int32_t = 0) {
-  if (usage < 1 || usage > 6) return;
+  if (usage < 0x64 || usage > 0x6a) return;  // kHIDUsage_AppleVendorMotion_DeviceOrientation*
   struct {
     HidEventHeader h;
     HidOrientationEventData e;
@@ -2499,7 +2499,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             q.h.event_count = 1;
             q.e.size = sizeof q.e;
             q.e.type = 10;
-            q.e.orientation.usage = g_last_orient.usage ? g_last_orient.usage : 1;
+            q.e.orientation.usage = g_last_orient.usage ? g_last_orient.usage : 0x65;
             q.e.orientation_type = 1;
             ev.resize(sizeof q);
             memcpy(ev.data(), &q, sizeof q);

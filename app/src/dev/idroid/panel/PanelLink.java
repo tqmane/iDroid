@@ -52,6 +52,8 @@ final class PanelLink {
     private int quarterTurns;
     private volatile boolean haveGravity;
     private volatile int gravityX, gravityY, gravityZ;
+    private int orientationCandidate, orientationShown;
+    private long orientationSinceNanos;
     private Thread reader, writer;
 
     PanelLink(Listener listener) {
@@ -113,46 +115,67 @@ final class PanelLink {
         return Math.round(metersPerSecondSquared / 9.80665f * 65536.0f);
     }
 
+    // IOHID device-orientation usages on Apple's motion page (0x64-0x6a): ambiguous,
+    // portrait, upside down, landscape left/right, face up/down.
+    private static final int HID_ORIENT_PORTRAIT = 0x65;
+    private static final int HID_ORIENT_UPSIDE_DOWN = 0x66;
+    private static final int HID_ORIENT_LANDSCAPE_LEFT = 0x67;
+    private static final int HID_ORIENT_LANDSCAPE_RIGHT = 0x68;
+    private static final int HID_ORIENT_FACE_UP = 0x69;
+    private static final int HID_ORIENT_FACE_DOWN = 0x6a;
+    private static final long HID_ORIENT_HOLD_NS = 300_000_000L;
+
+    private static int fallbackOrientationUsage(int q) {
+        switch (q & 3) {
+            case 1: return HID_ORIENT_LANDSCAPE_LEFT;
+            case 2: return HID_ORIENT_UPSIDE_DOWN;
+            case 3: return HID_ORIENT_LANDSCAPE_RIGHT;
+            default: return HID_ORIENT_PORTRAIT;
+        }
+    }
+
     private static ByteBuffer orientationPacket(int q) {
         // Fallback before Android's gravity sensor reports: nearly upright, tilted enough
         // that flat-table hysteresis does not ignore it.
         final int g = 64225, z = -9830;
-        int usage, gx, gy;
+        int gx, gy;
         switch (q & 3) {
-            case 1:  // device turned 90 deg CCW (top on left): UIDeviceOrientationLandscapeLeft (3)
-                usage = 3; gx = -g; gy = 0;
-                break;
-            case 2:  // upside down: UIDeviceOrientationPortraitUpsideDown (2)
-                usage = 2; gx = 0; gy = g;
-                break;
-            case 3:  // device turned 90 deg CW (top on right): UIDeviceOrientationLandscapeRight (4)
-                usage = 4; gx = g; gy = 0;
-                break;
-            default: // upright: UIDeviceOrientationPortrait (1)
-                usage = 1; gx = 0; gy = -g;
-                break;
+            case 1: gx = -g; gy = 0; break;
+            case 2: gx = 0; gy = g; break;
+            case 3: gx = g; gy = 0; break;
+            default: gx = 0; gy = -g; break;
         }
-        return orientationPacket(usage, gx, gy, z);
+        return orientationPacket(fallbackOrientationUsage(q), gx, gy, z);
     }
 
-    private static ByteBuffer orientationVectorPacket(int q, int gx, int gy, int gz) {
+    private ByteBuffer orientationVectorPacket(int q, int gx, int gy, int gz) {
         int ax = Math.abs(gx), ay = Math.abs(gy), az = Math.abs(gz);
-        int usage;
-        if (ay >= ax && ay * 2 >= az) {
-            usage = gy < 0 ? 1 : 2;
-        } else if (ax > ay && ax * 2 >= az) {
-            usage = gx < 0 ? 3 : 4;
+        boolean wasFace = orientationCandidate == HID_ORIENT_FACE_UP
+                || orientationCandidate == HID_ORIENT_FACE_DOWN;
+        int candidate;
+        if (az > (wasFace ? 52429 : 58982)) {
+            // Enter face up/down at 0.9 g and leave it below 0.8 g.
+            candidate = gz < 0 ? HID_ORIENT_FACE_UP : HID_ORIENT_FACE_DOWN;
+        } else if (ay > ax + 16384) {
+            candidate = gy < 0 ? HID_ORIENT_PORTRAIT : HID_ORIENT_UPSIDE_DOWN;
+        } else if (ax > ay + 16384) {
+            candidate = gx < 0 ? HID_ORIENT_LANDSCAPE_LEFT : HID_ORIENT_LANDSCAPE_RIGHT;
         } else {
-            // Nearly flat: the gravity vector is ambiguous, so keep the display's last
-            // orientation instead of oscillating between portrait and landscape.
-            switch (q & 3) {
-                case 1: usage = 3; break;
-                case 2: usage = 2; break;
-                case 3: usage = 4; break;
-                default: usage = 1; break;
-            }
+            candidate = orientationCandidate != 0 ? orientationCandidate : fallbackOrientationUsage(q);
         }
-        return orientationPacket(usage, gx, gy, gz);
+
+        long now = System.nanoTime();
+        if (orientationCandidate == 0) {
+            orientationCandidate = candidate;
+            orientationShown = candidate;
+            orientationSinceNanos = now;
+        } else if (candidate != orientationCandidate) {
+            orientationCandidate = candidate;
+            orientationSinceNanos = now;
+        } else if (candidate != orientationShown && now - orientationSinceNanos >= HID_ORIENT_HOLD_NS) {
+            orientationShown = candidate;
+        }
+        return orientationPacket(orientationShown, gx, gy, gz);
     }
 
     private static ByteBuffer orientationPacket(int usage, int gx, int gy, int gz) {
