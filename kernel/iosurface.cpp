@@ -529,6 +529,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // linear-pixel implementation does not have
       if (struct_in.size() < 28) return kIOReturnBadArgument;
       return 0;
+    case 58:  // iOS 27.2 firmware spelling
     case 61: {  // query transaction list(id, serialized-out, capacity, first, write-kind)
       if (in.size() != 5) return kIOReturnBadArgument;
       const uint32_t id = static_cast<uint32_t>(in[0]);
