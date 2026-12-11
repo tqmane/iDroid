@@ -170,9 +170,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /**
      * Updates physical device orientation from Android's gravity sensor (0..359 deg clockwise).
-     * When Android auto-rotate is enabled, Display.getRotation() drives both the surface transform
-     * and iOS HID orientation in lockstep so they never diverge. When Android auto-rotate is locked
-     * (e.g. via Rotation Control), the gravity sensor still rotates iOS inside the fixed window.
+     * The gravity sensor always tracks the physical device so iOS can rotate inside a fixed
+     * window (Rotation Control); Display.getRotation() still drives the surface transform.
      */
     void onPhysicalOrientationChanged(int degrees) {
         if (degrees < 0 || degrees >= 360) return;
