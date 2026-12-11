@@ -49,7 +49,26 @@ final class MotionSensors implements SensorEventListener {
         gravity = sensors[ACCELEROMETER];
         thread.start();
         handler = new Handler(thread.getLooper());
+        // A tablet whose natural orientation is landscape (most Android tablets) has its
+        // sensor axes fixed in that frame: x to the landscape's right, y to its top. iOS's
+        // panel is portrait, and the frames differ by a quarter turn, which read as the
+        // device forever held sideways: the home screen rotated on a tablet held upright.
+        android.view.WindowManager wm = (android.view.WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        int rotation = wm.getDefaultDisplay().getRotation();
+        boolean wide = dm.widthPixels > dm.heightPixels;
+        landscapeNatural = (rotation == android.view.Surface.ROTATION_0 || rotation == android.view.Surface.ROTATION_180) == wide;
     }
+
+    // Whether this device's natural orientation is landscape: its sensor axes are a quarter
+    // turn from the iOS panel's, and every vector is remapped before it goes over the link.
+    private final boolean landscapeNatural;
+
+    // The vector in the iOS frame's terms. Upright, gravity is x in a landscape-natural
+    // frame and y in the panel's: x' = -y, y' = x, z unchanged (both right-handed frames).
+    private float mx(float x, float y) { return landscapeNatural ? -y : x; }
+    private float my(float x, float y) { return landscapeNatural ? x : y; }
 
     private Sensor first(int type, int otherwise) {
         Sensor s = manager.getDefaultSensor(type);
@@ -102,9 +121,10 @@ final class MotionSensors implements SensorEventListener {
         // monotonic one (System.nanoTime), which stops while the phone sleeps.
         long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
         Sensor s = e.sensor;
-        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -v[0] / G, -v[1] / G, -v[2] / G);
-        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, v[0], v[1], v[2]);
-        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, v[0], v[1], v[2]);
+        float x = mx(v[0], v[1]), y = my(v[0], v[1]), z = v[2];
+        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -x / G, -y / G, -z / G);
+        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, x, y, z);
+        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, x, y, z);
     }
 
     @Override
@@ -121,13 +141,17 @@ final class MotionSensors implements SensorEventListener {
         @Override
         public void onSensorChanged(SensorEvent e) {
             if (e.sensor == rate) {
-                System.arraycopy(e.values, 0, lastRate, 0, 3);
+                lastRate[0] = mx(e.values[0], e.values[1]);
+                lastRate[1] = my(e.values[0], e.values[1]);
+                lastRate[2] = e.values[2];
                 rateTime = e.timestamp;
                 return;
             }
             if (e.sensor == userAcceleration) {
                 // iOS's is in g, and the acceleration itself (Android's is the force).
-                for (int i = 0; i < 3; ++i) lastAcceleration[i] = -e.values[i] / G;
+                lastAcceleration[0] = -mx(e.values[0], e.values[1]) / G;
+                lastAcceleration[1] = -my(e.values[0], e.values[1]) / G;
+                lastAcceleration[2] = -e.values[2] / G;
                 accelerationTime = e.timestamp;
                 return;
             }
@@ -159,7 +183,7 @@ final class MotionSensors implements SensorEventListener {
         @Override
         public void onSensorChanged(SensorEvent e) {
             // iOS's acceleration, in g: gravity reads -1 along the way down.
-            float x = -e.values[0] / G, y = -e.values[1] / G, z = -e.values[2] / G;
+            float x = -mx(e.values[0], e.values[1]) / G, y = -my(e.values[0], e.values[1]) / G, z = -e.values[2] / G;
             float g = (float) Math.sqrt(x * x + y * y + z * z);
             if (g < 0.8f || g > 1.2f) return;  // moving, not held still
             int now = held;

@@ -208,6 +208,7 @@ void restore_metal_compositor() {
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+  logf("ikernel: the window server's Metal compositor is back");
 }
 
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
@@ -541,6 +542,12 @@ void map_shared_cache(const char* guest_dir) {
     // alone). The file is the fallback for caches with a patch list of their own (a watch's).
     restore_metal_compositor();
     restore_replaced_words(host);
+  } else {
+    static bool said = [] {
+      logf("ikernel: no GPU host at cache load: the window server stays on the CPU");
+      return true;
+    }();
+    (void)said;
   }
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
