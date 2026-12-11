@@ -184,7 +184,7 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431db6b1f80 100644
+index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..281774ea9d94f782ac9b7e2fc4ee6fdf0673c678 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
 @@ -2607,7 +2607,7 @@ impl Device {
@@ -196,6 +196,31 @@ index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431
      pub(crate) fn set_quiesce_within(&self, within: Duration) {
          *self.shared.quiesce_within.lock() = within;
      }
+@@ -2854,6 +2854,24 @@ impl<'a> QueueClaim<'a> {
+ }
+ 
+ impl CompleteAnswer {
++    /// Android's host can release this source early only after a window draw has read it.
++    /// The control-ring sequence number identifies the present even across a host timeout.
++    #[cfg(target_os = "android")]
++    pub fn android_copy_notice(&self) -> Box<dyn FnOnce() + Send> {
++        let shared = self.shared.clone();
++        let epoch = self.epoch;
++        let notice = RgfxMsgHeader {
++            r#type: 0x49444350, // IDCP, gpu-host's kPresentCopied
++            size: size_of::<RgfxMsgHeader>() as u32,
++            seqno: self.seqno,
++        };
++        Box::new(move || {
++            if let Some(shared) = shared.upgrade() {
++                shared.post_unwaiting(notice.as_bytes(), epoch);
++            }
++        })
++    }
++
+     /// Posts the `COMPLETE` with `status` onto the control completion ring, waiting for nothing,
+     /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
+     /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
 diff --git a/crates/reims-vgpu-graphics/src/device/tests.rs b/crates/reims-vgpu-graphics/src/device/tests.rs
 index b377c6f02f92b8f86284570f80ce3660bf46f16d..2125cc14212cee244e11d8780c8bfa7f1c2f08f3 100644
 --- a/crates/reims-vgpu-graphics/src/device/tests.rs
@@ -2680,9 +2705,18 @@ index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4
  )]
  pub(crate) fn none(why: &str) {
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e746bd12a 100644
+index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1992a7424 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
+@@ -126,7 +126,7 @@ use reims_vgpu_video::paravirt;
+ use reims_vgpu_vulkan::core::host::HostQueue;
+ use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
+ use reims_vgpu_vulkan::core::num::ToU64;
+-use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
++use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
+ use reims_vgpu_vulkan::core::platform::device::{GpuDevice, SettleBounds};
+ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, Deadline};
+ use reims_vgpu_vulkan::core::platform::resource::Texture;
 @@ -188,16 +188,16 @@ mod compile;
  mod completion;
  mod create_waits;
@@ -2721,6 +2755,107 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  }
  
  /// A graphics device's callbacks. `raise_interrupt` is called on the thread that posts the event
+@@ -2542,7 +2542,7 @@ pub(crate) struct DisplayHold {
+     /// The block the texture lies in, its offset and size; `None` for one in none.
+     span: Option<(u64, u64)>,
+     /// Given when the hold goes.
+-    answers: Mutex<Vec<DrainAnswer>>,
++    answers: Mutex<DisplayHoldAnswers>,
+     /// Whether every write of the bytes the texture reads is the platform's work, queued behind
+     /// a window draw of it scheduled before ([`SurfacePresent`]'s `queued`): a draw of it
+     /// then holds the presents' answers until it is scheduled, not until it has finished
+@@ -2550,6 +2550,13 @@ pub(crate) struct DisplayHold {
+     queued: bool,
+ }
+ 
++#[derive(Default)]
++struct DisplayHoldAnswers {
++    released: Vec<DrainAnswer>,
++    #[cfg(target_os = "android")]
++    copied: Option<DrainAnswer>,
++}
++
+ impl Drop for DisplayHold {
+     fn drop(&mut self) {
+         if let Some((at, size)) = self.span {
+@@ -2558,7 +2565,7 @@ impl Drop for DisplayHold {
+                 trail::Held::at(None, Some(at)),
+             );
+         }
+-        for answer in self.answers.get_mut().drain(..) {
++        for answer in self.answers.get_mut().released.drain(..) {
+             answer();
+         }
+     }
+@@ -2787,12 +2794,18 @@ impl<P: Platform> Presented<P> {
+         }
+         let join = Arc::new(DisplayHold {
+             span: None,
+-            answers: Mutex::new(vec![answer]),
++            answers: Mutex::new(DisplayHoldAnswers {
++                released: vec![answer],
++                ..Default::default()
++            }),
+             queued: false,
+         });
+         for hold in held {
+             let join = Arc::clone(&join);
+-            hold.answers.lock().push(Box::new(move || drop(join)));
++            hold.answers
++                .lock()
++                .released
++                .push(Box::new(move || drop(join)));
+         }
+         drop(live);
+         Box::new(move || drop(join))
+@@ -3069,6 +3082,18 @@ impl<P: Platform> DrawnPresents<P> {
+         let DrawnPresents { answers, hold } = self;
+         let held = !answers.drawing.is_empty();
+         let at_scheduling = hold.as_ref().is_none_or(|hold| hold.queued);
++        #[cfg(target_os = "android")]
++        let on_completion = {
++            let notice = hold.as_ref().and_then(|h| h.answers.lock().copied.take());
++            if at_scheduling {
++                if let Some(notice) = notice {
++                    no_catch(command_buffer.add_scheduled_handler(OnFault::Die, notice));
++                }
++                None
++            } else {
++                notice
++            }
++        };
+         let answers = if held && at_scheduling {
+             // rt's one queue (above): the guest's next write of the surface runs after the draw.
+             let let_go = move || {
+@@ -3084,7 +3109,16 @@ impl<P: Platform> DrawnPresents<P> {
+         if answers.is_none() && hold.is_none() {
+             return;
+         }
+-        let finished = Box::new(move |_| drop((answers, hold)));
++        let finished = Box::new(move |_info: CompletedInfo| {
++            #[cfg(target_os = "android")]
++            if _info.status
++                == reims_vgpu_vulkan::core::platform::types::CommandBufferStatus::COMPLETED
++                && let Some(notice) = on_completion
++            {
++                notice();
++            }
++            drop((answers, hold));
++        });
+         no_catch(command_buffer.add_completed_handler(OnFault::Die, finished));
+     }
+ }
+@@ -5655,6 +5689,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // Its block is held from here, before the texture's destroy and the block's
+                 // release can come: the present shows it later.
+                 let shown = presented.hold(texture, view, span, queued);
++                #[cfg(target_os = "android")]
++                {
++                    shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
++                }
+                 let color = staging.lock().take();
+                 self.presents.present(
+                     display,
 diff --git a/crates/reims-vgpu/src/graphics/av1.rs b/crates/reims-vgpu/src/graphics/av1.rs
 index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06dcb2f2bb9 100644
 --- a/crates/reims-vgpu/src/graphics/av1.rs
