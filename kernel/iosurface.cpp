@@ -205,7 +205,9 @@ bool layout(Props& p) {
       switch (p.pixel_format) {
         case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
-        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
+        case 0x32433066: case 0x52476841: case 0x77343061: case 0x62363461:  // 2C0f RGhA w40a b64a
+          p.bytes_per_element = 8;
+          break;
         case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
         default: p.bytes_per_element = 4;
       }
