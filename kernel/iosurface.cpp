@@ -529,7 +529,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // linear-pixel implementation does not have
       if (struct_in.size() < 28) return kIOReturnBadArgument;
       return 0;
-    case 58: {  // query transaction list(id, serialized-out, capacity, first, write-kind)
+    case 61: {  // query transaction list(id, serialized-out, capacity, first, write-kind)
       if (in.size() != 5) return kIOReturnBadArgument;
       const uint32_t id = static_cast<uint32_t>(in[0]);
       const uint64_t serialized = in[1];
@@ -566,9 +566,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           memcpy(reinterpret_cast<void*>(serialized + i * 24), record, sizeof record);
         }
       }
-      if (out.size() > 0) out[0] = written;
+      // IOSurfaceTransactionListImpl reads these as selectedLength,
+      // kernelFullListLength, and numWritten (its length).
+      if (out.size() > 0) out[0] = matching;
       if (out.size() > 1) out[1] = full;
-      if (out.size() > 2) out[2] = matching;
+      if (out.size() > 2) out[2] = written;
       return 0;
     }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
