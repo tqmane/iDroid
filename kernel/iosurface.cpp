@@ -120,21 +120,19 @@ bool local(uint32_t id, Local* out) {
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // IOSurface reports dimensions in pixels, even when one element stores a tile.
-// Always round row strides to 64 bytes (matching RgfxIOSurface placeInPlace alignment on Adreno)
-// even when a client such as PencilKit, VideoToolbox, or CoreGraphics specifies an unaligned stride.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
                  uint64_t& stride, uint64_t& size) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
-  uint64_t row_bytes = 0;
-  if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-  uint64_t base_stride = std::max(stride, row_bytes);
-  if (base_stride > UINT64_MAX - 63) return false;
-  stride = align(base_stride, 64);
-  uint64_t extent = 0;
+  if (!stride) {
+    uint64_t row_bytes;
+    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
+    stride = align(row_bytes, 64);
+  }
+  uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (size < extent) size = extent;
-  return true;
+  if (!size) size = extent;
+  return extent <= size;
 }
 
 // Fills in what the creator left out, the way IOSurface derives it.
@@ -173,12 +171,13 @@ bool layout(Props& p) {
       }
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
                        pl.bytes_per_row, pl.size)) return false;
-      pl.offset = (i == 0) ? align(pl.offset, 64) : align(std::max(pl.offset, at), 64);
+      if (!pl.offset && i) pl.offset = align(at, 64);
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
-    if (p.alloc_size < at) p.alloc_size = at;
-    p.bytes_per_row = p.planes[0].bytes_per_row;
+    if (!p.alloc_size) p.alloc_size = at;
+    if (p.alloc_size < at) return false;
+    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
     if (!p.bytes_per_element) {
@@ -475,7 +474,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (!local(id, &l)) return kIOReturnNotFound;
       const bool read_only = (options & 1) != 0;
       if (selector == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      const uint32_t seed = (selector == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      const uint32_t seed = (selector == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (!out.empty()) out[0] = seed;
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -540,7 +539,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
