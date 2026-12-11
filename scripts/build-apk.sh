@@ -62,6 +62,12 @@ case "$DEVICE" in
     ;;
 esac
 
+# The kernel is built where it is missing or older than its sources: packaging a stale one
+# ships none of its fixes (the apk carries the kernel, and a running system only picks a new
+# one up on the versioned reboot).
+if [ ! -f "$IKERNEL" ] || [ -n "$(find kernel -name '*.cpp' -o -name '*.h' -newer "$IKERNEL" 2>/dev/null | head -1)" ]; then
+  IDROID_DEVICE="$DEVICE" scripts/build.sh || { echo "build-apk.sh: the kernel's build failed" >&2; exit 1; }
+fi
 [ -f "$IKERNEL" ] || { echo "build-apk.sh: missing $IKERNEL (run IDROID_DEVICE=$DEVICE scripts/build.sh)" >&2; exit 1; }
 
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen/dev/idroid/panel"
