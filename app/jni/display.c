@@ -78,11 +78,11 @@ static jmethodID g_on_frame_size;
 static int32_t transform_for_quarter_turns(int q) {
   switch (q & 3) {
     case 1:
-      return ANATIVEWINDOW_TRANSFORM_ROT_270;
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_270;
     case 2:
-      return ANATIVEWINDOW_TRANSFORM_ROT_180;
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_180;
     case 3:
-      return ANATIVEWINDOW_TRANSFORM_ROT_90;
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_90;
     default:
       return ANATIVEWINDOW_TRANSFORM_IDENTITY;
   }
