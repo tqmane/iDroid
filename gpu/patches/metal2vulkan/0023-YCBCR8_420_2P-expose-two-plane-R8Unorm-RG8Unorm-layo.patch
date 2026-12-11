@@ -11,7 +11,7 @@ Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
  2 files changed, 7 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/metal/format/planes.rs b/crates/metal2vulkan/src/metal/format/planes.rs
-index 6e86cc1bd..7b2a99745 100644
+index 6e86cc1bdb9decdf8e32e376a96a841d86825411..7b2a997457a35699753b97b54431919aa4db07f8 100644
 --- a/crates/metal2vulkan/src/metal/format/planes.rs
 +++ b/crates/metal2vulkan/src/metal/format/planes.rs
 @@ -51,8 +51,12 @@ pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
@@ -30,7 +30,7 @@ index 6e86cc1bd..7b2a99745 100644
          }
          _ => None,
 diff --git a/crates/metal2vulkan/src/metal/resource_word.rs b/crates/metal2vulkan/src/metal/resource_word.rs
-index 35f0abbc7..1813cba79 100644
+index 35f0abbc750b1a4f32ac1ec3b254e93e4a1117ad..1813cba79ccd2547c6c1bfbc4052aaade25b559e 100644
 --- a/crates/metal2vulkan/src/metal/resource_word.rs
 +++ b/crates/metal2vulkan/src/metal/resource_word.rs
 @@ -266,7 +266,7 @@ mod tests {
@@ -42,6 +42,3 @@ index 35f0abbc7..1813cba79 100644
          let none = TextureWord::of_ycbcr(eight, d, YCbCrRange::Video, YCbCrMatrix::Bt601);
          assert_eq!(none, None);
          assert_eq!(
--- 
-2.39.5
-

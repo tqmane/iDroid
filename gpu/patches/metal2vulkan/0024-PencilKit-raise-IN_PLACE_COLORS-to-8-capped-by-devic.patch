@@ -18,7 +18,7 @@ Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
  9 files changed, 173 insertions(+), 67 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index b23a0e640..9c6ce5ea3 100644
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..9c6ce5ea3b36ddb895d265d7270627ff4f6e6d68 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -382,7 +382,7 @@ impl Arrays {
@@ -87,7 +87,7 @@ index b23a0e640..9c6ce5ea3 100644
          vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
      let info = vk::DescriptorSetLayoutCreateInfo::default()
 diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
-index d452ac7c6..0d2549ecc 100644
+index d452ac7c6065da0814908e70b9f858874455b280..0d2549ecc1e90326517b14d08de5cea6d2dba8df 100644
 --- a/crates/metal2vulkan-runtime/src/bound.rs
 +++ b/crates/metal2vulkan-runtime/src/bound.rs
 @@ -57,7 +57,6 @@ use crate::device::{lock, Core};
@@ -108,7 +108,7 @@ index d452ac7c6..0d2549ecc 100644
              ),
          }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 960f43237..15e8a94f6 100644
+index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b16ad396f 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -287,6 +287,8 @@ pub(crate) struct Core {
@@ -153,7 +153,7 @@ index 960f43237..15e8a94f6 100644
      // SAFETY: the caller's contract.
      let memory_types =
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 1520ed1f2..fd1f5e85b 100644
+index 1520ed1f2a9259a9bb05008b6b0bf6e37fafc256..fd1f5e85bbcd7371885027add893f325a2061cc5 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1346,7 +1346,7 @@ impl Pass {
@@ -166,7 +166,7 @@ index 1520ed1f2..fd1f5e85b 100644
                  if crate::render_pass::own_input(t) {
                      t.layout = vk::ImageLayout::GENERAL;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 5aa73fe8a..85ca5b0a7 100644
+index 5aa73fe8a75fc8be2e68132bd7e1326d74f0ec9a..85ca5b0a7912c4ab2e2f9733772ee7864909b8fb 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -2003,6 +2003,9 @@ fn lowered_content(
@@ -180,7 +180,7 @@ index 5aa73fe8a..85ca5b0a7 100644
          inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
          inputs.srgb_storage = encoded(Stage::Fragment, srgb[1]);
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index d2d1e5347..351a6c818 100644
+index d2d1e5347403eb49737c2ea2d546f2ba111167a2..351a6c81897d723ab52a00add5def717a9c31a6f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -143,7 +143,7 @@ use metal2vulkan::metal::{
@@ -399,7 +399,7 @@ index d2d1e5347..351a6c818 100644
          let a = &target.attachment;
          let d = texture.descriptor();
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 41b5a11b5..4fde41028 100644
+index 41b5a11b526e351b001668dff092a9a9d1244ed7..4fde41028d2ca3f293414f18a123510f6638a377 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -55,7 +55,6 @@ use crate::error::Error;
@@ -477,7 +477,7 @@ index 41b5a11b5..4fde41028 100644
      let mut kept = lock(&passes.kept);
      let shape = Shape {
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index ecc34d18a..c8946e479 100644
+index ecc34d18a14bea646f2938679f31ec18086e1222..c8946e479b0b57d74bd8f7e6aba27f640ec20065 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
 @@ -272,7 +272,7 @@ mod on_device {
@@ -490,7 +490,7 @@ index ecc34d18a..c8946e479 100644
              let second = unsafe { Arrays::new(&core.device, &counters, made) }
                  .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
-index 67921404c..45a0609fb 100644
+index 67921404ccbe2cc2e3109a4405219fcfd858b60d..45a0609fb05eb0422753d15061a0e0cae5eaefb1 100644
 --- a/crates/metal2vulkan/src/pipeline/link.rs
 +++ b/crates/metal2vulkan/src/pipeline/link.rs
 @@ -944,7 +944,7 @@ pub const INPUT_ATTACHMENT_SET: u32 = 3;
@@ -502,6 +502,3 @@ index 67921404c..45a0609fb 100644
  
  /// Bit 31 of a word a consumer pushes for an in-place read (`StageInterface::in_place_colors`,
  /// `StageInterface::in_place_textures`): set, the read takes the input attachment of its colour
--- 
-2.39.5
-
