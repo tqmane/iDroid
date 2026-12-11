@@ -78,6 +78,7 @@ final class MotionSensors implements SensorEventListener {
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
         if (sensor < 1 || sensor > 5 || micros[sensor] == us) return;
+        android.util.Log.i("iDroid", "sensor " + sensor + " rate " + us);
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(motion);
@@ -179,12 +180,21 @@ final class MotionSensors implements SensorEventListener {
     // or down. In between: what it was.
     private final Sensor gravity;
     private int held;  // what was sent last; 0: none since it was turned on
+    private int samples;
+    private long lastLog;
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
             // iOS's acceleration, in g: gravity reads -1 along the way down.
             float x = -mx(e.values[0], e.values[1]) / G, y = -my(e.values[0], e.values[1]) / G, z = -e.values[2] / G;
             float g = (float) Math.sqrt(x * x + y * y + z * z);
+            if (samples < 8 || e.timestamp - lastLog > 2000000000L) {
+                lastLog = e.timestamp;
+                ++samples;
+                android.util.Log.i("iDroid", "gravity sample " + samples + ": ios " + x + " " + y + " " + z
+                        + " raw " + e.values[0] + " " + e.values[1] + " " + e.values[2] + " g " + g
+                        + " rot" + display.getRotation());
+            }
             if (g < 0.8f || g > 1.2f) return;  // moving, not held still
             int now = held;
             if (Math.hypot(x, y) > 0.5f * g) {
