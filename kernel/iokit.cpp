@@ -1331,6 +1331,16 @@ void* hid_notify_main(void*) {
   return nullptr;
 }
 
+// Free bytes in a service's queue (the writer never overwrites, so the ring's
+// used count is the standard one). Lock held.
+uint32_t hid_queue_free(HidService& d) {
+  if (!d.queue) return 0;
+  uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
+  uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
+  uint32_t used = tail >= head ? tail - head : kHidQueueSize - head + tail;
+  return used < kHidQueueSize ? kHidQueueSize - used : 0;
+}
+
 void queue_hid_notification(uint32_t port) {
   {
     std::lock_guard<std::mutex> hold(g_hid_notify_lock);
@@ -1392,7 +1402,17 @@ struct HidDigitizerEventData {  // IOHIDDigitizerEventData, 160 bytes
   uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
   double tip_pressure, barrel_pressure, twist;
   uint32_t orientation_type, pad;
-  double quality, density, irregularity, major_radius, minor_radius, accuracy;
+  union {
+    struct {
+      double x, y;
+    } tilt;
+    struct {
+      double altitude, azimuth, quality, density, major_radius, minor_radius;
+    } polar;
+    struct {
+      double quality, density, irregularity, major_radius, minor_radius, accuracy;
+    } quality;
+  } orientation;
   uint32_t generation, will_update_mask, did_update_mask, pad2;
 };
 static_assert(sizeof(HidDigitizerEventData) == 160);
@@ -1469,8 +1489,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.identity = k + 2;
     e.event_mask = changed ? change : 0;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
-    e.quality = e.density = e.irregularity = 1.0;
-    e.major_radius = e.minor_radius = 5.0;
+    e.orientation.quality.quality = e.orientation.quality.density = e.orientation.quality.irregularity = 1.0;
+    e.orientation.quality.major_radius = e.orientation.quality.minor_radius = 5.0;
+    e.will_update_mask = 0x3ffffff;
+    e.did_update_mask = changed ? (0x7 | (1u << 7)) : 0;  // position + event mask
     hand.child_event_mask |= e.event_mask;
     q[n].h = head;
     q[n].h.options = e.options;
@@ -1597,10 +1619,18 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   tip.tip_pressure = touch ? (pressure > 0.f ? (pressure > 1.f ? 1.f : pressure) : 0.35f) : 0.0;
   tip.barrel_pressure = barrel ? 1.0 : 0.0;
   tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
-  tip.quality = altitude < 0.f ? 0.0 : altitude > 90.f ? 90.0 : altitude;   // +0x60: altitude (deg)
-  tip.density = azimuth < 0.f ? 0.0 : azimuth >= 360.f ? 0.0 : azimuth;     // +0x68: azimuth (deg)
-  tip.irregularity = 1.0;                                                   // +0x70: quality
-  tip.major_radius = tip.minor_radius = 0.5;
+  tip.orientation.polar.altitude = altitude < 0.f ? 0.0 : altitude > 90.f ? 90.0 : altitude;
+  tip.orientation.polar.azimuth = azimuth < 0.f ? 0.0 : azimuth >= 360.f ? 0.0 : azimuth;
+  tip.orientation.polar.quality = 1.0;
+  tip.orientation.polar.density = 1.0;
+  tip.orientation.polar.major_radius = tip.orientation.polar.minor_radius = 0.5;
+  // IOHIDDigitizerEventUpdate* ordinals: x/y/z are bits 0-2, pressure bit 10,
+  // altitude bit 15 and azimuth bit 16. PencilKit ignores changing pressure/tilt
+  // attributes unless the event says they were updated.
+  tip.will_update_mask = 0x3ffffff;
+  tip.did_update_mask = 0x7 | (1u << 10) | (1u << 15) | (1u << 16);
+  if (change & kRange) tip.did_update_mask |= 1u << 8;
+  if (change & kTouch) tip.did_update_mask |= 1u << 9;
 
   q[0].h = head;
   q[0].e = parent;
@@ -1611,6 +1641,9 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
 }
 
 void enqueue_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz, uint64_t ts) {
+  // A periodic sample is worthless once it is old: when a slow client let the ring fill
+  // past three quarters, skip this sample so rare events (orientation transitions) still fit.
+  if (d.queue && hid_queue_free(d) < kHidQueueSize / 4) return;
   struct {
     HidEventHeader h;
     HidAccelerometerEventData e;
@@ -1696,6 +1729,14 @@ void emit_device_orientation(HidService& d, uint32_t usage, int32_t = 0, int32_t
   q.e.type = 10;  // kIOHIDEventTypeOrientation
   q.e.orientation.usage = usage;
   q.e.orientation_type = 1;  // kIOHIDOrientationTypeCMUsage
+  // Orientation transitions share the queue with the 50 Hz accelerometer stream. If a
+  // stalled client let that stream fill the ring, the transition itself would be dropped
+  // and rotation is lost forever. Stale sensor samples are expendable; the transition is
+  // not, so drop the unread backlog instead.
+  if (d.queue && hid_queue_free(d) < sizeof q + 8) {
+    uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
+    __atomic_store_n(&d.queue[1], tail, __ATOMIC_RELEASE);
+  }
   hid_enqueue(d, &q, sizeof q);
 }
 
