@@ -67,8 +67,8 @@ final class MotionSensors implements SensorEventListener {
     // it is). The phone's axes already are iOS's, as upstream has them.
     private final boolean tablet;
 
-    private float mx(float x, float y) { return tablet ? -y : x; }
-    private float my(float x, float y) { return tablet ? x : y; }
+    private float mx(float x, float y) { return tablet ? y : x; }
+    private float my(float x, float y) { return tablet ? -x : y; }
 
     private Sensor first(int type, int otherwise) {
         Sensor s = manager.getDefaultSensor(type);
