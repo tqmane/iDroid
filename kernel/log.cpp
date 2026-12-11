@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace idroid {
