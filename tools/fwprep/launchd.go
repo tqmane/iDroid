@@ -12,10 +12,10 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
-// Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
-// launchdCoreKeepLabels changes so existing roots automatically re-prune from
-// launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v7\n"
+// Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions,
+// launchdCoreKeepLabels, or launchdEventKeepLabels changes so existing roots
+// automatically re-prune from launchd.plist.orig on the next `fwprep data`.
+const launchdPruneVersion = "p1-2-v8\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -283,6 +283,17 @@ var launchdReenabledLabels = []string{
 	"com.apple.symptomsd",
 }
 
+// Widget and AppIntents services discover application registrations and run their index
+// updates through launchd LaunchEvents. Removing those events leaves the daemons startable
+// but deaf, so chronod never learns widget metadata and linkd never builds its registry.
+var launchdEventKeepLabels = map[string]bool{
+	"com.apple.chronod":           true,
+	"com.apple.dasd":              true,
+	"com.apple.linkd":             true,
+	"com.apple.remoteappintentsd": true,
+	"com.apple.siriappintentsd":   true,
+}
+
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
 // the wallpaper PosterBoard shows is whichever poster the Data volume has chosen, which can be
 // one other than MercuryPosterExtension; with that poster's extension gone from the table the
@@ -423,7 +434,9 @@ func pruneLaunchdDoc(doc map[string]any) {
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
+			if !launchdEventKeepLabels[label] {
+				delete(job, "LaunchEvents")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {

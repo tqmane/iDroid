@@ -125,6 +125,7 @@ func TestPruneLaunchdKeepsWidgetAndNetworkServices(t *testing.T) {
 			"Program":      "/usr/libexec/" + label,
 			"RunAtLoad":    true,
 			"MachServices": map[string]any{label: true},
+			"LaunchEvents": map[string]any{"test-event": true},
 		}
 	}
 	doc := map[string]any{"LaunchDaemons": lds}
@@ -141,6 +142,13 @@ func TestPruneLaunchdKeepsWidgetAndNetworkServices(t *testing.T) {
 		}
 		if _, hasMach := job["MachServices"]; !hasMach {
 			t.Errorf("%s lost MachServices", label)
+		}
+		_, hasEvents := job["LaunchEvents"]
+		if launchdEventKeepLabels[label] && !hasEvents {
+			t.Errorf("%s lost LaunchEvents", label)
+		}
+		if !launchdEventKeepLabels[label] && hasEvents {
+			t.Errorf("%s kept LaunchEvents", label)
 		}
 	}
 	for _, label := range prunedBlockers {
