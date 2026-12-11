@@ -375,12 +375,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // WebKit and PencilKit retry with linear BGRA/RGBA surfaces when Apple AGX
-      // lossless compressed formats ('&w3r', '&b38', '&b3a', '&w3a', '-...', etc.)
-      // cannot be allocated. A successful allocation leaves their tiles blank.
-      const uint32_t fmt_prefix = props->pixel_format >> 24;
-      if (fmt_prefix == '&' || fmt_prefix == '-')
-        return kIOReturnUnsupported;
+      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+      // float RGBA surface that SBRendererService asks for, is the same family.
+      if ((props->pixel_format >> 24) == '&') return kIOReturnUnsupported;
+
       Props p = *props;
       if (!layout(p)) return kIOReturnBadArgument;
       uint32_t id = 0;
