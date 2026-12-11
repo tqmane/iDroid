@@ -89,9 +89,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y meson bison flex glslang-tools python3-pip
-          python3 -m pip install --user mako packaging pyyaml || \
-            python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          sudo apt-get install -y bison flex glslang-tools python3-pip
+          python3 -m pip install --user meson mako packaging pyyaml || \
+            python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          export PATH="$HOME/.local/bin:$PATH"
           scripts/build-gpu.sh driver
 
       - name: Archive Android GPU host outputs
