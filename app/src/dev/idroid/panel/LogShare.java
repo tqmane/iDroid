@@ -38,6 +38,8 @@ final class LogShare {
         "root/private/var/log/idroid-installd.log",
         "root/private/var/log/idroid-dns.log",
         "root/private/var/log/irisind.log",
+        "root/private/var/jb/var/log/irisin-install.log",
+        "root/private/var/jb/var/log/irisin-install.log.previous",
     };
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",

@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -205,18 +206,32 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
 #endif
     if (!cloned) {
       off_t left = st.st_size;
+      bool manual = false;
       while (left > 0 && !e) {
-        ssize_t k = syscall(SYS_copy_file_range, in, nullptr, out, nullptr, static_cast<size_t>(left), 0);
-        if (k > 0) { left -= k; continue; }
-        if (k == 0) break;
-        if (errno == EINTR) continue;
-        // (not across these file systems, or not this kernel): by hand
+        if (!manual) {
+          ssize_t k = syscall(SYS_copy_file_range, in, nullptr, out, nullptr, static_cast<size_t>(left), 0);
+          if (k > 0) { left -= k; continue; }
+          if (k < 0 && errno == EINTR) continue;
+          if (k == 0) { e = d::EIO_; break; }  // the source ends before the size lstat gave
+          manual = true;  // not across these file systems, or not this kernel: by hand
+        }
         char buf[1 << 16];
-        ssize_t r;
-        while ((r = read(in, buf, sizeof buf)) > 0)
-          if (write(out, buf, static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
-        if (r < 0) e = d::err(errno);
-        break;
+        ssize_t r = read(in, buf, std::min<off_t>(sizeof buf, left));
+        if (r == 0) { e = d::EIO_; break; }
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          e = d::err(errno);
+          break;
+        }
+        ssize_t done = 0;
+        while (done < r) {
+          ssize_t w = write(out, buf + done, static_cast<size_t>(r - done));
+          if (w > 0) { done += w; continue; }
+          if (w < 0 && errno == EINTR) continue;
+          e = w < 0 ? d::err(errno) : d::EIO_;
+          break;
+        }
+        left -= done;
       }
     }
     close(in);
@@ -516,6 +531,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
       *out = Sys::ok();
+      return true;
+    }
+    case B_copyfile: {
+      // copyfile(src, dst, state, flags). The state object is only a caller-owned status
+      // object; the recursive copy itself is the same shape as clonefile here.
+      uint32_t fl = static_cast<uint32_t>(a[3]);
+      constexpr uint32_t kCheck = 1u << 16, kNoFollowSrc = 1u << 18, kMove = 1u << 20,
+                         kUnlink = 1u << 21, kPack = 1u << 22, kUnpack = 1u << 23;
+      if (fl & (kCheck | kPack | kUnpack)) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
+      if ((e = path::resolve(gstr(a[0]), !(fl & kNoFollowSrc), hp))) { *out = Sys::fail(e); return true; }
+      if ((e = path::resolve(gstr(a[1]), false, hp2))) { *out = Sys::fail(e); return true; }
+      if (fl & kUnlink) unlink(hp2);
+      struct stat st;
+      if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
+      e = clone_tree(hp, hp2, proc::cred().euid != 0);
+      if (!e && (fl & kMove) && unlink(hp) != 0) e = d::err(errno);
+      ILOG(kLoad, "copyfile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
     case B_clonefileat: case B_fclonefileat: {

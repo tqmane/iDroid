@@ -444,7 +444,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (!local(id, &l)) return kIOReturnNotFound;
       const bool read_only = (options & 1) != 0;
       if (selector == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      const uint32_t seed = (selector == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      const uint32_t seed = (selector == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (!out.empty()) out[0] = seed;
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -481,6 +481,17 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
+    case 32: {  // graphics comm page address: no comm page, but a valid zero answer
+      if (!out.empty()) out[0] = 0;
+      return 0;
+    }
+    case 41:  // remove a shared-event listener: listeners are process-local bookkeeping here
+      return 0;
+    case 58: {  // query transaction list: no IOSurface transactions are recorded yet
+      if (in.size() != 5) return kIOReturnBadArgument;
+      for (size_t i = 0; i < out.size() && i < 3; ++i) out[i] = 0;
+      return 0;
+    }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
@@ -514,7 +525,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 2 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
