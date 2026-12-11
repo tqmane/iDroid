@@ -43,6 +43,7 @@ public final class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PanelLink link;
+    private CameraLink camera;
     private PanelView panel;
     private HomeReady homeReady;
     private final Runnable reapplyImmersive = () -> {
@@ -391,6 +392,8 @@ public final class MainActivity extends Activity {
             }
         }, "boot").start();
         link.start();
+        try { camera = new CameraLink(this); }
+        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
     @Override
@@ -416,11 +419,19 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == CameraLink.REQUEST && camera != null)
+            camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+    }
+
+    @Override
     protected void onStop() {
         started = false;
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         mainHandler.removeCallbacks(statusPoller);
         VmService.onActivityVisibility(false);
+        if (camera != null) { camera.close(); camera = null; }
         link.stop();
         homeReady.stop();
         link = new PanelLink(panel);

@@ -95,7 +95,7 @@ final class PanelLink {
 
     synchronized void orientation(int newQuarterTurns) {
         quarterTurns = newQuarterTurns & 3;
-        send(haveGravity ? orientationPacket(quarterTurns, gravityX, gravityY, gravityZ)
+        send(haveGravity ? orientationVectorPacket(quarterTurns, gravityX, gravityY, gravityZ)
                 : orientationPacket(quarterTurns));
     }
 
@@ -133,7 +133,7 @@ final class PanelLink {
         return orientationPacket(usage, gx, gy, z);
     }
 
-    private static ByteBuffer orientationPacket(int q, int gx, int gy, int gz) {
+    private static ByteBuffer orientationVectorPacket(int q, int gx, int gy, int gz) {
         int usage;
         switch (q & 3) {
             case 1: usage = 3; break;
@@ -175,7 +175,7 @@ final class PanelLink {
                     q = quarterTurns;
                 }
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
-                send(haveGravity ? orientationPacket(q, gravityX, gravityY, gravityZ) : orientationPacket(q));
+                send(haveGravity ? orientationVectorPacket(q, gravityX, gravityY, gravityZ) : orientationPacket(q));
                 listener.onConnection(this, true);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {

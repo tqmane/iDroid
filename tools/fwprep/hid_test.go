@@ -71,7 +71,7 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 				{props: []dtProp{{name: "name", value: []byte("bluetooth\x00")}}},
 			},
 		}
-		reg := buildRegistry(dt)
+		reg := buildRegistry(dt, false)
 		assertUniqueRegNodeIDs(t, reg)
 		assertHIDServices(t, reg)
 		if findRegNode(reg, "bluetooth") != nil {

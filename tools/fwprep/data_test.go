@@ -426,7 +426,7 @@ func TestIPadRegistrySanitizationAndRefresh(t *testing.T) {
 		},
 	}
 
-	reg := buildRegistry(dt)
+	reg := buildRegistry(dt, false)
 	assertUniqueRegNodeIDs(t, reg)
 	assertIOMFBProps(t, reg)
 	bin1 := serializeRegistry(reg)
@@ -627,7 +627,7 @@ func TestRealDeviceTreesIfPresent(t *testing.T) {
 			t.Skipf("%s not present on this host", tc.path)
 		}
 		out := filepath.Join(t.TempDir(), "registry.bin")
-		if err := makeRegistry(tc.path, out); err != nil {
+		if err := makeRegistry(tc.path, out, false); err != nil {
 			t.Fatalf("%s makeRegistry: %v", tc.label, err)
 		}
 		b, err := os.ReadFile(out)
