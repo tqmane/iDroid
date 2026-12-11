@@ -18,6 +18,11 @@
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
+//   an Apple Pencil's pose for the reports that follow: u32 'IDPA', f32 pressure (0..1),
+//     f32 altitude degrees (0..90), f32 azimuth degrees (0..360), u32 0;
+//   an Apple Pencil report: u32 'IDPN', u32 phase (0 hover enter, 1 hover move, 2 hover exit,
+//     3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in range, 1 touch, 2 eraser, 3 barrel),
+//     f32 x, f32 y;
 //   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
 //     events are stamped with), u64 0. A screen gives a frame's samples all at once:
@@ -72,10 +77,13 @@ enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMot
 inline constexpr int kSensors = 5;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kStylus } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor;
+                  // stylus: phase (0 hover enter, 1 hover move, 2 hover exit, 3 down, 4 move,
+                  // 5 up, 6 cancel), flags (bit 0 in range, 1 touch, 2 eraser, 3 barrel)
   float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z
+  float pressure = 0, altitude = 90, azimuth = 0;  // stylus: tip pressure 0..1, polar pose
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
 };

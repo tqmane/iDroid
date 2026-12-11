@@ -1263,6 +1263,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool in_range, touching; int source; float x, y; } g_stylus;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1389,7 +1390,10 @@ struct HidDigitizerEventData {  // IOHIDDigitizerEventData, 160 bytes
   uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
   double tip_pressure, barrel_pressure, twist;
   uint32_t orientation_type, pad;
-  double quality, density, irregularity, major_radius, minor_radius, accuracy;
+  union {
+    struct { double quality, density, irregularity, major_radius, minor_radius, accuracy; } quality;
+    struct { double altitude, azimuth, quality, density, major_radius, minor_radius; } polar;
+  } orientation;
   uint32_t generation, will_update_mask, did_update_mask, pad2;
 };
 static_assert(sizeof(HidDigitizerEventData) == 160);
@@ -1466,8 +1470,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.identity = k + 2;
     e.event_mask = changed ? change : 0;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
-    e.quality = e.density = e.irregularity = 1.0;
-    e.major_radius = e.minor_radius = 5.0;
+    e.orientation.quality.quality = e.orientation.quality.density = e.orientation.quality.irregularity = 1.0;
+    e.orientation.quality.major_radius = e.orientation.quality.minor_radius = 5.0;
     hand.child_event_mask |= e.event_mask;
     q[n].h = head;
     q[n].h.options = e.options;
@@ -1481,6 +1485,100 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
+// Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
+// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit:
+// altitude (0..90 deg) sits in the polar union's first double and azimuth in its second.
+void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
+                      float pressure, float altitude, float azimuth, uint64_t time_ns) {
+  const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+  const float cy = y < 0.f ? 0.f : y > 1.f ? 1.f : y;
+  const bool in_range = (flags & 1u) != 0 && phase != 2 && phase != 6;
+  const bool touch = in_range && ((flags & 2u) != 0) && phase != 0 && phase != 1 && phase != 5;
+  const bool eraser = (flags & 4u) != 0;
+  const bool barrel = (flags & 8u) != 0;
+
+  enum : uint32_t {
+    kRange = 1u,
+    kTouch = 2u,
+    kPosition = 4u,
+    kAttribute = 1u << 6,
+    kCancel = 1u << 7,
+  };
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptInvert = 1u << 18,
+                     kOptDisplayIntegrated = 1u << 19;
+  constexpr uint32_t kDigitizer = 11, kStylus = 0;
+
+  uint32_t change = 0;
+  if (in_range != g_stylus.in_range) change |= kRange;
+  if (touch != g_stylus.touching) change |= kTouch;
+  if (phase == 1 || phase == 4 || (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
+    change |= kPosition | kAttribute;
+  if (phase == 6) change |= kCancel;
+  if (!change) change = kPosition | kAttribute;
+
+  g_stylus.in_range = in_range;
+  g_stylus.touching = touch;
+  g_stylus.x = cx;
+  g_stylus.y = cy;
+
+  struct Element {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed));
+  Element q[2] = {};
+
+  HidEventHeader head{};
+  head.timestamp = mach_time_of(d.input_time, time_ns);
+  head.sender = g_nodes[d.node].id;
+  head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  head.event_count = 2;
+
+  HidDigitizerEventData parent{};
+  parent.size = sizeof parent;
+  parent.type = kDigitizer;
+  parent.options = head.options | kOptDisplayIntegrated;
+  parent.x = cx;
+  parent.y = cy;
+  parent.transducer_type = kStylus;
+  parent.event_mask = change;
+  parent.child_event_mask = change;
+
+  HidDigitizerEventData tip{};
+  tip.size = sizeof tip;
+  tip.type = kDigitizer;
+  tip.options = head.options | (eraser ? kOptInvert : 0);
+  tip.depth = 1;
+  tip.x = cx;
+  tip.y = cy;
+  tip.transducer_index = 1;
+  tip.transducer_type = kStylus;
+  tip.identity = 1;
+  tip.event_mask = change;
+  tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
+  tip.tip_pressure = touch ? (pressure > 0.f ? (pressure > 1.f ? 1.f : pressure) : 0.35f) : 0.0;
+  tip.barrel_pressure = barrel ? 1.0 : 0.0;
+  tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
+  tip.orientation.polar.altitude = altitude < 0.f ? 0.0 : altitude > 90.f ? 90.0 : altitude;
+  tip.orientation.polar.azimuth = azimuth < 0.f ? 0.0 : azimuth >= 360.f ? 0.0 : azimuth;
+  tip.orientation.polar.quality = 1.0;
+  tip.orientation.polar.density = 1.0;
+  tip.orientation.polar.major_radius = tip.orientation.polar.minor_radius = 0.5;
+  // IOHIDDigitizerEventUpdate* ordinals: x/y/z are bits 0-2, pressure bit 10,
+  // altitude bit 15 and azimuth bit 16. PencilKit ignores changing pressure/tilt
+  // attributes unless the event says they were updated.
+  tip.will_update_mask = 0x3ffffff;
+  tip.did_update_mask = 0x7 | (1u << 10) | (1u << 15) | (1u << 16);
+  if (change & kRange) tip.did_update_mask |= 1u << 8;
+  if (change & kTouch) tip.did_update_mask |= 1u << 9;
+
+  q[0].h = head;
+  q[0].e = parent;
+  q[1].h = head;
+  q[1].h.options = tip.options;
+  q[1].e = tip;
+  hid_enqueue(d, q, sizeof q);
+}
+
 void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down) {
   struct {
     HidEventHeader h;
@@ -1730,6 +1828,14 @@ void input_from_host(const hostlink::Input& in) {
       f.source = in.source;
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+  } else if (in.kind == hostlink::Input::kStylus) {
+    HidService* d = hid_service_for(kUsagePageDigitizer, 0x20);  // kHIDUsage_DigStylus
+    if (!d) return;
+    // One panel connection owns the pen while it is down: another's samples are not its.
+    if (in.a == 3) g_stylus.source = in.source;
+    else if (g_stylus.source && g_stylus.source != in.source) return;
+    stylus_from_host(*d, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
+    if (in.a == 5 || in.a == 6) g_stylus.source = 0;
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {

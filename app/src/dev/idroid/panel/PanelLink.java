@@ -22,6 +22,8 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int STYLUS_ATTR = 0x41504449;  // 'IDPA'
+    private static final int STYLUS = 0x4e504449;  // 'IDPN'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     private static final int TIME = 0x4D544449;   // 'IDTM'
@@ -101,6 +103,19 @@ final class PanelLink {
             send(packet(TIME).putLong(nanos).putLong(0));
         }
         send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2, STYLUS_FLAG_ERASER = 4,
+            STYLUS_FLAG_BARREL = 8;
+
+    /** An Apple Pencil report (the pose goes first, as the host keeps it for the report). */
+    synchronized void stylus(long nanos, int phase, int flags, float x, float y,
+                             float pressure, float altitudeDeg, float azimuthDeg) {
+        time(nanos);
+        send(packet(STYLUS_ATTR).putFloat(pressure).putFloat(altitudeDeg).putFloat(azimuthDeg).putInt(0));
+        send(packet(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
