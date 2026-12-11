@@ -2728,11 +2728,8 @@ class Host {
   // one the CPU drew) is not asked for again until another was shown, and goes the caller's way.
   // Surface 0 is none: the display lets go of the one it showed.
   //
-  // `*copied` is 1 where the window's picture of the surface is in one of its images as this
-  // returns: the library drew it (its copy on the GPU is queued, ahead of whatever is committed
-  // from here on), so the display needs the surface no more. The library reports a window draw
-  // against the control-ring sequence number of the source it read: a late notice belongs to that
-  // present even if the surface ID is reused, and a notice for another present is discarded.
+  // The library reports a window draw against the control-ring sequence number of the
+  // source it read. A late notice belongs to that present even if the surface ID is reused.
   int32_t present(uint32_t surface, uint64_t* copied) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
@@ -2745,8 +2742,7 @@ class Host {
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
-    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
-                               [&] { return pending->second; }))
+    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
@@ -2911,10 +2907,8 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its copy's notice
-  // The library's notice that the window draw of a present's source has read it: the message
-  // type `CompleteAnswer::android_copy_notice` posts, its seqno the present's (gpu/patches).
-  static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP
+  static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
+  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
