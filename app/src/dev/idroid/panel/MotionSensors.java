@@ -54,21 +54,17 @@ final class MotionSensors implements SensorEventListener {
         // panel is portrait, and the frames differ by a quarter turn, which read as the
         // device forever held sideways: the home screen rotated on a tablet held upright.
         android.view.WindowManager wm = (android.view.WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
-        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-        wm.getDefaultDisplay().getRealMetrics(dm);
-        int rotation = wm.getDefaultDisplay().getRotation();
-        boolean wide = dm.widthPixels > dm.heightPixels;
-        landscapeNatural = (rotation == android.view.Surface.ROTATION_0 || rotation == android.view.Surface.ROTATION_180) == wide;
+        display = wm.getDefaultDisplay();
     }
 
-    // Whether this device's natural orientation is landscape: its sensor axes are a quarter
-    // turn from the iOS panel's, and every vector is remapped before it goes over the link.
-    private final boolean landscapeNatural;
+    private final android.view.Display display;
 
-    // The vector in the iOS frame's terms. Upright, gravity is x in a landscape-natural
-    // frame and y in the panel's: x' = -y, y' = x, z unchanged (both right-handed frames).
-    private float mx(float x, float y) { return landscapeNatural ? -y : x; }
-    private float my(float x, float y) { return landscapeNatural ? x : y; }
+    // Sensor vectors go as the natural frame gives them: the panel is presented upright in
+    // it, and display-relative remapping is wrong here — once Android re-orients, gravity in
+    // the new screen frame reads upright again and iOS would un-rotate. Whether a tablet's
+    // natural frame matches what iOS expects is read from the orientation log's vectors.
+    private float mx(float x, float y) { return x; }
+    private float my(float x, float y) { return y; }
 
     private Sensor first(int type, int otherwise) {
         Sensor s = manager.getDefaultSensor(type);
@@ -201,7 +197,7 @@ final class MotionSensors implements SensorEventListener {
             if (now == held) return;
             held = now;
             android.util.Log.i("iDroid", "orientation " + now + ": gravity " + x + " " + y + " " + z
-                    + (landscapeNatural ? " (landscape-natural)" : ""));
+                    + " rot" + display.getRotation());
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
         }
 
