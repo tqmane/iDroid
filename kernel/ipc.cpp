@@ -1401,21 +1401,13 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
 bool g_watch_started = false;
 ReadyHook g_hook = nullptr;
 
-uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
-
 void* timer_main(void*) {
   while (true) {
     uint32_t seq = g_timer_seq.load();
     uint64_t next = UINT64_MAX;
     {
       IpcHold h;
-      uint64_t now = now_abs();
+      uint64_t now = commpage::absolute_time();
       if (g_timers_all) {
         for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
       } else {
@@ -1427,8 +1419,8 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
-      uint64_t now = now_abs();
-      uint64_t ns = next > now ? (next - now) * commpage::g_timebase_numer / commpage::g_timebase_denom : 0;
+      uint64_t now = commpage::absolute_time();
+      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }

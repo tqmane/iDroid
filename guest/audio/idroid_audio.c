@@ -483,7 +483,13 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
   const Float64 ticks_per_period = gHostTicksPerFrame * kPeriodFrames;
   pthread_mutex_lock(&gLock);
   UInt64 now = mach_absolute_time();
-  if (gAnchorHostTime + (UInt64)((gPeriods + 1) * ticks_per_period) <= now) ++gPeriods;
+  // The most recent period is the one now falls in: after a stall (a descheduled
+  // IO thread, a busy machine) whole periods are gone, and the HAL's clock needs
+  // the mapping at once, not one period per call.
+  if (gAnchorHostTime && ticks_per_period > 0 && now > gAnchorHostTime) {
+    UInt64 periods = (UInt64)((now - gAnchorHostTime) / ticks_per_period);
+    if (periods > gPeriods) gPeriods = periods;
+  }
   *outSampleTime = (Float64)(gPeriods * kPeriodFrames);
   *outHostTime = gAnchorHostTime + (UInt64)(gPeriods * ticks_per_period);
   *outSeed = 1;

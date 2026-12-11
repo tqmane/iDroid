@@ -190,6 +190,7 @@ class PanelBridge:
         self.cond = threading.Condition(self.lock)
         self.sock: socket.socket | None = None
         self.send_lock = threading.Lock()
+        self.input_lock = threading.Lock()
         self.connected = False
         self.power = True
         self.width = 0
@@ -254,25 +255,35 @@ class PanelBridge:
         except Exception:
             return False
 
-    def touch(self, phase: int, x: float, y: float, finger: int = 1) -> bool:
+    def _send_touch(self, phase: int, x: float, y: float, finger: int = 1) -> bool:
         return self.send_raw(struct.pack("<IIIff", TOUCH, finger, phase, float(x), float(y)))
+
+    def touch(self, phase: int, x: float, y: float, finger: int = 1) -> bool:
+        with self.input_lock:
+            return self._send_touch(phase, x, y, finger)
 
     def key(self, name: str) -> bool:
         if name not in KEY_CODES:
             return False
         page, usage = KEY_CODES[name]
-        ok = self.send_raw(struct.pack("<IIIII", KEY, page, usage, 1, 0))
-        time.sleep(0.06)
-        return self.send_raw(struct.pack("<IIIII", KEY, page, usage, 0, 0)) and ok
+        with self.input_lock:
+            ok = self.send_raw(struct.pack("<IIIII", KEY, page, usage, 1, 0))
+            if not ok:
+                return False
+            time.sleep(0.06)
+            return self.send_raw(struct.pack("<IIIII", KEY, page, usage, 0, 0))
 
     def swipe(self, x0: float, y0: float, x1: float, y1: float, duration: float = 0.25) -> None:
+        duration = max(0.02, min(float(duration), 5.0))
         steps = max(2, int(duration * 60))
-        self.touch(0, x0, y0)
-        for i in range(1, steps + 1):
-            t = i / steps
-            time.sleep(duration / steps)
-            self.touch(1, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-        self.touch(2, x1, y1)
+        with self.input_lock:
+            if not self._send_touch(0, x0, y0):
+                return
+            for i in range(1, steps + 1):
+                t = i / steps
+                time.sleep(duration / steps)
+                self._send_touch(1, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+            self._send_touch(2, x1, y1)
 
 
 def _host_matches(url_header: str, host_header: str) -> bool:
@@ -388,17 +399,13 @@ def make_handler(bridge: PanelBridge):
             elif self.path == "/api/key":
                 bridge.key(str(data.get("name", "")))
             elif self.path == "/api/swipe":
-                threading.Thread(
-                    target=bridge.swipe,
-                    args=(
-                        float(data.get("x0", 0.5)),
-                        float(data.get("y0", 0.99)),
-                        float(data.get("x1", 0.5)),
-                        float(data.get("y1", 0.4)),
-                        float(data.get("duration", 0.25)),
-                    ),
-                    daemon=True,
-                ).start()
+                bridge.swipe(
+                    float(data.get("x0", 0.5)),
+                    float(data.get("y0", 0.99)),
+                    float(data.get("x1", 0.5)),
+                    float(data.get("y1", 0.4)),
+                    float(data.get("duration", 0.25)),
+                )
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return

@@ -97,6 +97,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
+    // The host pictures' size the rectangle was made for (0 where it is not made for them: the
+    // link's frames, a watch, no link). Main thread's; the link's reads it and posts back.
+    private volatile long laidOutSize;
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
@@ -175,6 +178,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onConnection(link, false);
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        int hz = requestedHz;
+        if (hz > 0) onRefreshRate(hz);
+    }
+
     // ---- drawing ----
 
     @Override
@@ -233,7 +243,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         DisplayLink.surface(this, holder.getSurface());
         placeLayer();
-        if (requestedHz > 0) DisplayLink.frameRate(this, requestedHz);
+        int hz = requestedHz;
+        if (hz > 0) onRefreshRate(hz);
         draw();
         keepMoving();
     }
@@ -255,14 +266,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
         float aspect = defaultAspect;
+        int panelWidth = 0, panelHeight = 0;
+        long hostSize = 0;  // the host's, where the layout is made for it
         synchronized (lock) {
-            if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
+            if (frame != null) {
+                aspect = (float) frame.getWidth() / frame.getHeight();
+                panelWidth = frame.getWidth();
+                panelHeight = frame.getHeight();
+            }
+        }
+        if (panelWidth == 0 && !watch) {
+            // Hardware rendering: the pictures go to the layer, not through the link's frames, so
+            // the shape is the one the host's pictures carry, which is the guest's panel. Without
+            // it the panel keeps the shape Device gives: the iPhone's, however the guest draws.
+            // A watch keeps Device's: the GPU's host draws the iPhone's panel there too, and the
+            // case around the panel is sized from the watch's own (WatchCase).
+            hostSize = DisplayLink.frameSize();
+            int w = (int) (hostSize >>> 32), h = (int) hostSize;
+            if (w > 0 && h > 0) {
+                aspect = (float) w / h;
+                panelWidth = w;
+                panelHeight = h;
+            } else {
+                hostSize = 0;
+            }
         }
         float w = Math.min(width, height * aspect), h;
-        int panelWidth;
-        synchronized (lock) {
-            panelWidth = frame != null ? frame.getWidth() : 0;
-        }
         if (watch) {
             w *= WATCH_FILL;
             if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
@@ -271,6 +300,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         h = w / aspect;
         pixelScale = panelWidth > 0 ? w / panelWidth : 0;
+        laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
@@ -360,6 +390,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void draw() {
         synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
             float alpha;
+            boolean byFrame;
+            synchronized (lock) {
+                if (!surfaceReady) return;
+                byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
+            }
+            // The link's frames give the shape once they come; under hardware rendering none do,
+            // so the shape is the size its pictures carry, and a size that is not the one the
+            // rectangle was made for makes it again (the first picture comes after the surface's
+            // first layout; the app coming back to the front makes one too).
+            if (byFrame) layoutByFrameSize();
             synchronized (lock) {
                 if (!surfaceReady) return;
                 Canvas c = getHolder().lockHardwareCanvas();
@@ -422,6 +462,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
         c.restore();
+    }
+
+    /**
+     * Lays the panel out again where the host's pictures are a size the rectangle was not made
+     * for. The main thread's: the link calls it through DisplayLink.onFrameSize, and a draw does
+     * it too, for a picture that came while the view was drawing.
+     */
+    void layoutByFrameSize() {
+        long size = DisplayLink.frameSize();
+        if (size == 0 || size == laidOutSize || watch) return;
+        if (getWidth() <= 0 || getHeight() <= 0) return;
+        layoutScreen(getWidth(), getHeight());
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */

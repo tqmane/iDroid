@@ -90,6 +90,14 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                // The pictures are the guest's panel (--mode): the app lays the panel out by
+                // them, and the identity says what the guest was told to draw. A watch's stay the
+                // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
+                if (Device.current(c) != Device.WATCH) {
+                    int[] panel = panel(home);
+                    if (panel != null)
+                        Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
+                }
                 Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
@@ -256,6 +264,23 @@ final class Gpu {
             Thread.sleep(100);
         }
         return false;
+    }
+
+    /**
+     * The panel the guest draws, from the identity the firmware's preparation wrote
+     * (kernel/identity.cpp), or null where there is none or it is the default's.
+     */
+    private static int[] panel(File home) {
+        int w = 0, h = 0;
+        for (String line : Kernel.lines(new File(home, "root/System/Library/Caches/idroid/identity"))) {
+            try {
+                if (line.startsWith("panel_width=")) w = Integer.parseInt(line.substring(12).trim());
+                else if (line.startsWith("panel_height=")) h = Integer.parseInt(line.substring(13).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return w > 0 && h > 0 ? new int[]{w, h} : null;
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */

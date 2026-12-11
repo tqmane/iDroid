@@ -21,7 +21,7 @@ services:
       IDROID_ARGS: "${IDROID_ARGS:-}"
     volumes:
       - idroid-data:/data
-      # Optional macOS/Xcode-built guest components (see docker/README.md):
+      # Optional macOS/Xcode-built guest components (see Dockerfile for details):
       # - ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro
       # - ./build/guest-audio/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio.driver:ro
       # - ./build/guest-installer/idroid-installd:/opt/idroid/guest/idroid-installd:ro

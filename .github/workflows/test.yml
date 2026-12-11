@@ -56,6 +56,14 @@ jobs:
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+      # The scripts also run under macOS's /bin/bash, 3.2 (the APK workflow, a developer's Mac),
+      # which does not read everything a newer bash does (a case inside a command substitution).
+      - name: Scripts as bash 3.2 reads them
+        run: |
+          docker run --rm -v "$PWD":/r:ro bash:3.2 bash -c '
+            status=0
+            for f in $(find /r/scripts /r/gpu -name "*.sh"); do bash -n "$f" || status=1; done
+            exit $status'
       - name: ikernel
         run: scripts/build.sh
       - name: Host tests
@@ -88,6 +96,8 @@ jobs:
             build/android/ikernel
             build/android/ikernel-base
             build/host/locktest
+            build/host/pathtest
+            build/host/stattest
           if-no-files-found: error
 
   fwprep:
@@ -123,7 +133,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -190,7 +200,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/guest/*
+          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/host/pathtest build/guest/*
           scripts/build-fwprep.sh host
       - name: IPSW
         run: |

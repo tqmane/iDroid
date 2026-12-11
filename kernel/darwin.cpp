@@ -85,6 +85,14 @@ int open_flags_to_linux(int d) {
   return l;
 }
 
+int32_t dev_from_linux(uint64_t dev) {
+  // Linux: the major in bits 8..19, the minor in bits 0..7 and 20..31.
+  uint32_t major = static_cast<uint32_t>((dev >> 8) & 0xfff);
+  uint32_t minor = static_cast<uint32_t>((dev & 0xff) | ((dev >> 12) & 0xfff00));
+  // Darwin keeps 8 bits of major and 24 of minor; no device here has a major over 255.
+  return static_cast<int32_t>(((major & 0xff) << 24) | (minor & 0xffffff));
+}
+
 void stat_from_linux(const struct ::stat& s, stat64_* o) {
   *o = {};
   o->dev = static_cast<int32_t>(s.st_dev);
@@ -94,7 +102,7 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
   // The guest owner (apply_guest_mode), not the host's.
   o->uid = s.st_uid;
   o->gid = s.st_gid;
-  o->rdev = static_cast<int32_t>(s.st_rdev);
+  o->rdev = dev_from_linux(s.st_rdev);
   o->atime = {s.st_atim.tv_sec, s.st_atim.tv_nsec};
   o->mtime = {s.st_mtim.tv_sec, s.st_mtim.tv_nsec};
   o->ctime = {s.st_ctim.tv_sec, s.st_ctim.tv_nsec};
