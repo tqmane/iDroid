@@ -340,6 +340,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1024:  // SO_NWRITE
       case 0x1025:  // SO_REUSESHAREUID
       case 0x1026:  // SO_NOTIFYCONFLICT
+      case 0x1081:  // SO_RESTRICTIONS
       case 0x1082:  // SO_RANDOMPORT
       case 0x1083:  // SO_NP_EXTENSIONS
       case 0x1085:  // SO_EXECPATH
@@ -349,6 +350,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1090:  // SO_PRIVILEGED_TRAFFIC_CLASS
       case 0x1100:  // SO_DEFUNCTOK
       case 0x1101:  // SO_ISDEFUNCT
+      case 0x1104:  // SO_RECV_ANYIF
       case 0x1107:  // SO_DELEGATED
       case 0x1108:  // SO_DELEGATED_UUID
       case 0x1109:  // SO_NECP_ATTRIBUTES
@@ -359,6 +361,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1118:  // SO_MARK_KNOWN_TRACKER
       case 0x1119:  // SO_TRACKER_ATTRIBUTE
       case 0x1120:  // SO_NECP_LISTENUUID
+      case 0x1126:  // SO_MARK_KNOWN_TRACKER_NON_APP_INITIATED
       case 0x1137:  // SO_ iOS 27 libnetwork advisory option
       case 0x10000: // SO_NOWAKEFROMSLEEP
       case 0x20000: // SO_NOAPNFALLBK
