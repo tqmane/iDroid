@@ -22,6 +22,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -67,6 +68,10 @@ struct Surface {
   bool on_gpu;          // the GPU was asked to work on it in place
   bool shared_texture;  // token IOSurface naming a shared Metal texture in gpu-host
   uint64_t ram_at, ram_len;
+  struct {
+    int32_t pid;
+    int32_t refs;
+  } owners[32];  // client references each live process has to release, exec or exit included
   SurfaceTxn txns[kMaxTransactions];
   uint32_t txn_head, txn_count;
 };
@@ -115,6 +120,33 @@ size_t clear_txns(Surface& s, uint32_t* released, size_t capacity) {
 
 void release_ports(const uint32_t* ports, size_t count) {
   for (size_t i = 0; i < count; ++i) ipc::send_port_id_release(ports[i]);
+}
+
+void owner_add(Surface& s, int32_t pid) {
+  int empty = -1;
+  for (int i = 0; i < 32; ++i) {
+    if (s.owners[i].pid == pid) { ++s.owners[i].refs; return; }
+    if (!s.owners[i].pid && empty < 0) empty = i;
+  }
+  if (empty >= 0) s.owners[empty] = {pid, 1};
+}
+
+void owner_drop_one(Surface& s, int32_t pid) {
+  for (auto& owner : s.owners)
+    if (owner.pid == pid && owner.refs > 0) {
+      if (!--owner.refs) owner.pid = 0;
+      return;
+    }
+}
+
+uint32_t owner_take_all(Surface& s, int32_t pid) {
+  for (auto& owner : s.owners)
+    if (owner.pid == pid) {
+      uint32_t refs = static_cast<uint32_t>(owner.refs);
+      owner = {};
+      return refs;
+    }
+  return 0;
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
@@ -248,9 +280,14 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
     fd = open(f, create ? O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(len)) != 0)) {
+    // Allocate a fallback file before mapping it. A sparse file whose blocks cannot be
+    // allocated later reports that as SIGBUS on the first write, killing the whole guest
+    // process; the create is the place that can honestly return kIOReturnNoMemory.
+    if (fd < 0 || (create && (ftruncate(fd, static_cast<off_t>(len)) != 0 ||
+                              fallocate(fd, 0, 0, static_cast<off_t>(len)) != 0))) {
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
+      if (create) unlink(f);
       return false;
     }
   }
@@ -279,7 +316,7 @@ void detach(uint32_t id) {
   }
 }
 
-void drop_global(uint32_t id) {
+void drop_global_many(uint32_t id, uint32_t count) {
   bool gone = false, in_ram = false, on_gpu = false, shared_tex = false;
   uint64_t ram_at = 0, ram_len = 0;
   uint32_t released[kMaxTransactions];
@@ -287,7 +324,10 @@ void drop_global(uint32_t id) {
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s && --s->refs <= 0) {
+    if (s) {
+      s->refs = count >= static_cast<uint32_t>(s->refs) ? 0 : s->refs - static_cast<int32_t>(count);
+    }
+    if (s && s->refs <= 0) {
       gone = true;
       nreleased = clear_txns(*s, released, kMaxTransactions);
       in_ram = s->in_ram, on_gpu = s->on_gpu, shared_tex = s->shared_texture;
@@ -321,6 +361,8 @@ void drop_global(uint32_t id) {
   for (auto& s : g->s)
     if (s.used && s.dying && s.id == id) s.used = false;
 }
+
+void drop_global(uint32_t id) { drop_global_many(id, 1); }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
 // plane (at least one).
@@ -374,6 +416,7 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
     s->refs++;
+    owner_add(*s, proc::self_pid());
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
@@ -398,11 +441,14 @@ void init() {
 static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
+void process_gone(int32_t pid);
+
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+  if (proc::self_pid() > 0) process_gone(proc::self_pid());
 }
 
 void reset_after_fork() {
@@ -457,7 +503,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = kStatePage + p.alloc_size;
+      const uint64_t ram_len = align(kStatePage + p.alloc_size, vm::kPage);
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       bool had_ram = in_ram;
       {
@@ -474,6 +520,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             s.in_ram = in_ram;
             s.ram_at = ram_at;
             s.ram_len = ram_len;
+            owner_add(s, proc::self_pid());
             break;
           }
       }
@@ -670,6 +717,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // the client it already had, and once more as that client ends.
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      {
+        shm::Hold h(g->lock);
+        if (Surface* s = find(id)) owner_drop_one(*s, proc::self_pid());
+      }
       detach(id);
       drop_global(id);
       return 0;
@@ -807,6 +858,19 @@ void bump_seed(uint32_t id) {
     detach(id);
   }
   drop_global(id);
+}
+
+void process_gone(int32_t pid) {
+  std::vector<std::pair<uint32_t, uint32_t>> refs;
+  {
+    shm::Hold h(g->lock);
+    for (auto& s : g->s)
+      if (s.used) {
+        uint32_t count = owner_take_all(s, pid);
+        if (count) refs.emplace_back(s.id, count);
+      }
+  }
+  for (const auto& [id, count] : refs) drop_global_many(id, count);
 }
 
 bool has_local(uint32_t id) {

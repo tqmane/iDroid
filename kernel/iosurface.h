@@ -38,6 +38,8 @@ void reset();
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
 void port_gone(uint32_t id);
+// Releases this process's client references after exit or exec destroys its address space.
+void process_gone(int32_t pid);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.

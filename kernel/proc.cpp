@@ -369,6 +369,7 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
+  iosurface::process_gone(self().pid);
   ipc::task_destroy(self().task);
   self().task_gone = true;
 }
@@ -399,6 +400,7 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    int32_t gone_pid = -1;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
@@ -409,8 +411,10 @@ bool poll_children() {
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
+      gone_pid = p.pid;
       if (!p.task_gone) { task = p.task; p.task_gone = true; }
     }
+    iosurface::process_gone(gone_pid);
     if (task >= 0) ipc::task_destroy(task);
     shm::wake_all(&g->events);
   }
