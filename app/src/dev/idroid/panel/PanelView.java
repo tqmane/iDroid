@@ -9,7 +9,9 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -25,6 +27,8 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -38,6 +42,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = (float) DeviceConfig.PANEL_WIDTH / DeviceConfig.PANEL_HEIGHT;
     private static final int MAX_FINGERS = 5;
+    /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
+    private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
+    private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     private static final float SPLASH_WIDTH = 0.22f;
     private static final long READY_AT_LATEST_MS = 240_000;
@@ -66,6 +73,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
+    private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
+    private float exclusionDensity;
+    private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
+    private final AtomicBoolean exclusionRefreshQueued = new AtomicBoolean();
+    private final Runnable exclusionRefresh = () -> {
+        exclusionRefreshQueued.set(false);
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+    };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -258,6 +273,54 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // ---- drawing ----
 
     @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
+    }
+
+    /** Refreshes side back-gesture exclusion on the main thread whenever guest visibility changes. */
+    private void refreshGestureExclusion() {
+        if (Build.VERSION.SDK_INT < 29) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateGestureExclusion(getWidth(), getHeight());
+        } else if (exclusionRefreshQueued.compareAndSet(false, true)) {
+            post(exclusionRefresh);
+        }
+    }
+
+    /**
+     * Excludes the middle 200 dp of the left and right edges (Android's per-edge cap) from
+     * system Back gestures while iOS is showing, and clears exclusions while iOS is unavailable
+     * so Android Back still exits the task during boot, sleep, or disconnect.
+     */
+    @android.annotation.TargetApi(29)
+    private void updateGestureExclusion(int width, int height) {
+        if (!showsIos()) {
+            if (exclusionActive || exclusionWidth != 0) {
+                exclusionActive = false;
+                exclusionWidth = exclusionHeight = 0;
+                setSystemGestureExclusionRects(Collections.emptyList());
+            }
+            return;
+        }
+        if (width <= 0 || height <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        if (exclusionActive && width == exclusionWidth && height == exclusionHeight
+                && density == exclusionDensity) return;
+        int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
+        int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
+        if (exclW <= 0 || exclH <= 0) return;
+        exclusionActive = true;
+        exclusionWidth = width;
+        exclusionHeight = height;
+        exclusionDensity = density;
+        int exclTop = (height - exclH) / 2;
+        setSystemGestureExclusionRects(Arrays.asList(
+                new Rect(0, exclTop, exclW, exclTop + exclH),
+                new Rect(width - exclW, exclTop, width, exclTop + exclH)));
+    }
+
+    @Override
     public void surfaceCreated(SurfaceHolder holder) {
         synchronized (lock) {
             surfaceReady = true;
@@ -319,6 +382,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         DisplayLink.alpha(this, alpha);
         DisplayLink.panel(this, l, t, w, h, q, panelOn);
+        refreshGestureExclusion();
     }
 
     private void drawFrameBitmap(Canvas c) {
@@ -468,6 +532,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         panelOn = on;
         placeLayer();
         requestDraw();
+        refreshGestureExclusion();
     }
 
     @Override
@@ -527,6 +592,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             drawScheduled.set(false);
             draw();
             keepMoving();
+            refreshGestureExclusion();
         });
     }
 
@@ -543,6 +609,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp && !up(now)) downSince = now;
         }
         requestDrawAndKeepMoving();
+        refreshGestureExclusion();
     }
 
     // ---- coordinate mapping & touches / Apple Pencil stylus ----
@@ -790,11 +857,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (action == MotionEvent.ACTION_DOWN && !panelOn) {
             waking = true;
+            refreshGestureExclusion();
             link.key(PanelLink.USAGE_POWER, true);
         }
         if (waking) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 waking = false;
+                refreshGestureExclusion();
                 link.key(PanelLink.USAGE_POWER, false);
             }
             return true;

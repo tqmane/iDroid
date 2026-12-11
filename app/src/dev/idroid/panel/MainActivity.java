@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.OrientationEventListener;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -31,12 +32,20 @@ import java.lang.ref.WeakReference;
  * service bucket (VmService), and shows its screen across portrait and landscape orientations.
  */
 public final class MainActivity extends Activity {
+    /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
+    private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
+
     private static volatile WeakReference<MainActivity> activeInstance;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PanelLink link;
     private PanelView panel;
     private HomeReady homeReady;
+    private final Runnable reapplyImmersive = () -> {
+        if (!hasWindowFocus() || isFinishing() || isInMultiWindowMode()) return;
+        if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
+        applyImmersiveMode();
+    };
     private DisplayManager displayManager;
     private OrientationEventListener orientationListener;
     private volatile boolean started;
@@ -107,9 +116,7 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the device's battery, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        WindowManager.LayoutParams attrs = getWindow().getAttributes();
-        attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-        getWindow().setAttributes(attrs);
+        if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         panel = new PanelView(this);
@@ -125,6 +132,8 @@ public final class MainActivity extends Activity {
             }
         };
         setContentView(panel);
+        if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
+        applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         ensureBackgroundProtections();
@@ -220,14 +229,80 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    /** Draws into the display cutout so the iOS status bar renders edge-to-edge. */
+    @android.annotation.TargetApi(28)
+    private void configureDisplayCutout() {
+        WindowManager.LayoutParams attrs = getWindow().getAttributes();
+        attrs.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().setAttributes(attrs);
+    }
+
+    /** Re-hides system bars if they stay visible unexpectedly, without fighting transient peeks or IME. */
+    @android.annotation.TargetApi(30)
+    private void installImmersiveInsetsListener() {
+        View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (hasWindowFocus() && !isInMultiWindowMode()
+                    && (insets.isVisible(WindowInsets.Type.statusBars())
+                        || insets.isVisible(WindowInsets.Type.navigationBars()))
+                    && !insets.isVisible(WindowInsets.Type.ime())) {
+                v.removeCallbacks(reapplyImmersive);
+                v.postDelayed(reapplyImmersive, IMMERSIVE_REHIDE_DELAY_MS);
+            } else {
+                v.removeCallbacks(reapplyImmersive);
+            }
+            return v.onApplyWindowInsets(insets);
+        });
+    }
+
+    @android.annotation.TargetApi(30)
+    private boolean shouldRehideSystemBarsApi30() {
+        View decor = getWindow().peekDecorView();
+        WindowInsets insets = decor != null ? decor.getRootWindowInsets() : null;
+        if (insets == null) return true;
+        if (insets.isVisible(WindowInsets.Type.ime())) return false;
+        return insets.isVisible(WindowInsets.Type.statusBars())
+                || insets.isVisible(WindowInsets.Type.navigationBars());
+    }
+
+    /** Sticky immersive fullscreen: edge swipes reveal transient bars instead of exiting immediately. */
+    private void applyImmersiveMode() {
+        if (isFinishing()) return;
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        if (Build.VERSION.SDK_INT >= 30) applyImmersiveApi30();
+        else applyImmersiveLegacy();
+    }
+
+    @android.annotation.TargetApi(30)
+    private void applyImmersiveApi30() {
+        WindowInsetsController c = getWindow().getInsetsController();
+        if (c == null) return;
+        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        c.hide(WindowInsets.Type.systemBars());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveLegacy() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) return;
-        WindowInsetsController c = getWindow().getInsetsController();
-        if (c != null) {
-            c.hide(WindowInsets.Type.systemBars());
-            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (hasFocus) {
+            applyImmersiveMode();
+        } else {
+            View decor = getWindow().peekDecorView();
+            if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
 
@@ -298,6 +373,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        applyImmersiveMode();
         if (orientationListener != null && orientationListener.canDetectOrientation()) {
             orientationListener.enable();
         }
@@ -306,6 +382,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (orientationListener != null) orientationListener.disable();
         super.onPause();
     }
