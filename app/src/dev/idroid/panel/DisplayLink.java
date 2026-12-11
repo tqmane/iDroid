@@ -36,7 +36,9 @@ final class DisplayLink {
 
     /** The panel's rectangle on that surface, and whether the panel is on. */
     static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+        // The transform's turns are 0 until rotation is wired through (app/jni/display.c
+        // takes them before `on`; the count must match or every argument shifts).
+        if (view == owner) setPanel(left, top, width, height, 0, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -62,7 +64,7 @@ final class DisplayLink {
 
     private static native long frameCount();
 
-    private static native void setPanel(int left, int top, int width, int height, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
 
     private DisplayLink() {}
 }
