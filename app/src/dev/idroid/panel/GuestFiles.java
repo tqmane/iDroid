@@ -184,12 +184,30 @@ final class GuestFiles {
         mkdir0755(new File(dpkg, "triggers"));
         mkdir0755(new File(root, "private/var/jb/tmp"));
         File status = new File(dpkg, "status");
-        if (!status.exists()) {
-            try {
-                if (status.createNewFile()) chmod(status, 0644);
-            } catch (IOException e) {
-                Log.w(TAG, "cannot create dpkg status file", e);
+        try {
+            if (!status.exists() && status.createNewFile()) chmod(status, 0644);
+            String have = status.isFile() ? new String(readAll(status), StandardCharsets.UTF_8) : "";
+            if (!have.matches("(?ms).*^Package: firmware$.*")) {
+                String record = "Package: firmware\n"
+                        + "Essential: yes\n"
+                        + "Status: install ok installed\n"
+                        + "Priority: required\n"
+                        + "Section: System\n"
+                        + "Installed-Size: 0\n"
+                        + "Maintainer: iDroid\n"
+                        + "Architecture: iphoneos-arm64\n"
+                        + "Version: " + DeviceConfig.VERSION + "\n"
+                        + "Description: virtual package standing for iOS\n\n";
+                String separator = have.isEmpty() || have.endsWith("\n\n") ? "" : have.endsWith("\n") ? "\n" : "\n\n";
+                File fresh = new File(status.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(fresh)) {
+                    out.write((have + separator + record).getBytes(StandardCharsets.UTF_8));
+                }
+                chmod(fresh, 0644);
+                if (!fresh.renameTo(status)) throw new IOException("cannot put " + status + " in place");
             }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot create dpkg firmware record", e);
         }
     }
 

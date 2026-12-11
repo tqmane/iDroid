@@ -1307,6 +1307,46 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 }
 
 // IOSharedDataQueue::enqueue. Lock held.
+// The IPC send is queued for a helper thread: kernel_send takes the shared IPC lock, and
+// hiding that inside g_hid_lock can stall every sensor/queue client behind unrelated Mach
+// traffic in the event-system process.
+std::mutex g_hid_notify_lock;
+std::condition_variable g_hid_notify_changed;
+std::deque<uint32_t> g_hid_notifications;
+std::atomic<bool> g_hid_notify_started{false};
+
+void* hid_notify_main(void*) {
+  while (true) {
+    uint32_t port = 0;
+    {
+      std::unique_lock<std::mutex> hold(g_hid_notify_lock);
+      while (g_hid_notifications.empty()) g_hid_notify_changed.wait(hold);
+      port = g_hid_notifications.front();
+      g_hid_notifications.pop_front();
+    }
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, port, 0, 0, 0};
+    ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  }
+  return nullptr;
+}
+
+void queue_hid_notification(uint32_t port) {
+  {
+    std::lock_guard<std::mutex> hold(g_hid_notify_lock);
+    g_hid_notifications.push_back(port);
+  }
+  g_hid_notify_changed.notify_one();
+  bool expected = false;
+  if (g_hid_notify_started.compare_exchange_strong(expected, true)) {
+    pthread_t thread;
+    if (create_host_thread(&thread, nullptr, hid_notify_main, nullptr) != 0) {
+      g_hid_notify_started.store(false);
+      return;
+    }
+    pthread_detach(thread);
+  }
+}
+
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue) return;
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
@@ -1335,9 +1375,7 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
-    // Data available: an empty message to the notification port.
-    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+    queue_hid_notification(d.notify_port);
   }
 }
 
