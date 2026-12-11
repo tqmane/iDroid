@@ -68,7 +68,7 @@ final class MotionSensors implements SensorEventListener {
     private final boolean tablet;
 
     private float mx(float x, float y) { return tablet ? y : x; }
-    private float my(float x, float y) { return tablet ? -x : y; }
+    private float my(float x, float y) { return tablet ? x : y; }
 
     private Sensor first(int type, int otherwise) {
         Sensor s = manager.getDefaultSensor(type);
@@ -201,6 +201,7 @@ final class MotionSensors implements SensorEventListener {
             if (now == held) return;
             held = now;
             android.util.Log.i("iDroid", "orientation " + now + ": gravity " + x + " " + y + " " + z
+                    + " raw " + e.values[0] + " " + e.values[1] + " " + e.values[2]
                     + " rot" + display.getRotation());
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
         }
