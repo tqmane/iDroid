@@ -488,6 +488,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 41:  // remove a shared-event listener: listeners are process-local bookkeeping here
       return 0;
+    case 46:  // set image origin and extents: metadata for the compressor/scaler paths, which this
+      // linear-pixel implementation does not have
+      if (struct_in.size() < 28) return kIOReturnBadArgument;
+      return 0;
     case 58: {  // query transaction list: no IOSurface transactions are recorded yet
       if (in.size() != 5) return kIOReturnBadArgument;
       for (size_t i = 0; i < out.size() && i < 3; ++i) out[i] = 0;

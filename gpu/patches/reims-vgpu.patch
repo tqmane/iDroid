@@ -2705,7 +2705,7 @@ index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4
  )]
  pub(crate) fn none(why: &str) {
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1992a7424 100644
+index 323eae85200036f6aad97056e62fc5b401729ee7..2579337dac3af427f1c5a9b40603b40e7a4a206b 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -126,7 +126,7 @@ use reims_vgpu_video::paravirt;
@@ -2764,7 +2764,7 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1
      /// Whether every write of the bytes the texture reads is the platform's work, queued behind
      /// a window draw of it scheduled before ([`SurfacePresent`]'s `queued`): a draw of it
      /// then holds the presents' answers until it is scheduled, not until it has finished
-@@ -2550,6 +2550,13 @@ pub(crate) struct DisplayHold {
+@@ -2550,6 +2550,23 @@ pub(crate) struct DisplayHold {
      queued: bool,
  }
  
@@ -2775,10 +2775,20 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1
 +    copied: Option<DrainAnswer>,
 +}
 +
++#[cfg(target_os = "android")]
++impl DisplayHold {
++    fn notify_copied(&self) {
++        let notice = self.answers.lock().copied.take();
++        if let Some(notice) = notice {
++            notice();
++        }
++    }
++}
++
  impl Drop for DisplayHold {
      fn drop(&mut self) {
          if let Some((at, size)) = self.span {
-@@ -2558,7 +2565,7 @@ impl Drop for DisplayHold {
+@@ -2558,7 +2575,7 @@ impl Drop for DisplayHold {
                  trail::Held::at(None, Some(at)),
              );
          }
@@ -2787,7 +2797,7 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1
              answer();
          }
      }
-@@ -2787,12 +2794,18 @@ impl<P: Platform> Presented<P> {
+@@ -2787,12 +2804,18 @@ impl<P: Platform> Presented<P> {
          }
          let join = Arc::new(DisplayHold {
              span: None,
@@ -2808,26 +2818,7 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1
          }
          drop(live);
          Box::new(move || drop(join))
-@@ -3069,6 +3082,18 @@ impl<P: Platform> DrawnPresents<P> {
-         let DrawnPresents { answers, hold } = self;
-         let held = !answers.drawing.is_empty();
-         let at_scheduling = hold.as_ref().is_none_or(|hold| hold.queued);
-+        #[cfg(target_os = "android")]
-+        let on_completion = {
-+            let notice = hold.as_ref().and_then(|h| h.answers.lock().copied.take());
-+            if at_scheduling {
-+                if let Some(notice) = notice {
-+                    no_catch(command_buffer.add_scheduled_handler(OnFault::Die, notice));
-+                }
-+                None
-+            } else {
-+                notice
-+            }
-+        };
-         let answers = if held && at_scheduling {
-             // rt's one queue (above): the guest's next write of the surface runs after the draw.
-             let let_go = move || {
-@@ -3084,7 +3109,16 @@ impl<P: Platform> DrawnPresents<P> {
+@@ -3084,7 +3107,16 @@ impl<P: Platform> DrawnPresents<P> {
          if answers.is_none() && hold.is_none() {
              return;
          }
@@ -2836,16 +2827,16 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..f1e67f95222bb8903c05849aa112d0d1
 +            #[cfg(target_os = "android")]
 +            if _info.status
 +                == reims_vgpu_vulkan::core::platform::types::CommandBufferStatus::COMPLETED
-+                && let Some(notice) = on_completion
++                && let Some(source) = &hold
 +            {
-+                notice();
++                source.notify_copied();
 +            }
 +            drop((answers, hold));
 +        });
          no_catch(command_buffer.add_completed_handler(OnFault::Die, finished));
      }
  }
-@@ -5655,6 +5689,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5655,6 +5687,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  // Its block is held from here, before the texture's destroy and the block's
                  // release can come: the present shows it later.
                  let shown = presented.hold(texture, view, span, queued);
@@ -3153,6 +3144,113 @@ index a5f38b6bf658d2dbb3dcc662df81c909f36a4cdd..8f16665ac3249055463bc3a106e4c130
      pub(crate) fn fail_next_pass(&mut self) {
          self.fail_passes += 1;
      }
+diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
+index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f5794b352 100644
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -172,6 +172,26 @@ struct RtPresenter {
+     swapchain: RtSwapchain,
+ }
+ 
++#[cfg(target_os = "android")]
++impl super::DrawnPresents<RtPlatform> {
++    /// A drawable's scheduled callback runs after Vulkan accepted its submission, or on
++    /// retirement with Error. Only the former orders the next GPU write after this copy.
++    pub(super) fn on_window_submission(
++        &self,
++        buffer: &metal2vulkan_runtime::CommandBuffer,
++    ) -> Result<(), metal2vulkan_runtime::Error> {
++        if let Some(source) = self.hold.as_ref().filter(|h| h.queued) {
++            let source = Arc::clone(source);
++            buffer.add_scheduled_handler(move |buffer| {
++                if buffer.status() == metal2vulkan_runtime::CommandBufferStatus::Scheduled {
++                    source.notify_copied();
++                }
++            })?;
++        }
++        Ok(())
++    }
++}
++
+ impl Presenter for RtPresenter {
+     /// The next image, the display drawn into it, with `cursor` drawn over it where the window
+     /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
+@@ -206,6 +226,8 @@ impl Presenter for RtPresenter {
+                 if !swapchain.encode_ready(frame, &command_buffer) {
+                     return None;
+                 }
++                #[cfg(target_os = "android")]
++                presents.on_window_submission(command_buffer.rt()).ok()?;
+                 presents.after(&command_buffer);
+                 if window_times::on() {
+                     // Its GPU time, for the host's summary (the module doc).
+@@ -251,6 +273,66 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_os = "android")]
++    #[test]
++    fn copy_notice_survives_a_draw_that_retires_without_running() {
++        use super::super::{DisplayHold, DisplayHoldAnswers};
++        use reims_vgpu_vulkan::core::platform::command::CommandQueue as _;
++        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++
++        let platform = crate::rt_test_end::platform();
++        let device = platform.system_default_device().expect("a Vulkan device");
++        let gate = device.rt().new_shared_event().unwrap();
++        let frame = Arc::new(Presented::<RtPlatform>::default());
++        for queued in [true, false] {
++            let count = Arc::new(AtomicU32::new(0));
++            let observed = Arc::clone(&count);
++            let hold = Arc::new(DisplayHold {
++                span: None,
++                queued,
++                answers: parking_lot::Mutex::new(DisplayHoldAnswers {
++                    copied: Some(Box::new(move || {
++                        observed.fetch_add(1, Ordering::SeqCst);
++                    })),
++                    ..Default::default()
++                }),
++            });
++            let ran = device.rt().new_shared_event().unwrap();
++            for attempt in 0..=2 {
++                let queue = device.new_command_queue().unwrap();
++                let buffer = queue.command_buffer(OnFault::Return).unwrap().unwrap();
++                if attempt == 0 {
++                    buffer
++                        .rt()
++                        .encode_wait_for_event(gate.as_event(), 1)
++                        .unwrap();
++                }
++                buffer
++                    .rt()
++                    .encode_signal_event(ran.as_event(), attempt + 1)
++                    .unwrap();
++                let mut draw = frame.drawn();
++                draw.hold = Some(Arc::clone(&hold));
++                draw.on_window_submission(buffer.rt()).unwrap();
++                draw.after(&buffer);
++                buffer.commit(OnFault::Return).unwrap();
++                if attempt == 0 {
++                    queue.rt().abandon();
++                }
++                buffer.wait_until_completed(OnFault::Return).unwrap();
++                assert_eq!(
++                    buffer.rt().error(),
++                    (attempt == 0).then_some(metal2vulkan_runtime::CommandBufferError::NotRun)
++                );
++                assert_eq!(
++                    ran.signaled_value(),
++                    if attempt == 0 { 0 } else { attempt + 1 }
++                );
++                assert_eq!(count.load(Ordering::SeqCst), u32::from(attempt > 0));
++            }
++        }
++    }
++
+     /// On the host's GPU, once rt's device is lost (here a loss reported to rt as its own
+     /// `vkQueueSubmit2`'s, rt's `Device::report_loss`) the sink makes no presenter, and asks the
+     /// window for no surface: a window made after the loss stays empty (the module doc, "A lost
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
 index 0e957b8474d4d15ce244dc55b2591fca38060d11..3073613d94e643f77f0b3eaaf1e1ffecbab79288 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs

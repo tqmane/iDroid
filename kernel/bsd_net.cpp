@@ -301,7 +301,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  const int orig_level = level, orig_opt = opt;
+  const int orig_opt = opt;
   const bool out_if = get && ((level == IPPROTO_IP && (opt == kIpOutIf || opt == 25 /*IP_BOUND_IF*/)) ||
                               (level == IPPROTO_IPV6 && opt == 125 /*IPV6_BOUND_IF*/));
   bool nosigpipe = false;
@@ -342,17 +342,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1026:  // SO_NOTIFYCONFLICT
       case 0x1082:  // SO_RANDOMPORT
       case 0x1083:  // SO_NP_EXTENSIONS
-      case 0x1085:  // SO_DELEGATED
+      case 0x1085:  // SO_EXECPATH
       case 0x1086:  // SO_TRAFFIC_CLASS
-      case 0x1087:  // SO_DELEGATED_UUID
-      case 0x1088:  // SO_RECV_TRAFFIC_CLASS
+      case 0x1087:  // SO_RECV_TRAFFIC_CLASS
+      case 0x1088:  // SO_TRAFFIC_CLASS_DBG
       case 0x1090:  // SO_PRIVILEGED_TRAFFIC_CLASS
       case 0x1100:  // SO_DEFUNCTOK
       case 0x1101:  // SO_ISDEFUNCT
-      case 0x1108:  // SO_RESTRICTIONS
-      case 0x1109:  // SO_ extended restriction / policy flag
-      case 0x1110:  // SO_NECP_CLIENTUUID
-      case 0x1111:  // SO_NECP_ATTRIBUTES
+      case 0x1107:  // SO_DELEGATED
+      case 0x1108:  // SO_DELEGATED_UUID
+      case 0x1109:  // SO_NECP_ATTRIBUTES
+      case 0x1110:  // SO_CFIL_SOCK_ID
+      case 0x1111:  // SO_NECP_CLIENTUUID
       case 0x1112:  // SO_NUMRCVPKT
       case 0x1116:  // SO_NET_SERVICE_TYPE
       case 0x1118:  // SO_MARK_KNOWN_TRACKER

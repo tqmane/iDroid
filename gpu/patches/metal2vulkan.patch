@@ -1,3 +1,16 @@
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..eda67402fb40876738168c766da2d7fc5852f94b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7138,7 +7138,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_surface` | instance | presenting |
+ | `VK_KHR_swapchain` | device | presenting |
+ | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+-| `VK_EXT_calibrated_timestamps` | device | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
++| `VK_EXT_calibrated_timestamps` | device, where it calibrates both clocks | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`). A device without it, or that calibrates only one of the two (Turnip on a KGSL kernel without `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`), is above the floor all the same: its command buffers run untimed |
+ | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index b23a0e640c875ff7914dfe6d0874d691b7986fc5..01611b96f6a8e21c45e01ad53412f53ca58ac880 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
@@ -382,10 +395,10 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63efad9500 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..6b32439dd5d1add295819466013676d6b68d5023 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -266,16 +266,26 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
@@ -395,7 +408,13 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -276,6 +279,12 @@ pub(crate) struct Core {
+-    /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
+-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
++    /// `VK_EXT_calibrated_timestamps`, where the device calibrates (`floor::Capabilities::calibrates`):
++    /// the GPU's clock read with the host's.
++    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+     /// a draw reads an attachment of its pass with the image in the feedback layout, through a
      /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
      /// at the state's make (`crate::render::Draws::reads_textures`).
      pub(crate) feedback_loop: bool,
@@ -408,7 +427,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
      /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
      /// the render pass objects the device keeps.
      pub(crate) render_passes: crate::render_pass::RenderPasses,
-@@ -674,6 +683,7 @@ impl Device {
+@@ -674,6 +684,7 @@ impl Device {
              mut portability,
              mut feedback_loop,
              mut divisor,
@@ -416,7 +435,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
              mut border_swizzle,
              mut linear_attachment,
              mut fault,
-@@ -731,6 +741,9 @@ impl Device {
+@@ -731,6 +742,9 @@ impl Device {
          if capabilities.feedback_loop {
              features = features.push_next(&mut feedback_loop);
          }
@@ -426,7 +445,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
          if enabled(ash::khr::vertex_attribute_divisor::NAME)
              || enabled(ash::ext::vertex_attribute_divisor::NAME)
          {
-@@ -820,8 +833,15 @@ impl Device {
+@@ -820,8 +834,15 @@ impl Device {
          let buffers = translator.profile().binds_kernel_buffers();
          let planes = translator.profile().second_planes();
          // A device without the attachment feedback loop reads a colour attachment at the
@@ -444,7 +463,18 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
          // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
          // queues' family, its push limit holds the window, and its limits the second-plane array
          // where `planes`.
-@@ -941,6 +961,9 @@ impl Device {
+@@ -860,7 +881,9 @@ impl Device {
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
++        let calibrated = capabilities
++            .calibrates
++            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -941,6 +964,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -454,7 +484,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,10 +1001,13 @@ impl Device {
+@@ -978,10 +1004,13 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -468,7 +498,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
              render_passes,
              fault,
              mesh,
-@@ -1794,7 +1820,7 @@ unsafe fn objects(
+@@ -1794,7 +1823,7 @@ unsafe fn objects(
      device: &ash::Device,
      capabilities: &floor::Capabilities,
      counters: &Counters,
@@ -477,7 +507,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..bc02a2d9384bfbff3cdab86d57d46a63
  ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
      // SAFETY: the caller's contract.
      let memory_types =
-@@ -2031,6 +2057,14 @@ impl Core {
+@@ -2031,6 +2060,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -754,10 +784,29 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d7941bfd001e 100644
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72db558d955 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -152,6 +152,15 @@ const _: () = {
+@@ -31,10 +31,17 @@ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enume
+ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+     ash::khr::swapchain::NAME,
+     ash::ext::robustness2::NAME,
+-    ash::ext::calibrated_timestamps::NAME,
+     ash::ext::line_rasterization::NAME,
+ ];
+ 
++/// The GPU's clock read with the host's (`VK_EXT_calibrated_timestamps`), for a command buffer's
++/// GPU times on the host clock ([`host_time`](crate::host_time)): enabled where the device lists
++/// it and calibrates both of [`TIME_DOMAINS`]. A device without it (Turnip on a KGSL kernel
++/// without `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, such as Adreno 740 phones on Linux 5.15)
++/// draws the same; its command buffers run untimed, as one that finds no timestamp pair does
++/// ([`Capabilities::calibrates`]).
++pub const CALIBRATION_EXTENSIONS: &[&CStr] = &[ash::ext::calibrated_timestamps::NAME];
++
+ /// No Metal counterpart: the time domains the floor requires the device to calibrate together: its
+ /// own clock, and the host clock of [`host_time`](crate::host_time)
+ /// ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+@@ -152,6 +159,15 @@ const _: () = {
  /// (`Capabilities::feedback_loop`).
  pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
  
@@ -773,7 +822,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
  /// The device extension of a sampler's border colour through a view's component mapping
  /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
  /// which no feature is enabled: device creation enables both, with the border swizzle's two
-@@ -441,6 +450,10 @@ pub struct Features {
+@@ -441,6 +457,10 @@ pub struct Features {
      /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
      /// device lists one of them, and then only the step-rate feature.
      pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
@@ -784,7 +833,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
      /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
      /// where the device lists it, and enabled, both features, where it reports
      /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
-@@ -525,6 +538,9 @@ macro_rules! feature {
+@@ -525,6 +545,9 @@ macro_rules! feature {
      (@structure divisor) => {
          "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
      };
@@ -794,7 +843,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
      (@structure border_swizzle) => {
          "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
      };
-@@ -844,6 +860,13 @@ pub(crate) const PIXEL_INTERLOCK: &[Feature] =
+@@ -844,6 +867,13 @@ pub(crate) const PIXEL_INTERLOCK: &[Feature] =
  pub(crate) const BARYCENTRICS: &[Feature] =
      &[feature!(barycentric.fragment_shader_barycentric => FragmentShaderBarycentric)];
  
@@ -808,7 +857,36 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
  /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
  /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
  /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
-@@ -1180,6 +1203,12 @@ pub struct Capabilities {
+@@ -1067,9 +1097,6 @@ pub enum Missing {
+         /// lists: Vulkan answers which types a buffer can use only for a created device.
+         offered: String,
+     },
+-    /// A time domain of [`TIME_DOMAINS`] the device does not calibrate
+-    /// (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it.
+-    TimeDomain(&'static str),
+     /// The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and
+     /// sampler arrays), which `vkGetDescriptorSetLayoutSupport` reports unsupported. Vulkan
+     /// answers it only for a created device, so `Device::new` asks it, and
+@@ -1102,7 +1129,6 @@ impl fmt::Display for Missing {
+                 f,
+                 "a memory type with {flags} for buffers (the device offers buffers: {offered})"
+             ),
+-            Missing::TimeDomain(name) => write!(f, "the calibrateable time domain {name}"),
+             Missing::SetLayout { set } => write!(
+                 f,
+                 "support for descriptor set {set}'s layout (vkGetDescriptorSetLayoutSupport)"
+@@ -1147,6 +1173,10 @@ impl std::error::Error for BelowFloor {}
+ /// `Debug` prints the answers, the extensions and the queue family, and leaves out the feature
+ /// structures and the memory properties.
+ pub struct Capabilities {
++    /// The device calibrates its clock against the host's (`CALIBRATION_EXTENSIONS`, enabled):
++    /// a command buffer's GPU times are its timestamps on the host clock; without it, it runs
++    /// untimed.
++    pub calibrates: bool,
+     /// `shaderFloat16`: `half` arithmetic in 16 bits.
+     pub float16: bool,
+     /// `shaderStorageImageReadWithoutFormat`: storage-image reads without a declared format, on
+@@ -1180,6 +1210,12 @@ pub struct Capabilities {
      /// whose functions can read a texture take. Where it does not hold, a draw reads through a
      /// copy of the image, and every pass renders through a render pass object.
      pub feedback_loop: bool,
@@ -821,7 +899,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
      /// The features device creation enables: every one the floor requires, each of the optional,
      /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
      /// and fault-report ones the device reports, the attachment-read ones where
-@@ -1337,6 +1366,7 @@ unsafe fn query(
+@@ -1337,6 +1373,7 @@ unsafe fn query(
          let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
          let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
              || listed(ash::ext::vertex_attribute_divisor::NAME);
@@ -829,7 +907,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
          let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
          let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
          let fault_listed = listed(ash::ext::device_fault::NAME);
-@@ -1361,6 +1391,7 @@ unsafe fn query(
+@@ -1361,6 +1398,7 @@ unsafe fn query(
              portability,
              feedback_loop,
              divisor,
@@ -837,7 +915,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
              border_swizzle,
              linear_attachment,
              fault,
-@@ -1403,6 +1434,9 @@ unsafe fn query(
+@@ -1403,6 +1441,9 @@ unsafe fn query(
          if divisor_listed {
              features = features.push_next(&mut *divisor);
          }
@@ -847,7 +925,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
          if border_swizzle_listed {
              features = features.push_next(&mut *border_swizzle);
          }
-@@ -1447,6 +1481,7 @@ unsafe fn query(
+@@ -1447,6 +1488,7 @@ unsafe fn query(
          portability.p_next = std::ptr::null_mut();
          feedback_loop.p_next = std::ptr::null_mut();
          divisor.p_next = std::ptr::null_mut();
@@ -855,7 +933,26 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
          border_swizzle.p_next = std::ptr::null_mut();
          linear_attachment.p_next = std::ptr::null_mut();
          fault.p_next = std::ptr::null_mut();
-@@ -1563,6 +1598,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1533,11 +1575,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+     if let Err(lacking) = choose(&device.memory, u32::MAX) {
+         missing.extend(lacking);
+     }
+-    for domain in TIME_DOMAINS {
+-        if !device.time_domains.contains(&domain) {
+-            missing.push(Missing::TimeDomain(time_domain_name(domain)));
+-        }
+-    }
++    // The calibration is optional (`CALIBRATION_EXTENSIONS`): both time domains, where the
++    // device lists the extension, or none of it.
++    let calibrates = (CALIBRATION_EXTENSIONS.iter())
++        .all(|&extension| (device.extensions.iter()).any(|name| name.as_c_str() == extension))
++        && TIME_DOMAINS
++            .iter()
++            .all(|domain| device.time_domains.contains(domain));
+     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
+         return Err(BelowFloor { missing });
+     };
+@@ -1563,6 +1607,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -869,22 +966,42 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a939870ddab00812711ac0cbfcb2d794
      let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
          && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if border_swizzle {
-@@ -1621,6 +1663,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1621,6 +1672,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
          texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
          attachment_reads,
          feedback_loop,
 +        raster_order,
++        calibrates,
          features,
          extensions: DEVICE_EXTENSIONS
              .iter()
-@@ -1630,6 +1673,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1629,7 +1682,9 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                     .iter()
                      .filter(|&&extension| listed(extension)),
              )
++            .chain(CALIBRATION_EXTENSIONS.iter().filter(|_| calibrates))
              .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
 +            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
              .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
+@@ -1921,16 +1976,3 @@ pub(crate) fn vulkan_name(member: &str) -> String {
+     }
+     name
+ }
+-
+-/// The Vulkan name of a time domain of [`TIME_DOMAINS`].
+-pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
+-    match domain {
+-        vk::TimeDomainKHR::DEVICE => "VK_TIME_DOMAIN_DEVICE_EXT",
+-        vk::TimeDomainKHR::CLOCK_MONOTONIC => "VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT",
+-        vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW => "VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT",
+-        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER => {
+-            "VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT"
+-        }
+-        _ => "an unnamed time domain",
+-    }
+-}
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
 index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326f228bd33 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
@@ -2023,6 +2140,333 @@ index ecc34d18a14bea646f2938679f31ec18086e1222..c8946e479b0b57d74bd8f7e6aba27f64
              let made = (buffers, planes, inputs);
              let second = unsafe { Arrays::new(&core.device, &counters, made) }
                  .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 278decd83c21a8077e0642ed5371fb2892f118b4..fdf2fd38f7cc2743db59bf8db98549240b2829c5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -16,13 +16,13 @@ mod on_device {
+     };
+     use crate::texture::TextureObject;
+     use crate::{
+-        BufferLayout, ClearColor, CommandQueue, Device, DrawKind, Error, ExportHandle,
++        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, DrawKind, Error, ExportHandle,
+         FunctionDescriptor, Gap, IndexClass, Library, LoadAction, MemoryClass, PixelFormat,
+         PlaneSpec, PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor,
+         StageSource, SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace,
+-        TextureType, TextureUsage,
++        TextureType, TextureUsage, VisibilityResultMode,
+     };
+-    use metal2vulkan_devtools::engine_dir;
++    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+ 
+     /// The draw counts of the passes, each over a target of its own.
+     const DRAWS: [u32; 2] = [1, 4];
+@@ -125,11 +125,29 @@ mod on_device {
+         (color, [slice, layers]): (&Texture, [u32; 2]),
+         clear: ClearColor,
+         draws: u32,
++    ) -> (Result<(), Error>, Counted) {
++        pass_with_triangles(
++            (name, device, queue),
++            state,
++            (color, [slice, layers]),
++            clear,
++            draws,
++            (1, None),
++        )
++    }
++
++    fn pass_with_triangles(
++        (name, device, queue): (&str, &Device, &CommandQueue),
++        state: &crate::RenderPipelineState,
++        (color, [slice, layers]): (&Texture, [u32; 2]),
++        clear: ClearColor,
++        draws: u32,
++        (triangles, visibility): (u32, Option<&Buffer>),
+     ) -> (Result<(), Error>, Counted) {
+         let mut buffers = Buffers::new(device);
+         let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+-        let positions = buffers.of(device, &floats(&whole));
+-        let colors = buffers.of(device, &floats(&[0.0; 12]));
++        let positions = buffers.of(device, &floats(&whole.repeat(triangles as usize)));
++        let colors = buffers.of(device, &floats(&vec![0.0; 12 * triangles as usize]));
+         let upload = queue.command_buffer().expect("a command buffer");
+         (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+         run(name, &upload);
+@@ -143,6 +161,7 @@ mod on_device {
+         c.load_action = LoadAction::Clear;
+         c.clear_color = clear;
+         d.render_target_array_length = layers;
++        d.visibility_result_buffer = visibility.cloned();
+         let command_buffer = queue.command_buffer().expect("a command buffer");
+         let mut encoder = (command_buffer.render_command_encoder(&d))
+             .unwrap_or_else(|error| panic!("{name}: {error}"));
+@@ -150,9 +169,12 @@ mod on_device {
+         set(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+         set(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+         set(encoder.set_render_pipeline_state(state));
++        if visibility.is_some() {
++            set(encoder.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
++        }
+         let mut drew = Ok(());
+         for _ in 0..draws {
+-            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
++            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3 * triangles, 1, 0);
+             if drew.is_err() {
+                 break;
+             }
+@@ -264,6 +286,135 @@ mod on_device {
+         }
+     }
+ 
++    #[test]
++    fn overlapping_fetches_in_one_draw_see_both_writes_in_place() {
++        let Some(d) = fetching("exf_fetch_count", "exf_fetch_count", PixelFormat::RGBA32Uint)
++        else {
++            return;
++        };
++        each_device("overlapping fetch", |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let clear = ClearColor {
++                red: 0.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            let (drew, counted) =
++                pass_with_triangles((name, &device, &queue), &state, (&color, [0, 0]), clear, 1, (2, None));
++            drew.expect("one draw with two fully overlapping triangles");
++            assert_eq!(counted.in_place_reads, 2, "{name}: one input read per triangle");
++            assert_eq!(counted.copies, 0, "{name}: no shadow copies");
++            let texel: Vec<u8> = [4u32, 8, 12, 25].into_iter().flat_map(u32::to_le_bytes).collect();
++            assert_eq!(read(&color, 16), texel.repeat((SIDE * SIDE) as usize), "{name}");
++
++            let mut buffers = Buffers::new(&device);
++            let visibility = buffers.of(&device, &[0; 8]);
++            let (drew, counted) = pass_with_triangles(
++                (name, &device, &queue), &state, (&color, [0, 0]), clear, 1, (2, Some(&visibility)),
++            );
++            drew.expect("the first draw of a visibility segment");
++            assert_eq!(counted.in_place_reads, 1, "{name}: leave the query's first draw intact");
++            let contents = visibility.contents().expect("shared visibility result");
++            // SAFETY: the buffer holds eight bytes and the render commands finished in `run`.
++            let samples = unsafe { contents.as_ptr().cast::<u64>().read_unaligned() };
++            assert_eq!(u64::from_le(samples), u64::from(2 * SIDE * SIDE), "{name}");
++        });
++    }
++
++    /// Color 0 reads in place and color 4 reads through a shadow. The first draw populates the
++    /// shadow, then writes over the same pixels before the split draw restarts the render pass.
++    #[test]
++    fn splitting_a_fetch_draw_keeps_earlier_writes_visible_to_its_shadow() {
++        let Some(vertex) = examples() else { return };
++        let bitcode = match llvm_assemble_text(r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %shadow) memory(none) {
++  %first = add <4 x i32> %in_place, splat (i32 1)
++  %last = add <4 x i32> %shadow, splat (i32 1)
++  %a = insertvalue <{ <4 x i32>, <4 x i32> }> poison, <4 x i32> %first, 0
++  %b = insertvalue <{ <4 x i32>, <4 x i32> }> %a, <4 x i32> %last, 1
++  ret <{ <4 x i32>, <4 x i32> }> %b
++}
++
++!air.fragment = !{!0}
++!air.version = !{!7}
++!air.language_version = !{!8}
++!air.compile_options = !{!9}
++!0 = !{ptr @fetch_mixed, !1, !4}
++!1 = !{!2, !3}
++!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}
++!3 = !{!"air.render_target", i32 4, i32 0, !"air.arg_type_name", !"uint4"}
++!4 = !{!5, !6}
++!5 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"uint4", !"air.arg_name", !"in_place"}
++!6 = !{i32 1, !"air.render_target", i32 4, !"air.arg_type_name", !"uint4", !"air.arg_name", !"shadow"}
++!7 = !{i32 2, i32 8, i32 0}
++!8 = !{!"Metal", i32 4, i32 0, i32 0}
++!9 = !{!"air.compile.framebuffer_fetch_enable"}"#) {
++            Ok(bitcode) => bitcode,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(error) => panic!("mixed fetch shader: {error:?}"),
++        };
++        let fragment = Library::from_air(&bitcode).expect("the mixed fetch library");
++        let format = PixelFormat::RGBA32Uint;
++        let mut desc = descriptor(&vertex, "colored_fragment", format);
++        desc.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            fragment.function("fetch_mixed").expect("the mixed fetch function"),
++        )));
++        desc.color_attachments[4] = Some(ColorAttachmentDescriptor::new(format));
++        each_device("mixed fetch", |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device.grant_indices(IndexClass::Texture, 4096, 2).expect("attachment indices");
++            let targets = [4096, 4097].map(|slot| readable(&device, format, 1, slot));
++            if !targets[0].takes_input() {
++                return;
++            }
++            let state = state(name, &device, &desc);
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let xyz = buffers.of(&device, &floats(&whole.repeat(2)));
++            let colors = buffers.of(&device, &floats(&[0.0; 24]));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command = queue.command_buffer().expect("a command buffer");
++            let mut pass = RenderPassDescriptor::default();
++            for (slot, target) in [0, 4].into_iter().zip(&targets) {
++                let color = &mut pass.color_attachments[slot];
++                color.texture = Some(target.clone());
++                color.load_action = LoadAction::Clear;
++                color.clear_color = ClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 };
++            }
++            let mut encoder = command.render_command_encoder(&pass).expect("a render encoder");
++            encoder.set_vertex_buffer(Some(&xyz), 0, 0).expect("positions");
++            encoder.set_vertex_buffer(Some(&colors), 0, 1).expect("colors");
++            encoder.set_render_pipeline_state(&state).expect("the pipeline state");
++            encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0).expect("seed the shadow");
++            encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).expect("split the fetch");
++            encoder.end_encoding();
++            run(name, &command);
++            let pixel: Vec<_> = [3u32, 3, 3, 4].into_iter().flat_map(u32::to_le_bytes).collect();
++            for (slot, target) in [0, 4].into_iter().zip(&targets) {
++                assert_eq!(read(target, 16), pixel.repeat((SIDE * SIDE) as usize), "{name}: color {slot}");
++            }
++        });
++    }
++
+     /// `exf_fetch_count` reads its `RGBA32Uint` attachment and writes `count * 3 + (1, 2, 3, 4)`:
+     /// after N draws over a target cleared to `(0, 0, 0, 1)` every texel holds
+     /// `c * 3^N + (k + 1)(3^N - 1) / 2` in channel `k`, exact only where each draw read what the
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 945e7bf920e5e959858539e5310fac73acf213fc..73ff68e705044cae8e1c49d63ea7ada59a367065 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -8,11 +8,11 @@ use crate::floor::{
+     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
+     MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
+     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
+-    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+-    INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
+-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
+-    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY,
+-    SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
++    CALIBRATION_EXTENSIONS, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES,
++    INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
++    OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS,
++    PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED,
++    RING_MEMORY, SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+ };
+ use ash::vk;
+ use std::collections::BTreeSet;
+@@ -1311,7 +1311,6 @@ fn every_missing_item_is_named_at_once() {
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::robustness2::NAME),
+-            Missing::Extension(ash::ext::calibrated_timestamps::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+@@ -1334,7 +1333,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_robustness2; VK_EXT_calibrated_timestamps; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2153,6 +2152,11 @@ fn the_readme_states_the_floor() {
+                 .map(|name| (name, "instance, where offered")),
+         )
+         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
++        .chain(
++            CALIBRATION_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, where it calibrates both clocks")),
++        )
+         .chain(
+             OPTIONAL_EXTENSIONS
+                 .iter()
+@@ -2421,6 +2425,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut raster_order,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -2462,6 +2467,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if capabilities.raster_order {
++            features = features.push_next(&mut raster_order);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+@@ -2643,29 +2651,27 @@ fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types
+     });
+ }
+ 
+-/// A device that does not calibrate the host clock's time domain with its own is below the floor,
+-/// named for the domain; one that calibrates neither is named for both, its own first.
++/// The calibration of the GPU's clock with the host's is optional: a device that lists
++/// `VK_EXT_calibrated_timestamps` and calibrates both of the floor's time domains enables it; one
++/// without the extension, or that calibrates only one of the domains, is above the floor all the
++/// same, and enables none of it (Turnip on a KGSL kernel without
++/// `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`).
+ #[test]
+-fn a_device_that_does_not_calibrate_the_host_clock_is_below_the_floor() {
++fn a_device_that_does_not_calibrate_the_host_clock_is_above_the_floor_without_the_calibration() {
++    let calibrated = |device: &Queried| {
++        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
++        let enabled = (capabilities.extensions.iter())
++            .any(|&name| name == ash::ext::calibrated_timestamps::NAME);
++        assert_eq!(enabled, capabilities.calibrates);
++        capabilities.calibrates
++    };
+     let mut device = at_the_floor();
++    assert!(!calibrated(&device));
++    (device.extensions).extend(CALIBRATION_EXTENSIONS.iter().map(|&name| name.to_owned()));
++    assert!(calibrated(&device));
+     device.time_domains = vec![vk::TimeDomainKHR::DEVICE];
+-    let host = crate::floor::time_domain_name(crate::HOST_DOMAIN);
+-    let missing = only_missing(&device);
+-    assert_eq!(missing, Missing::TimeDomain(host));
+-    assert_eq!(
+-        missing.to_string(),
+-        format!("the calibrateable time domain {host}")
+-    );
++    assert!(!calibrated(&device));
+     device.time_domains.clear();
+-    let Err(below) = decide(&device) else {
+-        panic!("the device is above the floor");
+-    };
+-    assert_eq!(
+-        below.missing,
+-        [
+-            Missing::TimeDomain("VK_TIME_DOMAIN_DEVICE_EXT"),
+-            Missing::TimeDomain(host)
+-        ]
+-    );
++    assert!(!calibrated(&device));
+     assert!(TIME_DOMAINS[1] == crate::HOST_DOMAIN);
+ }
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
 index fddcf55fb7dc1c8a5a306fd01426a371e754e1d5..56aaa0afb78085c4b1915441315d140699f3984f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
@@ -2524,6 +2968,33 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..feed3ee5c565855697ffb33897d3be25
              levels: Mutex::new(None),
              two_plane: false,
              normalized_color,
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..61d752ad83a19ae20f8b30df5b98e22a6d828351 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -178,16 +178,19 @@ pub(crate) struct Calibration {
+ }
+ 
+ impl Calibration {
+-    /// Reads the two clocks in one call, or None where the call fails.
++    /// Reads the two clocks in one call, or None where the call fails or the device does not
++    /// calibrate (`floor::Capabilities::calibrates`).
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+         ];
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+-        // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        // SAFETY: the device enables the extension where `calibrated` is there, and calibrates
++        // both domains.
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;
 diff --git a/crates/metal2vulkan-runtime/src/visibility.rs b/crates/metal2vulkan-runtime/src/visibility.rs
 index 06d3be6bc0606dad65328965e866faa53f9a7483..32900c39c5fa1584a88055f0e53b0989730a2c1a 100644
 --- a/crates/metal2vulkan-runtime/src/visibility.rs
@@ -2540,6 +3011,18 @@ index 06d3be6bc0606dad65328965e866faa53f9a7483..32900c39c5fa1584a88055f0e53b0989
      /// Whether a query counts the draws: begun in the rendering, it ends there, so nothing may
      /// end the rendering before the segment does.
      pub(crate) fn counting(&self) -> bool {
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..19d8250858adcc0767c076e9576f4fbdc698d9bb 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1121,7 +1121,6 @@
+       "extensions": {
+         "VK_KHR_swapchain": 1,
+         "VK_EXT_robustness2": 1,
+-        "VK_EXT_calibrated_timestamps": 1,
+         "VK_EXT_line_rasterization": 1
+       },
+       "features": {
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..da427cd13e8d0c1de523cac6d5960ed83ca3afa2 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
