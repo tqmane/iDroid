@@ -7,6 +7,10 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
@@ -48,6 +52,9 @@ public final class MainActivity extends Activity {
     };
     private DisplayManager displayManager;
     private OrientationEventListener orientationListener;
+    private SensorManager sensorManager;
+    private Sensor gravitySensor;
+    private SensorEventListener gravityListener;
     private volatile boolean started;
     private volatile boolean firstBootSession;
     private volatile Kernel.State bootState;
@@ -130,6 +137,22 @@ public final class MainActivity extends Activity {
                     panel.onPhysicalOrientationChanged(orientation);
                 }
             }
+        };
+        sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+        if (sensorManager != null) {
+            gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY);
+            if (gravitySensor == null) gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
+        gravityListener = new SensorEventListener() {
+            @Override
+            public void onSensorChanged(SensorEvent event) {
+                if (panel != null && event.values.length >= 3) {
+                    panel.onGravityVector(event.values[0], event.values[1], event.values[2]);
+                }
+            }
+
+            @Override
+            public void onAccuracyChanged(Sensor sensor, int accuracy) { }
         };
         setContentView(panel);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -377,6 +400,9 @@ public final class MainActivity extends Activity {
         if (orientationListener != null && orientationListener.canDetectOrientation()) {
             orientationListener.enable();
         }
+        if (sensorManager != null && gravitySensor != null && gravityListener != null) {
+            sensorManager.registerListener(gravityListener, gravitySensor, SensorManager.SENSOR_DELAY_GAME);
+        }
         if (panel != null) panel.syncRotation();
     }
 
@@ -385,6 +411,7 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (orientationListener != null) orientationListener.disable();
+        if (sensorManager != null && gravityListener != null) sensorManager.unregisterListener(gravityListener);
         super.onPause();
     }
 

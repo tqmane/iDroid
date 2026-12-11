@@ -68,6 +68,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int deviceQuarterTurns = -1; // guarded by lock: physical orientation sent to iOS HID
     private boolean naturalLandscape;  // guarded by lock: true when ROTATION_0 is landscape
     private int lastSentQuarterTurns = -1;
+    private boolean haveGravity;         // guarded by lock
+    private float gravityX, gravityY, gravityZ;  // guarded by lock, Android sensor units
+    private long lastGravitySentAt;      // guarded by lock
     private volatile boolean panelOn = true;
     private boolean connected;
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
@@ -140,12 +143,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void setLink(PanelLink link) {
         int q;
+        float gx, gy, gz;
+        boolean useGravity;
         synchronized (lock) {
             this.link = link;
             q = deviceQuarterTurns >= 0 ? deviceQuarterTurns : quarterTurns;
             lastSentQuarterTurns = q;
+            useGravity = haveGravity;
+            gx = gravityX;
+            gy = gravityY;
+            gz = gravityZ;
         }
-        if (link != null) link.orientation(q);
+        if (link != null) {
+            if (useGravity) link.orientation(q, gx, gy, gz);
+            else link.orientation(q);
+        }
         onConnection(link, false);
     }
 
@@ -183,6 +195,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         } catch (RuntimeException e) {
             return true;
         }
+    }
+
+    /** Android's gravity vector in device coordinates, forwarded so iOS sees a physical stream. */
+    void onGravityVector(float x, float y, float z) {
+        PanelLink targetLink = null;
+        int sendQ = 0;
+        synchronized (lock) {
+            boolean first = !haveGravity;
+            float dx = Math.abs(x - gravityX), dy = Math.abs(y - gravityY), dz = Math.abs(z - gravityZ);
+            haveGravity = true;
+            gravityX = x;
+            gravityY = y;
+            gravityZ = z;
+            long now = SystemClock.uptimeMillis();
+            boolean changed = Math.max(dx, Math.max(dy, dz)) > 0.08f;
+            if (!first && (!changed || now - lastGravitySentAt < 90) && now - lastGravitySentAt < 500) return;
+            lastGravitySentAt = now;
+            sendQ = deviceQuarterTurns >= 0 ? deviceQuarterTurns : quarterTurns;
+            targetLink = link;
+        }
+        if (targetLink != null) targetLink.orientation(sendQ, x, y, z);
     }
 
     /**

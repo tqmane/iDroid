@@ -50,6 +50,8 @@ final class PanelLink {
     private volatile Socket socket;
     private long touchTime;
     private int quarterTurns;
+    private volatile boolean haveGravity;
+    private volatile int gravityX, gravityY, gravityZ;
     private Thread reader, writer;
 
     PanelLink(Listener listener) {
@@ -93,11 +95,25 @@ final class PanelLink {
 
     synchronized void orientation(int newQuarterTurns) {
         quarterTurns = newQuarterTurns & 3;
-        send(orientationPacket(quarterTurns));
+        send(haveGravity ? orientationPacket(quarterTurns, gravityX, gravityY, gravityZ)
+                : orientationPacket(quarterTurns));
+    }
+
+    synchronized void orientation(int newQuarterTurns, float x, float y, float z) {
+        haveGravity = true;
+        gravityX = fixedG(x);
+        gravityY = fixedG(y);
+        gravityZ = fixedG(z);
+        orientation(newQuarterTurns);
+    }
+
+    private static int fixedG(float metersPerSecondSquared) {
+        return Math.round(metersPerSecondSquared / 9.80665f * 65536.0f);
     }
 
     private static ByteBuffer orientationPacket(int q) {
-        // IOFixed 16.16 in G's (0.98g = 64225, -0.15g = -9830 so flat-table hysteresis never blocks rotation).
+        // Fallback before Android's gravity sensor reports: nearly upright, tilted enough
+        // that flat-table hysteresis does not ignore it.
         final int g = 64225, z = -9830;
         int usage, gx, gy;
         switch (q & 3) {
@@ -114,7 +130,22 @@ final class PanelLink {
                 usage = 1; gx = 0; gy = -g;
                 break;
         }
-        return packet(ORIENT).putInt(usage).putInt(gx).putInt(gy).putInt(z);
+        return orientationPacket(usage, gx, gy, z);
+    }
+
+    private static ByteBuffer orientationPacket(int q, int gx, int gy, int gz) {
+        int usage;
+        switch (q & 3) {
+            case 1: usage = 3; break;
+            case 2: usage = 2; break;
+            case 3: usage = 4; break;
+            default: usage = 1; break;
+        }
+        return orientationPacket(usage, gx, gy, gz);
+    }
+
+    private static ByteBuffer orientationPacket(int usage, int gx, int gy, int gz) {
+        return packet(ORIENT).putInt(usage).putInt(gx).putInt(gy).putInt(gz);
     }
 
     void key(int usage, boolean down) {
@@ -144,7 +175,7 @@ final class PanelLink {
                     q = quarterTurns;
                 }
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
-                send(orientationPacket(q));
+                send(haveGravity ? orientationPacket(q, gravityX, gravityY, gravityZ) : orientationPacket(q));
                 listener.onConnection(this, true);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {

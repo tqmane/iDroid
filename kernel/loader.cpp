@@ -597,7 +597,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           memcpy(sectname, sect, 16);
           memcpy(segname, sect + 16, 16);
           if (!strcmp(sectname, "__all_image_info") &&
-              (!strcmp(segname, "__DATA") || !strcmp(segname, "__DATA_CONST"))) {
+              (!strcmp(segname, "__DATA") || !strcmp(segname, "__DATA_CONST") || !strcmp(segname, "__DATA_DIRTY"))) {
             out->dyld_info_addr = rd<uint64_t>(sect + 32) + slide;
             out->dyld_info_size = rd<uint64_t>(sect + 40);
           }
