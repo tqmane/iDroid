@@ -927,7 +927,7 @@ func sanitizeRegistryFile(path string) error {
 	ensureIOMFBProps(root, tree, nextID)
 	ensureBatteryService(root, nextID)
 	ensureHIDServices(root, nextID)
-	return writeRegistryFile(path, serializeRegistry(nodeValue(root)))
+	return writeFileAtomic(path, serializeRegistry(nodeValue(root)))
 }
 
 func nodeValue(n *regNode) value {
@@ -969,7 +969,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	if err != nil {
 		return err
 	}
-	return writeRegistryFile(out, serializeRegistry(nodeValue(buildRegistry(dt, camera))))
+	return writeFileAtomic(out, serializeRegistry(nodeValue(buildRegistry(dt, camera))))
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
@@ -1014,7 +1014,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 	if _, statErr := os.Stat(regPath); statErr == nil {
 		fmt.Println("registry: sanitizing and upgrading registry.bin in place")
 		if err := sanitizeRegistryFile(regPath); err == nil {
-			return true, writeRegistryFile(filepath.Join(dir, registryStamp), []byte(registryVersion))
+			return true, writeFileAtomic(filepath.Join(dir, registryStamp), []byte(registryVersion))
 		} else {
 			fmt.Printf("registry: binary sanitize failed (%v), trying legacy migration\n", err)
 		}
@@ -1043,7 +1043,7 @@ func installRegistry(root, tree string) error {
 
 func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	if keepTree != nil {
-		if err := writeRegistryFile(filepath.Join(dir, registryTree), keepTree); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
 			return err
 		}
 	}
@@ -1051,13 +1051,13 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 }
 
 func writeRegistryAndStamp(dir string, v value) error {
-	if err := writeRegistryFile(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
 		return err
 	}
-	return writeRegistryFile(filepath.Join(dir, registryStamp), []byte(registryVersion))
+	return writeFileAtomic(filepath.Join(dir, registryStamp), []byte(registryVersion))
 }
 
-func writeRegistryFile(path string, data []byte) error {
+func writeFileAtomic(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err

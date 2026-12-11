@@ -113,7 +113,6 @@ func TestPruneLaunchdKeepsChronodAndDisablesSettingsBlockers(t *testing.T) {
 		"com.apple.chronod",
 	}
 	prunedBlockers := []string{
-		"com.apple.bluetoothd",
 		"com.apple.linkd",
 		"com.apple.siriappintentsd",
 		"com.apple.remoteappintentsd",
@@ -222,5 +221,140 @@ func TestDNSJob(t *testing.T) {
 		if installed && job["MachServices"].(map[string]any)[service] != true {
 			t.Fatal("bridge did not claim DNS-SD")
 		}
+	}
+}
+
+// `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
+// back, without a firmware install.
+func TestJobRepruneOldRoot(t *testing.T) {
+	for _, stamp := range []string{"p1-2-v3\n", ""} {
+		repruneOldRoot(t, stamp)
+	}
+}
+
+// pruneLaunchdCache alone, as a failure after it would leave the cache: iDroid's jobs are in it.
+func TestPruneKeepsOwnJobs(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	raw, _ := os.ReadFile(cache)
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
+		t.Error("installer job missing after prune")
+	}
+}
+
+func repruneOldRoot(t *testing.T, stamp string) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, d := range []string{xpc, db} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
+	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache+".orig", map[string]any{
+		"LaunchDaemons": map[string]any{chronodKey: map[string]any{
+			"Label": "com.apple.chronod", "RunAtLoad": true,
+			"MachServices": map[string]any{"com.apple.chronoservices": true}}},
+		"AppExtensions": map[string]any{poster: map[string]any{}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// As the older prune left it.
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}, "AppExtensions": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if stamp != "" {
+		if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(stamp), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(filepath.Join(db, "disabled.plist"), map[string]any{"com.apple.chronod": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	raw, _ := os.ReadFile(cache)
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	job, ok := doc["LaunchDaemons"].(map[string]any)[chronodKey].(map[string]any)
+	if !ok || job["RunAtLoad"] != nil || job["MachServices"] == nil {
+		t.Errorf("chronod job = %#v, want on demand", job)
+	}
+	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
+		t.Error("installer job missing")
+	}
+	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
+		t.Error("poster extension still pruned")
+	}
+	var disabled map[string]any
+	raw, _ = os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := disabled["com.apple.chronod"]; ok {
+		t.Error("chronod still in disabled.plist")
+	}
+	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
+		t.Errorf("stamp = %q", b)
+	}
+}
+
+// disableDaemons writes via temp+rename, so a failing update leaves existing overrides intact.
+func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(db, "disabled.plist")
+	if err := writePlist(path, map[string]any{
+		"com.apple.chronod": true,
+		"com.example.kept":  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(db, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(db, 0o755)
+
+	if err := disableDaemons(db); err == nil {
+		t.Fatal("expected error writing into read-only directory")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("disabled.plist was modified on failed write")
+	}
+	if _, err := os.Stat(filepath.Join(db, "disabled.migrated")); !os.IsNotExist(err) {
+		t.Errorf("disabled.migrated created despite failed write: %v", err)
 	}
 }

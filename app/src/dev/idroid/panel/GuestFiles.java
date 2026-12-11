@@ -42,6 +42,7 @@ final class GuestFiles {
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        daemonJobs(c, root);
 
         String apkStamp = Kernel.apkBinaryStamp(c);
         File irisinStamp = new File(root, "System/Library/Caches/idroid/.irisin-stamp");
@@ -242,6 +243,32 @@ final class GuestFiles {
             }
         } catch (IOException e) {
             Log.w(TAG, "cannot create dpkg firmware record", e);
+        }
+    }
+
+    /**
+     * fwprep owns the job cache, which a firmware install replaces: `fwprep job` decides what
+     * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
+     * present) and changes nothing where it is current, so it runs before every boot.
+     */
+    private static void daemonJobs(Context c, File root) {
+        if (!new File(root, "System/Library/xpc/launchd.plist").exists()) return;
+        try {
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            if (!fwprep.exists()) {
+                Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
+                return;
+            }
+            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot register guest daemons", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

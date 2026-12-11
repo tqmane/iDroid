@@ -46,7 +46,7 @@ func cameraCmd(args []string) error {
 	if os.IsNotExist(err) {
 		source, err = os.ReadFile(path)
 		if err == nil {
-			err = writeRegistryFile(original, source)
+			err = writeFileAtomic(original, source)
 		}
 	}
 	if err != nil {
@@ -149,7 +149,7 @@ func writeCameraFile(path string, data []byte) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return writeRegistryFile(path, data)
+	return writeFileAtomic(path, data)
 }
 
 // The D27 software capture path can encode JPEG. Only seed the default when
@@ -179,7 +179,7 @@ func defaultCameraEncoding(root string) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	return writeRegistryFile(path, out)
+	return writeFileAtomic(path, out)
 }
 
 func publishCameraServices(path string) error {
