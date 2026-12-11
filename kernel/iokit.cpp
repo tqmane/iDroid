@@ -1549,10 +1549,30 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   hid_enqueue(d, q, sizeof q);
 }
 
+void enqueue_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz, uint64_t ts) {
+  struct {
+    HidEventHeader h;
+    HidAccelerometerEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = ts;
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = 0;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 13;  // kIOHIDEventTypeAccelerometer
+  q.e.x = gx;
+  q.e.y = gy;
+  q.e.z = gz != 0 ? gz : -8192;
+  q.e.motion_type = 0;
+  q.e.sub_type = 0;
+  q.e.sequence = ++g_last_orient.seq;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
-  // Space a little over a second of samples monotonically ending at now (~20 ms apart)
-  // with a slight face-up Z tilt when flat so BKAccelerometerInterface's low-pass filter
-  // converges even when its time constant is much slower than one orientation change.
+  // Space a little over a second of samples monotonically ending at now (~20 ms apart),
+  // so a client that has just opened the service has a converged low-pass filter before
+  // the continuous stream below reaches it.
   constexpr int kSamples = 64;
   const uint64_t end_ts = mach_time_of(0);
   uint64_t rate = 24000000ull;
@@ -1563,34 +1583,45 @@ void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
   if (start_ts <= g_last_orient.accel_ts) start_ts = g_last_orient.accel_ts + 1;
   if (start_ts > end_ts) start_ts = end_ts;
   const uint64_t delta = (end_ts > start_ts) ? (end_ts - start_ts) / (kSamples - 1) : 0;
-  const int32_t eff_gz = gz != 0 ? gz : -8192;
   uint64_t last_ts = start_ts;
   for (int rep = 0; rep < kSamples; ++rep) {
-    struct {
-      HidEventHeader h;
-      HidAccelerometerEventData e;
-    } __attribute__((packed)) q{};
     uint64_t ts = (rep == kSamples - 1) ? end_ts : (start_ts + static_cast<uint64_t>(rep) * delta);
     if (ts < last_ts) ts = last_ts;
     last_ts = ts;
-    q.h.timestamp = ts;
-    q.h.sender = g_nodes[d.node].id;
-    q.h.options = 0;
-    q.h.event_count = 1;
-    q.e.size = sizeof q.e;
-    q.e.type = 13;  // kIOHIDEventTypeAccelerometer
-    q.e.x = gx;
-    q.e.y = gy;
-    q.e.z = eff_gz;
-    q.e.motion_type = 0;
-    q.e.sub_type = 0;
-    q.e.sequence = ++g_last_orient.seq;
-    hid_enqueue(d, &q, sizeof q);
+    enqueue_accelerometer(d, gx, gy, gz, ts);
   }
   g_last_orient.accel_ts = last_ts;
 }
 
-void emit_device_orientation(HidService& d, uint32_t usage) {
+std::atomic<bool> g_motion_stream_started{false};
+
+// A real accelerometer reports continuously, not only when the device crosses a
+// rotation threshold. backboardd's orientation filter is built around that stream.
+void* motion_stream_main(void*) {
+  while (true) {
+    usleep(20000);
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    uint64_t ts = mach_time_of(0);
+    for (auto& svc : g_hid) {
+      if (svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageAccelerometer && svc.queue)
+        enqueue_accelerometer(svc, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz, ts);
+    }
+  }
+  return nullptr;
+}
+
+void start_motion_stream() {
+  bool expected = false;
+  if (!g_motion_stream_started.compare_exchange_strong(expected, true)) return;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, motion_stream_main, nullptr) != 0) {
+    g_motion_stream_started.store(false);
+    return;
+  }
+  pthread_detach(thread);
+}
+
+void emit_device_orientation(HidService& d, uint32_t usage, int32_t gx = 0, int32_t gy = 0, int32_t gz = 0) {
   if (usage < 1 || usage > 6) return;
   struct {
     HidEventHeader h;
@@ -1603,6 +1634,9 @@ void emit_device_orientation(HidService& d, uint32_t usage) {
   q.e.size = sizeof q.e;
   q.e.type = 10;  // kIOHIDEventTypeOrientation
   q.e.usage = usage;
+  q.e.x = gx;
+  q.e.y = gy;
+  q.e.z = gz;
   q.e.orientation_type = 1;  // kIOHIDDeviceOrientationTypeCMUsage
   hid_enqueue(d, &q, sizeof q);
 }
@@ -1610,11 +1644,12 @@ void emit_device_orientation(HidService& d, uint32_t usage) {
 void replay_orientation_if_ready(HidService& h) {
   if (!h.queue || !h.notify_port || !g_last_orient.usage) return;
   if (h.usage_page == kUsagePageAppleVendor && h.usage == kUsageAccelerometer) {
+    start_motion_stream();
     emit_accelerometer(h, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz);
-    emit_device_orientation(h, g_last_orient.usage);
+    emit_device_orientation(h, g_last_orient.usage, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz);
   } else if ((h.usage_page == kUsagePageAppleVendor && h.usage == kUsageMotion) ||
              (h.usage_page == kUsagePageSensor && h.usage == kUsageSensorOrientation)) {
-    emit_device_orientation(h, g_last_orient.usage);
+    emit_device_orientation(h, g_last_orient.usage, g_last_orient.gx, g_last_orient.gy, g_last_orient.gz);
   }
 }
 
@@ -1659,11 +1694,11 @@ void input_from_host(const hostlink::Input& in) {
     for (auto& svc : g_hid) {
       if (svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageAccelerometer) {
         emit_accelerometer(svc, in.gx, in.gy, in.gz);
-        emit_device_orientation(svc, in.a);
+        emit_device_orientation(svc, in.a, in.gx, in.gy, in.gz);
         ++delivered;
       } else if ((svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageMotion) ||
                  (svc.usage_page == kUsagePageSensor && svc.usage == kUsageSensorOrientation)) {
-        emit_device_orientation(svc, in.a);
+        emit_device_orientation(svc, in.a, in.gx, in.gy, in.gz);
         ++delivered;
       }
     }

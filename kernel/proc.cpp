@@ -389,9 +389,10 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  gpath = canonical;
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -693,9 +694,10 @@ trap::Sys fork() {
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  gpath = canonical;
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);

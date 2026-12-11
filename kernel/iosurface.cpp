@@ -44,6 +44,14 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDi
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
 
+constexpr int kMaxTransactions = 32;
+
+struct SurfaceTxn {
+  uint32_t port;  // retained IPC port id of the shared event
+  uint8_t is_write;
+  uint64_t wait_value;
+};
+
 struct Surface {
   bool used;
   uint32_t id;
@@ -57,6 +65,8 @@ struct Surface {
   bool on_gpu;          // the GPU was asked to work on it in place
   bool shared_texture;  // token IOSurface naming a shared Metal texture in gpu-host
   uint64_t ram_at, ram_len;
+  SurfaceTxn txns[kMaxTransactions];
+  uint32_t txn_head, txn_count;
 };
 
 struct Table {
@@ -87,6 +97,22 @@ Surface* find(uint32_t id) {
   for (auto& s : g->s)
     if (s.used && !s.dying && s.id == id) return &s;
   return nullptr;
+}
+
+// The retained event-port references a cleared transaction list held (g->lock held).
+size_t clear_txns(Surface& s, uint32_t* released, size_t capacity) {
+  size_t n = 0;
+  for (uint32_t i = 0; i < s.txn_count && n < capacity; ++i) {
+    SurfaceTxn& t = s.txns[(s.txn_head + i) % kMaxTransactions];
+    if (t.port) released[n++] = t.port;
+    t = {};
+  }
+  s.txn_head = s.txn_count = 0;
+  return n;
+}
+
+void release_ports(const uint32_t* ports, size_t count) {
+  for (size_t i = 0; i < count; ++i) ipc::send_port_id_release(ports[i]);
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
@@ -254,17 +280,21 @@ void detach(uint32_t id) {
 void drop_global(uint32_t id) {
   bool gone = false, in_ram = false, on_gpu = false, shared_tex = false;
   uint64_t ram_at = 0, ram_len = 0;
+  uint32_t released[kMaxTransactions];
+  size_t nreleased = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
       gone = true;
+      nreleased = clear_txns(*s, released, kMaxTransactions);
       in_ram = s->in_ram, on_gpu = s->on_gpu, shared_tex = s->shared_texture;
       ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
       else s->used = false;
     }
   }
+  release_ports(released, nreleased);
   if (!gone) return;
   if (!in_ram) {
     if (shared_tex) gpu::surface_gone(id);
@@ -397,7 +427,14 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, false, ram_at, ram_len};
+            s = {};
+            s.used = true;
+            s.id = id;
+            s.refs = 1;
+            s.p = p;
+            s.in_ram = in_ram;
+            s.ram_at = ram_at;
+            s.ram_len = ram_len;
             break;
           }
       }
@@ -492,9 +529,46 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // linear-pixel implementation does not have
       if (struct_in.size() < 28) return kIOReturnBadArgument;
       return 0;
-    case 58: {  // query transaction list: no IOSurface transactions are recorded yet
+    case 58: {  // query transaction list(id, serialized-out, capacity, first, write-kind)
       if (in.size() != 5) return kIOReturnBadArgument;
-      for (size_t i = 0; i < out.size() && i < 3; ++i) out[i] = 0;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
+      const uint64_t serialized = in[1];
+      const uint64_t capacity = in[2];
+      const uint64_t first = in[3];
+      const uint8_t want_write = static_cast<uint8_t>(in[4] != 0);
+      SurfaceTxn selected[kMaxTransactions];
+      uint64_t full = 0, matching = 0, written = 0;
+      {
+        shm::Hold h(g->lock);
+        Surface* s = find(id);
+        if (!s) return kIOReturnNotFound;
+        full = s->txn_count;
+        uint64_t skipped = 0;
+        for (uint32_t i = 0; i < s->txn_count; ++i) {
+          const SurfaceTxn& t = s->txns[(s->txn_head + i) % kMaxTransactions];
+          if (t.is_write != want_write) continue;
+          matching++;
+          if (skipped < first) {
+            skipped++;
+            continue;
+          }
+          if (written < capacity && written < kMaxTransactions) selected[written++] = t;
+        }
+      }
+      if (written) {
+        if (written > UINT64_MAX / 24 || !vm::range_in_guest(serialized, written * 24)) return kIOReturnBadArgument;
+        for (uint64_t i = 0; i < written; ++i) {
+          uint8_t record[24] = {};
+          uint32_t name = ipc::send_name_for_port_id(selected[i].port);
+          memcpy(record, &name, 4);
+          memcpy(record + 8, &selected[i].wait_value, 8);
+          record[16] = selected[i].is_write;
+          memcpy(reinterpret_cast<void*>(serialized + i * 24), record, sizeof record);
+        }
+      }
+      if (out.size() > 0) out[0] = written;
+      if (out.size() > 1) out[1] = full;
+      if (out.size() > 2) out[2] = matching;
       return 0;
     }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
@@ -553,6 +627,50 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     }
     case 8: case 9:  // remove bridged values / bulk attachments
       return 0;
+    case 11: {  // append transaction (id, event-port, wait-value, is-write)
+      Local l;
+      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      uint32_t port = 0;
+      if (!ipc::send_right_port_id(static_cast<uint32_t>(p[1]), &port)) return static_cast<uint32_t>(kIOReturnBadArgument);
+      uint32_t displaced = 0;
+      bool added = false;
+      {
+        shm::Hold h(g->lock);
+        if (Surface* s = find(id)) {
+          uint32_t slot = 0;
+          if (s->txn_count < kMaxTransactions) {
+            slot = (s->txn_head + s->txn_count) % kMaxTransactions;
+            s->txn_count++;
+          } else {
+            slot = s->txn_head;
+            displaced = s->txns[slot].port;
+            s->txn_head = (s->txn_head + 1) % kMaxTransactions;
+          }
+          s->txns[slot] = {port, static_cast<uint8_t>(p[3] != 0), p[2]};
+          added = true;
+        }
+      }
+      if (displaced) ipc::send_port_id_release(displaced);
+      if (!added) {
+        ipc::send_port_id_release(port);
+        return static_cast<uint32_t>(kIOReturnNotFound);
+      }
+      return 0;
+    }
+    case 12: {  // prune transaction list (id)
+      uint32_t released[kMaxTransactions];
+      size_t nreleased = 0;
+      bool found = false;
+      {
+        shm::Hold h(g->lock);
+        if (Surface* s = find(id)) {
+          nreleased = clear_txns(*s, released, kMaxTransactions);
+          found = true;
+        }
+      }
+      release_ports(released, nreleased);
+      return found ? 0 : static_cast<uint32_t>(kIOReturnNotFound);
+    }
     default: {
       static std::atomic<uint32_t> s_trap_unhandled{0};
       if (s_trap_unhandled.fetch_add(1, std::memory_order_relaxed) < 16)

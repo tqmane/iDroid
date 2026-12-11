@@ -57,6 +57,13 @@ void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 
+// Shared-event transaction bookkeeping: resolve a caller's send right to its port id while
+// retaining the port, insert another send right to a retained port id in the current task,
+// and let such a retained reference go.
+bool send_right_port_id(uint32_t name, uint32_t* port_id);
+uint32_t send_name_for_port_id(uint32_t port_id);
+void send_port_id_release(uint32_t port_id);
+
 // mach_msg return codes.
 enum : uint32_t {
   MACH_MSG_SUCCESS = 0,

@@ -1863,6 +1863,30 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return p.kobj;
 }
 
+bool send_right_port_id(uint32_t name, uint32_t* port_id) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs || !e->send_urefs || e->port == kDead) return false;
+  Port& p = g->ports[e->port];
+  if (!p.used || !p.alive) return false;
+  p.srights++;
+  *port_id = e->port;
+  return true;
+}
+
+uint32_t send_name_for_port_id(uint32_t port_id) {
+  IpcHold h;
+  if (!port_id || port_id == kDead || port_id >= kMaxPorts || !g->ports[port_id].used || !g->ports[port_id].alive) return kDead;
+  uint32_t name = insert(port_id, R_SEND);
+  if (name && name != kDead) g->ports[port_id].srights++;
+  return name;
+}
+
+void send_port_id_release(uint32_t port_id) {
+  IpcHold h;
+  drop_send(port_id);
+}
+
 // WebKit passes semaphore send rights between WebContent and the GPU process.
 // Keep the count on their shared port and use its normal wait and death notifications.
 uint32_t semaphore_create(int32_t value) {
