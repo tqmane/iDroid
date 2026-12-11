@@ -58,6 +58,7 @@ func TestHIDServicesBuiltAndUpgradedInPlace(t *testing.T) {
 	}{
 		{"iPhone14,7", "D27AP"},
 		{"iPad14,1", "J310AP"},
+		{"iPad14,5", "J620AP"},
 	} {
 		dt := &dtNode{
 			props: []dtProp{

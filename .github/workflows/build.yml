@@ -1,4 +1,4 @@
-# Full build of iDroid (iPhone & iPad APKs) with all optional layers:
+# Full build of iDroid (iPhone, iPad mini and iPad Pro APKs) with all optional layers:
 #   - Hardware GPU acceleration (reims-vgpu + metal2vulkan + gpu-host + reims-graphics.bundle)
 #   - Firmware installer & registry builder (fwprep)
 #   - CoreAudio guest HAL plug-in (iDroidAudio.driver)
@@ -28,7 +28,7 @@ env:
 
 jobs:
   gpu-android:
-    name: Build Android GPU host (iPhone & iPad)
+    name: Build Android GPU host and Turnip
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -69,14 +69,33 @@ jobs:
           rustup target add aarch64-linux-android
           rustc --version
 
-      - name: Build libreims_vgpu and gpu-host (iPhone & iPad)
+      - name: Build libreims_vgpu and gpu-host (iPhone, iPad mini, iPad Pro)
         run: |
           scripts/build-gpu.sh lib
           IDROID_DEVICE=iphone scripts/build-gpu.sh host
           IDROID_DEVICE=ipad scripts/build-gpu.sh host
+          IDROID_DEVICE=ipadpro scripts/build-gpu.sh host
+
+      - name: Cache Turnip driver output
+        uses: actions/cache@v4
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: turnip-driver-android-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.c', 'gpu/host/vulkan_shim.map', 'gpu/env.sh') }}
+
+      - name: Build Turnip and libadrenotools
+        if: steps.driver.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y meson bison flex glslang-tools python3-pip
+          python3 -m pip install --user mako packaging pyyaml || \
+            python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          scripts/build-gpu.sh driver
 
       - name: Archive Android GPU host outputs
-        run: tar -czf gpu-android.tar.gz build/gpu/host build/gpu/host-ipad
+        run: tar -czf gpu-android.tar.gz build/gpu/host build/gpu/host-ipad build/gpu/host-ipadpro build/gpu/driver
 
       - name: Upload Android GPU host artifact
         uses: actions/upload-artifact@v4
@@ -280,7 +299,7 @@ jobs:
       - name: Build Android fwprep
         run: scripts/build-fwprep.sh android
 
-      - name: Build ikernel and package iPhone & iPad APKs (full configuration)
+      - name: Build ikernel and package iPhone, iPad mini and iPad Pro APKs (full configuration)
         shell: bash
         run: |
           set -euo pipefail
@@ -290,6 +309,9 @@ jobs:
           IDROID_DEVICE=ipad scripts/build.sh
           IDROID_DEVICE=ipad IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
 
+          IDROID_DEVICE=ipadpro scripts/build.sh
+          IDROID_DEVICE=ipadpro IDROID_REQUIRE_FULL=1 scripts/build-apk.sh
+
       - name: Verify APK contents and manifest packages
         shell: bash
         run: |
@@ -298,8 +320,9 @@ jobs:
           mkdir -p dist
           cp build/apk/idroid-iphone.apk dist/idroid-iphone.apk
           cp build/apk-ipad/idroid-ipad.apk dist/idroid-ipad.apk
+          cp build/apk-ipadpro/idroid-ipadpro.apk dist/idroid-ipadpro.apk
 
-          for pair in "dist/idroid-iphone.apk:dev.idroid.panel" "dist/idroid-ipad.apk:dev.idroid.panel.ipad"; do
+          for pair in "dist/idroid-iphone.apk:dev.idroid.panel" "dist/idroid-ipad.apk:dev.idroid.panel.ipad" "dist/idroid-ipadpro.apk:dev.idroid.panel.ipadpro"; do
             apk="${pair%%:*}"
             pkg="${pair##*:}"
             echo "=== Verifying $apk (expected package: $pkg) ==="
@@ -316,6 +339,8 @@ jobs:
               "lib/arm64-v8a/libgpuhost.so" \
               "lib/arm64-v8a/libreims_vgpu.so" \
               "lib/arm64-v8a/libreims_vgpu_compile.so" \
+              "lib/arm64-v8a/libvulkan_freedreno.so" \
+              "lib/arm64-v8a/libidroid_vulkan.so" \
               "assets/gpu/reims-graphics.bundle/reims-graphics" \
               "assets/audio/iDroidAudio.driver/iDroidAudio" \
               "assets/daemons/idroid-installd" \
@@ -332,7 +357,7 @@ jobs:
             done
           done
 
-          (cd dist && sha256sum idroid-iphone.apk idroid-ipad.apk > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum idroid-iphone.apk idroid-ipad.apk idroid-ipadpro.apk > SHA256SUMS && cat SHA256SUMS)
           ls -lh dist/
 
       - name: Upload iPhone APK
@@ -351,6 +376,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload iPad Pro APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-ipadpro-apk
+          path: dist/idroid-ipadpro.apk
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload combined APKs and SHA256SUMS
         uses: actions/upload-artifact@v4
         with:
@@ -358,6 +391,7 @@ jobs:
           path: |
             dist/idroid-iphone.apk
             dist/idroid-ipad.apk
+            dist/idroid-ipadpro.apk
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

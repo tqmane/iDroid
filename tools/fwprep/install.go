@@ -25,7 +25,8 @@ type firmwareMembers struct {
 }
 
 // The IPSWs and the members of them the app downloads (FirmwareDownload.java), with their
-// unpacked sizes, for the iPhone (iPhone14,7) and iPad (iPad14,1) builds on 27.2.1 (24B156).
+// unpacked sizes, for the iPhone (iPhone14,7), iPad mini (iPad14,1) and iPad Pro (iPad14,5)
+// builds on 27.2.1 (24B156).
 var knownFirmwares = []firmwareMembers{
 	{
 		ipswSize:       11435790353,
@@ -44,6 +45,15 @@ var knownFirmwares = []firmwareMembers{
 		cryptexSize:    2415919104,
 		deviceTree:     "DeviceTree.j310ap.im4p",
 		deviceTreeSize: 40079,
+	},
+	{
+		ipswSize:       11723832868,
+		system:         "141-09563-224.dmg.aea",
+		systemSize:     8388608000,
+		cryptex:        "141-09839-235.dmg.aea",
+		cryptexSize:    2415919104,
+		deviceTree:     "DeviceTree.j620ap.im4p",
+		deviceTreeSize: 52195,
 	},
 }
 

@@ -113,6 +113,9 @@ build_host() {
     if [ "$DEVICE" = ipad ]; then
         H=$GPU_OUT/host-ipad
         EXTRA_CXXFLAGS="-DIDROID_IPAD=1"
+    elif [ "$DEVICE" = ipadpro ]; then
+        H=$GPU_OUT/host-ipadpro
+        EXTRA_CXXFLAGS="-DIDROID_IPAD_PRO=1"
     fi
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
