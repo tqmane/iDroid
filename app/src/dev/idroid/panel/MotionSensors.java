@@ -55,16 +55,20 @@ final class MotionSensors implements SensorEventListener {
         // device forever held sideways: the home screen rotated on a tablet held upright.
         android.view.WindowManager wm = (android.view.WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
         display = wm.getDefaultDisplay();
+        tablet = Device.current(context) != Device.PHONE;
     }
 
     private final android.view.Display display;
 
-    // Sensor vectors go as the natural frame gives them: the panel is presented upright in
-    // it, and display-relative remapping is wrong here — once Android re-orients, gravity in
-    // the new screen frame reads upright again and iOS would un-rotate. Whether a tablet's
-    // natural frame matches what iOS expects is read from the orientation log's vectors.
-    private float mx(float x, float y) { return x; }
-    private float my(float x, float y) { return y; }
+    // An iPad runs on a tablet, and Android tablets' natural orientation is landscape: the
+    // sensor axes are a quarter turn from what iOS expects of the portrait panel (measured
+    // on a OnePlus Pad held upright: gravity read x where iOS wants it in y). The vectors
+    // are turned into the panel's frame: x' = -y, y' = x (both frames right-handed, z as
+    // it is). The phone's axes already are iOS's, as upstream has them.
+    private final boolean tablet;
+
+    private float mx(float x, float y) { return tablet ? -y : x; }
+    private float my(float x, float y) { return tablet ? x : y; }
 
     private Sensor first(int type, int otherwise) {
         Sensor s = manager.getDefaultSensor(type);
