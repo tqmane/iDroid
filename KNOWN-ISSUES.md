@@ -16,6 +16,26 @@ causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
 **Uninstall v0.1 first**, then install the latest release and let it download and prepare the
 firmware again: a system v0.1 prepared does not get the fixes.
 
+## Fixed after v0.3, not yet released
+
+These are fixed on `main` but not in [v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3);
+they come with the next release, and need no new issue:
+
+- **Settings freezes when opened** (no scrolling, no row answers, for 30 seconds to 2 minutes, then
+  it recovers): #123, fixed by #131.
+- **The Adreno 740 (Snapdragon 8 Gen 2) fails the GPU check**, so iOS draws on the processor: fixed
+  by #125, which draws through Mesa's Turnip.
+- **iOS shows no battery level**: #88, fixed by #107.
+- **Black squares or speckle at rounded corners** on the Adreno 750 (Snapdragon 8 Gen 3): fixed by
+  #85. Glitches still there on the next release go to #261.
+- **A phone with a 5.10 kernel and pointer authentication is refused by the guide**: #237 probes
+  the kernel's PAC key control instead of asking for Linux 5.13.
+
+Still open in v0.3 and on `main`:
+
+- **No network in some apps, or in all of iOS**: #210.
+- **Android's navigation gestures or keys get in the way of iOS's** (Home, Back): #87.
+
 ## How long it takes
 
 On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,
