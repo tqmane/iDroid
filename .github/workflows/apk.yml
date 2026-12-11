@@ -127,6 +127,8 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-sh.sh
+          brew install dpkg  # prepare-bootstrap.py repacks the debs with dpkg-deb
       - name: GPU library, Metal bundle, host
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
