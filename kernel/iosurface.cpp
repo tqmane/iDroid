@@ -283,8 +283,27 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     // Allocate a fallback file before mapping it. A sparse file whose blocks cannot be
     // allocated later reports that as SIGBUS on the first write, killing the whole guest
     // process; the create is the place that can honestly return kIOReturnNoMemory.
-    if (fd < 0 || (create && (ftruncate(fd, static_cast<off_t>(len)) != 0 ||
-                              fallocate(fd, 0, 0, static_cast<off_t>(len)) != 0))) {
+    bool backing = fd >= 0;
+    if (backing && create) {
+      backing = ftruncate(fd, static_cast<off_t>(len)) == 0;
+      if (backing && fallocate(fd, 0, 0, static_cast<off_t>(len)) != 0) {
+        const int fallocate_errno = errno;
+        // Some Android filesystems do not implement fallocate. Allocate the backing by
+        // touching each page instead: a sparse file can still report ENOSPC as SIGBUS on
+        // first write, which kills the whole guest long after the create could fail cleanly.
+        if (fallocate_errno == EOPNOTSUPP || fallocate_errno == ENOSYS || fallocate_errno == EINVAL) {
+          char zeros[65536] = {};
+          for (uint64_t at = 0; backing && at < len;) {
+            const size_t part = static_cast<size_t>(std::min<uint64_t>(sizeof zeros, len - at));
+            backing = pwrite(fd, zeros, part, static_cast<off_t>(at)) == static_cast<ssize_t>(part);
+            at += part;
+          }
+        } else {
+          backing = false;
+        }
+      }
+    }
+    if (!backing) {
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
       if (create) unlink(f);
@@ -584,6 +603,25 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
+    case 10: {  // copy the non-bulk values(id) -> generation header + serialized dictionary
+      if (struct_in.size() < 13) return kIOReturnBadArgument;
+      uint32_t id = 0;
+      memcpy(&id, struct_in.data(), 4);
+      Local l;
+      if (!local(id, &l)) return kIOReturnNotFound;
+      static const char kEmptyDict[] =
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          "<plist version=\"1.0\"><dict/></plist>\n";
+      const uint64_t need = 12 + sizeof(kEmptyDict) - 1;
+      struct_out.resize(need);
+      memset(struct_out.data(), 0, 12);
+      // No non-bulk value has ever been stored here, so the empty dictionary is generation 0.
+      // Returning the pixel lock seed instead would make every later CopyValue refresh the cache again.
+      memset(struct_out.data() + 4, 0, 4);
+      memcpy(struct_out.data() + 12, kEmptyDict, sizeof(kEmptyDict) - 1);
+      return 0;
+    }
     case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
       uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())

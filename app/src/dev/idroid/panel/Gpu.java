@@ -85,7 +85,7 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                if (!flags.contains("--surface-ram")) Collections.addAll(cmd, "--surface-ram", "2048");
+                if (!flags.contains("--surface-ram")) Collections.addAll(cmd, "--surface-ram", "4096");
                 Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", "--mode", DeviceConfig.PANEL_WIDTH + "x" + DeviceConfig.PANEL_HEIGHT, SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log);
