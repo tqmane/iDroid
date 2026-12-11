@@ -75,7 +75,41 @@ final class GuestFiles {
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
         ensureSystemState(c, root);
+        timeZone(root);
         registry(c, root);
+    }
+
+    /**
+     * iOS's time zone, Android's: /var/db/timezone/localtime names the zone, as the firmware's
+     * own Settings writes it (a link into /var/db/timezone/zoneinfo, which tzinit points at the
+     * system's zone data). `fwprep data` makes a Data volume with UTC there; without this the
+     * status bar's clock is the phone's less its offset from UTC. Set at every boot, so that a
+     * zone Android changed to while iOS was off holds at the next. A zone the firmware's data
+     * does not have leaves the link as it is.
+     */
+    private static void timeZone(File root) {
+        String zone = java.util.TimeZone.getDefault().getID();
+        if (!zone.matches("[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")) return;
+        if (!new File(root, "usr/share/zoneinfo.default/" + zone).isFile()) {
+            Log.w(TAG, "iOS's zone data has no " + zone + ": its time zone stays as it is");
+            return;
+        }
+        File link = new File(root, "private/var/db/timezone/localtime");
+        String target = "/var/db/timezone/zoneinfo/" + zone;
+        try {
+            if (target.equals(android.system.Os.readlink(link.getPath()))) return;
+        } catch (android.system.ErrnoException e) {
+            // No link yet, or not a link: made below.
+        }
+        try {
+            File fresh = new File(link.getPath() + ".new");
+            fresh.delete();
+            link.getParentFile().mkdirs();
+            android.system.Os.symlink(target, fresh.getPath());
+            android.system.Os.rename(fresh.getPath(), link.getPath());
+        } catch (android.system.ErrnoException e) {
+            Log.w(TAG, "cannot set iOS's time zone", e);
+        }
     }
 
     /**
