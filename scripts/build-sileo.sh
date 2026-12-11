@@ -65,7 +65,7 @@ JB="$STAGE/var/jb"
 [ -d "$JB/Applications/Sileo.app" ] || { echo "build-sileo.sh: Sileo.app missing after unpack" >&2; exit 1; }
 
 # 3. Record org.coolstar.sileo in dpkg's status & info databases so apt/dpkg know it is installed.
-DPKG_DIR="$JB/var/lib/dpkg"
+DPKG_DIR="$JB/Library/dpkg"
 mkdir -p "$DPKG_DIR/info" "$DPKG_DIR/updates" "$DPKG_DIR/triggers"
 tar -tf "$DATA_TAR" | sed 's|^\./|/|; s|/$||' | grep -v '^$' > "$DPKG_DIR/info/org.coolstar.sileo.list"
 if [ -f "$DPKG_DIR/status" ] && ! grep -q '^Package: org\.coolstar\.sileo$' "$DPKG_DIR/status"; then

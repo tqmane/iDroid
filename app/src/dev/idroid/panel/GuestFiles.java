@@ -80,7 +80,7 @@ final class GuestFiles {
                 Log.w(TAG, "cannot create " + jb);
                 return;
             }
-            boolean hasUserDpkg = new File(jb, "var/lib/dpkg/status").isFile();
+            boolean hasUserDpkg = new File(jb, "Library/dpkg/status").isFile();
             try (InputStream raw = apk.getInputStream(entry);
                  GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
                 extractTar(gz, jb, hasUserDpkg);
@@ -143,7 +143,7 @@ final class GuestFiles {
                 skipTarPayload(in, size);
                 continue;
             }
-            if (preserveUserState && (name.equals("var/lib/dpkg/status")
+            if (preserveUserState && (name.equals("Library/dpkg/status") || name.equals("var/lib/dpkg/status")
                     || name.startsWith("etc/apt/sources.list.d/")) && dst.exists()) {
                 skipTarPayload(in, size);
                 continue;

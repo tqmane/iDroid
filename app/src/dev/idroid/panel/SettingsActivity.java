@@ -402,7 +402,7 @@ public final class SettingsActivity extends Activity {
         java.io.File appsDir = new java.io.File(root, "private/var/containers/Bundle/Application");
         java.io.File[] apps = appsDir.listFiles(java.io.File::isDirectory);
         boolean hasSileo = new java.io.File(root, "private/var/jb/Applications/Sileo.app/Sileo").exists();
-        int dpkgCount = countDpkgPackages(new java.io.File(root, "private/var/jb/var/lib/dpkg/status"));
+        int dpkgCount = countDpkgPackages(new java.io.File(root, "private/var/jb/Library/dpkg/status"));
         s.append("- Packages: user apps=").append(apps != null ? apps.length : 0)
                 .append(", Sileo=").append(hasSileo ? "installed" : "absent")
                 .append(", dpkg=").append(dpkgCount).append('\n');
