@@ -80,7 +80,9 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow = t
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow = true,
                       bool need_owner = true, bool need_mode = true);
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
-void set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
+// cannot: Linux gives a link no user xattrs, and answers EPERM).
+int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
