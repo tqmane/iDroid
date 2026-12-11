@@ -326,9 +326,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
   {
+    uint64_t info_addr = dyld.dyld_info_addr, info_size = dyld.dyld_info_size;
+    // /usr/lib/dyld is only the loader image here. The dyld that owns the process's
+    // all-image state is the one prelinked into the shared cache; reporting the
+    // standalone section makes clients follow pointers into its unused reservation.
+    if (!loader::cache_dyld_info(&info_addr, &info_size)) {
+      info_addr = dyld.dyld_info_addr;
+      info_size = dyld.dyld_info_size;
+    }
     shm::Hold h(g->lock);
-    self().dyld_info_addr = dyld.dyld_info_addr;
-    self().dyld_info_size = dyld.dyld_info_size;
+    self().dyld_info_addr = info_addr;
+    self().dyld_info_size = info_size;
   }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.

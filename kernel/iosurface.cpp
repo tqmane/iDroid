@@ -436,14 +436,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
+      // Apple's lossless formats, whose name starts with '&', normally carry compressed
+      // tiles. Most callers can retry them as linear surfaces, so those still get
+      // Unsupported. The camera capture pipeline has no such fallback here: give it linear
+      // backing store rather than no surface at all.
       if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-        return kIOReturnUnsupported;
+        bool camera_pipeline = strstr(g_exe_path, "/Camera.app/") || strstr(g_exe_path, "mediaserverd");
+        if (!camera_pipeline) {
+          create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+          return kIOReturnUnsupported;
+        }
       }
 
       Props p = *props;

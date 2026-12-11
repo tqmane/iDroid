@@ -494,6 +494,37 @@ void map_shared_cache(const char* guest_dir) {
        g_nro_ranges, g_nwr_maps, g_nwr_files);
 }
 
+bool cache_dyld_info(uint64_t* addr, uint64_t* size) {
+  if (!g_cache.dyld_mh || !vm::range_in_guest(g_cache.dyld_mh, 32)) return false;
+  const uint8_t* h = reinterpret_cast<const uint8_t*>(g_cache.dyld_mh);
+  if (rd<uint32_t>(h) != 0xFEEDFACF) return false;
+  uint32_t ncmds = rd<uint32_t>(h + 16), sizeofcmds = rd<uint32_t>(h + 20);
+  if (sizeofcmds > 1024 * 1024 || !vm::range_in_guest(g_cache.dyld_mh, 32ull + sizeofcmds)) return false;
+  for (uint32_t i = 0, off = 32; i < ncmds && off + 8 <= 32 + sizeofcmds; ++i) {
+    const uint8_t* c = h + off;
+    uint32_t cmd = rd<uint32_t>(c), cmdsize = rd<uint32_t>(c + 4);
+    if (cmdsize < 8 || off + cmdsize > 32 + sizeofcmds) break;
+    if (cmd == 0x19) {  // LC_SEGMENT_64
+      uint32_t nsects = rd<uint32_t>(c + 64);
+      for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= cmdsize; ++s) {
+        const uint8_t* sect = c + 72 + s * 80;
+        char sectname[17] = {}, segname[17] = {};
+        memcpy(sectname, sect, 16);
+        memcpy(segname, sect + 16, 16);
+        if (!strcmp(sectname, "__all_image_info") &&
+            (!strcmp(segname, "__DATA") || !strcmp(segname, "__DATA_CONST") ||
+             !strcmp(segname, "__DATA_DIRTY") || !strcmp(segname, "__AUTH_CONST"))) {
+          *addr = rd<uint64_t>(sect + 32);
+          *size = rd<uint64_t>(sect + 40);
+          return *addr && *size;
+        }
+      }
+    }
+    off += cmdsize;
+  }
+  return false;
+}
+
 void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);

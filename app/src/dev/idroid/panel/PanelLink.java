@@ -101,9 +101,11 @@ final class PanelLink {
 
     synchronized void orientation(int newQuarterTurns, float x, float y, float z) {
         haveGravity = true;
-        gravityX = fixedG(x);
-        gravityY = fixedG(y);
-        gravityZ = fixedG(z);
+        // Android reports the acceleration opposing gravity; CoreMotion's gravity vector
+        // points downward in device coordinates (upright portrait is negative y).
+        gravityX = fixedG(-x);
+        gravityY = fixedG(-y);
+        gravityZ = fixedG(-z);
         orientation(newQuarterTurns);
     }
 
@@ -134,12 +136,21 @@ final class PanelLink {
     }
 
     private static ByteBuffer orientationVectorPacket(int q, int gx, int gy, int gz) {
+        int ax = Math.abs(gx), ay = Math.abs(gy), az = Math.abs(gz);
         int usage;
-        switch (q & 3) {
-            case 1: usage = 3; break;
-            case 2: usage = 2; break;
-            case 3: usage = 4; break;
-            default: usage = 1; break;
+        if (ay >= ax && ay * 2 >= az) {
+            usage = gy < 0 ? 1 : 2;
+        } else if (ax > ay && ax * 2 >= az) {
+            usage = gx < 0 ? 3 : 4;
+        } else {
+            // Nearly flat: the gravity vector is ambiguous, so keep the display's last
+            // orientation instead of oscillating between portrait and landscape.
+            switch (q & 3) {
+                case 1: usage = 3; break;
+                case 2: usage = 2; break;
+                case 3: usage = 4; break;
+                default: usage = 1; break;
+            }
         }
         return orientationPacket(usage, gx, gy, gz);
     }

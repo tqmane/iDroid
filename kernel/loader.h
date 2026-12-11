@@ -39,6 +39,9 @@ struct Image {
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
+// Finds dyld's live __all_image_info in the shared cache, where the dyld that runs
+// processes on this firmware keeps it. Returns false when the cache has no such section.
+bool cache_dyld_info(uint64_t* addr, uint64_t* size);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
