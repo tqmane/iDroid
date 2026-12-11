@@ -7,62 +7,46 @@ import android.media.AudioFormat;
 import android.media.AudioTrack;
 
 import java.io.DataInputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
  * plays, played on this device. The link is up once the phone's audio server is, and sends
- * samples while something plays there. Hosted by VmService so sound continues in the
- * background; while backgrounded and idle, feeds silent cushion frames so AudioFlinger does
- * not drop the track on underrun timeout (which OEM cleaners such as ColorOS OGuard treat as
- * resource inactivity).
+ * samples only while something plays there. Reconnects for as long as it runs.
  */
 final class AudioLink {
-    static final int PORT = PanelLink.PORT + 1;
     private static final int FORMAT = 0x55414449;  // 'IDAU'
-    private static final int READ_TIMEOUT_MS = 80;
 
     private volatile boolean running = true;
+    private boolean started;
+    private int port = PanelLink.PORT + 1;
     private volatile Socket socket;
     private Thread thread;
 
-    void start() {
+    synchronized void start(int port) {
+        if (!running || started || port <= 0) return;
+        this.port = port;
+        started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
     }
 
     void stop() {
-        running = false;
-        Socket s = socket;
+        Socket s;
+        Thread t;
+        synchronized (this) {
+            running = false;
+            s = socket;
+            t = thread;
+        }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        if (thread != null) thread.interrupt();
-    }
-
-    /**
-     * Reads a complete `buf.length` PCM block, returning false only when the read timed out
-     * before a single byte arrived (preserving stereo sample alignment).
-     */
-    private boolean readChunk(DataInputStream in, byte[] buf) throws IOException {
-        int off = 0;
-        while (off < buf.length) {
-            try {
-                int n = in.read(buf, off, buf.length - off);
-                if (n < 0) throw new EOFException();
-                off += n;
-            } catch (SocketTimeoutException e) {
-                if (off == 0) return false;
-                if (!running) throw e;
-            }
-        }
-        return true;
+        if (t != null) t.interrupt();
     }
 
     private void run() {
@@ -70,16 +54,18 @@ final class AudioLink {
         while (running) {
             AudioTrack track = null;
             try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
                 s.setTcpNoDelay(true);
-                socket = s;
+                synchronized (this) {
+                    if (!running) break;
+                    socket = s;
+                }
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                 int magic = h.getInt(), rate = h.getInt(), channels = h.getInt(), bits = h.getInt();
                 if (magic != FORMAT || bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 192000)
                     throw new IOException("unexpected format");
-                s.setSoTimeout(READ_TIMEOUT_MS);
                 int frame = channels * 2;
                 int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                 int tenth = rate / 10 * frame;  // bytes in 100 ms
@@ -95,27 +81,14 @@ final class AudioLink {
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
                 track.play();
-                byte[] samples = new byte[tenth / 10];      // 10 ms
-                final int target = rate * 8 / 100;          // frames the track should have ahead: 80 ms
+                byte[] samples = new byte[tenth / 10];  // 10 ms
+                final int target = rate * 8 / 100;      // frames the track should have ahead: 80 ms
                 byte[] cushion = new byte[target * frame];  // that much silence
-                byte[] keepAlive = new byte[(rate * 2 / 100) * frame];  // 20 ms silence while backgrounded & idle
-                float level = 0;                            // frames it has, averaged over half a second
-                int written = 0;                            // frames given to it (wraps, as its position does)
-                int playing = rate;                         // the rate it plays at
+                float level = 0;                        // frames it has, averaged over half a second
+                int written = 0;                        // frames given to it (wraps, as its position does)
+                int playing = rate;                     // the rate it plays at
                 while (running) {
-                    if (!readChunk(in, samples)) {
-                        if (VmService.isBackgrounded()) {
-                            if (playing != rate) {
-                                track.setPlaybackRate(rate);
-                                playing = rate;
-                            }
-                            int w = track.write(keepAlive, 0, keepAlive.length);
-                            if (w < 0) throw new IOException("AudioTrack: " + w);
-                            written += w / frame;
-                            level = Math.max(0, written - track.getPlaybackHeadPosition());
-                        }
-                        continue;
-                    }
+                    in.readFully(samples);
                     int ahead = written - track.getPlaybackHeadPosition();
                     if (ahead <= 0) {
                         // Sound starts, or the track ran dry: samples arrive a cycle of the
@@ -147,7 +120,9 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 // Not running yet, gone, or no way to play this: try again.
             } finally {
-                socket = null;
+                synchronized (this) {
+                    socket = null;
+                }
                 if (track != null) track.release();
             }
             try {

@@ -200,19 +200,9 @@ Sys csops(Ctx&, const uint64_t* a) {
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }
-    case 5: {  // CDHASH: non-zero deterministic 20-byte digest from the executable's path
+    case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::EINVAL_);
-      uint8_t cdhash[20];
-      uint64_t h1 = 14695981039346656037ull, h2 = 0x9e3779b97f4a7c15ull;
-      for (const auto* p = reinterpret_cast<const uint8_t*>(gpath); *p; ++p) {
-        h1 = (h1 ^ *p) * 1099511628211ull;
-        h2 = (h2 ^ (*p + 0x9e3779b9u)) * 0xbf58476d1ce4e5b9ull;
-      }
-      uint32_t h3 = static_cast<uint32_t>(h1 ^ (h2 >> 32)) | 1u;
-      memcpy(cdhash, &h1, 8);
-      memcpy(cdhash + 8, &h2, 8);
-      memcpy(cdhash + 16, &h3, 4);
-      memcpy(reinterpret_cast<void*>(uaddr), cdhash, 20);
+      memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
@@ -225,10 +215,6 @@ Sys csops(Ctx&, const uint64_t* a) {
       std::lock_guard<std::mutex> lock(g_sig_mu);
       const Sig* s = sig_of(gpath);
       const char* id = ops == 11 ? s->ident : s->team;
-      if (!id[0] && ops == 11) {
-        const char* base = strrchr(gpath, '/');
-        id = base && base[1] ? base + 1 : gpath;
-      }
       if (!id[0]) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);
       uint32_t idlen = static_cast<uint32_t>(strlen(id)) + 1, len = idlen + 8;

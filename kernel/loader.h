@@ -24,6 +24,9 @@ const char* known_path(uint64_t dev, uint64_t ino);
 
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
+// The guest directory of the firmware's shared cache (the OS cryptex's, or the System
+// volume's where the firmware has no cryptex).
+const char* shared_cache_dir();
 void map_shared_cache(const char* guest_dir);
 // Resets guest VM and prepares the shared cache for a fresh exec: when this process
 // inherited pristine read-only/RX shared cache mappings, keeps them intact and only
@@ -35,13 +38,9 @@ struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
   uint64_t dev = 0, ino = 0;
-  uint64_t dyld_info_addr = 0, dyld_info_size = 0;  // dyld's __all_image_info section
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
-// Finds dyld's live __all_image_info in the shared cache, where the dyld that runs
-// processes on this firmware keeps it. Returns false when the cache has no such section.
-bool cache_dyld_info(uint64_t* addr, uint64_t* size);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.

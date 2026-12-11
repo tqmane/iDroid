@@ -55,8 +55,6 @@ constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
 constexpr uint32_t kRgfxSelFeatures = 3;
-constexpr uint32_t kRgfxSelSharedTextureExport = 23;
-constexpr uint32_t kRgfxSelSharedTextureImport = 24;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
@@ -355,59 +353,16 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
       struct_in.size() > gpulink::kStructMax)
     return kIOReturnBadArgument;
-  if (selector == kRgfxSelSurfaceBlock && op == gpulink::kMethod && in.size() != 8) {
-    if (in.size() == 3) {
-      // 3-scalar acquireSurface copy-mode probe: handle locally so gpu-host is not spammed,
-      // while logging the first few occurrences for diagnostics.
-      static std::atomic<uint32_t> s_copy_probe{0};
-      if (s_copy_probe.fetch_add(1, std::memory_order_relaxed) < 16)
-        logf("ikernel: Rgfx copy-mode acquireSurface(len=%#llx size=%#llx ro=%llu) -> unsupported (client uses gCopyOwn)",
-             (unsigned long long)in[0], (unsigned long long)in[1], (unsigned long long)in[2]);
+  if (selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod) {
+    // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
+    // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
+    uint64_t at = 0, length = 0;
+    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    }
-    if (in.size() == 6) {
-      // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
-      // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
-      uint64_t at = 0, length = 0;
-      if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
-        return kIOReturnUnsupported;
-      std::vector<uint64_t> more(in);
-      more.push_back(at);
-      more.push_back(length);
-      return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
-    }
-  }
-  if (selector == 0x10c /*kRgfxAccelMethodSurfaceWrites*/ && op == gpulink::kMethod &&
-      struct_in.size() >= 24 && (struct_in.size() % 8) == 0) {
-    uint64_t words[3] = {};
-    memcpy(words, struct_in.data(), sizeof words);
-    const uint64_t max_pairs = (struct_in.size() - sizeof words) / 16;
-    const uint64_t count = std::min(words[2], max_pairs);
-    uint32_t first_id = 0, bumped = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-      uint64_t pair[2] = {};
-      memcpy(pair, struct_in.data() + sizeof words + i * 16, sizeof pair);
-      if (pair[1]) {
-        const uint32_t sid = static_cast<uint32_t>(pair[1]);
-        iosurface::bump_seed(sid);
-        if (!first_id) first_id = sid;
-        ++bumped;
-      }
-    }
-    if (bumped) {
-      static std::atomic<uint32_t> s_logged{0};
-      if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8)
-        logf("ikernel: Rgfx SurfaceWrites(0x10c) bumped %u IOSurface seed(s) (first=%u, q=%#llx, seq=%llu)",
-             bumped, first_id, (unsigned long long)words[0], (unsigned long long)words[1]);
-    }
-  }
-  if (selector == kRgfxSelSharedTextureExport && op == gpulink::kMethod) {
-    if (in.size() != 3 || in[2] > UINT32_MAX) return kIOReturnBadArgument;
-    if (!iosurface::has_local(static_cast<uint32_t>(in[2]))) return kIOReturnNotOpen;
-  }
-  if (selector == kRgfxSelSharedTextureImport && op == gpulink::kMethod) {
-    if (in.size() != 4 || in[3] > UINT32_MAX) return kIOReturnBadArgument;
-    if (!iosurface::has_local(static_cast<uint32_t>(in[3]))) return kIOReturnNotOpen;
+    std::vector<uint64_t> more(in);
+    more.push_back(at);
+    more.push_back(length);
+    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
@@ -443,10 +398,6 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
   if (rp.result != 0) return rp.result;
-  if (selector == kRgfxSelSharedTextureExport && op == gpulink::kMethod && in.size() == 3 &&
-      !out.empty() && out[0] == 0) {
-    iosurface::mark_shared_texture(static_cast<uint32_t>(in[2]));
-  }
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -524,12 +475,15 @@ void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
 
+bool kept_from(const char* program) {
+  for (int i = 0; i < g_nkept; ++i)
+    if (strcmp(g_kept[i], program) == 0) return true;
+  return false;
+}
+
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  base = base ? base + 1 : g_exe_path;
-  for (int i = 0; i < g_nkept; ++i)
-    if (strcmp(g_kept[i], base) == 0) return true;
-  return false;
+  return kept_from(base ? base + 1 : g_exe_path);
 }
 
 int32_t open(uint32_t type) {

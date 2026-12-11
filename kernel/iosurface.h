@@ -38,8 +38,6 @@ void reset();
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
 void port_gone(uint32_t id);
-// Releases this process's client references after exit or exec destroys its address space.
-void process_gone(int32_t pid);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
@@ -63,13 +61,5 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
-// Marks that the GPU wrote to surface `id` (advances its shared seed as IOSurface kext writes do).
-void bump_seed(uint32_t id);
-
-// For shared Metal textures (kRgfxAccelMethodSharedTextureExport / Import): whether this
-// process holds a mapping of token surface `id`, and marking `id` as naming a shared texture
-// so its final release notifies the GPU host to unname it.
-bool has_local(uint32_t id);
-void mark_shared_texture(uint32_t id);
 
 }  // namespace idroid::iosurface

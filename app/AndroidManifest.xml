@@ -63,15 +63,6 @@
             android:name="dev.idroid.panel.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-        <service
-            android:name="dev.idroid.panel.VmService"
-            android:exported="false"
-            android:stopWithTask="false"
-            android:foregroundServiceType="mediaPlayback|specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="virtual_machine" />
-        </service>
         <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).
              File managers give IPA files whatever type they like; these are the ones seen,
              and the activity looks at the name (Installer at the contents). -->

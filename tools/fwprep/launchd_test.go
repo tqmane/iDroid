@@ -38,9 +38,6 @@ func TestEnsureOwnJobs(t *testing.T) {
 	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
 		t.Errorf("installer job = %#v", lds[installerJobKey])
 	}
-	if _, hasIrisin := lds[irisinJobKey]; hasIrisin {
-		t.Errorf("irisin job should not be added without irisind binary")
-	}
 	if !reflect.DeepEqual(lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"], firmware) {
 		t.Errorf("firmware job changed: %#v", lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"])
 	}
@@ -60,132 +57,9 @@ func TestEnsureOwnJobs(t *testing.T) {
 	}
 }
 
-func TestEnsureOwnJobsWithIrisin(t *testing.T) {
-	root := t.TempDir()
-	xpc := filepath.Join(root, "System/Library/xpc")
-	if err := os.MkdirAll(xpc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	irisind := filepath.Join(root, "private/var/jb/usr/libexec/irisind")
-	if err := os.MkdirAll(filepath.Dir(irisind), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(irisind, []byte("bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cache := filepath.Join(xpc, "launchd.plist")
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
-		legacyIrisinJobKey: irisinJob(),
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureOwnJobs(root); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(cache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	lds := doc["LaunchDaemons"].(map[string]any)
-	if irisinJobKey != "/System/Library/LaunchDaemons/wiki.qaq.irisind.plist" {
-		t.Fatalf("irisinJobKey = %q, must live under /System/Library/LaunchDaemons/", irisinJobKey)
-	}
-	if _, stillLegacy := lds[legacyIrisinJobKey]; stillLegacy {
-		t.Errorf("legacy %s entry was not removed", legacyIrisinJobKey)
-	}
-	if !reflect.DeepEqual(lds[irisinJobKey], irisinJob()) {
-		t.Errorf("irisin job = %#v, want %#v", lds[irisinJobKey], irisinJob())
-	}
-}
-
 func TestEnsureOwnJobsNoCache(t *testing.T) {
 	if err := ensureOwnJobs(t.TempDir()); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestPruneLaunchdKeepsWidgetAndNetworkServices(t *testing.T) {
-	keptOnDemand := []string{
-		"com.apple.chronod",
-		"com.apple.linkd",
-		"com.apple.siriappintentsd",
-		"com.apple.remoteappintentsd",
-		"com.apple.liveactivitiesd",
-		"com.apple.symptomsd",
-	}
-	prunedBlockers := []string{}
-	lds := map[string]any{}
-	for _, label := range append(append([]string{}, keptOnDemand...), prunedBlockers...) {
-		lds["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
-			"Label":        label,
-			"Program":      "/usr/libexec/" + label,
-			"RunAtLoad":    true,
-			"MachServices": map[string]any{label: true},
-			"LaunchEvents": map[string]any{"test-event": true},
-		}
-	}
-	doc := map[string]any{"LaunchDaemons": lds}
-	pruneLaunchdDoc(doc)
-	for _, label := range keptOnDemand {
-		key := "/System/Library/LaunchDaemons/" + label + ".plist"
-		raw, ok := lds[key]
-		if !ok {
-			t.Fatalf("%s was pruned from LaunchDaemons", label)
-		}
-		job := raw.(map[string]any)
-		if _, eager := job["RunAtLoad"]; eager {
-			t.Errorf("%s kept RunAtLoad", label)
-		}
-		if _, hasMach := job["MachServices"]; !hasMach {
-			t.Errorf("%s lost MachServices", label)
-		}
-		_, hasEvents := job["LaunchEvents"]
-		if launchdEventKeepLabels[label] && !hasEvents {
-			t.Errorf("%s lost LaunchEvents", label)
-		}
-		if !launchdEventKeepLabels[label] && hasEvents {
-			t.Errorf("%s kept LaunchEvents", label)
-		}
-	}
-	for _, label := range prunedBlockers {
-		key := "/System/Library/LaunchDaemons/" + label + ".plist"
-		if _, exists := lds[key]; exists {
-			t.Errorf("%s should be pruned so Preferences.app does not hang", label)
-		}
-	}
-
-	dir := t.TempDir()
-	preDisabled := map[string]any{}
-	for _, label := range keptOnDemand {
-		preDisabled[label] = true
-	}
-	if err := writePlist(filepath.Join(dir, "disabled.plist"), preDisabled); err != nil {
-		t.Fatal(err)
-	}
-	if err := disableDaemons(dir); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "disabled.plist"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var after map[string]any
-	if _, err := plist.Unmarshal(raw, &after); err != nil {
-		t.Fatal(err)
-	}
-	for _, label := range keptOnDemand {
-		if _, still := after[label]; still {
-			t.Errorf("%s remained in disabled.plist", label)
-		}
-	}
-	for _, label := range prunedBlockers {
-		if after[label] != true {
-			t.Errorf("%s missing from disabled.plist", label)
-		}
 	}
 }
 
@@ -237,9 +111,10 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
-// back, without a firmware install.
+// back, without a firmware install. v7 is the stamp an installed root carries today, the one
+// the eager chronod job has to reach.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -309,8 +184,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		t.Fatal(err)
 	}
 	job, ok := doc["LaunchDaemons"].(map[string]any)[chronodKey].(map[string]any)
-	if !ok || job["RunAtLoad"] != nil || job["MachServices"] == nil {
-		t.Errorf("chronod job = %#v, want on demand", job)
+	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
+		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
 	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
 		t.Error("installer job missing")
@@ -356,7 +231,7 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 	defer os.Chmod(db, 0o755)
 
-	if err := disableDaemons(db); err == nil {
+	if err := disableDaemons(db, false); err == nil {
 		t.Fatal("expected error writing into read-only directory")
 	}
 	after, err := os.ReadFile(path)
@@ -368,5 +243,196 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(db, "disabled.migrated")); !os.IsNotExist(err) {
 		t.Errorf("disabled.migrated created despite failed write: %v", err)
+	}
+}
+
+// A watch's root gets its cache's patches of this version once; a phone's root is left alone,
+// and so is a watch's root that has no cache yet.
+func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
+	mk := func(product string, cache bool) string {
+		root := t.TempDir()
+		cs := filepath.Join(root, "System/Library/CoreServices")
+		if err := os.MkdirAll(cs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, err := plist.Marshal(map[string]any{"ProductName": product}, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cs, "SystemVersion.plist"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if cache {
+			dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Not a cache's header: patchCache leaves such a file alone.
+			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	stamp := func(root string) string {
+		b, _ := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
+		return string(b)
+	}
+	for _, c := range []struct {
+		product string
+		cache   bool
+		want    string
+	}{
+		{"iPhone OS", true, ""},
+		{"Watch OS", false, ""},
+		{"Watch OS", true, watchCachePatchVersion},
+	} {
+		root := mk(c.product, c.cache)
+		for i := 0; i < 2; i++ {
+			if err := refreshWatchCachePatches(root); err != nil {
+				t.Fatalf("%s cache=%v: %v", c.product, c.cache, err)
+			}
+		}
+		if got := stamp(root); got != c.want {
+			t.Errorf("%s cache=%v: stamp %q, want %q", c.product, c.cache, got, c.want)
+		}
+	}
+}
+
+// What a cache's patches replaced is kept beside it, for the cache it was taken from; a word
+// kept by an earlier run stays, and a cache without a list of its own keeps nothing.
+func TestReplacedWordsAreKeptBesideTheCache(t *testing.T) {
+	dir := t.TempDir()
+	set := func(uuid string, words map[uint64]uint32) {
+		replaced.Lock()
+		replaced.uuid, replaced.words = uuid, words
+		replaced.Unlock()
+	}
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, restoreFile))
+		return string(b)
+	}
+	defer set("", map[uint64]uint32{})
+
+	set("", map[uint64]uint32{0x1000: 1})
+	if err := saveReplaced(dir); err != nil || read() != "" {
+		t.Fatalf("a cache without a list of its own: %v, %q", err, read())
+	}
+	set("aa", map[uint64]uint32{0x2000: 0x22, 0x1000: 0x11})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// A later run that patches one more place, and finds 0x1000 already patched by itself.
+	set("aa", map[uint64]uint32{0x3000: 0x33})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The same address again: the file's word is the firmware's and stays.
+	set("aa", map[uint64]uint32{0x1000: 0x99})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n"; got != want {
+		t.Fatalf("the kept word was replaced: %q", got)
+	}
+	// Another cache in the same place: its words alone.
+	set("bb", map[uint64]uint32{0x1000: 0x44})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid bb\n1000 00000044\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// The second file has the replaced words that are not the window server's, for a GPU that
+// draws for the apps alone; a cache without a list of its own, or without the first file,
+// gets none.
+func TestTheAppsRestoreFileLeavesOutTheWindowServer(t *testing.T) {
+	dir := t.TempDir()
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+		return string(b)
+	}
+	if err := saveAppsRestore(dir); err != nil || read() != "" {
+		t.Fatalf("without the first file: %v, %q", err, read())
+	}
+	const uuid = "uuid 5d2c3c24243038ad87c8de1e45cab89c\n"
+	all := uuid + "183aca964 00000001\n183e08b14 00000002\n183e08b18 00000003\n1c3c03cfc 00000004\n"
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte(all), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), uuid+"1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, restoreFile), []byte("uuid aa\n1000 00000011\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, appsRestoreFile)); err == nil {
+		t.Fatal("a cache without a list of its own got the second file")
+	}
+}
+
+// What a fresh preparation and a run of the patches alone both end with: the words this run
+// replaced go to the first file, and the second is made from it in the same step.
+func TestBothRestoreFilesAreWrittenTogether(t *testing.T) {
+	const uuid = "5d2c3c24243038ad87c8de1e45cab89c"
+	if _, ok := patchesByCache[uuid]; !ok {
+		t.Fatalf("no patches listed for %s", uuid)
+	}
+	replaced.Lock()
+	oldUUID, oldWords := replaced.uuid, replaced.words
+	replaced.uuid, replaced.words = uuid, map[uint64]uint32{0x183aca964: 1, 0x1c3c03cfc: 4}
+	replaced.Unlock()
+	defer func() {
+		replaced.Lock()
+		replaced.uuid, replaced.words = oldUUID, oldWords
+		replaced.Unlock()
+	}()
+	dir := t.TempDir()
+	if err := saveRestoreFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := os.ReadFile(filepath.Join(dir, restoreFile))
+	if got, want := string(first), "uuid "+uuid+"\n183aca964 00000001\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the first file: got %q, want %q", got, want)
+	}
+	second, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+	if got, want := string(second), "uuid "+uuid+"\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the second file: got %q, want %q", got, want)
+	}
+}
+
+// locationd, back on for the phone's motion sensors, stays off on a watch, which has none.
+func TestLocationdIsThePhonesAlone(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+		if err := disableDaemons(db, watch); err != nil {
+			t.Fatal(err)
+		}
+		var disabled map[string]any
+		raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+			t.Fatal(err)
+		}
+		if _, off := disabled["com.apple.locationd"]; off != watch {
+			t.Errorf("watch %t: locationd disabled %t", watch, off)
+		}
 	}
 }

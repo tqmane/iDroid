@@ -21,7 +21,6 @@
 #include "ipc.h"
 #include "lock.h"
 #include "kevent.h"
-#include "proc.h"
 
 
 namespace idroid::threads {
@@ -310,7 +309,6 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
 void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_thread, bool workloop = false) {
-  proc::clear_assumed_identity();
   Worker* w = worker_of(c.th->thread_port);
   if (!w) fatal("workqueue: unknown worker %#x", c.th->thread_port);
   GuestRegs r;

@@ -11,6 +11,8 @@ import android.view.Surface;
  * shows the frames the panel link brings.
  */
 final class DisplayLink {
+    // The native display presents one panel. A previous Activity can destroy its surface
+    // after the replacement has attached (for example after installing an update).
     private static PanelView owner;
 
     /** Whether this device has it. */
@@ -32,10 +34,9 @@ final class DisplayLink {
         setSurface(surface);
     }
 
-    /** The panel's rectangle on that surface, its rotation from portrait, and whether it is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height,
-                                   int quarterTurns, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
+    /** The panel's rectangle on that surface, and whether the panel is on. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
+        if (view == owner) setPanel(left, top, width, height, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -61,7 +62,7 @@ final class DisplayLink {
 
     private static native long frameCount();
 
-    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, boolean on);
 
     private DisplayLink() {}
 }

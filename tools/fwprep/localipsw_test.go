@@ -10,9 +10,12 @@ import (
 )
 
 func TestLocalIPSW(t *testing.T) {
-	old := localMembers
-	defer func() { localMembers = old }()
-	localMembers = append([]localMemberSpec{}, old...)
+	for _, device := range []string{phoneDevice, "Watch7,1"} {
+		t.Run(device, func(t *testing.T) { testLocalIPSW(t, firmwares[device].members()) })
+	}
+}
+
+func testLocalIPSW(t *testing.T, localMembers []ipswMember) {
 	for i := range localMembers {
 		localMembers[i].size = 3
 	}
@@ -40,7 +43,7 @@ func TestLocalIPSW(t *testing.T) {
 		return b.Bytes()
 	}
 	raw := build(false, false)
-	a, e := parseLocalIPSW(bytes.NewReader(raw), int64(len(raw)))
+	a, e := parseLocalIPSW(bytes.NewReader(raw), int64(len(raw)), localMembers)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -66,7 +69,7 @@ func TestLocalIPSW(t *testing.T) {
 		t.Fatal("device tree CRC corruption accepted")
 	}
 	for _, bad := range [][]byte{build(true, false), build(false, true)} {
-		if _, e = parseLocalIPSW(bytes.NewReader(bad), int64(len(bad))); e == nil {
+		if _, e = parseLocalIPSW(bytes.NewReader(bad), int64(len(bad)), localMembers); e == nil {
 			t.Fatal("invalid archive accepted")
 		}
 	}

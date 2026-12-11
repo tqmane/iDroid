@@ -1319,30 +1319,6 @@ void socket_connecting(int fd) {
 void fd_closed(int fd) {
   if (fd < 0) return;
   KevHold h;
-  if (int kq = kq_from_fd(fd); kq >= 0 && !g_kqs[kq].workq) {
-    while (g_kqs[kq].knote_head) {
-      int ki = g_kqs[kq].knote_head - 1;
-      if (g_knotes[ki].busy) {
-        g_knotes[ki].enabled = false;
-        g_knotes[ki].active = false;
-        g_knotes[ki].dying = true;
-        if (g_knotes[ki].in_epoll) {
-          g_knotes[ki].in_epoll = false;
-          update_epoll(static_cast<int>(g_knotes[ki].kev.ident));
-        }
-        uint16_t next = g_knotes[ki].kq_next;
-        g_kqs[kq].knote_head = next;
-        if (next) g_knotes[next - 1].kq_prev = 0;
-        g_knotes[ki].kq_prev = g_knotes[ki].kq_next = 0;
-      } else {
-        drop(ki);
-      }
-    }
-    g_kqs[kq].fd = -1;
-    g_kqs[kq].seq.fetch_add(1, std::memory_order_release);
-    if (g_kqs[kq].waiters.load(std::memory_order_relaxed) > 0) queue_wake(&g_kqs[kq].seq, true);
-    else g_kqs[kq].used = false;
-  }
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];

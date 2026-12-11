@@ -63,7 +63,7 @@ Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that 
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | Not yet: iOS draws on the processor (it works, slowly). Tracked in #28 (draft: #64). |
+| Mali | Supported where the driver clears the runtime's floor (tested on Mali-G715 / Pixel 9a and Mali-G2 Ultra NX / Dimensity 9600 Pro, Vulkan 1.4); Mali GPUs without `VK_EXT_robustness2::nullDescriptor` (e.g. Mali-G720, Mali-G925) or `logicOp`/`dualSrcBlend` still draw on the CPU and remain tracked in #28 (#103). |
 | PowerVR | Not yet, as above. Tracked in #16. |
 
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a

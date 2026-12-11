@@ -22,7 +22,6 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
-#include "proc.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -47,14 +46,6 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDi
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
 
-constexpr int kMaxTransactions = 32;
-
-struct SurfaceTxn {
-  uint32_t port;  // retained IPC port id of the shared event
-  uint8_t is_write;
-  uint64_t wait_value;
-};
-
 struct Surface {
   bool used;
   uint32_t id;
@@ -65,15 +56,8 @@ struct Surface {
   // No longer a surface (find passes it by): its part of the surface RAM is not given out
   // again until the GPU's host uses it no more.
   bool dying;
-  bool on_gpu;          // the GPU was asked to work on it in place
-  bool shared_texture;  // token IOSurface naming a shared Metal texture in gpu-host
+  bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
-  struct {
-    int32_t pid;
-    int32_t refs;
-  } owners[32];  // client references each live process has to release, exec or exit included
-  SurfaceTxn txns[kMaxTransactions];
-  uint32_t txn_head, txn_count;
 };
 
 struct Table {
@@ -106,49 +90,6 @@ Surface* find(uint32_t id) {
   return nullptr;
 }
 
-// The retained event-port references a cleared transaction list held (g->lock held).
-size_t clear_txns(Surface& s, uint32_t* released, size_t capacity) {
-  size_t n = 0;
-  for (uint32_t i = 0; i < s.txn_count && n < capacity; ++i) {
-    SurfaceTxn& t = s.txns[(s.txn_head + i) % kMaxTransactions];
-    if (t.port) released[n++] = t.port;
-    t = {};
-  }
-  s.txn_head = s.txn_count = 0;
-  return n;
-}
-
-void release_ports(const uint32_t* ports, size_t count) {
-  for (size_t i = 0; i < count; ++i) ipc::send_port_id_release(ports[i]);
-}
-
-void owner_add(Surface& s, int32_t pid) {
-  int empty = -1;
-  for (int i = 0; i < 32; ++i) {
-    if (s.owners[i].pid == pid) { ++s.owners[i].refs; return; }
-    if (!s.owners[i].pid && empty < 0) empty = i;
-  }
-  if (empty >= 0) s.owners[empty] = {pid, 1};
-}
-
-void owner_drop_one(Surface& s, int32_t pid) {
-  for (auto& owner : s.owners)
-    if (owner.pid == pid && owner.refs > 0) {
-      if (!--owner.refs) owner.pid = 0;
-      return;
-    }
-}
-
-uint32_t owner_take_all(Surface& s, int32_t pid) {
-  for (auto& owner : s.owners)
-    if (owner.pid == pid) {
-      uint32_t refs = static_cast<uint32_t>(owner.refs);
-      owner = {};
-      return refs;
-    }
-  return 0;
-}
-
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
 // held): the lowest that fits, whole pages. False where none does.
 bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
@@ -179,21 +120,19 @@ bool local(uint32_t id, Local* out) {
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // IOSurface reports dimensions in pixels, even when one element stores a tile.
-// Always round row strides to 64 bytes (matching RgfxIOSurface placeInPlace alignment on Adreno)
-// even when a client such as PencilKit or CoreGraphics specifies an unaligned IOSurfaceBytesPerRow.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
                  uint64_t& stride, uint64_t& size) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
-  uint64_t row_bytes = 0;
-  if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-  uint64_t base_stride = std::max(stride, row_bytes);
-  if (base_stride > UINT64_MAX - 63) return false;
-  stride = align(base_stride, 64);
-  uint64_t extent = 0;
+  if (!stride) {
+    uint64_t row_bytes;
+    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
+    stride = align(row_bytes, 64);
+  }
+  uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (size < extent) size = extent;
-  return true;
+  if (!size) size = extent;
+  return extent <= size;
 }
 
 // Fills in what the creator left out, the way IOSurface derives it.
@@ -201,11 +140,6 @@ bool layout(Props& p) {
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
-  if (p.pixel_format == 0x62336138 && !p.plane_count) {  // 'b3a8' (2-plane 10-bit XR + 8-bit alpha)
-    p.plane_count = 2;
-    p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
-    p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
-  }
   bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
                   p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
   if (biplanar && !p.plane_count) {
@@ -219,34 +153,25 @@ bool layout(Props& p) {
     uint64_t at = 0;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
-      if (!pl.width) pl.width = p.width;
-      if (!pl.height) pl.height = p.height;
       if (!pl.element_width) pl.element_width = 1;
       if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) {
-        if (p.pixel_format == 0x62336138) {
-          pl.bytes_per_element = (i == 0) ? 4 : 1;
-        } else {
-          pl.bytes_per_element = 1;
-        }
-      }
+      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
                        pl.bytes_per_row, pl.size)) return false;
-      pl.offset = (i == 0) ? align(pl.offset, 64) : align(std::max(pl.offset, at), 64);
+      if (!pl.offset && i) pl.offset = align(at, 64);
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
-    if (p.alloc_size < at) p.alloc_size = at;
-    p.bytes_per_row = p.planes[0].bytes_per_row;
+    if (!p.alloc_size) p.alloc_size = at;
+    if (p.alloc_size < at) return false;
+    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
     if (!p.bytes_per_element) {
       switch (p.pixel_format) {
         case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
-        case 0x32433066: case 0x52476841: case 0x77343061: case 0x62363461:  // 2C0f RGhA w40a b64a
-          p.bytes_per_element = 8;
-          break;
+        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
         case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
         default: p.bytes_per_element = 4;
       }
@@ -280,33 +205,9 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
     fd = open(f, create ? O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0600);
-    // Allocate a fallback file before mapping it. A sparse file whose blocks cannot be
-    // allocated later reports that as SIGBUS on the first write, killing the whole guest
-    // process; the create is the place that can honestly return kIOReturnNoMemory.
-    bool backing = fd >= 0;
-    if (backing && create) {
-      backing = ftruncate(fd, static_cast<off_t>(len)) == 0;
-      if (backing && fallocate(fd, 0, 0, static_cast<off_t>(len)) != 0) {
-        const int fallocate_errno = errno;
-        // Some Android filesystems do not implement fallocate. Allocate the backing by
-        // touching each page instead: a sparse file can still report ENOSPC as SIGBUS on
-        // first write, which kills the whole guest long after the create could fail cleanly.
-        if (fallocate_errno == EOPNOTSUPP || fallocate_errno == ENOSYS || fallocate_errno == EINVAL) {
-          char zeros[65536] = {};
-          for (uint64_t at = 0; backing && at < len;) {
-            const size_t part = static_cast<size_t>(std::min<uint64_t>(sizeof zeros, len - at));
-            backing = pwrite(fd, zeros, part, static_cast<off_t>(at)) == static_cast<ssize_t>(part);
-            at += part;
-          }
-        } else {
-          backing = false;
-        }
-      }
-    }
-    if (!backing) {
+    if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(len)) != 0)) {
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
-      if (create) unlink(f);
       return false;
     }
   }
@@ -335,30 +236,21 @@ void detach(uint32_t id) {
   }
 }
 
-void drop_global_many(uint32_t id, uint32_t count) {
-  bool gone = false, in_ram = false, on_gpu = false, shared_tex = false;
+void drop_global(uint32_t id) {
+  bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
-  uint32_t released[kMaxTransactions];
-  size_t nreleased = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s) {
-      s->refs = count >= static_cast<uint32_t>(s->refs) ? 0 : s->refs - static_cast<int32_t>(count);
-    }
-    if (s && s->refs <= 0) {
+    if (s && --s->refs <= 0) {
       gone = true;
-      nreleased = clear_txns(*s, released, kMaxTransactions);
-      in_ram = s->in_ram, on_gpu = s->on_gpu, shared_tex = s->shared_texture;
-      ram_at = s->ram_at, ram_len = s->ram_len;
+      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
       else s->used = false;
     }
   }
-  release_ports(released, nreleased);
   if (!gone) return;
   if (!in_ram) {
-    if (shared_tex) gpu::surface_gone(id);
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
@@ -366,7 +258,7 @@ void drop_global_many(uint32_t id, uint32_t count) {
   }
   // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
   // surface's last holder has: the part is given out again only once it has.
-  if ((on_gpu || shared_tex) && !gpu::surface_gone(id)) {
+  if (on_gpu && !gpu::surface_gone(id)) {
     logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
          id, (unsigned long long)ram_len);
     return;
@@ -380,8 +272,6 @@ void drop_global_many(uint32_t id, uint32_t count) {
   for (auto& s : g->s)
     if (s.used && s.dying && s.id == id) s.used = false;
 }
-
-void drop_global(uint32_t id) { drop_global_many(id, 1); }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
 // plane (at least one).
@@ -435,7 +325,6 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
     s->refs++;
-    owner_add(*s, proc::self_pid());
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
@@ -460,14 +349,11 @@ void init() {
 static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
-void process_gone(int32_t pid);
-
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
-  if (proc::self_pid() > 0) process_gone(proc::self_pid());
 }
 
 void reset_after_fork() {
@@ -501,18 +387,15 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&', normally carry compressed
-      // tiles. Most callers can retry them as linear surfaces, so those still get
-      // Unsupported. The camera capture pipeline has no such fallback here: give it linear
-      // backing store rather than no surface at all.
+      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+      // float RGBA surface that SBRendererService asks for, is the same family.
       if ((props->pixel_format >> 24) == '&') {
-        bool camera_pipeline = strstr(g_exe_path, "/Camera.app/") || strstr(g_exe_path, "mediaserverd");
-        if (!camera_pipeline) {
-          create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-          return kIOReturnUnsupported;
-        }
+        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
+        return kIOReturnUnsupported;
       }
-
       Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
@@ -522,37 +405,21 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = align(kStatePage + p.alloc_size, vm::kPage);
+      const uint64_t ram_len = kStatePage + p.alloc_size;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
-      bool had_ram = in_ram;
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
-            s = {};
-            s.used = true;
-            s.id = id;
-            s.refs = 1;
-            s.p = p;
-            s.in_ram = in_ram;
-            s.ram_at = ram_at;
-            s.ram_len = ram_len;
-            owner_add(s, proc::self_pid());
+            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
             break;
           }
       }
       if (!id) {
         create_failed("surface table full", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
-      }
-      if (had_ram && !in_ram) {
-        static std::atomic<uint32_t> s_ram_full{0};
-        if (s_ram_full.fetch_add(1, std::memory_order_relaxed) < 32)
-          logf("ikernel: IOSurface %u (%llux%llu fmt=%#x len=%#llx): surface RAM full, falling back to shm file",
-               id, (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format,
-               (unsigned long long)ram_len);
       }
       Local l;
       if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
@@ -570,58 +437,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
            (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
       return 0;
     }
-    case 1: {  // release(id)
-      if (in.empty()) return kIOReturnBadArgument;
-      const uint32_t id = static_cast<uint32_t>(in[0]);
-      Local l;
-      if (!local(id, &l)) return kIOReturnNotFound;
-      detach(id);
-      drop_global(id);
-      return 0;
-    }
-    case 2: case 3: {  // lock / unlock fallback when called via externalMethod instead of trap
-      uint32_t id = 0, options = 0;
-      if (struct_in.size() >= 8) {
-        memcpy(&id, struct_in.data(), 4);
-        memcpy(&options, struct_in.data() + 4, 4);
-      } else if (!in.empty()) {
-        id = static_cast<uint32_t>(in[0]);
-        if (in.size() >= 2) options = static_cast<uint32_t>(in[1]);
-      } else {
-        return kIOReturnBadArgument;
-      }
-      Local l;
-      if (!local(id, &l)) return kIOReturnNotFound;
-      const bool read_only = (options & 1) != 0;
-      if (selector == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      const uint32_t seed = (selector == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
-      if (!out.empty()) out[0] = seed;
-      struct_out.resize(4);
-      memcpy(struct_out.data(), &seed, 4);
-      return 0;
-    }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
-    case 10: {  // copy the non-bulk values(id) -> generation header + serialized dictionary
-      if (struct_in.size() < 13) return kIOReturnBadArgument;
-      uint32_t id = 0;
-      memcpy(&id, struct_in.data(), 4);
-      Local l;
-      if (!local(id, &l)) return kIOReturnNotFound;
-      static const char kEmptyDict[] =
-          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-          "<plist version=\"1.0\"><dict/></plist>\n";
-      const uint64_t need = 12 + sizeof(kEmptyDict) - 1;
-      struct_out.resize(need);
-      memset(struct_out.data(), 0, 12);
-      // No non-bulk value has ever been stored here, so the empty dictionary is generation 0.
-      // Returning the pixel lock seed instead would make every later CopyValue refresh the cache again.
-      memset(struct_out.data() + 4, 0, 4);
-      memcpy(struct_out.data() + 12, kEmptyDict, sizeof(kEmptyDict) - 1);
-      return 0;
-    }
     case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
       uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())
@@ -650,73 +468,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
-    case 32: {  // graphics comm page address: no comm page, but a valid zero answer
-      if (!out.empty()) out[0] = 0;
-      return 0;
-    }
-    case 41:  // remove a shared-event listener: listeners are process-local bookkeeping here
-      return 0;
-    case 46:  // set image origin and extents: metadata for the compressor/scaler paths, which this
-      // linear-pixel implementation does not have
-      if (struct_in.size() < 28) return kIOReturnBadArgument;
-      return 0;
-    case 58:  // iOS 27.2 firmware spelling
-    case 61: {  // query transaction list(id, serialized-out, capacity, first, write-kind)
-      if (in.size() != 5) return kIOReturnBadArgument;
-      const uint32_t id = static_cast<uint32_t>(in[0]);
-      const uint64_t serialized = in[1];
-      const uint64_t capacity = in[2];
-      const uint64_t first = in[3];
-      const uint8_t want_write = static_cast<uint8_t>(in[4] != 0);
-      SurfaceTxn selected[kMaxTransactions];
-      uint64_t full = 0, matching = 0, written = 0;
-      {
-        shm::Hold h(g->lock);
-        Surface* s = find(id);
-        if (!s) return kIOReturnNotFound;
-        full = s->txn_count;
-        uint64_t skipped = 0;
-        for (uint32_t i = 0; i < s->txn_count; ++i) {
-          const SurfaceTxn& t = s->txns[(s->txn_head + i) % kMaxTransactions];
-          if (t.is_write != want_write) continue;
-          matching++;
-          if (skipped < first) {
-            skipped++;
-            continue;
-          }
-          if (written < capacity && written < kMaxTransactions) selected[written++] = t;
-        }
-      }
-      if (written) {
-        if (written > UINT64_MAX / 24 || !vm::range_in_guest(serialized, written * 24)) return kIOReturnBadArgument;
-        for (uint64_t i = 0; i < written; ++i) {
-          uint8_t record[24] = {};
-          uint32_t name = ipc::send_name_for_port_id(selected[i].port);
-          memcpy(record, &name, 4);
-          memcpy(record + 8, &selected[i].wait_value, 8);
-          record[16] = selected[i].is_write;
-          memcpy(reinterpret_cast<void*>(serialized + i * 24), record, sizeof record);
-        }
-      }
-      // IOSurfaceTransactionListImpl reads these as selectedLength,
-      // kernelFullListLength, and numWritten (its length).
-      if (out.size() > 0) out[0] = matching;
-      if (out.size() > 1) out[1] = full;
-      if (out.size() > 2) out[2] = written;
-      return 0;
-    }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
     case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
-    default: {
-      static std::atomic<uint32_t> s_unhandled{0};
-      if (s_unhandled.fetch_add(1, std::memory_order_relaxed) < 16)
-        logf("ikernel: unhandled IOSurface method %u (scalars=%zu struct_in=%zu)",
-             selector, in.size(), struct_in.size());
+    default:
       return kIOReturnUnsupported;
-    }
   }
 }
 
@@ -755,67 +513,15 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // the client it already had, and once more as that client ends.
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      {
-        shm::Hold h(g->lock);
-        if (Surface* s = find(id)) owner_drop_one(*s, proc::self_pid());
-      }
       detach(id);
       drop_global(id);
       return 0;
     }
     case 8: case 9:  // remove bridged values / bulk attachments
       return 0;
-    case 11: {  // append transaction (id, event-port, wait-value, is-write)
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      uint32_t port = 0;
-      if (!ipc::send_right_port_id(static_cast<uint32_t>(p[1]), &port)) return static_cast<uint32_t>(kIOReturnBadArgument);
-      uint32_t displaced = 0;
-      bool added = false;
-      {
-        shm::Hold h(g->lock);
-        if (Surface* s = find(id)) {
-          uint32_t slot = 0;
-          if (s->txn_count < kMaxTransactions) {
-            slot = (s->txn_head + s->txn_count) % kMaxTransactions;
-            s->txn_count++;
-          } else {
-            slot = s->txn_head;
-            displaced = s->txns[slot].port;
-            s->txn_head = (s->txn_head + 1) % kMaxTransactions;
-          }
-          s->txns[slot] = {port, static_cast<uint8_t>(p[3] != 0), p[2]};
-          added = true;
-        }
-      }
-      if (displaced) ipc::send_port_id_release(displaced);
-      if (!added) {
-        ipc::send_port_id_release(port);
-        return static_cast<uint32_t>(kIOReturnNotFound);
-      }
-      return 0;
-    }
-    case 12: {  // prune transaction list (id)
-      uint32_t released[kMaxTransactions];
-      size_t nreleased = 0;
-      bool found = false;
-      {
-        shm::Hold h(g->lock);
-        if (Surface* s = find(id)) {
-          nreleased = clear_txns(*s, released, kMaxTransactions);
-          found = true;
-        }
-      }
-      release_ports(released, nreleased);
-      return found ? 0 : static_cast<uint32_t>(kIOReturnNotFound);
-    }
-    default: {
-      static std::atomic<uint32_t> s_trap_unhandled{0};
-      if (s_trap_unhandled.fetch_add(1, std::memory_order_relaxed) < 16)
-        logf("ikernel: unhandled IOSurface trap %u (id=%u)", index, id);
+    default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);
-    }
   }
 }
 
@@ -845,17 +551,7 @@ void unhold(uint32_t id) {
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
   Local l;
-  const bool mapped = local(id, &l);
-  if (!mapped || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) {
-    static std::atomic<uint32_t> s_fail{0};
-    if (s_fail.fetch_add(1, std::memory_order_relaxed) < 32) {
-      logf("ikernel: IOSurface %u pages_for_gpu refused (mapped=%d in_ram=%d base=%#llx want=%#llx len=%#llx cap=%#llx)",
-           id, mapped ? 1 : 0, mapped && l.in_ram ? 1 : 0, (unsigned long long)base,
-           (unsigned long long)(mapped ? l.addr + kStatePage : 0), (unsigned long long)length,
-           (unsigned long long)(mapped && l.len >= kStatePage ? l.len - kStatePage : 0));
-    }
-    return false;
-  }
+  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -871,54 +567,6 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 void cpu_reads(uint32_t id) {
   Local l;
   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
-}
-
-void bump_seed(uint32_t id) {
-  Local l;
-  if (local(id, &l)) {
-    word(l, kStSeed)->fetch_add(1, std::memory_order_acq_rel);
-    return;
-  }
-  Props p;
-  bool in_ram;
-  uint64_t ram_at;
-  {
-    shm::Hold h(g->lock);
-    Surface* s = find(id);
-    if (!s) return;
-    s->refs++;
-    p = s->p;
-    in_ram = s->in_ram;
-    ram_at = s->ram_at;
-  }
-  if (attach(id, p.alloc_size, false, &l, in_ram, ram_at)) {
-    word(l, kStSeed)->fetch_add(1, std::memory_order_acq_rel);
-    detach(id);
-  }
-  drop_global(id);
-}
-
-void process_gone(int32_t pid) {
-  std::vector<std::pair<uint32_t, uint32_t>> refs;
-  {
-    shm::Hold h(g->lock);
-    for (auto& s : g->s)
-      if (s.used) {
-        uint32_t count = owner_take_all(s, pid);
-        if (count) refs.emplace_back(s.id, count);
-      }
-  }
-  for (const auto& [id, count] : refs) drop_global_many(id, count);
-}
-
-bool has_local(uint32_t id) {
-  Local l;
-  return local(id, &l);
-}
-
-void mark_shared_texture(uint32_t id) {
-  shm::Hold h(g->lock);
-  if (Surface* s = find(id)) s->shared_texture = true;
 }
 
 }  // namespace idroid::iosurface

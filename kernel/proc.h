@@ -46,8 +46,6 @@ int32_t ppid_of(int32_t pid);
 inline constexpr int32_t kProcessGroup = 1;
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
-// dyld's all_image_info location in a live process (false: no such process).
-bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 int32_t host_pid_of(int32_t pid);  // -1: no such process
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
@@ -64,10 +62,8 @@ struct Cred {
 Cred& cred();
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
-// process's when uid is kAuthIdNone / UINT32_MAX. Returns 0 or a Darwin errno.
+// process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 int assume_identity(uint32_t uid, uint32_t gid);
-// Resets any per-thread assumed identity when a workqueue worker returns to the pool.
-void clear_assumed_identity();
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];
@@ -75,8 +71,13 @@ extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
-// The persona a process runs in (kNoPersona: none, or no such process).
+// The persona a process runs in (kNoPersona: none, or no such process): the one it was
+// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
+// root, as this kernel has always answered there, and in the system persona on any other
+// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
+// for every caller, persona(2) and the task's bank voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
+inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();

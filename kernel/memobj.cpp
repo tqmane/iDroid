@@ -754,11 +754,94 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   CopyTarget target;
   int dst_prot;
   if (int kr = classify_copy_target(dst, size, &target, &dst_prot); kr) return kr;
-  // Zero-copy snapshots here replace the destination with a read-only private file mapping
-  // and rely on exact per-process write-fault tracking. CoreUI copies exactly kCowMinSize
-  // through mach_vm_copy and then dereferences corrupt/unusable pages in Irisin, so keep
-  // this primitive byte-for-byte until the snapshot machinery is proven against the full
-  // kernel VM matrix.
+  if (target == CopyTarget::kBytes) return copy_bytes(src, size, dst, /*dst_checked=*/true);
+  // The snapshot keeps the destination's protection, write-protected until it is written.
+  const int snap_prot = dst_prot & ~PROT_WRITE;
+
+  ensure_table();
+
+  // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
+  LocalMap sm;
+  if (find_local_covering(src, size, &sm) && sm.cow_ro && sm.immutable) {
+    bool imm = false;
+    if (retain(sm.entry_id, &imm) && imm) {
+      int fd = fd_for(sm.entry_id, /*rdonly=*/true);
+      if (fd >= 0) {
+        uint64_t foff = sm.file_off + (src - sm.lo);
+        bool mapped_ok = false;
+        {
+          LocalGuard lg;
+          remove_overlap_locked(dst, dst + size);
+          LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
+          if (insert_slot_locked(dm)) {
+            vm::note_ro_cache_write(dst, size);
+            void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
+                           fd, static_cast<off_t>(foff));
+            if (r != MAP_FAILED) {
+              mapped_ok = true;
+            } else {
+              remove_overlap_locked(dst, dst + size);
+            }
+          }
+        }
+        close(fd);
+        port_gone(static_cast<uint64_t>(sm.entry_id));
+        if (mapped_ok) {
+          ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
+               (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
+          return 0;
+        }
+      } else {
+        port_gone(static_cast<uint64_t>(sm.entry_id));
+      }
+    }
+  }
+
+  // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
+  // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
+  MapInfo mi;
+  if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
+    int idx = -1;
+    int fd = new_backing(size, &idx, /*immutable=*/true);
+    if (fd >= 0) {
+      bool guarded = !mi.shared && begin_cow_guard(src, size, mi.prot);
+      void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (tmp != MAP_FAILED) {
+        safe_copy_from_guest(tmp, src, size, idx);
+        munmap(tmp, size);
+
+        if (guarded) commit_cow_guard(src, size, idx, fd, mi.prot);
+
+        bool dst_ok = false;
+        {
+          LocalGuard lg;
+          remove_overlap_locked(dst, dst + size);
+          LocalMap dm{dst, dst + size, idx, 0, dst_prot, true, false, true};
+          if (insert_slot_locked(dm)) {
+            vm::note_ro_cache_write(dst, size);
+            void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
+            if (r != MAP_FAILED) {
+              dst_ok = true;
+            } else {
+              remove_overlap_locked(dst, dst + size);
+            }
+          }
+        }
+        close(fd);
+        port_gone(static_cast<uint64_t>(idx));
+        if (dst_ok) {
+          ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
+               (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, idx);
+          return 0;
+        }
+      } else {
+        if (guarded) abort_cow_guard(src, size);
+        close(fd);
+        port_gone(static_cast<uint64_t>(idx));
+      }
+    }
+  }
+
   return copy_bytes(src, size, dst, /*dst_checked=*/true);
 }
 
@@ -831,7 +914,6 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     bool guarded = false;
     int orig_prot = PROT_READ | PROT_WRITE;
     if (want_copy && len >= kCowMinSize) {
-      prepare_write(addr, len);
       MapInfo mi;
       if (map_info(addr, &mi) && mi.lo <= addr && addr + len <= mi.hi && !mi.shared && (mi.prot & PROT_READ)) {
         orig_prot = mi.prot;
@@ -980,7 +1062,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!vm::range_in_guest(start, len)) return 1;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
-  prepare_write(start, len);
+  if (!copy) prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
@@ -994,11 +1076,8 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     done = true;
   } else if (whole && mi.path[0] == '/') {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
-    // memory entry without copy, private otherwise; code stays executable. Open shared memory
-    // entries O_RDWR even when currently PROT_READ so Linux sets VM_MAYWRITE for later vm_protect.
-    int fd = -1;
-    if (mi.shared && !copy) fd = open(mi.path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) fd = open(mi.path, O_RDONLY | O_CLOEXEC);
+    // memory entry without copy, private otherwise; code stays executable.
+    int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
       int prot = mi.prot;

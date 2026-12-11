@@ -129,7 +129,6 @@ struct Port {
   int16_t ref_tasks[kInlineRefTasks];
   uint8_t nref_tasks;
   bool ref_overflow;
-  char label[48];
 };
 
 struct Entry {
@@ -212,45 +211,6 @@ struct WakeBatch {
   }
 };
 thread_local WakeBatch* g_wakes = nullptr;
-thread_local uint32_t g_last_send_port = 0;
-thread_local uint32_t g_last_send_id = 0;
-
-void maybe_tag_service_ports(uint32_t dest_id, const Msg* m) {
-  if (!m) return;
-  const Port& dp = g->ports[dest_id];
-  const int32_t recv_pid = (dp.recv_task >= 0 && g->tasks[dp.recv_task].used) ? g->tasks[dp.recv_task].pid : -1;
-  // Lookup message to launchd (pid 1): extract com.apple.* / dev.idroid.* / wiki.qaq.* service label.
-  if (recv_pid == 1 && m->reply_port && m->reply_port != kDead && m->body && m->body_len >= 10) {
-    static const char* const kPrefixes[] = {"com.apple.", "dev.idroid.", "wiki.qaq."};
-    for (uint32_t i = 0; i + 10 <= m->body_len; ++i) {
-      for (const char* pfx : kPrefixes) {
-        size_t plen = strlen(pfx);
-        if (i + plen < m->body_len && memcmp(m->body + i, pfx, plen) == 0) {
-          char lbl[48] = {};
-          size_t k = 0;
-          while (k + 1 < sizeof lbl && i + k < m->body_len) {
-            uint8_t ch = m->body[i + k];
-            if (ch < 0x21 || ch >= 0x7f) break;
-            lbl[k++] = static_cast<char>(ch);
-          }
-          if (k > plen) {
-            snprintf(g->ports[m->reply_port].label, sizeof g->ports[m->reply_port].label, "%s", lbl);
-            return;
-          }
-        }
-      }
-    }
-  }
-  // Reply from launchd carrying a service send right: propagate the reply port's label onto the service port.
-  if (m->sender_pid == 1 && dp.label[0] && m->ndesc > 0) {
-    for (uint32_t i = 0; i < m->ndesc; ++i) {
-      uint32_t sp = m->descs[i].port;
-      if ((m->descs[i].type == 0 || m->descs[i].type == 4) && sp && sp != kDead && !g->ports[sp].label[0]) {
-        snprintf(g->ports[sp].label, sizeof g->ports[sp].label, "%s", dp.label);
-      }
-    }
-  }
-}
 
 // Collects IOSurface ids whose last send right vanished so iosurface::port_gone (which may
 // invoke blocking GPU RPCs or fallocate) runs after g->lock is released.
@@ -762,7 +722,6 @@ void enqueue(uint32_t id, Msg* m) {
         logf("ipc: msg id %#x from pid %d carries receive right of port %u to port %u (recv task %d, kind %d)",
              m->id, m->sender_pid, m->descs[i].port, id, p.recv_task, static_cast<int>(p.kind));
   }
-  maybe_tag_service_ports(id, m);
   m->next = nullptr;
   if (p.tail) p.tail->next = m;
   else p.head = m;
@@ -1338,11 +1297,6 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
-  struct timespec wait_started{};
-  clock_gettime(CLOCK_MONOTONIC, &wait_started);
-  bool logged_slow_wait = false;
-  bool waiting_on_pset = false;
-  uint32_t waiting_port_id = 0;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1389,8 +1343,6 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
-        waiting_on_pset = e->pset;
-        waiting_port_id = e->port;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
@@ -1413,40 +1365,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    int64_t slice = left;
-    if (!logged_slow_wait && !waiting_on_pset && g_last_send_port != 0) {
-      constexpr int64_t kStallSliceNs = 4000000000ll;
-      if (slice < 0 || slice > kStallSliceNs) slice = kStallSliceNs;
-    }
-    shm::wait(&waitp_ptr->seq, seq, slice);
+    shm::wait(&waitp_ptr->seq, seq, left);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
-    if (!logged_slow_wait && !waiting_on_pset && g_last_send_port != 0) {
-      struct timespec now_ts{};
-      clock_gettime(CLOCK_MONOTONIC, &now_ts);
-      int64_t waited_ns = (now_ts.tv_sec - wait_started.tv_sec) * 1000000000ll +
-                          (now_ts.tv_nsec - wait_started.tv_nsec);
-      if (waited_ns >= 4000000000ll) {
-        logged_slow_wait = true;
-        int32_t self_pid = -1, dst_pid = -1;
-        uint32_t dst_qlen = 0;
-        char dst_label[48] = {};
-        {
-          IpcHold h;
-          if (g_task >= 0 && g->tasks[g_task].used) self_pid = g->tasks[g_task].pid;
-          if (g_last_send_port < kMaxPorts && g->ports[g_last_send_port].used) {
-            const Port& dp = g->ports[g_last_send_port];
-            dst_qlen = dp.count;
-            if (dp.recv_task >= 0 && g->tasks[dp.recv_task].used) dst_pid = g->tasks[dp.recv_task].pid;
-            snprintf(dst_label, sizeof dst_label, "%s", dp.label);
-          }
-          if (!dst_label[0] && waiting_port_id < kMaxPorts && g->ports[waiting_port_id].label[0]) {
-            snprintf(dst_label, sizeof dst_label, "%s", g->ports[waiting_port_id].label);
-          }
-        }
-        logf("ikernel: ipc wait >4s: pid %d rcv=%#x (port %u) last_dest=port %u label=\"%s\" recv_pid=%d qlen=%u msg_id=%#x",
-             self_pid, name, waiting_port_id, g_last_send_port, dst_label, dst_pid, dst_qlen, g_last_send_id);
-      }
-    }
   }
 }
 
@@ -1860,30 +1780,6 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (p.kind != Kind::kKobj) return mig::Kobj::kNone;
   if (data) *data = p.kobj_data;
   return p.kobj;
-}
-
-bool send_right_port_id(uint32_t name, uint32_t* port_id) {
-  IpcHold h;
-  Entry* e = entry(name);
-  if (!e || e->dead_urefs || !e->send_urefs || e->port == kDead) return false;
-  Port& p = g->ports[e->port];
-  if (!p.used || !p.alive) return false;
-  p.srights++;
-  *port_id = e->port;
-  return true;
-}
-
-uint32_t send_name_for_port_id(uint32_t port_id) {
-  IpcHold h;
-  if (!port_id || port_id == kDead || port_id >= kMaxPorts || !g->ports[port_id].used || !g->ports[port_id].alive) return kDead;
-  uint32_t name = insert(port_id, R_SEND);
-  if (name && name != kDead) g->ports[port_id].srights++;
-  return name;
-}
-
-void send_port_id_release(uint32_t port_id) {
-  IpcHold h;
-  drop_send(port_id);
 }
 
 // WebKit passes semaphore send rights between WebContent and the GPU process.
@@ -2500,8 +2396,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
-            g_last_send_port = dest_id;
-            g_last_send_id = a.id;
             enqueue(dest_id, m);
           }
         }
@@ -2513,7 +2407,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
-      uint8_t reply[4096];
+      uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);

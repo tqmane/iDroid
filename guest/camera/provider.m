@@ -273,21 +273,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, b
           if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))
             break;
           if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
-            // The photo pipeline asks for Apple's compressed IOSurface formats on some
-            // firmware. Those buffers are not two-plane NV12, so the pool's pixel cannot
-            // receive Camera2's frames. Substitute a plain NV12 pixel buffer of the same
-            // dimensions; downstream consumers use the pixel buffer format they receive.
-            size_t outWidth = CVPixelBufferGetWidth(pixel), outHeight = CVPixelBufferGetHeight(pixel);
             CVPixelBufferRelease(pixel);
-            pixel = NULL;
-            NSDictionary *surfaceAttrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : [NSDictionary dictionary]};
-            if (CVPixelBufferCreate(kCFAllocatorDefault, outWidth, outHeight,
-                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                                    (CFDictionaryRef)surfaceAttrs, &pixel) ||
-                !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
-              if (pixel) CVPixelBufferRelease(pixel);
-              continue;
-            }
+            continue;
           }
           int64_t ts;
           memcpy(&ts, buf, sizeof(ts));

@@ -225,21 +225,8 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 32);
       return 8;
     }
-    case 17: {  // TASK_DYLD_INFO: all_image_info_addr, size, format
-      if (cap < 4) return 0;
-      uint64_t addr = 0, size = 0;
-      int32_t pid = ipc::pid_of_task(task);
-      if (pid >= 0) proc::dyld_info_of_pid(pid, &addr, &size);
-      uint8_t* bytes = reinterpret_cast<uint8_t*>(out);
-      memcpy(bytes, &addr, 8);
-      memcpy(bytes + 8, &size, 8);
-      if (cap >= 5) {
-        int32_t format = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
-        memcpy(bytes + 16, &format, 4);
-        return 5;
-      }
-      return 4;  // legacy clients asked only through the size field
-    }
+    case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
+      return cap < 5 ? cap : 5;
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
       memcpy(out, v, 40);

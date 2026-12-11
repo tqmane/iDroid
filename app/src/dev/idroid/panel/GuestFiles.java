@@ -27,11 +27,10 @@ import java.util.zip.ZipFile;
 /**
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
- * driver (guest/audio, scripts/build-audio.sh), the app installer and DNS bridge daemons
- * (assets/daemons/{idroid-installd,idroid-dns}), the rootless Procursus bootstrap and
- * Sileo (assets/bootstrap/var/jb), the optional camera provider, Managed
- * Preferences for an uncompressed 8-bit BGRA framebuffer, and in-place IOKit registry /
- * launchd repairs across APK upgrades.
+ * driver (guest/audio, scripts/build-audio.sh), the installer and DNS daemons, the
+ * optional camera provider, and the rootless Procursus bootstrap with Sileo
+ * (assets/bootstrap/var/jb). The app also installs the managed preference for an 8-bit
+ * framebuffer.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
@@ -40,6 +39,13 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+            // fwprep's part of an update all the same: its daemon lists and the cache's code
+            // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
+            daemonJobs(c, root);
+            registry(c, root);
+            return;
+        }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
@@ -74,7 +80,6 @@ final class GuestFiles {
         ensureBootstrapRuntimeDirs(root);
         cleanStaleRunSockets(root);
         shallowFramebuffer(root);
-        ensureSystemState(c, root);
         timeZone(root);
         registry(c, root);
         camera(c, root);

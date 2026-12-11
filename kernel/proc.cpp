@@ -5,9 +5,9 @@
 #include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
-#include "memobj.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -29,7 +29,6 @@
 #include "log.h"
 #include "path.h"
 #include "shm.h"
-#include "signals.h"
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
@@ -77,8 +76,6 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
-  uint64_t dyld_info_addr;         // dyld's all_image_info in this process, or 0
-  uint64_t dyld_info_size;
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
 };
@@ -254,15 +251,6 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p || p->exited) return false;
-  *addr = p->dyld_info_addr;
-  *size = p->dyld_info_size;
-  return true;
-}
-
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -286,10 +274,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
-  memobj::reset_local();
   iosurface::reset();
   gpu::reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -325,24 +312,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
-  {
-    uint64_t info_addr = dyld.dyld_info_addr, info_size = dyld.dyld_info_size;
-    // /usr/lib/dyld is only the loader image here. The dyld that owns the process's
-    // all-image state is the one prelinked into the shared cache; reporting the
-    // standalone section makes clients follow pointers into its unused reservation.
-    bool from_cache = loader::cache_dyld_info(&info_addr, &info_size);
-    if (!from_cache) {
-      info_addr = dyld.dyld_info_addr;
-      info_size = dyld.dyld_info_size;
-    }
-    static std::atomic<bool> s_dyld_info_logged{false};
-    if (!s_dyld_info_logged.exchange(true, std::memory_order_relaxed))
-      logf("ikernel: dyld all-image info %#llx+%#llx (%s)", (unsigned long long)info_addr,
-           (unsigned long long)info_size, from_cache ? "shared cache" : "standalone dyld");
-    shm::Hold h(g->lock);
-    self().dyld_info_addr = info_addr;
-    self().dyld_info_size = info_size;
-  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -369,7 +338,6 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
-  iosurface::process_gone(self().pid);
   ipc::task_destroy(self().task);
   self().task_gone = true;
 }
@@ -400,7 +368,6 @@ bool poll_children() {
       continue;
     }
     int task = -1;
-    int32_t gone_pid = -1;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
@@ -411,10 +378,8 @@ bool poll_children() {
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
-      gone_pid = p.pid;
       if (!p.task_gone) { task = p.task; p.task_gone = true; }
     }
-    iosurface::process_gone(gone_pid);
     if (task >= 0) ipc::task_destroy(task);
     shm::wake_all(&g->events);
   }
@@ -424,10 +389,9 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax], canonical[path::kMax];
+  char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
-  gpath = canonical;
+  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -562,7 +526,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (pa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
       int type, which;
       uint32_t port;
@@ -618,7 +582,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
       if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if ((type == 0 || type == 3) && fd >= 0 && fd < 1024) keep[fd] = true;
+      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -636,17 +600,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 1: close(fd); break;                                      // CLOSE
-        case 2: {  // DUP2: XNU clears FD_CLOEXEC even when fd == nfd.
-          int nfd;
-          memcpy(&nfd, act + 8, 4);
-          if (fd == nfd) {
-            int fl = fcntl(fd, F_GETFD);
-            if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
-          } else {
-            dup2(fd, nfd);
-          }
-          break;
-        }
+        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -658,10 +612,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
   if (flags & 0x400) setsid();  // SETSID
-  if (setexec) {
-    trap::reset_sync_after_fork();
-    note_exec();
-  }
+  if (setexec) note_exec();
   exec_image(gpath, argv, envp);
 }
 
@@ -729,10 +680,9 @@ trap::Sys fork() {
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax], canonical[path::kMax];
+  char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
-  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
-  gpath = canonical;
+  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
@@ -762,19 +712,15 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
-void clear_assumed_identity() { t_assumed_by = 0; }
-
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
-  if (uid == kAuthIdNone || uid == 0xffffffffu) {
+  if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
   if (assumed()) return d::EPERM_;
-  t_cred = self().cred;
-  t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kAuthIdNone && gid != 0xffffffffu) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  t_cred = {uid, uid, uid, gid, gid, gid};
   t_assumed_by = self().pid;
   return 0;
 }
@@ -809,7 +755,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -879,7 +827,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
   pid_t hpid;
-  char target_comm[32] = {};
   {
     shm::Hold h(g->lock);
     if (gpid <= 0) {
@@ -889,7 +836,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;
-    snprintf(target_comm, sizeof target_comm, "%s", p->comm);
   }
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {
@@ -907,11 +853,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT) {
     ILOG(kMissing, "kill(self, %d): guest signal delivery not implemented", static_cast<int>(a[1]));
     return trap::Sys::ok();
-  }
-  if (sig == SIGKILL && gpid != self().pid && hpid > 1) {
-    logf("ikernel: pid %d (%s) sending SIGKILL to pid %d (%s host=%d): requesting thread dump",
-         self().pid, self().comm, gpid, target_comm, static_cast<int>(hpid));
-    if (::kill(hpid, kDumpSignal) == 0) usleep(60000);
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {

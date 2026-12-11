@@ -56,12 +56,6 @@ uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t 
 }
 
 uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
-  auto note = [&](const ipc::MsgArgs& m) {
-    if (!c.th) return;
-    c.th->last_msg_id = m.id;
-    c.th->last_msg_remote = m.remote;
-    c.th->last_msg_local = m.local;
-  };
   uint64_t options = a[1];
   ipc::MsgArgs m{};
   uint64_t aux_rcv = 0;
@@ -91,7 +85,6 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
       m.id = static_cast<uint32_t>(a[4] >> 32);
       m.timeout_ms = a[7];
       if (options & 1) {
-        note(m);
         uint64_t r = ipc::mach_msg(c, m);
         if (r) return r;
       }
@@ -99,7 +92,6 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
       m.buf = v0[1];
       m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
       if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);
-      note(m);
       return (options & 2) ? ipc::mach_msg(c, m) : 0;
     }
   } else {
@@ -116,7 +108,6 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
   m.timeout_ms = a[7];
   if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);  // no auxiliary data
-  note(m);
   return ipc::mach_msg(c, m);
 }
 
