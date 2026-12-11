@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -1502,14 +1503,18 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   hid_enqueue(d, &q, sizeof q);
 }
 
-struct HidOrientationEventData {  // IOHIDDeviceOrientationEventData, 36 bytes (type = 10)
+struct HidOrientationEventData {  // __IOHIDOrientationEventData, 32 bytes (type = 10)
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
-  uint32_t usage;
-  int32_t x, y, z;
+  union {
+    struct {
+      int32_t x, y, z;  // IOFixed polar/tilt members
+    } axes;
+    uint32_t usage;  // deviceOrientation
+  } orientation;
   uint32_t orientation_type;
 };
-static_assert(sizeof(HidOrientationEventData) == 36);
+static_assert(sizeof(HidOrientationEventData) == 32);
 
 struct HidAccelerometerEventData {  // IOHIDAccelerometerEventData, 40 bytes (type = 13)
   uint32_t size, type, options;
@@ -1677,7 +1682,7 @@ void start_motion_stream() {
   pthread_detach(thread);
 }
 
-void emit_device_orientation(HidService& d, uint32_t usage, int32_t gx = 0, int32_t gy = 0, int32_t gz = 0) {
+void emit_device_orientation(HidService& d, uint32_t usage, int32_t = 0, int32_t = 0, int32_t = 0) {
   if (usage < 1 || usage > 6) return;
   struct {
     HidEventHeader h;
@@ -1689,11 +1694,8 @@ void emit_device_orientation(HidService& d, uint32_t usage, int32_t gx = 0, int3
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 10;  // kIOHIDEventTypeOrientation
-  q.e.usage = usage;
-  q.e.x = gx;
-  q.e.y = gy;
-  q.e.z = gz;
-  q.e.orientation_type = 1;  // kIOHIDDeviceOrientationTypeCMUsage
+  q.e.orientation.usage = usage;
+  q.e.orientation_type = 1;  // kIOHIDOrientationTypeCMUsage
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -1776,7 +1778,19 @@ bool accepting(const std::string& cls) {
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->num : 0;
+  if (!v || v->t != Value::kNumber) return 0;
+  // IOSurface clients commonly pass dimensions as CFNumbers holding a double. Binary
+  // serialization keeps only the 64-bit payload, so a 1536.0 width arrives here as
+  // 0x4098000000000000 rather than 1536. Convert payload bit patterns that are sane
+  // positive doubles; genuine small integer payloads are denormal/zero as doubles and
+  // therefore keep the integer path below.
+  if (v->bits == 64) {
+    double real;
+    memcpy(&real, &v->num, 8);
+    if (std::isfinite(real) && real >= 1.0 && real < 4503599627370496.0)
+      return static_cast<uint64_t>(real);
+  }
+  return v->num;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
@@ -2475,7 +2489,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             q.h.event_count = 1;
             q.e.size = sizeof q.e;
             q.e.type = 10;
-            q.e.usage = g_last_orient.usage ? g_last_orient.usage : 1;
+            q.e.orientation.usage = g_last_orient.usage ? g_last_orient.usage : 1;
             q.e.orientation_type = 1;
             ev.resize(sizeof q);
             memcpy(ev.data(), &q, sizeof q);

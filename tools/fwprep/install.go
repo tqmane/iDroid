@@ -216,8 +216,9 @@ func cleanIconServicesCaches(root string) {
 // registry.bin from DeviceTree.*.im4p (or sanitizes the existing registry.bin if firmware/
 // was removed), removes any legacy /Applications/irisin.app symlink, clears any previously
 // corrupted IconServices caches, ensures QuartzCore global graphics preferences, re-prunes
-// launchd.plist from launchd.plist.orig, updates iDroid/Irisin launchd jobs, and refreshes
-// disabled.plist.
+// launchd.plist from launchd.plist.orig, updates iDroid/Irisin launchd jobs, refreshes
+// disabled.plist, and ensures runtime service directories whose absence only becomes visible
+// after apps start using them.
 func refreshRoot(root, firmware string) error {
 	var treePath string
 	if firmware != "" {
@@ -242,6 +243,9 @@ func refreshRoot(root, firmware string) error {
 		os.Remove(irisinLink)
 	}
 	cleanIconServicesCaches(root)
+	if err := os.MkdirAll(filepath.Join(root, "private/var/keychains"), 0o755); err != nil {
+		return err
+	}
 	if err := ensureGraphicsPreferences(root); err != nil {
 		return err
 	}

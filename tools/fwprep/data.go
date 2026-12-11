@@ -32,7 +32,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
 		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
-		"installd/Library/Caches", "keybags"} {
+		"installd/Library/Caches", "keybags", "keychains"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err
 		}
