@@ -8,7 +8,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -28,7 +27,7 @@ import java.io.InputStream;
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
  * res/xml/shortcuts.xml). Checking for a new version (UpdateCheck), reporting a problem on
- * GitHub with this device's facts filled in, about the app, and the licenses. A task of its
+ * GitHub, about the app, and the licenses. A task of its
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
@@ -254,7 +253,6 @@ public final class SettingsActivity extends Activity {
         });
     }
 
-    /** A new issue on GitHub, its text started with this device's facts. */
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */
     private void shareLogs() {
         if (collecting) return;
@@ -286,12 +284,16 @@ public final class SettingsActivity extends Activity {
         }, "logs").start();
     }
 
+    /**
+     * GitHub's chooser of what to open: the bug form (ISSUE_TEMPLATE/bug.yml), or Discussions
+     * for a question or an idea. Not issues/new with a text, which opens a blank issue past the
+     * form. The device's facts reach the report in the logs' device.txt.
+     */
     private void feedback() {
-        String issue = getString(R.string.feedback_template, version(), device(this));
-        UpdateCheck.open(this, SOURCE + "/issues/new?body=" + Uri.encode(issue));
+        UpdateCheck.open(this, SOURCE + "/issues/new/choose");
     }
 
-    /** This device and app, as a Markdown list: a new issue's text, the logs' device.txt. */
+    /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
         s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');

@@ -143,14 +143,13 @@
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_feedback">Report a problem</string>
-    <string name="settings_feedback_detail">On GitHub, with this device\'s details filled in</string>
+    <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>
     <string name="settings_logs_detail">iOS\'s, the GPU\'s and the setup\'s logs, in a ZIP file</string>
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_about">About</string>
     <string name="settings_licenses">Licenses</string>
-    <string name="feedback_template">**What happened**\n\n\n**What you did before it**\n\n\n**What you expected**\n\n\n**Logs**: in iDroid\'s Settings, Share logs; attach the ZIP file here (drag it in).\n\n**Device** (filled in by iDroid %1$s)\n\n%2$s</string>
     <string name="about_body">iDroid runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
     <string name="about_site">Website</string>
     <string name="about_source">Source code</string>

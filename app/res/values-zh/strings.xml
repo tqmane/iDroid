@@ -141,14 +141,13 @@
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_feedback">反馈问题</string>
-    <string name="settings_feedback_detail">在 GitHub 上提交，自动附上这台设备的信息</string>
+    <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_about">关于</string>
     <string name="settings_licenses">开源许可</string>
-    <string name="feedback_template">**发生了什么**\n\n\n**之前做了什么**\n\n\n**期望的结果**\n\n\n**日志**：在 iDroid 的设置里点“分享日志”，把得到的 ZIP 文件拖到这里作为附件。\n\n**设备信息**（由 iDroid %1$s 填写）\n\n%2$s</string>
     <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
     <string name="about_site">网站</string>
     <string name="about_source">源代码</string>
