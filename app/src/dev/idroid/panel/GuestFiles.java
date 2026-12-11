@@ -239,6 +239,16 @@ final class GuestFiles {
         mkdir0755(new File(dpkg, "info"));
         mkdir0755(new File(dpkg, "triggers"));
         mkdir0755(new File(root, "private/var/jb/tmp"));
+        mkdir0755(new File(root, "private/var/jb/var/lib/apt/lists/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/lib/apt/mirrors/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/cache/apt/archives/partial"));
+        mkdir0755(new File(root, "private/var/jb/var/log/apt"));
+        File procursusStamp = new File(root, "private/var/jb/.procursus_strapped");
+        try {
+            if (!procursusStamp.exists() && procursusStamp.createNewFile()) chmod(procursusStamp, 0644);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot create Procursus bootstrap marker", e);
+        }
         File status = new File(dpkg, "status");
         try {
             if (!status.exists() && status.createNewFile()) chmod(status, 0644);
@@ -452,6 +462,7 @@ final class GuestFiles {
                     bytes = readAll(in);
                 }
                 String assetName = e.getName().substring(prefix.length());
+                if ("Library/dpkg/status".equals(assetName) && f.exists()) continue;
                 boolean toolPath = assetName.contains("/bin/") || assetName.contains("/sbin/") || assetName.contains("/libexec/")
                         || assetName.matches(".*\\.(preinst|postinst|prerm|postrm)");
                 int mode = isMachO(bytes) || toolPath ? 0755 : 0644;

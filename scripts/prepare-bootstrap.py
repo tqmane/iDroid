@@ -226,6 +226,10 @@ def main():
         (info / f"{name}.list").write_text("\n".join(entries) + "\n")
     (dpkg_dir / "status").write_text("\n".join(status) + "\n")
 
+    # Sileo uses this marker to select Procursus' rootless paths. Without it it falls
+    # back to rootful /var/lib/apt paths and cannot find the package lists it downloaded.
+    (jb / ".procursus_strapped").write_text("")
+
     apt_sources = jb / "etc" / "apt" / "sources.list.d"
     apt_sources.mkdir(parents=True, exist_ok=True)
     (apt_sources / "procursus.sources").write_text(
