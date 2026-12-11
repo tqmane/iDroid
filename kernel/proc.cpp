@@ -50,8 +50,10 @@ constexpr int kMaxProcs = 512;
 pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::volume_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;
