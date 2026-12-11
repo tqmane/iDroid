@@ -1515,26 +1515,27 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
 }
 
 void emit_accelerometer(HidService& d, int32_t gx, int32_t gy, int32_t gz) {
-  // Space 8 samples monotonically ending at now (~20 ms apart) with a slight face-up
-  // Z tilt when flat so BKAccelerometerInterface's low-pass filter settles immediately
-  // without pushing timestamps into the future (which would make later events go backward).
+  // Space a little over a second of samples monotonically ending at now (~20 ms apart)
+  // with a slight face-up Z tilt when flat so BKAccelerometerInterface's low-pass filter
+  // converges even when its time constant is much slower than one orientation change.
+  constexpr int kSamples = 64;
   const uint64_t end_ts = mach_time_of(0);
   uint64_t rate = 24000000ull;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
   const uint64_t step = rate / 50;  // 20 ms
-  const uint64_t span = 7 * step;
+  const uint64_t span = (kSamples - 1) * step;
   uint64_t start_ts = end_ts > span ? end_ts - span : 0;
   if (start_ts <= g_last_orient.accel_ts) start_ts = g_last_orient.accel_ts + 1;
   if (start_ts > end_ts) start_ts = end_ts;
-  const uint64_t delta = (end_ts > start_ts) ? (end_ts - start_ts) / 7 : 0;
+  const uint64_t delta = (end_ts > start_ts) ? (end_ts - start_ts) / (kSamples - 1) : 0;
   const int32_t eff_gz = gz != 0 ? gz : -8192;
   uint64_t last_ts = start_ts;
-  for (int rep = 0; rep < 8; ++rep) {
+  for (int rep = 0; rep < kSamples; ++rep) {
     struct {
       HidEventHeader h;
       HidAccelerometerEventData e;
     } __attribute__((packed)) q{};
-    uint64_t ts = (rep == 7) ? end_ts : (start_ts + static_cast<uint64_t>(rep) * delta);
+    uint64_t ts = (rep == kSamples - 1) ? end_ts : (start_ts + static_cast<uint64_t>(rep) * delta);
     if (ts < last_ts) ts = last_ts;
     last_ts = ts;
     q.h.timestamp = ts;

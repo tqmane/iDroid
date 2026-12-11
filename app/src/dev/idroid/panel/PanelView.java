@@ -176,7 +176,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     void onPhysicalOrientationChanged(int degrees) {
         if (degrees < 0 || degrees >= 360) return;
-        if (isAutoRotateEnabled()) return;
         PanelLink targetLink = null;
         int sendQ = 0;
         int loggedRot = 0;
