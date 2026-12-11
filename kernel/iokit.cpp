@@ -1744,24 +1744,34 @@ void input_from_host(const hostlink::Input& in) {
     g_stylus.source = in.source;
     stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
   } else if (in.kind == hostlink::Input::kOrientation) {
+    const uint32_t previous_usage = g_last_orient.usage;
     g_last_orient.usage = in.a;
     g_last_orient.gx = in.gx;
     g_last_orient.gy = in.gy;
     g_last_orient.gz = in.gz;
+    const bool orientation_changed = in.a != previous_usage;
     size_t delivered = 0;
-    for (auto& svc : g_hid) {
-      if (svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageAccelerometer) {
-        emit_accelerometer(svc, in.gx, in.gy, in.gz);
-        emit_device_orientation(svc, in.a, in.gx, in.gy, in.gz);
-        ++delivered;
-      } else if ((svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageMotion) ||
-                 (svc.usage_page == kUsagePageSensor && svc.usage == kUsageSensorOrientation)) {
-        emit_device_orientation(svc, in.a, in.gx, in.gy, in.gz);
-        ++delivered;
+    if (orientation_changed) {
+      // Device-orientation events are transitions, not a 50 Hz stream. The accelerometer
+      // stream thread already carries the gravity vector continuously; emitting duplicate
+      // orientation events for every Android sensor callback floods the HID queues and
+      // starves the clients rotation depends on.
+      for (auto& svc : g_hid) {
+        if ((svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageAccelerometer) ||
+            (svc.usage_page == kUsagePageAppleVendor && svc.usage == kUsageMotion) ||
+            (svc.usage_page == kUsagePageSensor && svc.usage == kUsageSensorOrientation)) {
+          emit_device_orientation(svc, in.a, in.gx, in.gy, in.gz);
+          ++delivered;
+        }
       }
     }
-    logf("ikernel: HID orientation usage=%u gx=%d gy=%d gz=%d delivered=%zu/%zu",
-         in.a, in.gx, in.gy, in.gz, delivered, g_hid.size());
+    static time_t last_orientation_log;
+    const time_t now = time(nullptr);
+    if (orientation_changed || now - last_orientation_log >= 2) {
+      logf("ikernel: HID orientation usage=%u gx=%d gy=%d gz=%d delivered=%zu/%zu",
+           in.a, in.gx, in.gy, in.gz, delivered, g_hid.size());
+      last_orientation_log = now;
+    }
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   }
