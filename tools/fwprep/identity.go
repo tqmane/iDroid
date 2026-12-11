@@ -23,6 +23,12 @@ var panels = map[string][3]int{
 	"Watch7,1": {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
 	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
 	"Watch7,5": {410, 502, 338}, // Ultra 2
+	"iPad14,1": {1488, 2266, 326}, // iPad mini (6th generation)
+	"iPad14,2": {1488, 2266, 326}, // iPad mini (6th generation, cellular)
+	"iPad14,3": {2048, 2732, 264}, // iPad Pro 11-inch (4th generation)
+	"iPad14,4": {2048, 2732, 264},
+	"iPad14,5": {2048, 2732, 264}, // iPad Pro 12.9-inch (6th generation)
+	"iPad14,6": {2048, 2732, 264},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
