@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 04:27:49 +0000
+Subject: [PATCH] Adreno: compute YCbCr converted_codes in f32 to avoid QGLC
+ negative i32 IMul bug
+
+On Qualcomm Adreno (AdrenoVK-0 / QGLC), ivec3 OpIMul with negative
+16-bit-range YCbCr green chroma weights (-2816, -5850) in converted_codes
+is miscompiled as unsigned 16-bit multiplies (+62720, +59686), shifting the
+green channel by +8.0 * (Cb + Cr) (magenta highlights and green shadows on
+full-size 4:2:0 photos in Photos).
+
+All intermediate terms in converted_codes are exact integers within f32's
+24-bit mantissa for every in-range 8/10-bit YCbCr code (0 mismatches across
+all 6 range/matrix tables). Computing converted_codes in f32 using the
+existing float weights() path produces bit-identical results without any
+signed integer multiplies. Bump SEMANTICS_VERSION to 2431 to invalidate
+cached YCbCr pipelines.
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/texture/planes.rs  | 67 ++++++++++---------
+ 2 files changed, 35 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 2b8b19d9649919be7a612c0ed1289efe35da1428..07e925ee529b7a55ed7fcd973645fa1778723253 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2430;
++pub const SEMANTICS_VERSION: u32 = 2431;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index e9368916fdc2c915d33a17809ed8bbdc1f589522..ac404841f4ff30e05a709ecc782d977cbf6cac67 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -713,50 +713,51 @@ fn converted_codes(
+     eight: Flag,
+     [y, cb, cr]: [SValue; 3],
+ ) -> BResult<SValue> {
+-    let i = i32_ty(fb)?;
+     let f = f32_ty(fb)?;
+-    let iv3 = fb.module().ty(SType::Vector { elem: i, len: 3 })?;
+     let fv3 = fb.module().ty(SType::Vector { elem: f, len: 3 })?;
+     let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
+-    let ki = |fb: &mut FunctionBuilder<'_>, v: i32| lanes(fb, i, &[u64::from(v as u32)]);
++    let kf = |fb: &mut FunctionBuilder<'_>, v: f32| lanes(fb, f, &[u64::from(v.to_bits())]);
+     let y10 = as_ten(fb, eight, y)?;
+-    let yi = fb.convert(ConvOp::Bitcast, y10, i)?;
+-    let k64 = ki(fb, 64)?;
+-    let video = fb.binary(BinOp::ISub, yi, k64)?;
+-    let k9576 = ki(fb, 9576)?;
+-    let video = fb.binary(BinOp::IMul, video, k9576)?;
+-    let k32768 = ku(fb, 32768)?;
++    let yf = fb.convert(ConvOp::ConvertUToF, y10, f)?;
++    let k64 = kf(fb, 64.0)?;
++    let video = fb.binary(BinOp::FSub, yf, k64)?;
++    let k9576 = kf(fb, 9576.0)?;
++    let video = fb.binary(BinOp::FMul, video, k9576)?;
++    let k15 = ku(fb, 15)?;
+     let half = pick(fb, eight, 127, 511)?;
+     let top = pick(fb, eight, 255, 1023)?;
+-    let full = fb.binary(BinOp::IMul, y, k32768)?;
++    let full = fb.binary(BinOp::ShiftLeftLogical, y, k15)?;
+     let full = fb.binary(BinOp::IAdd, full, half)?;
+     let full = fb.binary(BinOp::UDiv, full, top)?;
+-    let full = fb.convert(ConvOp::Bitcast, full, i)?;
+-    let k256 = ki(fb, 256)?;
+-    let full = fb.binary(BinOp::IMul, full, k256)?;
++    let full = fb.convert(ConvOp::ConvertUToF, full, f)?;
++    let k256 = kf(fb, 256.0)?;
++    let full = fb.binary(BinOp::FMul, full, k256)?;
+     let l = fb.select(held.full, full, video)?;
+-    let k512 = ki(fb, 512)?;
++    let k512 = kf(fb, 512.0)?;
+     let cb = as_ten(fb, eight, cb)?;
+-    let cbi = fb.convert(ConvOp::Bitcast, cb, i)?;
+-    let cbi = fb.binary(BinOp::ISub, cbi, k512)?;
++    let cbf = fb.convert(ConvOp::ConvertUToF, cb, f)?;
++    let cbf = fb.binary(BinOp::FSub, cbf, k512)?;
+     let cr = as_ten(fb, eight, cr)?;
+-    let cri = fb.convert(ConvOp::Bitcast, cr, i)?;
+-    let cri = fb.binary(BinOp::ISub, cri, k512)?;
+-    let [kb, kr] = weights(fb, held, false)?;
+-    let l = fb.composite_construct(iv3, &[l; 3])?;
+-    let cbi = fb.composite_construct(iv3, &[cbi; 3])?;
+-    let cri = fb.composite_construct(iv3, &[cri; 3])?;
+-    let b = fb.binary(BinOp::IMul, kb, cbi)?;
+-    let r = fb.binary(BinOp::IMul, kr, cri)?;
+-    let t = fb.binary(BinOp::IAdd, l, b)?;
+-    let t = fb.binary(BinOp::IAdd, t, r)?;
+-    let half = lanes(fb, i, &[2048; 3])?;
+-    let t = fb.binary(BinOp::IAdd, t, half)?;
+-    let twelve = lanes(fb, i, &[12; 3])?;
+-    let v = fb.binary(BinOp::ShiftRightArithmetic, t, twelve)?;
+-    let lo = lanes(fb, i, &[0; 3])?;
+-    let v = fb.glsl(GlslOp::SClamp, &[v, lo, half])?;
+-    let v = fb.convert(ConvOp::ConvertSToF, v, fv3)?;
++    let crf = fb.convert(ConvOp::ConvertUToF, cr, f)?;
++    let crf = fb.binary(BinOp::FSub, crf, k512)?;
++    // Compute the weighted sum in f32 (exact for all in-range 10-bit codes) to avoid
++    // Adreno QGLC miscompiling ivec3 OpIMul with negative 16-bit-range weights (-2816, -5850)
++    // as unsigned 16-bit multiplies (+62720, +59686).
++    let [kb, kr] = weights(fb, held, true)?;
++    let l = fb.composite_construct(fv3, &[l; 3])?;
++    let cbf = fb.composite_construct(fv3, &[cbf; 3])?;
++    let crf = fb.composite_construct(fv3, &[crf; 3])?;
++    let b = fb.binary(BinOp::FMul, kb, cbf)?;
++    let r = fb.binary(BinOp::FMul, kr, crf)?;
++    let t = fb.binary(BinOp::FAdd, l, b)?;
++    let t = fb.binary(BinOp::FAdd, t, r)?;
++    let half = lanes(fb, f, &[u64::from(2048.0f32.to_bits()); 3])?;
++    let t = fb.binary(BinOp::FAdd, t, half)?;
++    let unit = lanes(fb, f, &[u64::from((1.0f32 / 4096.0).to_bits()); 3])?;
++    let v = fb.binary(BinOp::FMul, t, unit)?;
++    let v = fb.glsl(GlslOp::Floor, &[v])?;
++    let lo = lanes(fb, f, &[0; 3])?;
++    let v = fb.glsl(GlslOp::FClamp, &[v, lo, half])?;
+     let step = lanes(fb, f, &[u64::from((1.0f32 / 2048.0).to_bits()); 3])?;
+     let v = fb.binary(BinOp::FMul, v, step)?;
+     let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
