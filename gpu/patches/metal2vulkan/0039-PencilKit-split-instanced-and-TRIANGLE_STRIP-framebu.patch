@@ -5,19 +5,20 @@ Subject: [PATCH] PencilKit: split instanced and TRIANGLE_STRIP
  framebuffer-fetch draws and fix Adreno subpass barrier
 
 ---
- .../src/render_encoder.rs                     | 151 +++++++++++++++++-
+ .../src/render_encoder.rs                     | 200 +++++++++++++++++-
  .../metal2vulkan-runtime/src/render_pass.rs   |   6 +-
- 2 files changed, 149 insertions(+), 8 deletions(-)
+ 2 files changed, 198 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d723ea0f062f7f4f13254c95a1b1ec5d9adc5975 100644
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..43a5c4993af9188629d14cdcd9c82c71d9b03ead 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3834,23 +3834,95 @@ impl RenderCommandEncoder {
+@@ -3834,23 +3834,144 @@ impl RenderCommandEncoder {
          // Restart before the list to store and reload the attachments. On Adreno 750 this
          // avoids black edges on in-place reads, without copying attachments per triangle.
          // Skip draws whose shaders can observe the split or whose results prevent it.
 -        let separate_fetch_triangles = self.own_inputs()
++        let is_point = topology == vk::PrimitiveTopology::POINT_LIST;
 +        let is_list = topology == vk::PrimitiveTopology::TRIANGLE_LIST;
 +        let is_strip = topology == vk::PrimitiveTopology::TRIANGLE_STRIP;
 +        let separate_fetch_base = self.own_inputs()
@@ -86,8 +87,9 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d723ea0f062f7f4f13254c95a1b1ec5d
 +        // also be split safely because Vulkan's primitiveRestartEnable drops any 3-index
 +        // triangle containing a restart index and winding parity does not affect unculled draws.
 +        let separate_fetch_triangles = separate_fetch_base
-+            && (is_list || is_strip)
++            && (is_point || is_list || is_strip)
 +            && (!restart
++                || is_point
 +                || (is_strip
 +                    && (matches!(call, Call::Direct { .. })
 +                        || self.cull_mode == CullMode::None)))
@@ -109,12 +111,59 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d723ea0f062f7f4f13254c95a1b1ec5d
              match call {
                  Call::Direct { vertex_start, vertex_count }
 -                    if !draws.reads_draw_bases
++                    if is_point
++                        && !draws.reads_draw_bases
++                        && vertex_count > 1
++                        && vertex_start.checked_add(vertex_count).is_some() =>
++                {
++                    self.order_fetch_split()?;
++                    for offset in 0..vertex_count {
++                        self.draw(
++                            (topology, restart),
++                            Call::Direct {
++                                vertex_start: vertex_start + offset,
++                                vertex_count: 1,
++                            },
++                            instances,
++                        )?;
++                    }
++                    return Ok(());
++                }
++                Call::Indexed {
++                    index_count,
++                    indices,
++                    base_vertex,
++                } if is_point && index_count > 1 =>
++                {
++                    let size = match indices.index_type {
++                        IndexType::UInt16 => 2,
++                        IndexType::UInt32 => 4,
++                    };
++                    self.order_fetch_split()?;
++                    for offset in 0..index_count {
++                        let indices = IndexBuffer {
++                            offset: indices.offset + u64::from(offset) * size,
++                            ..indices
++                        };
++                        self.draw(
++                            (topology, restart),
++                            Call::Indexed {
++                                index_count: 1,
++                                indices,
++                                base_vertex,
++                            },
++                            instances,
++                        )?;
++                    }
++                    return Ok(());
++                }
++                Call::Direct { vertex_start, vertex_count }
 +                    if is_list
 +                        && !draws.reads_draw_bases
                          && vertex_count > 3
                          && vertex_count.is_multiple_of(3)
                          && vertex_start.checked_add(vertex_count).is_some() =>
-@@ -3868,11 +3940,39 @@ impl RenderCommandEncoder {
+@@ -3868,11 +3989,39 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -155,7 +204,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d723ea0f062f7f4f13254c95a1b1ec5d
                  {
                      let size = match indices.index_type {
                          IndexType::UInt16 => 2,
-@@ -3896,6 +3996,45 @@ impl RenderCommandEncoder {
+@@ -3896,6 +4045,45 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
