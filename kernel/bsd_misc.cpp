@@ -312,6 +312,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
       return true;
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(proc::memorystatus_available_memory());
+      return true;
     case B_proc_rlimit_control:
     case B_process_policy:
     case B_proc_uuid_policy:

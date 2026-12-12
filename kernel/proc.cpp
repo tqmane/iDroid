@@ -308,17 +308,34 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
-  // Elevate Sileo's giveMeRoot helper to root (uid/gid 0, unsandboxed) before #! expansion,
-  // since Android/Linux cannot honor guest setuid bits and dpkg requires geteuid() == 0.
+  // Elevate Sileo's giveMeRoot helper and rootless Procursus package tools (apt-get, dpkg,
+  // uicache) to root (uid/gid 0, unsandboxed) before #! expansion, since Android/Linux cannot
+  // honor guest setuid bits, Sileo may spawn apt-get directly without giveMeRoot, and dpkg
+  // requires geteuid() == 0.
   {
     const char* suffix = "/Sileo.app/giveMeRoot";
     size_t plen = strlen(path_buf);
     size_t slen = strlen(suffix);
-    if (plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
-        (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
-         strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-         strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
-         strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0)) {
+    bool elevate = plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
+                   (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
+                    strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+                    strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
+                    strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0);
+    if (!elevate) {
+      static constexpr std::string_view kJbRootTools[] = {
+          "/var/jb/usr/bin/apt-get",      "/private/var/jb/usr/bin/apt-get",
+          "/var/jb/usr/bin/apt",          "/private/var/jb/usr/bin/apt",
+          "/var/jb/usr/bin/dpkg",         "/private/var/jb/usr/bin/dpkg",
+          "/var/jb/usr/bin/dpkg-deb",     "/private/var/jb/usr/bin/dpkg-deb",
+          "/var/jb/usr/bin/dpkg-trigger", "/private/var/jb/usr/bin/dpkg-trigger",
+          "/var/jb/usr/bin/uicache",      "/private/var/jb/usr/bin/uicache",
+      };
+      const std::string_view pv(path_buf, plen);
+      for (std::string_view tool : kJbRootTools) {
+        if (pv == tool) { elevate = true; break; }
+      }
+    }
+    if (elevate) {
       self().cred.ruid = self().cred.euid = self().cred.svuid = 0;
       self().cred.rgid = self().cred.egid = self().cred.svgid = 0;
       self().sandboxed = false;
@@ -481,6 +498,24 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+uint64_t memorystatus_available_memory() {
+  long avail_kb = 0;
+  if (FILE* f = fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+    }
+    fclose(f);
+  }
+  if (avail_kb <= 0) return 512ULL << 20;
+  uint64_t bytes = static_cast<uint64_t>(avail_kb) * 1024ULL;
+  constexpr uint64_t kFloor = 64ULL << 20;
+  constexpr uint64_t kCap = 4ULL << 30;
+  if (bytes < kFloor) bytes = kFloor;
+  if (bytes > kCap) bytes = kCap;
+  return bytes;
+}
 
 namespace {
 
