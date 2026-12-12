@@ -2,12 +2,16 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -310,6 +314,115 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
+
+// Queries the active host IPv4 address via a non-sending UDP route lookup; falls back to 10.0.2.15.
+uint32_t active_ipv4_be() {
+  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (s >= 0) {
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(53);
+    dst.sin_addr.s_addr = htonl(0x08080808u);
+    if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0) {
+      sockaddr_in local{};
+      socklen_t len = sizeof local;
+      if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.sin_addr.s_addr) {
+        close(s);
+        return local.sin_addr.s_addr;
+      }
+    }
+    close(s);
+  }
+  return htonl(0x0a00020fu);  // 10.0.2.15
+}
+
+// Synthesizes CTL_NET / PF_ROUTE / NET_RT_IFLIST (3) and NET_RT_IFLIST2 (6) for getifaddrs().
+// Reports lo0 (index 1, 127.0.0.1/8) and en0 (index 4, active IPv4/24) so apps and SDKs
+// (LINE, Reachability, CFNetwork) see an active network interface instead of offline.
+Sys net_rt_iflist(bool v2, int af_filter, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp || !vm::range_in_guest(oldlenp, 8)) return Sys::fail(d::EFAULT_);
+
+  std::vector<uint8_t> buf;
+  auto push_if = [&](uint16_t index, const char* name, uint8_t iftype, uint32_t flags,
+                     uint32_t mtu, const uint8_t* mac, uint8_t mac_len,
+                     uint32_t ip_be, uint32_t mask_be, bool has_brd) {
+    // 1. RTM_IFINFO (0xe, 112B) or RTM_IFINFO2 (0x12, 160B) + sockaddr_dl
+    uint8_t nlen = static_cast<uint8_t>(strlen(name));
+    uint8_t sdl_raw = static_cast<uint8_t>(8 + nlen + mac_len);
+    size_t sdl_pad = (sdl_raw + 3u) & ~3u;
+    size_t hdr_len = v2 ? 160u : 112u;
+    size_t msg_len = hdr_len + sdl_pad;
+    size_t base = buf.size();
+    buf.resize(base + msg_len, 0);
+    uint8_t* m = buf.data() + base;
+    uint16_t ml = static_cast<uint16_t>(msg_len);
+    memcpy(m + 0, &ml, 2);
+    m[2] = 5;                       // RTM_VERSION
+    m[3] = v2 ? 0x12 : 0x0e;        // RTM_IFINFO2 / RTM_IFINFO
+    int32_t addrs = 0x10;           // RTA_IFP
+    memcpy(m + 4, &addrs, 4);
+    memcpy(m + 8, &flags, 4);
+    memcpy(m + 12, &index, 2);
+    size_t data_off = v2 ? 32u : 16u;
+    m[data_off + 0] = iftype;       // ifi_type
+    m[data_off + 3] = mac_len;      // ifi_addrlen
+    memcpy(m + data_off + 8, &mtu, 4);
+    uint8_t* sdl = m + hdr_len;
+    sdl[0] = sdl_raw;
+    sdl[1] = 18;                    // AF_LINK
+    memcpy(sdl + 2, &index, 2);
+    sdl[4] = iftype;
+    sdl[5] = nlen;
+    sdl[6] = mac_len;
+    sdl[7] = 0;
+    memcpy(sdl + 8, name, nlen);
+    if (mac_len) memcpy(sdl + 8 + nlen, mac, mac_len);
+
+    // 2. RTM_NEWADDR (0xc, 20B) + sockaddr_in(netmask), sockaddr_in(ifa)[, sockaddr_in(brd)]
+    if (af_filter != 0 && af_filter != 2) return;  // AF_INET == 2
+    size_t n_sa = has_brd ? 3u : 2u;
+    size_t a_len = 20u + n_sa * 16u;
+    size_t abase = buf.size();
+    buf.resize(abase + a_len, 0);
+    uint8_t* a = buf.data() + abase;
+    uint16_t aml = static_cast<uint16_t>(a_len);
+    memcpy(a + 0, &aml, 2);
+    a[2] = 5;                       // RTM_VERSION
+    a[3] = 0x0c;                    // RTM_NEWADDR
+    int32_t aaddrs = has_brd ? (0x04 | 0x20 | 0x80) : (0x04 | 0x20);
+    memcpy(a + 4, &aaddrs, 4);
+    memcpy(a + 8, &flags, 4);
+    memcpy(a + 12, &index, 2);
+    auto write_sa = [](uint8_t* dst, uint32_t addr_be) {
+      dst[0] = 16;                  // sin_len
+      dst[1] = 2;                   // AF_INET
+      memcpy(dst + 4, &addr_be, 4);
+    };
+    write_sa(a + 20, mask_be);
+    write_sa(a + 36, ip_be);
+    if (has_brd) {
+      uint32_t brd_be = (ip_be & mask_be) | (~mask_be);
+      write_sa(a + 52, brd_be);
+    }
+  };
+
+  push_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049u, 16384u, nullptr, 0,
+          htonl(0x7f000001u), htonl(0xff000000u), false);
+  static const uint8_t kEn0Mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  push_if(4, "en0", 0x06 /* IFT_ETHER */, 0x8843u, 1500u, kEn0Mac, 6,
+          active_ipv4_be(), htonl(0xffffff00u), true);
+
+  uint64_t avail = 0;
+  memcpy(&avail, reinterpret_cast<void*>(oldlenp), 8);
+  uint64_t need = buf.size();
+  memcpy(reinterpret_cast<void*>(oldlenp), &need, 8);
+  if (!oldp) return Sys::ok();
+  if (avail < need) return Sys::fail(d::ENOMEM_);
+  if (!vm::range_in_guest(oldp, need)) return Sys::fail(d::EFAULT_);
+  memcpy(reinterpret_cast<void*>(oldp), buf.data(), need);
+  return Sys::ok();
+}
+
 Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
@@ -372,6 +485,9 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) or NET_RT_IFLIST2 (6)
+    if (n >= 5 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6))
+      return net_rt_iflist(name[4] == 6, name[3], a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet

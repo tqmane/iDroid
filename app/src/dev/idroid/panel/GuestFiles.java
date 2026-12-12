@@ -147,8 +147,14 @@ final class GuestFiles {
                 skipTarPayload(in, size);
                 continue;
             }
-            if (preserveUserState && (name.equals("Library/dpkg/status") || name.equals("var/lib/dpkg/status")
-                    || name.startsWith("etc/apt/sources.list.d/")) && dst.exists()) {
+            boolean isAptOrSileoUserFile = name.equals("etc/apt/sources.list")
+                    || name.startsWith("etc/apt/sources.list.d/")
+                    || name.startsWith("etc/apt/sileo.list.d/")
+                    || name.startsWith("etc/apt/trusted.gpg.d/")
+                    || name.startsWith("var/lib/apt/sileolists/")
+                    || name.startsWith("var/lib/apt/lists/");
+            boolean isDpkgStatus = name.equals("Library/dpkg/status") || name.equals("var/lib/dpkg/status");
+            if ((isAptOrSileoUserFile || (preserveUserState && isDpkgStatus)) && dst.exists() && !dst.isDirectory()) {
                 skipTarPayload(in, size);
                 continue;
             }
@@ -377,6 +383,15 @@ final class GuestFiles {
                     }
                 }
             } catch (IOException ignored) {
+            }
+        }
+        File sourcesDir = new File(jb, "etc/apt/sources.list.d");
+        File[] sourceFiles = sourcesDir.listFiles();
+        if (sourceFiles != null) {
+            for (File sf : sourceFiles) {
+                if (sf.isFile()) {
+                    try { Os.chmod(sf.getPath(), 0666); } catch (Exception ignored) {}
+                }
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));

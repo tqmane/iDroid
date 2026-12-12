@@ -19,7 +19,43 @@ type cameraLens struct {
 	HasAutoFocus                        *bool
 }
 
-const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
+const cameraFrameworkDir = "System/Library/PrivateFrameworks/CMCapture.framework"
+
+func findCameraProfile(root string) (string, error) {
+	base := filepath.Join(root, cameraFrameworkDir)
+	var candidates []string
+	if b, err := os.ReadFile(filepath.Join(root, registryDir, identityFile)); err == nil {
+		for _, line := range strings.Split(string(b), "
+") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "target_type="); ok && v != "" {
+				candidates = append(candidates, v)
+				if stripped := strings.TrimSuffix(v, "AP"); stripped != v && stripped != "" {
+					candidates = append(candidates, stripped)
+				}
+			}
+		}
+	}
+	candidates = append(candidates, "D27")
+	for _, target := range candidates {
+		p := filepath.Join(base, target, "AVCaptureSession.plist")
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	entries, err := os.ReadDir(base)
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(base, e.Name(), "AVCaptureSession.plist")
+			if _, err := os.Stat(p); err == nil {
+				return p, nil
+			}
+		}
+	}
+	return filepath.Join(base, "D27", "AVCaptureSession.plist"), fmt.Errorf("no AVCaptureSession.plist found under %s", base)
+}
 
 func cameraCmd(args []string) error {
 	if len(args) != 3 {
@@ -40,7 +76,10 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	path := filepath.Join(root, cameraProfile)
+	path, err := findCameraProfile(root)
+	if err != nil {
+		return err
+	}
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	if os.IsNotExist(err) {

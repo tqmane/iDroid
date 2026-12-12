@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:59:32 +0000
+Subject: [PATCH] Fix Adreno subpass barrier, pipeline cache version, and
+ indexed strip fetch split
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs          | 2 +-
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 6 +++---
+ crates/metal2vulkan-runtime/src/render_pass.rs    | 6 ++++--
+ 3 files changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..57ede38515f8774dc220990a2c83cbe8fdd3267e 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -190,7 +190,7 @@ const LAST_WRITE_STEP: Duration = Duration::from_millis(10);
+ /// The first bytes of a blob, before its data's length and checksum.
+ const MAGIC: &[u8; 8] = b"m2vblob1";
+ /// The start of a device's blob's name, under the cache directory.
+-const BLOB: &str = "pipelines";
++const BLOB: &str = "pipelines-v2";
+ /// The most blobs a cache directory keeps: four kinds of device or driver versions.
+ pub(crate) const BLOBS_KEPT: usize = 4;
+ /// The most bytes of lowerings waiting for the reaper to write them: about the 9.16 MB a long
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f8e8a873aee59ee7ebf6161e548a40f16285f77a..6a4fad397f54517f5312fe74dbe9dabcb98c83c7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2643,7 +2643,7 @@ impl RenderCommandEncoder {
+     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+     /// mark pending writes stale in case a fetched attachment uses a shadow.
+     fn order_fetch_split(&mut self) -> Result<(), Error> {
+-        if !self.drew || self.in_fetch_split {
++        if !self.drew || (self.in_fetch_split && self.shadowed.is_empty()) {
+             return Ok(());
+         }
+         self.shadowed.iter_mut().for_each(Shadowed::barrier);
+@@ -3662,7 +3662,7 @@ impl RenderCommandEncoder {
+         // Split instanced framebuffer-fetch draws (e.g. PencilKit dab/particle stamps) so each
+         // instance observes the prior instance's color attachment writes on devices without
+         // VK_EXT_rasterization_order_attachment_access.
+-        if separate_fetch_base && !draws.reads_draw_bases
++        if separate_fetch_base
+             && instances.is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
+         {
+             let Some([count, base]) = instances else { unreachable!() };
+@@ -3724,7 +3724,7 @@ impl RenderCommandEncoder {
+         // (Call::Direct) draws have no index buffer and never trigger restart.
+         let separate_fetch_triangles = separate_fetch_base
+             && (is_list || is_strip)
+-            && (!restart || (is_strip && matches!(call, Call::Direct { .. })))
++            && (!restart || is_strip)
+             && instances.is_some_and(|[count, _]| count == 1);
+         if separate_fetch_triangles {
+             let set_strip_step_winding = |enc: &mut Self, saved: Winding, odd: bool| {
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 6452438e882ae1ace25dadfa9bd386a489b9a883..d261a144b01655a5092c3887a5ee1c78a1556687 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -319,7 +319,8 @@ impl Shape {
+             let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+             let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
+                 | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+-            let mut src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
++            let mut src_access =
++                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+             let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
+                 | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+@@ -328,7 +329,8 @@ impl Shape {
+                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                 src_stage |= ds_stage;
+                 dst_stage |= ds_stage;
+-                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
++                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
++                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                 dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+             }

@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "darwin.h"
 #include "log.h"
@@ -131,6 +133,103 @@ const Sig* sig_of(const char* guest_path) {
   return &s;
 }
 
+
+void der_append_tlv(std::vector<uint8_t>& dst, uint8_t tag, const void* body, size_t len) {
+  dst.push_back(tag);
+  if (len < 128) {
+    dst.push_back(static_cast<uint8_t>(len));
+  } else if (len < 256) {
+    dst.push_back(0x81);
+    dst.push_back(static_cast<uint8_t>(len));
+  } else {
+    dst.push_back(0x82);
+    dst.push_back(static_cast<uint8_t>((len >> 8) & 0xff));
+    dst.push_back(static_cast<uint8_t>(len & 0xff));
+  }
+  const auto* p = static_cast<const uint8_t*>(body);
+  dst.insert(dst.end(), p, p + len);
+}
+
+std::vector<uint8_t> der_utf8(const std::string& s) {
+  std::vector<uint8_t> out;
+  der_append_tlv(out, 0x0c, s.data(), s.size());
+  return out;
+}
+
+std::vector<uint8_t> der_pair(const std::string& key, const std::vector<uint8_t>& val) {
+  std::vector<uint8_t> body = der_utf8(key);
+  body.insert(body.end(), val.begin(), val.end());
+  std::vector<uint8_t> seq;
+  der_append_tlv(seq, 0x30, body.data(), body.size());
+  return seq;
+}
+
+// Synthesizes minimal XML (0xfade7171) or Apple CoreEntitlements DER (0xfade7172) entitlements
+// for third-party user apps whose ad-hoc signature lacks them, so securityd keychain queries
+// (SecItemCopyMatching / SecItemAdd) succeed instead of returning errSecMissingEntitlement (-34018).
+std::vector<uint8_t> synthesize_user_app_entitlements(const char* gpath, const Sig* s, bool want_der) {
+  std::string ident = s->ident[0] ? std::string(s->ident) : std::string();
+  if (ident.empty()) {
+    const char* base = strrchr(gpath, '/');
+    ident = (base && base[1]) ? std::string(base + 1) : std::string(gpath);
+  }
+  std::string team = s->team[0] ? std::string(s->team) : std::string("IDROID0000");
+  std::string app_id = team + "." + ident;
+
+  std::vector<uint8_t> payload;
+  if (!want_der) {
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>application-identifier</key>\n"
+        "  <string>" + app_id + "</string>\n"
+        "  <key>com.apple.developer.team-identifier</key>\n"
+        "  <string>" + team + "</string>\n"
+        "  <key>get-task-allow</key>\n"
+        "  <true/>\n"
+        "  <key>keychain-access-groups</key>\n"
+        "  <array>\n    <string>" + app_id + "</string>\n  </array>\n"
+        "</dict>\n</plist>\n";
+    payload.assign(xml.begin(), xml.end());
+  } else {
+    uint8_t true_val = 0xff;
+    std::vector<uint8_t> bool_true;
+    der_append_tlv(bool_true, 0x01, &true_val, 1);
+
+    std::vector<uint8_t> kcg_elem = der_utf8(app_id);
+    std::vector<uint8_t> kcg_seq;
+    der_append_tlv(kcg_seq, 0x30, kcg_elem.data(), kcg_elem.size());
+
+    std::vector<uint8_t> pairs;
+    auto add = [&](const std::vector<uint8_t>& v) { pairs.insert(pairs.end(), v.begin(), v.end()); };
+    add(der_pair("application-identifier", der_utf8(app_id)));
+    add(der_pair("com.apple.developer.team-identifier", der_utf8(team)));
+    add(der_pair("get-task-allow", bool_true));
+    add(der_pair("keychain-access-groups", kcg_seq));
+
+    std::vector<uint8_t> dict;
+    der_append_tlv(dict, 0xb0, pairs.data(), pairs.size());  // CoreEntitlements dict tag
+
+    uint8_t ver_one = 1;
+    std::vector<uint8_t> outer_body;
+    der_append_tlv(outer_body, 0x02, &ver_one, 1);
+    outer_body.insert(outer_body.end(), dict.begin(), dict.end());
+
+    der_append_tlv(payload, 0x70, outer_body.data(), outer_body.size());  // CoreEntitlements root tag
+  }
+
+  uint32_t total = static_cast<uint32_t>(8 + payload.size());
+  uint32_t magic = __builtin_bswap32(want_der ? 0xfade7172u : 0xfade7171u);
+  uint32_t len_be = __builtin_bswap32(total);
+  std::vector<uint8_t> blob(total);
+  memcpy(blob.data(), &magic, 4);
+  memcpy(blob.data() + 4, &len_be, 4);
+  memcpy(blob.data() + 8, payload.data(), payload.size());
+  return blob;
+}
+
 int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uaddr) {
   uint8_t fake[8] = {};
   if (usize < 8) return d::ERANGE_;
@@ -222,7 +321,15 @@ Sys csops(Ctx&, const uint64_t* a) {
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
       std::lock_guard<std::mutex> lock(g_sig_mu);
       const Sig* s = sig_of(gpath);
-      int e = ops == 7 ? copy_token(s->ents, s->ents_len, usize, uaddr) : copy_token(s->der, s->der_len, usize, uaddr);
+      const void* ptr = ops == 7 ? s->ents : s->der;
+      uint32_t len = ops == 7 ? s->ents_len : s->der_len;
+      std::vector<uint8_t> synth;
+      if (!ptr && is_user_app) {
+        synth = synthesize_user_app_entitlements(gpath, s, ops == 16);
+        ptr = synth.data();
+        len = static_cast<uint32_t>(synth.size());
+      }
+      int e = copy_token(ptr, len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 11: case 14: {  // IDENTITY, TEAMID

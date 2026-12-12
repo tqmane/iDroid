@@ -48,15 +48,23 @@ struct LookupQuery {
   size_t host_len;
   uint64_t req_id;
   int want_svcb;
+  int is_queryrecord;
+  uint64_t rrtype;
 };
 
 static void answer(xpc_connection_t peer, xpc_object_t request) {
   const char* command = xpc_dictionary_get_string(request, "command");
   xpc_object_t params = xpc_dictionary_get_value(request, "params");
-  const char* host = params && xpc_get_type(params) == XPC_TYPE_DICTIONARY ?
-      xpc_dictionary_get_string(params, "hostname") : NULL;
+  int is_gai = command && !strcmp(command, "getaddrinfo");
+  int is_qr = command && !strcmp(command, "queryrecord");
+  const char* host = NULL;
+  if (params && xpc_get_type(params) == XPC_TYPE_DICTIONARY) {
+    host = xpc_dictionary_get_string(params, "hostname");
+    if (!host && is_qr) host = xpc_dictionary_get_string(params, "record_name");
+    if (!host && is_qr) host = xpc_dictionary_get_string(params, "name");
+  }
   size_t host_len = host ? strlen(host) : 0;
-  int lookup = command && !strcmp(command, "getaddrinfo") && host_len && host_len <= 254;
+  int lookup = (is_gai || is_qr) && host_len && host_len <= 254;
   xpc_object_t reply = xpc_dictionary_create_reply(request);
   if (reply) {
     xpc_dictionary_set_int64(reply, "error", lookup || (command && !strcmp(command, "stop")) ? 0 : -65544);
@@ -72,17 +80,33 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   q.host_len = host_len;
   q.req_id = xpc_dictionary_get_uint64(request, "id");
   q.want_svcb = xpc_dictionary_get_value(params, "service_scheme") != NULL;
+  q.is_queryrecord = is_qr;
+  q.rrtype = is_qr ? xpc_dictionary_get_uint64(params, "record_type") : 0;
+  if (is_qr && !q.rrtype) q.rrtype = xpc_dictionary_get_uint64(params, "rrtype");
   xpc_retain(peer);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    uint32_t addresses[16] = {0};
-    size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
-      len = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.is_queryrecord) {
+      if (q.rrtype == 1) {
+        uint32_t addresses[16] = {0};
+        size_t len = sizeof addresses;
+        if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
+          len = 0;
+        if (!len) add_record(results, q.name, 1, NULL);
+        for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+      } else {
+        add_record(results, q.name, q.rrtype ? (int)q.rrtype : 1, NULL);
+      }
+    } else {
+      uint32_t addresses[16] = {0};
+      size_t len = sizeof addresses;
+      if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
+        len = 0;
+      if (q.want_svcb) add_record(results, q.name, 65, NULL);
+      add_record(results, q.name, 28, NULL);
+      if (!len) add_record(results, q.name, 1, NULL);
+      for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    }
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);

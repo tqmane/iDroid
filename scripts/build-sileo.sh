@@ -149,6 +149,7 @@ chmod 0777 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/part
 # under /var/jb/usr/bin instead of falling back to nonexistent /bin/* paths.
 touch "$JB/.installed_dopamine"
 chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
+chmod 0666 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
 
 if [ -f "$JB/Applications/Sileo.app/giveMeRoot" ]; then
     printf '#!/var/jb/bin/sh\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
@@ -166,7 +167,7 @@ fi
 rm -rf "$DEB_TMP"
 
 # 7. Pack var/jb contents into build/guest-sileo/jb.tar.gz using POSIX ustar/PAX tar.
-COPYFILE_DISABLE=1 tar -czf "$OUT/jb.tar.gz.part" -C "$JB" .
+COPYFILE_DISABLE=1 tar -cf - -C "$JB" . | gzip -n > "$OUT/jb.tar.gz.part"
 mv "$OUT/jb.tar.gz.part" "$OUT/jb.tar.gz"
 rm -rf "$STAGE"
 ls -lh "$OUT/jb.tar.gz"

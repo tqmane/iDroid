@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -736,8 +737,41 @@ static const struct Table dev_table = {NULL, &dev_base, device_methods};
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
   (void)deviceID;
-  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
-      @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
+  NSString *baseDir = @"/System/Library/PrivateFrameworks/CMCapture.framework";
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSMutableArray<NSString *> *targets = [NSMutableArray array];
+  char targetBuf[64] = {0};
+  size_t targetLen = sizeof(targetBuf) - 1;
+  if (sysctlbyname("hw.targettype", targetBuf, &targetLen, NULL, 0) == 0 && targetBuf[0]) {
+    NSString *t = [NSString stringWithUTF8String:targetBuf];
+    [targets addObject:t];
+    if ([t hasSuffix:@"AP"] && t.length > 2) {
+      [targets addObject:[t substringToIndex:t.length - 2]];
+    }
+  }
+  [targets addObject:@"D27"];
+  NSString *profilePath = nil;
+  for (NSString *t in targets) {
+    NSString *p = [[baseDir stringByAppendingPathComponent:t]
+        stringByAppendingPathComponent:@"AVCaptureSession.plist"];
+    if ([fm fileExistsAtPath:p]) {
+      profilePath = p;
+      break;
+    }
+  }
+  if (!profilePath) {
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:baseDir error:nil]) {
+      NSString *p = [[baseDir stringByAppendingPathComponent:entry]
+          stringByAppendingPathComponent:@"AVCaptureSession.plist"];
+      if ([fm fileExistsAtPath:p]) {
+        profilePath = p;
+        break;
+      }
+    }
+  }
+  NSDictionary *profile = profilePath
+      ? [NSDictionary dictionaryWithContentsOfFile:profilePath]
+      : nil;
   NSMutableArray *streams = [NSMutableArray array];
   NSArray *devices = profile[@"AVCaptureDevices"];
   for (NSDictionary *device in devices) {

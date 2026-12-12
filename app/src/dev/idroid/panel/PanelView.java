@@ -189,11 +189,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         int w = getWidth(), h = getHeight();
+        int q = updateQuarterTurns(w, h);
         if (w > 0 && h > 0) {
-            layoutScreen(w, h);
-            draw();
-        } else {
-            updateQuarterTurns(0, 0);
+            // DisplayListener fires before Android resizes the SurfaceView; skip layoutScreen
+            // while view dimensions still reflect the previous orientation so we don't apply
+            // landscape transform to portrait bounds (surfaceChanged will lay out once resized).
+            boolean expectLandscape = (q == 1 || q == 3);
+            if (w == h || (w > h) == expectLandscape) {
+                layoutScreen(w, h);
+                draw();
+            }
         }
     }
 
@@ -203,12 +208,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Display d = getDisplay();
             int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;
-            if (width > 0 && height > 0) {
-                boolean naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
-                        ? (width > height)
-                        : (height > width);
-                if (naturalLandscape) q = (q + 1) & 3;
+            boolean naturalLandscape = false;
+            if (d != null) {
+                Display.Mode mode = d.getMode();
+                if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
+                    naturalLandscape = mode.getPhysicalWidth() > mode.getPhysicalHeight();
+                } else if (width > 0 && height > 0) {
+                    naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
+                            ? (width > height)
+                            : (height > width);
+                }
             }
+            if (naturalLandscape) q = (q + 1) & 3;
         }
         PanelLink target;
         synchronized (lock) {

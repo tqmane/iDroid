@@ -503,21 +503,88 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
-      // that yields to others): Darwin's network policy, which the one interface here has
-      // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      case 0x1081: case 0x1102:
+      case 0x80: opt = SO_LINGER; break;
+      case 0x100: opt = SO_OOBINLINE; break;
+      case 0x1003: opt = SO_SNDLOWAT; break;
+      case 0x1004: opt = SO_RCVLOWAT; break;
+      // Darwin network/QoS/interface policy options: accept on set, answer 0 on get.
+      case 0x1080:  // SO_NOADDRERR
+      case 0x1081:  // SO_RESTRICTIONS
+      case 0x1082:  // SO_LABEL
+      case 0x1086:  // SO_NET_SERVICE_TYPE
+      case 0x1087:  // SO_NETSVC_MARKING_LEVEL
+      case 0x1102:  // SO_OPPORTUNISTIC
+      case 0x1104:  // SO_RECV_ANYIF
+      case 0x1105:  // SO_TRAFFIC_CLASS
+      case 0x1106:  // SO_RECV_TRAFFIC_CLASS
+      case 0x1108:  // SO_NOAPNFALLBK
+      case 0x1110:  // SO_NECP_CLIENTUUID
+      case 0x1112:  // SO_NECP_ATTRIBUTES
+      case 0x1113:  // SO_NECP_LISTENQLIMIT
+      case 0x1114:  // SO_DELEGATED
+      case 0x1115:  // SO_DELEGATED_UUID
+      case 0x1116:  // SO_NECP_PASSIVE_KEEPALIVE
+      case 0x1117:  // SO_NUMRCVPKT
+      case 0x1120:  // SO_NOWAKEFROMSLEEP
+      case 0x1121:  // SO_NOAPNFALLBK (alt)
+      case 0x1122:  // SO_EXTBKIDLE
+      case 0x1123:  // SO_NOWAKEFROMSLEEP (alt)
         if (!get) return Sys::ok();
         policy = true;
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 7: opt = IP_RECVOPTS; break;
+      case 20: opt = IP_PKTINFO; break;
+      case 25:  // IP_BOUND_IF
+      case 26:  // IP_PKTINFO (Darwin)
+      case 27:  // IP_RECVTOS
+      case 28:  // IP_DONTFRAG
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default:
+        if (!out_if) return Sys::fail(d::ENOPROTOOPT_);
+        break;
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;   // TCP_KEEPALIVE
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x20:  // TCP_CONNECTIONTIMEOUT
+      case 0x80:  // TCP_RXT_CONNDROPTIME
+      case 0x105: // TCP_FASTOPEN
+      case 0x106: // TCP_ENABLE_ECN
+      case 0x201: // TCP_NOTSENT_LOWAT
+      case 0x203: // TCP_KEEPALIVE_OFFLOAD
+      case 0x204: // TCP_ADAPTIVE_READ_TIMEOUT
+      case 0x205: // TCP_ADAPTIVE_WRITE_TIMEOUT
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 27: opt = IPV6_V6ONLY; break;
+      case 35:  // IPV6_TCLASS (Darwin)
+      case 36:  // IPV6_RECVTCLASS
+      case 46:  // IPV6_PKTINFO
+      case 61:  // IPV6_RECVPKTINFO
+      case 62:  // IPV6_DONTFRAG
+      case 125: // IPV6_BOUND_IF
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
   }
@@ -876,7 +943,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif && ep.srcif != kInterfaceIndex && ep.srcif != 1) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // Network.framework / NSURLSession retries QUIC (UDP:443) path migration
@@ -967,6 +1034,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
+      return true;
+    case B_necp_match_policy:
+      if (a[2] && vm::range_in_guest(a[2], 48)) memset(gp<void>(a[2]), 0, 48);
+      *out = Sys::ok();
       return true;
     case B_necp_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
     case B_necp_client_action: *out = necp_action(a); return true;

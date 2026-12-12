@@ -10,6 +10,8 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
@@ -1234,6 +1236,49 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
+        case 0xc0206911u:  // SIOCGIFFLAGS
+        case 0xc0206921u:  // SIOCGIFADDR
+        case 0xc0206925u:  // SIOCGIFNETMASK
+        case 0xc0206933u: {  // SIOCGIFMTU
+          if (!a[2] || !vm::range_in_guest(a[2], 32)) return Sys::fail(d::EFAULT_);
+          uint8_t* ifr = gp<uint8_t>(a[2]);
+          bool is_lo = strncmp(reinterpret_cast<const char*>(ifr), "lo0", 16) == 0;
+          bool is_en = strncmp(reinterpret_cast<const char*>(ifr), "en0", 16) == 0;
+          if (!is_lo && !is_en) return Sys::fail(d::ENXIO_);
+          uint32_t req = static_cast<uint32_t>(a[1]);
+          if (req == 0xc0206911u) {
+            int16_t fl = static_cast<int16_t>(is_lo ? 0x8049 : 0x8843);
+            memcpy(ifr + 16, &fl, 2);
+          } else if (req == 0xc0206933u) {
+            int32_t mtu = is_lo ? 16384 : 1500;
+            memcpy(ifr + 16, &mtu, 4);
+          } else {
+            memset(ifr + 16, 0, 16);
+            ifr[16] = 16;  // sin_len
+            ifr[17] = 2;   // AF_INET
+            uint32_t ip_be = htonl(is_lo ? 0x7f000001u : 0x0a00020fu);
+            if (req == 0xc0206925u) {
+              ip_be = htonl(is_lo ? 0xff000000u : 0xffffff00u);
+            } else if (!is_lo) {
+              int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+              if (s >= 0) {
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(53);
+                dst.sin_addr.s_addr = htonl(0x08080808u);
+                if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0) {
+                  sockaddr_in local{};
+                  socklen_t sl = sizeof local;
+                  if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &sl) == 0 && local.sin_addr.s_addr)
+                    ip_be = local.sin_addr.s_addr;
+                }
+                close(s);
+              }
+            }
+            memcpy(ifr + 20, &ip_be, 4);
+          }
+          return Sys::ok();
+        }
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {

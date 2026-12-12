@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:59:32 +0000
+Subject: [PATCH] Track MSAA resolveTexture on rotated IOSurfaces
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxRotatedSurface.mm | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index a47c82f8e20a60e93d27a0dd83cd83d307318ebd..6f9b12e44babe12e36443b803eb6227fc77646a3 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -104,13 +104,17 @@ void rgfxRotatedNoteRenderPass(NSMutableArray *__strong *pending, MTLRenderPassD
+ 	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || pass == nil)
+ 		return;
+ 	for (NSUInteger i = 0; i < 8; i++) {
+-		id<MTLTexture> texture = pass.colorAttachments[i].texture;
+-		if (rotatedInfo(texture) == nil)
+-			continue;
+-		if (*pending == nil)
+-			*pending = [NSMutableArray array];
+-		if (![*pending containsObject:texture])
+-			[*pending addObject:texture];
++		MTLRenderPassColorAttachmentDescriptor *att = pass.colorAttachments[i];
++		id<MTLTexture> candidates[2] = { att.texture, att.resolveTexture };
++		for (int c = 0; c < 2; c++) {
++			id<MTLTexture> texture = candidates[c];
++			if (texture == nil || rotatedInfo(texture) == nil)
++				continue;
++			if (*pending == nil)
++				*pending = [NSMutableArray array];
++			if (![*pending containsObject:texture])
++				[*pending addObject:texture];
++		}
+ 	}
+ }
+ 

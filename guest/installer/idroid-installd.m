@@ -119,16 +119,21 @@ static bool sliceHasValidCodeSignature(const uint8_t* slice, size_t len) {
   uint32_t totalLen = readBE32(blob + 4);
   uint32_t count = readBE32(blob + 8);
   if (totalLen > sigSize || totalLen < 12 || count > 32 || 12 + (uint64_t)count * 8 > totalLen) return false;
+  bool hasCD = false, hasXml = false, hasDer = false;
   for (uint32_t k = 0; k < count; ++k) {
     uint32_t type = readBE32(blob + 12 + k * 8);
     uint32_t boff = readBE32(blob + 16 + k * 8);
-    if (boff + 44 > totalLen) continue;
-    if (type == 0 && readBE32(blob + boff) == 0xfade0c02u) {
-      uint32_t cdLen = readBE32(blob + boff + 4);
-      if (boff + cdLen <= totalLen) return true;
-    }
+    if (boff + 8 > totalLen) continue;
+    uint32_t magic = readBE32(blob + boff);
+    uint32_t blen = readBE32(blob + boff + 4);
+    if (boff + blen > totalLen) continue;
+    if (type == 0 && magic == 0xfade0c02u && blen >= 44) hasCD = true;
+    else if (magic == 0xfade7171u) hasXml = true;
+    else if (magic == 0xfade7172u && blen > 8 && blob[boff + 8] == 0x70) hasDer = true;
   }
-  return false;
+  if (!hasCD) return false;
+  if (mh->filetype == MH_EXECUTE) return hasXml && hasDer;
+  return true;
 }
 
 
@@ -181,7 +186,7 @@ static NSData* buildDerEntitlementsBlob(NSString* ident) {
   [pairs appendData:derPair(@"keychain-access-groups", kcgSeq)];
 
   NSMutableData* dict = [NSMutableData data];
-  derAppendTLV(dict, 0x31, pairs.bytes, pairs.length);
+  derAppendTLV(dict, 0xb0, pairs.bytes, pairs.length);  // CoreEntitlements dict tag
 
   uint8_t verOne = 1;
   NSMutableData* outerBody = [NSMutableData data];
@@ -189,7 +194,7 @@ static NSData* buildDerEntitlementsBlob(NSString* ident) {
   [outerBody appendData:dict];
 
   NSMutableData* derPayload = [NSMutableData data];
-  derAppendTLV(derPayload, 0x30, outerBody.bytes, outerBody.length);
+  derAppendTLV(derPayload, 0x70, outerBody.bytes, outerBody.length);  // CoreEntitlements root tag
 
   uint32_t blobLen = 8 + (uint32_t)derPayload.length;
   NSMutableData* blob = [NSMutableData dataWithLength:blobLen];
@@ -728,28 +733,11 @@ static NSString* installEntry(NSString* entry, NSString** name) {
   // unsigned arm64 binaries (e.g. --no-codesign builds) get an ad-hoc signature here.
   chmod(app.fileSystemRepresentation, 0755);
   NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
-  NSMutableDictionary<NSString*, id>* idCache = [NSMutableDictionary dictionary];
-  idCache[app] = bundleID;
-  unsigned signedCount = 0;
-  NSString* signError = nil;
   for (NSString* rel in entries) {
-    @autoreleasepool {
-      NSString* full = [app stringByAppendingPathComponent:rel];
-      const char* cpath = full.fileSystemRepresentation;
-      chmod(cpath, 0755);
-      NSString* ident = signingIdentifier(full, idCache);
-      enum AdhocSignResult sr = adhoc_sign_file(cpath, ident.UTF8String);
-      if (sr == ADHOC_SIGN_SIGNED) {
-        ++signedCount;
-      } else if (sr == ADHOC_SIGN_ERROR) {
-        NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
-        signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
-        break;
-      }
-    }
+    chmod([app stringByAppendingPathComponent:rel].fileSystemRepresentation, 0755);
   }
-  if (signError) return signError;
-  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
+  NSUInteger signedCount = adHocSignBundle(app, bundleID);
+  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %lu Mach-O binaries", bundleID, (unsigned long)signedCount);
 
   pthread_mutex_lock(&g_install_lock);
   NSError* err = nil;
