@@ -776,8 +776,10 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
   NSArray *devices = profile[@"AVCaptureDevices"];
   for (NSDictionary *device in devices) {
     NSString *name = device[@"uniqueName"];
-    BOOL front = [name isEqualToString:@"Front Camera"];
-    if (!front && ![name isEqualToString:@"Back Camera"]) continue;
+    NSString *role = device[@"iDroidCameraRole"] ?: name;
+    BOOL front = [role isEqualToString:@"Front Camera"] || [name hasPrefix:@"Front "];
+    BOOL back = [role isEqualToString:@"Back Camera"] || [name hasPrefix:@"Back "];
+    if (!front && !back) continue;
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;

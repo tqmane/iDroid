@@ -1240,6 +1240,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0xc0206921u:  // SIOCGIFADDR
         case 0xc0206925u:  // SIOCGIFNETMASK
         case 0xc0206933u: {  // SIOCGIFMTU
+          if (strcmp(g_exe_path, "/usr/libexec/configd") == 0) return Sys::fail(d::ENOTTY_);
           if (!a[2] || !vm::range_in_guest(a[2], 32)) return Sys::fail(d::EFAULT_);
           uint8_t* ifr = gp<uint8_t>(a[2]);
           bool is_lo = strncmp(reinterpret_cast<const char*>(ifr), "lo0", 16) == 0;

@@ -123,19 +123,53 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		return nil, err
 	}
 	devices, _ := profile["AVCaptureDevices"].([]any)
-	var active []any
+	// Match each Android lens ("Back Camera", "Front Camera") against exact uniqueName first,
+	// then fall back to prefix match ("Back ", "Front ") for iPads whose front lens is named
+	// e.g. "Front Ultra Wide Camera" or "Front TrueDepth Camera".
+	matched := map[string]map[string]any{}
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
 		name, _ := device["uniqueName"].(string)
-		lens, ok := lenses[name]
-		if !ok {
+		multi, _ := device["MultiStream"].(map[string]any)
+		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+		if len(presets) == 0 {
+			continue
+		}
+		if _, ok := lenses[name]; ok {
+			matched[name] = device
+		}
+	}
+	for role := range lenses {
+		if _, ok := matched[role]; ok {
+			continue
+		}
+		prefix := "Back "
+		if role == "Front Camera" {
+			prefix = "Front "
+		}
+		for _, entry := range devices {
+			device, _ := entry.(map[string]any)
+			name, _ := device["uniqueName"].(string)
+			multi, _ := device["MultiStream"].(map[string]any)
+			presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+			if len(presets) == 0 {
+				continue
+			}
+			if strings.HasPrefix(name, prefix) {
+				matched[role] = device
+				break
+			}
+		}
+	}
+	var active []any
+	for _, role := range []string{"Back Camera", "Front Camera"} {
+		lens, want := lenses[role]
+		device, ok := matched[role]
+		if !want || !ok {
 			continue
 		}
 		multi, _ := device["MultiStream"].(map[string]any)
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
-		if len(presets) == 0 {
-			return nil, fmt.Errorf("%s has no D27 session presets", name)
-		}
 		format := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
 		video := format
 		formats := map[string]any{"Common": map[string]any{}, format: map[string]any{
@@ -170,10 +204,11 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			}
 		}
 		device["iDroidLensProperties"] = props
+		device["iDroidCameraRole"] = role
 		active = append(active, device)
 	}
-	if len(active) == 0 || len(active) != len(lenses) {
-		return nil, fmt.Errorf("no matching D27 profile for the available lenses")
+	if len(active) == 0 {
+		return nil, fmt.Errorf("no matching camera profile for the available lenses")
 	}
 	profile["AVCaptureDevices"] = active
 	return plist.Marshal(profile, plist.BinaryFormat)

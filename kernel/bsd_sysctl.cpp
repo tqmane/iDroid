@@ -22,6 +22,7 @@
 #include "trap.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 namespace {
@@ -485,8 +486,11 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
-    // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) or NET_RT_IFLIST2 (6)
-    if (n >= 5 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6))
+    // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) or NET_RT_IFLIST2 (6).
+    // Skip /usr/libexec/configd: it expects IOKit IONetworkInterface entries matching each
+    // reported interface and crashes on boot if they are absent.
+    if (n >= 5 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6) &&
+        strcmp(g_exe_path, "/usr/libexec/configd") != 0)
       return net_rt_iflist(name[4] == 6, name[3], a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
