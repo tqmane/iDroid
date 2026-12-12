@@ -677,10 +677,6 @@ static NSString* executableProblem(NSString* path) {
   return nil;
 }
 
-static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
-  BOOL existed = NO;
-  return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
-}
 
 // The signing identifier for a Mach-O at `path`: its parent bundle's CFBundleIdentifier if
 // an Info.plist sits beside it (cached per directory), otherwise the file's own name.

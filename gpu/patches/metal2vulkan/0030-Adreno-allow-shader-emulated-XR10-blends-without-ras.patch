@@ -26,10 +26,10 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..cc3f8fc71dcd5eefe4a30e94a3f42bbd
      if cx.inputs.arrayed_fetches.contains(&color)
          || cx.inputs.input_attachments.get(&color) != Some(&SampledType::Float)
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index b6daac0817b8f7f038ec1c9e96cb583d444ddacd..4dc5fed71f89ce1d852e2be137fdfeee16841c6e 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..db0ddfeb69711a07cccf70816d8722deca0ba3d2 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -422,8 +422,6 @@ pub fn graphics_state(
+@@ -423,8 +423,6 @@ pub fn graphics_state(
                                  if !crate::pipeline::extended_blend::shader_blend_supported(
                                      a.pixel_format,
                                      &b,

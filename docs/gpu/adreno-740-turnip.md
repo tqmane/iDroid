@@ -65,6 +65,10 @@ With the filter on, the screen froze shortly after the Home Screen appeared:
    process gets a pipeline or a library compiled, and nothing is drawn any more. Four cores stay
    busy until Android ends the app.
 
+One process's compiles no longer take all four threads (`gpu/patches/reims-vgpu`, "No process's
+compiles take the pool's last thread"): the others get their pipelines on the one that is left.
+The stuck compiles still keep up to three cores busy, so the filter stays off.
+
 To check for it, start the host with `REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug`
 and look in `gpu-host.log` for compiles that begin and never end.
 

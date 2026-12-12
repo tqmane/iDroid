@@ -18,28 +18,28 @@ Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
  9 files changed, 174 insertions(+), 67 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index b23a0e640c875ff7914dfe6d0874d691b7986fc5..9c6ce5ea3b36ddb895d265d7270627ff4f6e6d68 100644
+index 88e862d7c883b81875d712f5ef45162be4ee185c..7526f9d3b8c1f659673edfe40448a644294ccace 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
-@@ -382,7 +382,7 @@ impl Arrays {
+@@ -777,7 +777,7 @@ impl Arrays {
      pub(crate) unsafe fn new(
          device: &ash::Device,
          counters: &Counters,
 -        (buffers, planes, inputs): (bool, bool, bool),
 +        (buffers, planes, inputs): (bool, bool, u32),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
      ) -> Result<Arrays, Error> {
          let mut made = Made::default();
-         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-@@ -1118,7 +1118,7 @@ impl Made {
+@@ -1624,7 +1624,7 @@ impl Made {
          &mut self,
          device: &ash::Device,
          counters: &Counters,
 -        (buffers, planes, inputs): (bool, bool, bool),
 +        (buffers, planes, inputs): (bool, bool, u32),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
      ) -> Result<Arrays, Error> {
          let bindings = buffer_bindings();
-         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
-@@ -1158,10 +1158,10 @@ impl Made {
+@@ -1666,10 +1666,10 @@ impl Made {
              }?;
          }
          // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
@@ -52,7 +52,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..9c6ce5ea3b36ddb895d265d7270627ff
                      supported(device, info, INPUT_ATTACHMENT_SET)?;
                      device
                          .create_descriptor_set_layout(info, None)
-@@ -1387,15 +1387,25 @@ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+@@ -1927,15 +1927,25 @@ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
  /// inputs alone (`crate::render_pass`). Input attachments are not updated after bind: a pass
  /// writes its set before its first draw that reads it, and its command buffer keeps the set until
  /// it retires (`crate::bound`).
@@ -108,7 +108,7 @@ index d452ac7c6065da0814908e70b9f858874455b280..0d2549ecc1e90326517b14d08de5cea6
              ),
          }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b16ad396f 100644
+index dac4e5495acae5c1ab57e408284c4cc4910aef2b..bbcd78788f92df38f5e23512eb6c2c337eaf88d6 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -287,6 +287,8 @@ pub(crate) struct Core {
@@ -120,7 +120,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b
      /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
      /// depth-range folding twin (`render_encoder.rs`).
      pub(crate) shader_clip_distance: bool,
-@@ -842,7 +844,13 @@ impl Device {
+@@ -844,7 +846,13 @@ impl Device {
          let planes = translator.profile().second_planes();
          // A device without the attachment feedback loop reads a colour attachment at the
          // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
@@ -135,7 +135,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b
          // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
          // queues' family, its push limit holds the window, and its limits the second-plane array
          // where `planes`.
-@@ -1011,6 +1019,7 @@ impl Device {
+@@ -1025,6 +1033,7 @@ impl Device {
              calibrated,
              feedback_loop: capabilities.feedback_loop,
              raster_order: capabilities.raster_order,
@@ -143,7 +143,7 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b
              shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
              multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
              render_passes,
-@@ -1825,7 +1834,7 @@ unsafe fn objects(
+@@ -1839,7 +1848,7 @@ unsafe fn objects(
      device: &ash::Device,
      capabilities: &floor::Capabilities,
      counters: &Counters,
@@ -153,10 +153,10 @@ index 960f43237aa562f3be45a6e57be98710b65f6eaf..15e8a94f694f51f7ec7241083a37de0b
      // SAFETY: the caller's contract.
      let memory_types =
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 1520ed1f2a9259a9bb05008b6b0bf6e37fafc256..fd1f5e85bbcd7371885027add893f325a2061cc5 100644
+index 0ac8cfd5254f0299a3f8412e73ce2acd0ee46f17..6f609025638425582c2edfae07dbba17ec1ac85a 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1346,7 +1346,7 @@ impl Pass {
+@@ -1355,7 +1355,7 @@ impl Pass {
          // of one subpass takes, as its subpass's own input attachment in a pass of the own inputs
          // form, and the same in one of the no inputs form (`crate::render_pass`).
          if !core.feedback_loop {
@@ -166,10 +166,10 @@ index 1520ed1f2a9259a9bb05008b6b0bf6e37fafc256..fd1f5e85bbcd7371885027add893f325
                  if crate::render_pass::own_input(t) {
                      t.layout = vk::ImageLayout::GENERAL;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 01f3c21e687ce1f3b60acb929f66b2eebffdf46a..83be0313d7eed42ef774877abe37bea39d7a7559 100644
+index e94549716a28bb5e2a2316b453fc65630a1aa513..92f7200e35a6a68080dd5b026628ea0abbc3b303 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2003,6 +2003,9 @@ fn lowered_content(
+@@ -2015,6 +2015,9 @@ fn lowered_content(
          inputs.two_plane_handles = chroma.plane_handles;
      }
      if let Some(inputs) = keys.fragment_inputs.as_mut() {
@@ -478,23 +478,23 @@ index 41b5a11b526e351b001668dff092a9a9d1244ed7..4fde41028d2ca3f293414f18a123510f
      let mut kept = lock(&passes.kept);
      let shape = Shape {
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index ecc34d18a14bea646f2938679f31ec18086e1222..c8946e479b0b57d74bd8f7e6aba27f640ec20065 100644
+index 04a55b6b3d9d741898e076dd270bbe73c042d6c9..66d9314858d7db342ad57260be822998448a518e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-@@ -272,7 +272,7 @@ mod on_device {
+@@ -325,7 +325,7 @@ mod on_device {
              // SAFETY: the device is live and made at the floor.
              let buffers = core.translator.profile().binds_kernel_buffers();
              let planes = core.translator.profile().second_planes();
 -            let inputs = !core.feedback_loop;
 +            let inputs = core.in_place_colors;
              let made = (buffers, planes, inputs);
-             let second = unsafe { Arrays::new(&core.device, &counters, made) }
-                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+             let memory = unsafe {
+                 core.instance
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
-index 67921404ccbe2cc2e3109a4405219fcfd858b60d..45a0609fb05eb0422753d15061a0e0cae5eaefb1 100644
+index 166cf92ab854c4bac292b2592ededb74a2953ccf..c88248dd9b436586438b46327460fb2c6e737ed8 100644
 --- a/crates/metal2vulkan/src/pipeline/link.rs
 +++ b/crates/metal2vulkan/src/pipeline/link.rs
-@@ -944,7 +944,7 @@ pub const INPUT_ATTACHMENT_SET: u32 = 3;
+@@ -946,7 +946,7 @@ pub const INPUT_ATTACHMENT_SET: u32 = 3;
  /// (`VariantKey::input_attachments`): colours 0 to 3. Four is Vulkan's least
  /// `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments`, so every device
  /// holds them and no limit decides it; a colour past them is read as without the input.
