@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:20:28 +0000
+Subject: [PATCH] render_encoder: skip instanced fetch split when shader reads
+ draw bases
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index afba58bea9768fa75616f7e82a4525c732fb7362..075b2328e58f735ca1891e696f1c7ff5999003f7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3666,6 +3666,7 @@ impl RenderCommandEncoder {
+         // instance observes the prior instance's color attachment writes on devices without
+         // VK_EXT_rasterization_order_attachment_access.
+         if separate_fetch_base
++            && !draws.reads_draw_bases
+             && instances.is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
+         {
+             let Some([count, base]) = instances else { unreachable!() };
