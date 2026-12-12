@@ -152,7 +152,7 @@ chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
 chmod 0666 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
 
 if [ -f "$JB/Applications/Sileo.app/giveMeRoot" ]; then
-    printf '#!/var/jb/bin/sh\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
+    printf '#!/var/jb/bin/sh\nexport PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
     chmod 0755 "$JB/Applications/Sileo.app/giveMeRoot"
 fi
 

@@ -747,7 +747,7 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if ((c.flags & EV_ENABLE) || ((c.flags & EV_ADD) && !(c.flags & EV_DISABLE))) {
+  if (c.flags & EV_ENABLE) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
@@ -759,6 +759,12 @@ int apply(int kq, const Kev& c) {
       g_lock.lock();
       if (ready) k.active = true;
     }
+    if (k.active) activate(i);
+  } else if ((c.flags & EV_ADD) && !(c.flags & EV_DISABLE) && !(k.kev.flags & EV_DISPATCH)) {
+    k.enabled = true;
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+      epoll_arm(i);
     if (k.active) activate(i);
   }
   return 0;

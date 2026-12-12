@@ -270,6 +270,23 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
+  // Elevate Sileo's giveMeRoot helper to root (uid/gid 0, unsandboxed) before #! expansion,
+  // since Android/Linux cannot honor guest setuid bits and dpkg requires geteuid() == 0.
+  {
+    const char* suffix = "/Sileo.app/giveMeRoot";
+    size_t plen = strlen(path_buf);
+    size_t slen = strlen(suffix);
+    if (plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
+        (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
+         strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+         strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
+         strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0)) {
+      self().cred.ruid = self().cred.euid = self().cred.svuid = 0;
+      self().cred.rgid = self().cred.egid = self().cred.svgid = 0;
+      self().sandboxed = false;
+    }
+  }
+
   // Support #! shebang scripts (e.g. giveMeRoot, uicache, dpkg maintainer scripts).
   for (int depth = 0; depth < 4; ++depth) {
     char host_path[path::kMax];

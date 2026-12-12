@@ -565,6 +565,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
+      // Refuse 2-plane 10-bit extended-range XR10 ('b3a8') so QuartzCore and poster extensions
+      // fall back to 8-bit BGRA8 in landscape instead of triggering HDR white-out and two-plane
+      // buffer-to-texture copy refusals on Adreno.
+      if (props->pixel_format == 0x62336138) {
+        create_failed("XR10 b3a8 disabled, retried BGRA", *props, kIOReturnUnsupported, true);
+        return kIOReturnUnsupported;
+      }
       Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);

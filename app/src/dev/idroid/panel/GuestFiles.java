@@ -395,7 +395,7 @@ final class GuestFiles {
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
-        byte[] wrapper = "#!/var/jb/bin/sh\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
+        byte[] wrapper = "#!/var/jb/bin/sh\nexport PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
         File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
         writeGiveMeRootWrapper(jbGmr, wrapper);
         File appsDir = new File(root, "private/var/containers/Bundle/Application");
