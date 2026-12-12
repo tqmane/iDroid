@@ -271,7 +271,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // Support #! shebang scripts (e.g. giveMeRoot, uicache, dpkg maintainer scripts).
   for (int depth = 0; depth < 4; ++depth) {
     char host_path[path::kMax];
-    if (path::resolve(path_buf, host_path, sizeof host_path) != 0) break;
+    if (path::resolve(path_buf, true, host_path) != 0) break;
     int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) break;
     char hdr[256];
@@ -299,14 +299,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     // Map /bin/sh or /bin/bash to rootless /var/jb/bin/* or /usr/libexec/idroid-sh if absent.
     const char* resolved_interp = interp;
     char check_host[path::kMax];
-    if (path::resolve(resolved_interp, check_host, sizeof check_host) != 0 || access(check_host, R_OK) != 0) {
+    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {
       if (strcmp(interp, "/bin/sh") == 0 || strcmp(interp, "/var/jb/bin/sh") == 0) {
-        if (path::resolve("/var/jb/bin/sh", check_host, sizeof check_host) == 0 && access(check_host, R_OK) == 0)
+        if (path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0)
           resolved_interp = "/var/jb/bin/sh";
         else
           resolved_interp = "/usr/libexec/idroid-sh";
       } else if (strcmp(interp, "/bin/bash") == 0 || strcmp(interp, "/var/jb/bin/bash") == 0) {
-        if (path::resolve("/var/jb/bin/bash", check_host, sizeof check_host) == 0 && access(check_host, R_OK) == 0)
+        if (path::resolve("/var/jb/bin/bash", true, check_host) == 0 && access(check_host, R_OK) == 0)
           resolved_interp = "/var/jb/bin/bash";
         else
           resolved_interp = "/usr/libexec/idroid-sh";

@@ -673,7 +673,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data(), 4);
       std::string key;
       std::vector<uint8_t> val;
-      if (oss_parse_set_value(struct_in.data() + 8, struct_in.size() - 8, key, val)) {
+      if (oss_parse_set_value(reinterpret_cast<const uint8_t*>(struct_in.data() + 8), struct_in.size() - 8, key, val)) {
         shm::Hold h(g->lock);
         if (find(id)) {
           std::vector<KvEntry> entries;
