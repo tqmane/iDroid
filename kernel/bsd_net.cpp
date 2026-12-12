@@ -538,8 +538,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     switch (opt) {
       case 3: opt = IP_TOS; break;
       case 4: opt = IP_TTL; break;
-      case 7: opt = IP_RECVOPTS; break;
-      case 20: opt = IP_PKTINFO; break;
+      case 7:   // IP_RECVDSTADDR (Darwin)
+      case 20:  // IP_RECVIF (Darwin)
       case 25:  // IP_BOUND_IF
       case 26:  // IP_PKTINFO (Darwin)
       case 27:  // IP_RECVTOS
@@ -631,7 +631,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+        value = loopback(peer) ? 1 : kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));

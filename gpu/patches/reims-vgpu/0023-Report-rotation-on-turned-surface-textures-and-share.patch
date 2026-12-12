@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 07:14:22 +0000
+Subject: [PATCH] Report rotation on turned surface textures and share drawn
+ target per surface
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxRotatedSurface.h  |  3 ++
+ guest/bundle/src/RgfxRotatedSurface.mm | 49 +++++++++++++++++++++++---
+ guest/bundle/src/RgfxTexture.mm        |  7 ++--
+ 3 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+index 1f52eaa570a87e9c57be9994d4332aa1e8c12c4f..8b52b08a617290172c7d3ed55f6513bfcc09f0c1 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.h
++++ b/guest/bundle/src/RgfxRotatedSurface.h
+@@ -39,6 +39,9 @@ NS_ASSUME_NONNULL_BEGIN
+ /// The descriptor's private rotation, 0 where it has none.
+ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor);
+ 
++/// The rotation a turned texture (or a view of one) was made with, 0 for any other texture.
++NSUInteger rgfxRotatedTextureRotation(id<MTLTexture> _Nullable texture);
++
+ /// The texture for `descriptor`, turned by `rotation` (1 to 3), over plane `plane` of `surface`:
+ /// one of the descriptor's shape that render passes draw into, with the texture over the surface
+ /// kept beside it. Nil, logged, where either texture is not made.
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index 6f9b12e44babe12e36443b803eb6227fc77646a3..95377883885bc3084b5d000ea57572cc37a68815 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -45,17 +45,52 @@ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor)
+ 	return [(id<RgfxRotatedDescriptor>)descriptor rotation] & 3;
+ }
+ 
++static id<MTLTexture> rotatedRoot(id<MTLTexture> texture)
++{
++	while (texture != nil) {
++		id<MTLTexture> parent = [texture parentTexture];
++		if (parent == nil || parent == texture)
++			break;
++		texture = parent;
++	}
++	return texture;
++}
++
+ static RgfxRotatedSurfaceInfo *rotatedInfo(id<MTLTexture> texture)
+ {
+-	if (texture == nil)
++	id<MTLTexture> root = rotatedRoot(texture);
++	if (root == nil)
+ 		return nil;
+-	return objc_getAssociatedObject(texture, &kRgfxRotatedKey);
++	return objc_getAssociatedObject(root, &kRgfxRotatedKey);
++}
++
++NSUInteger rgfxRotatedTextureRotation(id<MTLTexture> texture)
++{
++	if (!gRgfxRotatedMade.load(std::memory_order_acquire))
++		return 0;
++	RgfxRotatedSurfaceInfo *info = rotatedInfo(texture);
++	return info != nil ? info.rotation : 0;
+ }
+ 
++static std::mutex gRgfxRotatedCacheLock;
++static NSMapTable<NSString *, id<MTLTexture>> *gRgfxRotatedCache;
++
+ id<MTLTexture> rgfxNewRotatedSurfaceTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor,
+                                             IOSurfaceRef surface, NSUInteger plane,
+                                             NSUInteger rotation)
+ {
++	NSString *cacheKey = [NSString stringWithFormat:@"%u:%lu:%lu:%lu:%lux%lu",
++	                                                IOSurfaceGetID(surface), (unsigned long)plane,
++	                                                (unsigned long)rotation,
++	                                                (unsigned long)descriptor.pixelFormat,
++	                                                (unsigned long)descriptor.width,
++	                                                (unsigned long)descriptor.height];
++	{
++		std::lock_guard<std::mutex> hold(gRgfxRotatedCacheLock);
++		id<MTLTexture> cached = [gRgfxRotatedCache objectForKey:cacheKey];
++		if (cached != nil && cached.device == device)
++			return cached;
++	}
+ 	const BOOL quarter = (rotation & 1) != 0;
+ 	// The texture over the surface: the surface's shape, unturned.
+ 	MTLTextureDescriptor *onSurface = [descriptor copy];
+@@ -64,7 +99,7 @@ id<MTLTexture> rgfxNewRotatedSurfaceTexture(id<MTLDevice> device, MTLTextureDesc
+ 		onSurface.width = descriptor.height;
+ 		onSurface.height = descriptor.width;
+ 	}
+-	onSurface.usage |= MTLTextureUsageRenderTarget;
++	onSurface.usage |= MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+ 	id<MTLTexture> surfaceTexture = [device newTextureWithDescriptor:onSurface
+ 	                                                       iosurface:surface
+ 	                                                           plane:plane];
+@@ -91,6 +126,12 @@ id<MTLTexture> rgfxNewRotatedSurfaceTexture(id<MTLDevice> device, MTLTextureDesc
+ 	info.surfaceTexture = surfaceTexture;
+ 	info.rotation = rotation;
+ 	objc_setAssociatedObject(texture, &kRgfxRotatedKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++	{
++		std::lock_guard<std::mutex> hold(gRgfxRotatedCacheLock);
++		if (gRgfxRotatedCache == nil)
++			gRgfxRotatedCache = [NSMapTable strongToWeakObjectsMapTable];
++		[gRgfxRotatedCache setObject:texture forKey:cacheKey];
++	}
+ 	if (!gRgfxRotatedMade.exchange(true, std::memory_order_release))
+ 		rgfxLogLine(@"RGFX: a turned texture over surface %u (rotation %lu, %lux%lu): drawn "
+ 		            @"apart and turned into the surface at each commit that renders into it",
+@@ -107,7 +148,7 @@ void rgfxRotatedNoteRenderPass(NSMutableArray *__strong *pending, MTLRenderPassD
+ 		MTLRenderPassColorAttachmentDescriptor *att = pass.colorAttachments[i];
+ 		id<MTLTexture> candidates[2] = { att.texture, att.resolveTexture };
+ 		for (int c = 0; c < 2; c++) {
+-			id<MTLTexture> texture = candidates[c];
++			id<MTLTexture> texture = rotatedRoot(candidates[c]);
+ 			if (texture == nil || rotatedInfo(texture) == nil)
+ 				continue;
+ 			if (*pending == nil)
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 702d2a170f4377ad39a44da3df568a8bba062cfe..83f93db21a81cf79811077b63616b82bf8198d69 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -10,6 +10,7 @@
+ #import "RgfxHeap.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
++#import "RgfxRotatedSurface.h"
+ #import "RgfxUnsupported.h"
+ 
+ #include <cstring>
+@@ -3002,11 +3003,11 @@ RGFX_RESOURCE_SPI
+ 	return _isDrawable;
+ }
+ 
+-// The device's textures are shown unrotated: Metal answers 0 for every texture an app makes
+-// (private, shared, IOSurface and views).
++// Turned surface textures (RgfxRotatedSurface) report the rotation they were created with;
++// all other textures answer 0.
+ - (NSUInteger)rotation
+ {
+-	return 0;
++	return _parent != nil ? [_parent rotation] : rgfxRotatedTextureRotation(self);
+ }
+ 
+ // The CPU wrote the texture's memory. A mipmapped texture over a buffer (a tiled one, RgfxBuffer.mm)

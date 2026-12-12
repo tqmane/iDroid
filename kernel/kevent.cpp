@@ -358,7 +358,8 @@ void* epoll_main(void*) {
             k.fired = 0x1000;  // disconnected
             if (!(k.kev.fflags & k.fired)) continue;
           }
-        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
+        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR))
+                                               : (events & (EPOLLHUP | EPOLLERR))) {
           k.kev.flags |= EV_EOF;
         }
         activate(j);
@@ -746,7 +747,7 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if (c.flags & EV_ENABLE) {
+  if ((c.flags & EV_ENABLE) || ((c.flags & EV_ADD) && !(c.flags & EV_DISABLE))) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
@@ -797,12 +798,23 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // A listening socket: the data is its queue's length in XNU, which Linux does not
-        // tell. One at least, or it would not be readable.
-        int listening = 0;
-        socklen_t len = sizeof listening;
-        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      if (k.kev.filter == EVFILT_READ) {
+        if (ioctl(fd, FIONREAD, &avail) != 0) {
+          // A listening socket: the data is its queue's length in XNU, which Linux does not
+          // tell. One at least, or it would not be readable.
+          int listening = 0;
+          socklen_t len = sizeof listening;
+          avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        }
+      } else {
+        int sndbuf = 0, outq = 0;
+        socklen_t len = sizeof sndbuf;
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) == 0 && sndbuf > 0) {
+          if (ioctl(fd, TIOCOUTQ, &outq) != 0 || outq < 0) outq = 0;
+          avail = sndbuf > outq ? sndbuf - outq : 1;
+        } else {
+          avail = 65536;
+        }
       }
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
