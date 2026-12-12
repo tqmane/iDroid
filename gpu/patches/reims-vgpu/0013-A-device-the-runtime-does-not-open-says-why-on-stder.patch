@@ -15,7 +15,7 @@ Upstream-Status: Pending
  1 file changed, 1 insertion(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 07e0599adbf9df4691d9915e3c820556a5904f78..58cc51c44265f39ba16101d7d45fb7a5a760c829 100644
+index 43791541588e4808cc7fb0942771ca7ff4fde4e6..e8527d4255754c04a9851f7b389232973e5dafde 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -1493,6 +1493,7 @@ pub enum Unopened {

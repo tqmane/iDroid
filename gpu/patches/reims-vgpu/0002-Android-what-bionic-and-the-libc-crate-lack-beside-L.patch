@@ -68,7 +68,7 @@ index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..d177163bcb6df0aa3f34da70e8e9e0ec
              restorer: 0,
          }
 diff --git a/crates/reims-vgpu-vulkan/src/gpu/resource.rs b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
-index 19ec5b29004350bc4494aa818b529778d737fb91..53bbf0215cea81f2eb92bffd77d85c5c2feff1e8 100644
+index cb17ca30964e2781c20ac87a623bd8112897e9b3..66679b96622972b6860f43695f992c99575c7b2b 100644
 --- a/crates/reims-vgpu-vulkan/src/gpu/resource.rs
 +++ b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
 @@ -80,6 +80,11 @@ mod tests {

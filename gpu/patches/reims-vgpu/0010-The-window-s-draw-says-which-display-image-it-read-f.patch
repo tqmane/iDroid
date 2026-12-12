@@ -22,7 +22,7 @@ Signed-off-by: 刘企翔 <iwyxdxl@gmail.com>
  3 files changed, 142 insertions(+), 6 deletions(-)
 
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..212033a8bf7606035ca16facb974709c334ad906 100644
+index 7f1397d42cd376dcf5a3d50d751f3431db6b1f80..281774ea9d94f782ac9b7e2fc4ee6fdf0673c678 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
 @@ -2854,6 +2854,24 @@ impl<'a> QueueClaim<'a> {
@@ -51,7 +51,7 @@ index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..212033a8bf7606035ca16facb974709c
      /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
      /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..c050b674e6553fa72a2e2e4ef5abf07b69b91aeb 100644
+index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e7a4a206b 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -126,7 +126,7 @@ use reims_vgpu_video::paravirt;

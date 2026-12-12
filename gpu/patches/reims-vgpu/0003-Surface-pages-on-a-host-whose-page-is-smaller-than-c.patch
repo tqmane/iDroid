@@ -16,7 +16,7 @@ Upstream-Status: Pending
  1 file changed, 6 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
-index cca407e2104ad1a8be5dc933e15957f85e07f025..17bb5d2f36d933b92f43aaa5c2812e66ce4aada1 100644
+index a1b94c8d91a9b9c1c5a81558f2a893612a9cbc73..1d94ec0c43d8980a0314a0a9bf4bafbb0fb796e6 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 @@ -1271,11 +1271,16 @@ impl<P: Platform> SurfaceViews<P> {
