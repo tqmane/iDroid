@@ -122,8 +122,12 @@ enum Device {
      * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
+    boolean ipad() {
+        return this == PAD || this == IPAD_PRO_11 || this == IPAD_PRO_12_9;
+    }
+
     boolean ios() {
-        return this == PHONE || this == PAD || this == IPAD_PRO_11 || this == IPAD_PRO_12_9;
+        return this == PHONE || ipad();
     }
 
     /** The device tree's file name (the download keeps the base name). */

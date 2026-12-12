@@ -116,7 +116,7 @@ public final class MainActivity extends Activity {
         if (device.ios()) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
-        else if (device == Device.PAD) setContentView(panel.withZoomButton());
+        else if (device.ipad()) setContentView(panel.withZoomButton());
         else {
             setContentView(panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
