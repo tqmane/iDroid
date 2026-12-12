@@ -25,8 +25,7 @@ func findCameraProfile(root string) (string, error) {
 	base := filepath.Join(root, cameraFrameworkDir)
 	var candidates []string
 	if b, err := os.ReadFile(filepath.Join(root, registryDir, identityFile)); err == nil {
-		for _, line := range strings.Split(string(b), "
-") {
+		for _, line := range strings.Split(string(b), "\n") {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "target_type="); ok && v != "" {
 				candidates = append(candidates, v)
 				if stripped := strings.TrimSuffix(v, "AP"); stripped != v && stripped != "" {
