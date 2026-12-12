@@ -6,14 +6,14 @@ Subject: [PATCH] PencilKit: fix dead TRIANGLE_STRIP restart guard and split
 
 Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
 ---
- .../src/render_encoder.rs                     | 60 +++++++++++++++++--
- 1 file changed, 56 insertions(+), 4 deletions(-)
+ .../src/render_encoder.rs                     | 58 +++++++++++++++++--
+ 1 file changed, 54 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 56ec6b3c5e1ae7b01be2d245a31a3610f1993fb5..adfdc687ce9f82925fa6127d5a5bdc812e4802a4 100644
+index 56ec6b3c5e1ae7b01be2d245a31a3610f1993fb5..5fcbf90c2782292154febe7cc2aa356d3922e2ee 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3644,19 +3644,71 @@ impl RenderCommandEncoder {
+@@ -3644,19 +3644,69 @@ impl RenderCommandEncoder {
                          && crate::render_pass::own_input(p)
                  })
              });
@@ -34,12 +34,10 @@ index 56ec6b3c5e1ae7b01be2d245a31a3610f1993fb5..adfdc687ce9f82925fa6127d5a5bdc81
 +        // Split instanced framebuffer-fetch draws (e.g. PencilKit dab/particle stamps) so each
 +        // instance observes the prior instance's color attachment writes on devices without
 +        // VK_EXT_rasterization_order_attachment_access.
-+        if separate_fetch_base
-+            && !draws.reads_draw_bases
-+            && let Some([count, base]) = instances
-+            && count > 1
-+            && base.checked_add(count).is_some()
++        if separate_fetch_base && !draws.reads_draw_bases
++            && instances.is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
 +        {
++            let Some([count, base]) = instances else { unreachable!() };
 +            match call {
 +                Call::Direct {
 +                    vertex_start,
