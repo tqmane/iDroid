@@ -10,7 +10,7 @@ Subject: [PATCH] PencilKit: split instanced and TRIANGLE_STRIP
  2 files changed, 149 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603..d723ea0 100644
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d723ea0f062f7f4f13254c95a1b1ec5d9adc5975 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -3834,23 +3834,95 @@ impl RenderCommandEncoder {
@@ -202,7 +202,7 @@ index e7ec603..d723ea0 100644
              }
          }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 4374d34..04e645f 100644
+index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd13599923a41710 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -315,7 +315,8 @@ impl Shape {
@@ -225,6 +225,3 @@ index 4374d34..04e645f 100644
                  dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                      | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
              }
--- 
-2.39.5
-
