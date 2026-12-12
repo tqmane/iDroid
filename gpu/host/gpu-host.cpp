@@ -88,6 +88,7 @@
 #include "gpu_link.h"
 
 #include "display_out.hpp"
+#include "frame_hint.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -206,6 +207,7 @@ bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -499,7 +501,8 @@ class Host {
           break;
         case gpulink::kPresent:
           rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
+                              rq.scalars_in > 2 ? rq.in[2] : 0);
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -2708,7 +2711,11 @@ class Host {
   //
   // The library reports a window draw against the control-ring sequence number of the
   // source it read. A late notice belongs to that present even if the surface ID is reused.
-  int32_t present(uint32_t surface, uint64_t* copied) {
+  //
+  // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
+  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
+  // took from there to the window's picture to the frame hint (frame_hint.hpp).
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -2720,12 +2727,21 @@ class Host {
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
-    if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
+    const bool drawn =
+        copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
+    if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     copies_.erase(pending);
+    hold.unlock();
+    if (drawn && since_ns && period_ns && g_frame_hint) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+    }
     return kIOReturnSuccess;
   }
 
@@ -2890,6 +2906,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+  FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
@@ -3012,13 +3029,16 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--no-frame-hint")) {
+      g_frame_hint = false;
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "                [--no-frame-hint] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3029,6 +3049,8 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
+            "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"

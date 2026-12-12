@@ -1062,8 +1062,10 @@ void front_unlock() {
 std::atomic<bool> g_front_on_host{false};
 
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more.
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr) {
+// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
+// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
+void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
+             uint64_t since_ns = 0) {
   if (copied) *copied = false;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
@@ -1105,7 +1107,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   }
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied);
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1127,7 +1130,7 @@ struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapEvent> waits, signals;
-  uint64_t queued_ms = 0;  // when SwapEnd gave it (--log frames)
+  uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
 };
 // How long a swap waits for its picture before it is shown as it is.
@@ -1138,11 +1141,12 @@ std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
 
-uint64_t frames_now_ms() {
+uint64_t frames_now_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
+uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
@@ -1206,8 +1210,8 @@ void* show_swaps(void*) {
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied);
-    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ms);
+    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -1263,7 +1267,7 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  swap.queued_ms = frames_now_ms();
+  swap.queued_ns = frames_now_ns();
   g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
 }

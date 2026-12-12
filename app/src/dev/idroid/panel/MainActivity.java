@@ -24,6 +24,14 @@ import android.window.OnBackInvokedDispatcher;
 public final class MainActivity extends Activity {
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
+    private static final int REQUEST_NOTIFICATIONS = 202;
+    private static volatile java.lang.ref.WeakReference<MainActivity> active;
+
+    static void finishCurrent() {
+        java.lang.ref.WeakReference<MainActivity> ref = active;
+        MainActivity a = ref == null ? null : ref.get();
+        if (a != null) a.runOnUiThread(a::finishAndRemoveTask);
+    }
 
     private PanelLink link;
     private AudioLink sound;
@@ -99,6 +107,12 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
+        active = new java.lang.ref.WeakReference<>(this);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        }
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
@@ -431,6 +445,7 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+            if (state == Kernel.State.RUNNING) RunningNotification.show(app);
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
@@ -474,6 +489,7 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
+                RunningNotification.cancel(app);
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
                         Device.current(app).words(app.getString(R.string.status_failed)).toString(),
@@ -511,6 +527,12 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        if (request == REQUEST_NOTIFICATIONS
+                && results.length != 0
+                && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                && Kernel.started()) {
+            RunningNotification.show(getApplicationContext());
+        }
     }
 
     /**

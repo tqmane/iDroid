@@ -24,7 +24,7 @@ Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
  2 files changed, 35 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 2b8b19d9649919be7a612c0ed1289efe35da1428..07e925ee529b7a55ed7fcd973645fa1778723253 100644
+index 4fefcff44462973e110aa5475f2d4e9861ea7d0d..9b97d7f0c7e5a0fe7edf968d333ffb9c614bd271 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;

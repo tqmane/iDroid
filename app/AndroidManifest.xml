@@ -63,6 +63,13 @@
             android:name=".DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".StopReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="dev.idroid.panel.STOP" />
+            </intent-filter>
+        </receiver>
         <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).
              File managers give IPA files whatever type they like; these are the ones seen,
              and the activity looks at the name (Installer at the contents). -->

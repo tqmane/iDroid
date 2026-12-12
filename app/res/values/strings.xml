@@ -183,4 +183,9 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <!-- Ongoing running notification (RunningNotification). -->
+    <string name="running_notification_channel">iDroid status</string>
+    <string name="running_notification_text">Running</string>
+    <string name="running_notification_stop">Stop</string>
+
 </resources>

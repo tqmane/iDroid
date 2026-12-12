@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v10\n"
+const launchdPruneVersion = "p1-2-v11\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -30,6 +30,7 @@ const launchdPruneVersion = "p1-2-v10\n"
 var launchdDisabledLabels = []string{
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",

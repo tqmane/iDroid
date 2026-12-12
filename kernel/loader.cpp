@@ -847,6 +847,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+        if (filetype == 7 && (strcmp(name, "__DATA") == 0 || strcmp(name, "__DATA_DIRTY") == 0)) {
+          uint32_t nsects = rd<uint32_t>(c + 64);
+          for (uint32_t si = 0; si < nsects && 72 + (si + 1) * 80u <= size; ++si) {
+            const uint8_t* sec = c + 72 + si * 80u;
+            if (strncmp(reinterpret_cast<const char*>(sec), "__all_image_info", 16) == 0) {
+              out->all_image_info_addr = rd<uint64_t>(sec + 32) + slide;
+              out->all_image_info_size = rd<uint64_t>(sec + 40);
+            }
+          }
+        }
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }

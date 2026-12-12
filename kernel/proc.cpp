@@ -83,6 +83,8 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
+  uint64_t all_image_info_addr;   // dyld_all_image_infos address (TASK_DYLD_INFO)
+  uint64_t all_image_info_size;   // dyld_all_image_infos size
 };
 
 struct Table {
@@ -377,6 +379,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  set_dyld_info(dyld.all_image_info_addr, dyld.all_image_info_size);
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -818,6 +821,21 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   Proc* p = by_pid(pid ? pid : self().pid);
   if (!p || !p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
+  return true;
+}
+
+void set_dyld_info(uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  self().all_image_info_addr = addr;
+  self().all_image_info_size = size;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p) return false;
+  *addr = p->all_image_info_addr;
+  *size = p->all_image_info_size;
   return true;
 }
 

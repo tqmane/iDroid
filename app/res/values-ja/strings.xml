@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="running_notification_channel">iDroidの起動状態</string>
+    <string name="running_notification_text">起動中です</string>
+    <string name="running_notification_stop">停止</string>
+</resources>

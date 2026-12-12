@@ -211,6 +211,7 @@ final class Kernel {
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
+        RunningNotification.cancel(c);
         Device.select(c, d);
     }
 

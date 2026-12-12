@@ -161,9 +161,13 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
-    case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
       return Sys::ok();
+    case 0xf: {  // PROC_INFO_CALL_SET_DYLD_IMAGES
+      if ((pid != 0 && pid != self) || buf == 0) return Sys::fail(d::EINVAL_);
+      proc::set_dyld_info(buf, cap);
+      return Sys::ok();
+    }
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);
       return Sys::fail(d::ENOTSUP_);

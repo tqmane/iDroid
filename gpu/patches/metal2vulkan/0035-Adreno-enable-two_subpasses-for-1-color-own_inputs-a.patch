@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <149690876+tqmane@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:21:31 +0000
+Subject: [PATCH] Adreno: enable two_subpasses for 1-color own_inputs and avoid
+ recursive fetch-split pass restarts
+
+Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 35 ++++++++++++++-----
+ .../metal2vulkan-runtime/src/render_pass.rs   |  2 +-
+ .../src/tests/render_pass.rs                  |  2 +-
+ 3 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 5fcbf90c2782292154febe7cc2aa356d3922e2ee..f8e8a873aee59ee7ebf6161e548a40f16285f77a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -959,6 +959,9 @@ pub struct RenderCommandEncoder {
+     drew: bool,
+     /// A draw of the pass recorded: what the pass cleared may hold more than its clear colour.
+     pass_drew: bool,
++    /// True while recursively issuing sub-draws of a split framebuffer-fetch draw,
++    /// so inner triangle splits do not restart the Vulkan render pass on every instance.
++    in_fetch_split: bool,
+     /// A memory barrier after draws that wrote no memory, which the next draw that reads an
+     /// attachment pays.
+     owed: bool,
+@@ -1076,6 +1079,7 @@ impl CommandBuffer {
+                     wrote: false,
+                     drew: false,
+                     pass_drew: false,
++                    in_fetch_split: false,
+                     owed: false,
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
+@@ -2639,9 +2643,10 @@ impl RenderCommandEncoder {
+     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+     /// mark pending writes stale in case a fetched attachment uses a shadow.
+     fn order_fetch_split(&mut self) -> Result<(), Error> {
+-        if self.drew {
+-            self.shadowed.iter_mut().for_each(Shadowed::barrier);
++        if !self.drew || self.in_fetch_split {
++            return Ok(());
+         }
++        self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         self.ordered()
+     }
+ 
+@@ -3667,17 +3672,24 @@ impl RenderCommandEncoder {
+                     vertex_count,
+                 } => {
+                     self.order_fetch_split()?;
++                    let prev_split = self.in_fetch_split;
++                    self.in_fetch_split = true;
++                    let mut res = Ok(());
+                     for inst in 0..count {
+-                        self.draw(
++                        res = self.draw(
+                             (topology, restart),
+                             Call::Direct {
+                                 vertex_start,
+                                 vertex_count,
+                             },
+                             Some([1, base + inst]),
+-                        )?;
++                        );
++                        if res.is_err() {
++                            break;
++                        }
+                     }
+-                    return Ok(());
++                    self.in_fetch_split = prev_split;
++                    return res;
+                 }
+                 Call::Indexed {
+                     index_count,
+@@ -3685,8 +3697,11 @@ impl RenderCommandEncoder {
+                     base_vertex,
+                 } => {
+                     self.order_fetch_split()?;
++                    let prev_split = self.in_fetch_split;
++                    self.in_fetch_split = true;
++                    let mut res = Ok(());
+                     for inst in 0..count {
+-                        self.draw(
++                        res = self.draw(
+                             (topology, restart),
+                             Call::Indexed {
+                                 index_count,
+@@ -3694,9 +3709,13 @@ impl RenderCommandEncoder {
+                                 base_vertex,
+                             },
+                             Some([1, base + inst]),
+-                        )?;
++                        );
++                        if res.is_err() {
++                            break;
++                        }
+                     }
+-                    return Ok(());
++                    self.in_fetch_split = prev_split;
++                    return res;
+                 }
+                 _ => {}
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 4fde41028d2ca3f293414f18a123510f6638a377..6452438e882ae1ace25dadfa9bd386a489b9a883 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -206,7 +206,7 @@ impl Shape {
+     /// path across load and `subpassLoad`.
+     pub(crate) fn two_subpasses(&self) -> bool {
+         self.inputs.is_some()
+-            && self.colors.iter().flatten().count() >= 2
++            && self.colors.iter().flatten().next().is_some()
+             && self.resolves.is_empty()
+             && self.depth_stencil_resolve.is_none()
+             && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 358c9a4514eb839ebf90c32297a83b2046d4f678..a3d825eb9ef5d776097d280929d2eafdb93639c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -78,7 +78,7 @@ fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
+     assert!(multi.two_subpasses());
+     assert!(multi.resumed().two_subpasses());
+     assert!(Shape::of(&one(&[A, NONE, B]), true).two_subpasses());
+-    assert!(!Shape::of(&one(&[A]), true).two_subpasses());
++    assert!(Shape::of(&one(&[A]), true).two_subpasses());
+     assert!(!Shape::of(&one(&[]), true).two_subpasses());
+     assert!(!Shape::of(&one(&[A, B]), false).two_subpasses());
+     assert!(!Shape::of(&form(&[A, B], 0, D, D), true).two_subpasses());

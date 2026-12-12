@@ -276,6 +276,11 @@ int take_connection(uint32_t* generation) {
   if (!g_client) {
     g_client = rp.client;
     g_key = rp.key;
+    int hi = fcntl(region, F_DUPFD_CLOEXEC, 2000);
+    if (hi >= 0) {
+      ::close(region);
+      region = hi;
+    }
     g_region_fd = region;
   } else if (region >= 0) {
     ::close(region);
@@ -545,6 +550,18 @@ void reset() {
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
+  {
+    std::lock_guard<std::mutex> rhold(g_ram_lock);
+    if (g_ram_fd >= 0) ::close(g_ram_fd);
+    g_ram_fd = -1;
+    g_ram_size = 0;
+  }
+  {
+    std::lock_guard<std::mutex> phold(g_plain_lock);
+    for (int fd : g_plain) ::close(fd);
+    g_plain.clear();
+    g_plain_pid = 0;
+  }
   if (!g_host.empty()) {
     end_client();
     return;
@@ -558,6 +575,12 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
+  for (int fd : g_plain) ::close(fd);
+  g_plain.clear();
+  g_plain_pid = 0;
+  if (g_ram_fd >= 0) ::close(g_ram_fd);
+  g_ram_fd = -1;
+  g_ram_size = 0;
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
@@ -767,9 +790,9 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
-bool present_surface(uint32_t surface, bool* copied) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }
@@ -819,6 +842,11 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+        int hi = fcntl(file, F_DUPFD_CLOEXEC, 2000);
+        if (hi >= 0) {
+          ::close(file);
+          file = hi;
+        }
         g_ram_fd = file;
         g_ram_size = rp.out[0];
       } else if (file >= 0) {
