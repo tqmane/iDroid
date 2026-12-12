@@ -14,7 +14,7 @@ All intermediate terms in converted_codes are exact integers within f32's
 24-bit mantissa for every in-range 8/10-bit YCbCr code (0 mismatches across
 all 6 range/matrix tables). Computing converted_codes in f32 using the
 existing float weights() path produces bit-identical results without any
-signed integer multiplies. Bump SEMANTICS_VERSION to 2431 to invalidate
+signed integer multiplies. Bump SEMANTICS_VERSION to 2434 to invalidate
 cached YCbCr pipelines.
 
 Signed-off-by: tqmane <149690876+tqmane@users.noreply.github.com>
@@ -31,8 +31,8 @@ index 4fefcff44462973e110aa5475f2d4e9861ea7d0d..9b97d7f0c7e5a0fe7edf968d333ffb9c
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2430;
-+pub const SEMANTICS_VERSION: u32 = 2431;
+-pub const SEMANTICS_VERSION: u32 = 2433;
++pub const SEMANTICS_VERSION: u32 = 2434;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

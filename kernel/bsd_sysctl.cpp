@@ -2,29 +2,26 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <ctime>
-#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
 #include "identity.h"
+#include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -66,19 +63,22 @@ const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
-    {"kern.version", {1, 4}, [] { return str(identity::get().kern_version); }},
+    {"kern.version", {1, 4}, [] { return str(loader::is_macos()
+        ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
+        : identity::get().kern_version); }},
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
     {"kern.maxproc", {1, 6}, [] { return i32(2000); }},
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
-    {"kern.hostname", {1, 10}, [] { return str(identity::get().hostname); }},
+    {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
+    {"kern.hostid", {1, 11}, [] { return i32(0); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str(identity::get().os_build); }},
+    {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() ? "26B131" : identity::get().os_build); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
@@ -88,6 +88,7 @@ const Entry kEntries[] = {
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
     {"kern.num_threads", {0}, [] { return i32(20480); }},
+    {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str("6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10"); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},
@@ -109,8 +110,8 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str(identity::get().board); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str(identity::get().target_type); }},
+    {"hw.target", {0}, [] { return str(loader::is_macos() ? "J313AP" : identity::get().board); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -118,9 +119,9 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
-    {"kern.memorystatus_level", {0}, [] { return i32(80); }},
-    {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
-    {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
+    {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
+    {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
+    {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -136,7 +137,7 @@ const Entry kEntries[] = {
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
     {"hw.cpusubtype", {0}, [] { return i32(2); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
-    {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(0xda33d83du)); }},
+    {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
@@ -144,8 +145,8 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
-    {"hw.targettype", {0}, [] { return str(identity::get().target_type); }},
-    {"hw.product", {0}, [] { return str(identity::get().machine); }},
+    {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+    {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
@@ -226,6 +227,8 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
+constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 Dyn g_dyn[64];
@@ -305,7 +308,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
     memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
     put(428, cr.egid);  // e_ucred.cr_groups[0]
     put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
-    put(564, proc::kProcessGroup);              // e_pgid
+    put(564, proc::pgid_of(pid));               // e_pgid
     if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
   }
   if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
@@ -315,115 +318,6 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-
-// Queries the active host IPv4 address via a non-sending UDP route lookup; falls back to 10.0.2.15.
-uint32_t active_ipv4_be() {
-  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (s >= 0) {
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(53);
-    dst.sin_addr.s_addr = htonl(0x08080808u);
-    if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0) {
-      sockaddr_in local{};
-      socklen_t len = sizeof local;
-      if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.sin_addr.s_addr) {
-        close(s);
-        return local.sin_addr.s_addr;
-      }
-    }
-    close(s);
-  }
-  return htonl(0x0a00020fu);  // 10.0.2.15
-}
-
-// Synthesizes CTL_NET / PF_ROUTE / NET_RT_IFLIST (3) and NET_RT_IFLIST2 (6) for getifaddrs().
-// Reports lo0 (index 1, 127.0.0.1/8) and en0 (index 4, active IPv4/24) so apps and SDKs
-// (LINE, Reachability, CFNetwork) see an active network interface instead of offline.
-Sys net_rt_iflist(bool v2, int af_filter, uint64_t oldp, uint64_t oldlenp) {
-  if (!oldlenp || !vm::range_in_guest(oldlenp, 8)) return Sys::fail(d::EFAULT_);
-
-  std::vector<uint8_t> buf;
-  auto push_if = [&](uint16_t index, const char* name, uint8_t iftype, uint32_t flags,
-                     uint32_t mtu, const uint8_t* mac, uint8_t mac_len,
-                     uint32_t ip_be, uint32_t mask_be, bool has_brd) {
-    // 1. RTM_IFINFO (0xe, 112B) or RTM_IFINFO2 (0x12, 160B) + sockaddr_dl
-    uint8_t nlen = static_cast<uint8_t>(strlen(name));
-    uint8_t sdl_raw = static_cast<uint8_t>(8 + nlen + mac_len);
-    size_t sdl_pad = (sdl_raw + 3u) & ~3u;
-    size_t hdr_len = v2 ? 160u : 112u;
-    size_t msg_len = hdr_len + sdl_pad;
-    size_t base = buf.size();
-    buf.resize(base + msg_len, 0);
-    uint8_t* m = buf.data() + base;
-    uint16_t ml = static_cast<uint16_t>(msg_len);
-    memcpy(m + 0, &ml, 2);
-    m[2] = 5;                       // RTM_VERSION
-    m[3] = v2 ? 0x12 : 0x0e;        // RTM_IFINFO2 / RTM_IFINFO
-    int32_t addrs = 0x10;           // RTA_IFP
-    memcpy(m + 4, &addrs, 4);
-    memcpy(m + 8, &flags, 4);
-    memcpy(m + 12, &index, 2);
-    size_t data_off = v2 ? 32u : 16u;
-    m[data_off + 0] = iftype;       // ifi_type
-    m[data_off + 3] = mac_len;      // ifi_addrlen
-    memcpy(m + data_off + 8, &mtu, 4);
-    uint8_t* sdl = m + hdr_len;
-    sdl[0] = sdl_raw;
-    sdl[1] = 18;                    // AF_LINK
-    memcpy(sdl + 2, &index, 2);
-    sdl[4] = iftype;
-    sdl[5] = nlen;
-    sdl[6] = mac_len;
-    sdl[7] = 0;
-    memcpy(sdl + 8, name, nlen);
-    if (mac_len) memcpy(sdl + 8 + nlen, mac, mac_len);
-
-    // 2. RTM_NEWADDR (0xc, 20B) + sockaddr_in(netmask), sockaddr_in(ifa)[, sockaddr_in(brd)]
-    if (af_filter != 0 && af_filter != 2) return;  // AF_INET == 2
-    size_t n_sa = has_brd ? 3u : 2u;
-    size_t a_len = 20u + n_sa * 16u;
-    size_t abase = buf.size();
-    buf.resize(abase + a_len, 0);
-    uint8_t* a = buf.data() + abase;
-    uint16_t aml = static_cast<uint16_t>(a_len);
-    memcpy(a + 0, &aml, 2);
-    a[2] = 5;                       // RTM_VERSION
-    a[3] = 0x0c;                    // RTM_NEWADDR
-    int32_t aaddrs = has_brd ? (0x04 | 0x20 | 0x80) : (0x04 | 0x20);
-    memcpy(a + 4, &aaddrs, 4);
-    memcpy(a + 8, &flags, 4);
-    memcpy(a + 12, &index, 2);
-    auto write_sa = [](uint8_t* dst, uint32_t addr_be) {
-      dst[0] = 16;                  // sin_len
-      dst[1] = 2;                   // AF_INET
-      memcpy(dst + 4, &addr_be, 4);
-    };
-    write_sa(a + 20, mask_be);
-    write_sa(a + 36, ip_be);
-    if (has_brd) {
-      uint32_t brd_be = (ip_be & mask_be) | (~mask_be);
-      write_sa(a + 52, brd_be);
-    }
-  };
-
-  push_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049u, 16384u, nullptr, 0,
-          htonl(0x7f000001u), htonl(0xff000000u), false);
-  static const uint8_t kEn0Mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
-  push_if(4, "en0", 0x06 /* IFT_ETHER */, 0x8843u, 1500u, kEn0Mac, 6,
-          active_ipv4_be(), htonl(0xffffff00u), true);
-
-  uint64_t avail = 0;
-  memcpy(&avail, reinterpret_cast<void*>(oldlenp), 8);
-  uint64_t need = buf.size();
-  memcpy(reinterpret_cast<void*>(oldlenp), &need, 8);
-  if (!oldp) return Sys::ok();
-  if (avail < need) return Sys::fail(d::ENOMEM_);
-  if (!vm::range_in_guest(oldp, need)) return Sys::fail(d::EFAULT_);
-  memcpy(reinterpret_cast<void*>(oldp), buf.data(), need);
-  return Sys::ok();
-}
-
 Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
@@ -433,6 +327,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
+      uint64_t cap = 0, size = sizeof kIfCountOid;
+      if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+      if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+      if (!a[2]) return Sys::ok();
+      if (cap < size) return Sys::fail(d::ENOMEM_);
+      return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
@@ -486,12 +388,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
-    // CTL_NET (4) / PF_ROUTE (17) / 0 / af / NET_RT_IFLIST (3) or NET_RT_IFLIST2 (6).
-    // Skip /usr/libexec/configd: it expects IOKit IONetworkInterface entries matching each
-    // reported interface and crashes on boot if they are absent.
-    if (n >= 5 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6) &&
-        strcmp(g_exe_path, "/usr/libexec/configd") != 0)
-      return net_rt_iflist(name[4] == 6, name[3], a[2], a[3]);
+    if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
+      return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
@@ -510,6 +408,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
+    return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {

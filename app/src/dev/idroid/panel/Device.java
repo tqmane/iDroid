@@ -10,14 +10,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The devices this app can be: an iPhone, as always, or an Apple Watch. Each has its own
- * firmware (one build, for one model; tools/fwprep/install.go has the same members) and its
- * own place under files/: the phone's is files/ itself, where it always was, the watch's
- * files/watch/. One runs at a time; the settings choose which (the file files/device names
- * it, absent for the phone).
+ * Each device has its own firmware (tools/fwprep/install.go lists the same members).
+ * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
+ * and files/mac/ respectively. The guide's welcome step or Settings selects one device at
+ * a time and records its model in files/device, absent for the phone.
  */
 enum Device {
-    PHONE("iPhone14,7", "iPhone 14", "iOS", "27.2.1", "24B156", null,
+    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
             "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
                     + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
             11435790353L,
@@ -26,7 +25,7 @@ enum Device {
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
-    WATCH("Watch7,1", "Apple Watch Series 9", "watchOS", "27.2", "24S118", "watch",
+    WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
                     + "Watch7,1_27.2_24S118_Restore.ipsw",
             5578255034L,
@@ -34,8 +33,21 @@ enum Device {
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
             24_000_000_000L, 352f / 430f, 352),
+    /**
+     * iPad mini (6th generation), Wi-Fi: the phone's chip (A15) and the phone's build of the
+     * system, as iPadOS. Its firmware is laid out as the phone's is, OS cryptex and all.
+     */
+    PAD("iPad14,1", "iPad mini (6th generation)", "iPad", "iPadOS", "27.2.1", "24B156", "pad",
+            "https://updates.cdn-apple.com/2026FallFCS/3817acb0-03ca-45b0-9e74-e37622c5d7a6/"
+                    + "iPad_Fall_2021_27.2.1_24B156_Restore.ipsw",
+            11076975641L,
+            new String[] {"Firmware/all_flash/DeviceTree.j310ap.im4p", "141-09336-234.dmg.aea", "141-10472-224.dmg.aea"},
+            // The ZIP stores 40094 bytes for the tree. fwprep checks its 40079 bytes after inflation.
+            new long[] {40094L, 2415919104L, 8053063680L},
+            new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1488f / 2266f, 1488),
     /** iPad Pro 11-inch (4th generation, M2, Wi-Fi), iPadOS 27.2.1 (24B156). */
-    IPAD_PRO_11("iPad14,3", "iPad Pro 11-inch (M2)", "iPadOS", "27.2.1", "24B156", "ipad11",
+    IPAD_PRO_11("iPad14,3", "iPad Pro 11-inch (M2)", "iPad", "iPadOS", "27.2.1", "24B156", "ipad11",
             "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
                     + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
             11723832868L,
@@ -44,17 +56,27 @@ enum Device {
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1668f / 2388f, 1668),
     /** iPad Pro 12.9-inch (6th generation, M2, Wi-Fi), iPadOS 27.2.1 (24B156). */
-    IPAD_PRO_12_9("iPad14,5", "iPad Pro 12.9-inch (M2)", "iPadOS", "27.2.1", "24B156", "ipad12",
+    IPAD_PRO_12_9("iPad14,5", "iPad Pro 12.9-inch (M2)", "iPad", "iPadOS", "27.2.1", "24B156", "ipad12",
             "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
                     + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
             11723832868L,
             new String[] {"Firmware/all_flash/DeviceTree.j620ap.im4p", "141-09839-235.dmg.aea", "141-09563-224.dmg.aea"},
             new long[] {52215L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
-            50_000_000_000L, 2048f / 2732f, 2048);
+            50_000_000_000L, 2048f / 2732f, 2048),
+    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
+    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
+            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+            25595954706L,
+            new String[] {"Firmware/all_flash/DeviceTree.j313ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
+            // The tree inflates to 43208 bytes, the size fwprep checks.
+            new long[] {43125L, 2415919104L, 11274289152L},
+            new long[] {18_000_000_000L, 7_641_786_443L, 2_000_000_000L, 10_000_000L, 300_000_000L},
+            65_000_000_000L, 16f / 9f, 1920);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
-    final String model, name, system, version, build;
+    final String model, name, kind, system, version, build;
     private final String subdirectory;  // of files/, or null for files/ itself
     final String ipswUrl;
     final long ipswSize;
@@ -70,10 +92,11 @@ enum Device {
     /** The panel's width in its own pixels, likewise. */
     final int panelWidth;
 
-    Device(String model, String name, String system, String version, String build, String subdirectory, String ipswUrl,
+    Device(String model, String name, String kind, String system, String version, String build, String subdirectory, String ipswUrl,
            long ipswSize, String[] members, long[] sizes, long[] installWeights, long storageNeeded, float aspect, int panelWidth) {
         this.model = model;
         this.name = name;
+        this.kind = kind;
         this.system = system;
         this.version = version;
         this.build = build;
@@ -95,6 +118,14 @@ enum Device {
         return n;
     }
 
+    /**
+     * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
+     * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
+     */
+    boolean ios() {
+        return this == PHONE || this == PAD || this == IPAD_PRO_11 || this == IPAD_PRO_12_9;
+    }
+
     /** The device tree's file name (the download keeps the base name). */
     String deviceTree() {
         return members[0].substring(members[0].lastIndexOf('/') + 1);
@@ -109,14 +140,48 @@ enum Device {
     }
 
     /**
+     * The devices in the order the guide and Settings list them: the phone, then the others
+     * from the nearest to it to the furthest.
+     */
+    static Device[] listed() {
+        return new Device[] {PHONE, PAD, MAC, WATCH};
+    }
+
+    /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
+    boolean installed(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        return new File(home, "root/sbin/launchd").exists();
+    }
+
+    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    static int[] macPanelGeometry(Context c) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) disp.getRealMetrics(dm);
+        else dm = c.getResources().getDisplayMetrics();
+        int w = Math.max(dm.widthPixels, dm.heightPixels);
+        int h = Math.min(dm.widthPixels, dm.heightPixels);
+        if (w < 1280 || h < 720) { w = 1920; h = 1080; }
+        // Cap width at 2560 while keeping even dimensions and aspect ratio.
+        if (w > 2560) {
+            h = Math.round(h * (2560f / w));
+            w = 2560;
+        }
+        w &= ~1;
+        h &= ~1;
+        int ppi = dm.densityDpi >= 120 && dm.densityDpi <= 1000 ? dm.densityDpi : 416;
+        return new int[] {w, h, ppi};
+    }
+
+    /**
      * The guide's words are about iOS on an iPhone; for another device they name its system
      * and it instead (styles kept).
      */
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String noun = this == WATCH ? "Apple Watch" : "iPad";
-        String[][] swaps = {{PHONE.name, name}, {"iPhone", noun}, {PHONE.system, system}};
+        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);
