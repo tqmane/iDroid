@@ -356,6 +356,16 @@ final class GuestFiles {
             } catch (Exception ignored) {
             }
         }
+        // Sileo 2.5.1 checks /var/jb/.installed_dopamine to classify the bootstrap as Procursus
+        // rootless; without it, mv/cp/rm/ln/mkdir/chmod resolve to nonexistent /bin/* paths.
+        File marker = new File(jb, ".installed_dopamine");
+        if (!marker.exists()) {
+            try {
+                marker.createNewFile();
+                Os.chmod(marker.getPath(), 0644);
+            } catch (Exception ignored) {
+            }
+        }
         File procursus = new File(jb, "etc/apt/sources.list.d/procursus.sources");
         if (procursus.isFile()) {
             try {
@@ -441,6 +451,17 @@ final class GuestFiles {
                 } catch (ErrnoException e) {
                     Log.w(TAG, "cannot link fallback shell " + dst, e);
                 }
+            }
+        }
+        // dpkg maintainer scripts and generic POSIX scripts often invoke #!/bin/sh.
+        File rootBin = new File(root, "bin");
+        rootBin.mkdirs();
+        File binSh = new File(rootBin, "sh");
+        if (!Files.exists(binSh.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Os.symlink("/var/jb/bin/sh", binSh.getPath());
+            } catch (ErrnoException e) {
+                Log.w(TAG, "cannot link /bin/sh", e);
             }
         }
     }

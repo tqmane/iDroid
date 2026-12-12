@@ -91,6 +91,11 @@ builds of Turnip turn it on for the same reason). Which one a firmware has canno
 app, so the app has Turnip leave its buffers uncompressed (`TU_DEBUG=noubwc`, run E2): no dots on
 any firmware, at some cost in bandwidth.
 
+On a Galaxy S23 (`SM-S911B`, Android 17 / One UI 9), turning UBWC back on with
+`FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1` caused UI components to flicker during screen
+transitions (App Library, Safari tab overview), while the default `TU_DEBUG=noubwc` rendered
+cleanly.
+
 Where the firmware's system driver is known to set the hint, `files/gpu-host.args` (which comes
 after the app's options) can turn compression back on with the hint, as run E3 did on the test
 phone:

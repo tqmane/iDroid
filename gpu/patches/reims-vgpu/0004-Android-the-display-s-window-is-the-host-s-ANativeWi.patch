@@ -147,7 +147,7 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index d67fdb50f586841b90d3b9d02dc6ea6cf6e7041f..0a1bad855d5019f66f1d543b08b72c6bad45e5cb 100644
+index 2377a576dae11010a55e3ada9306aa79acab8304..9455c94a2563d2641152dd547501898c72af479e 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -114,7 +114,9 @@ pub use macos::msg;

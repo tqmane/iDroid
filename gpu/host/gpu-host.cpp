@@ -1205,7 +1205,9 @@ class Host {
   }
 
   // -v: once a second while a client calls, its calls by operation and selector: how many, and
-  // how long they took here in all (lock_ held).
+  // how long they took here in all (lock_ held). The wait for completions is listed apart and is
+  // in neither sum: it is the process's completion thread asleep until its next completion, which
+  // fills every second, with the screen still or at its full rate.
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
     if (c.calls_noted.empty()) c.calls_since = now;
@@ -1213,18 +1215,25 @@ class Host {
     one.first++;
     one.second += micros;
     if (now - c.calls_since < std::chrono::seconds(1)) return;
-    std::string all;
+    constexpr uint64_t kAsleep = (uint64_t{gpulink::kMethod} << 32) | kRgfxAccelMethodWaitCompletions;
+    std::string all, asleep;
     uint64_t count = 0, sum = 0;
     for (const auto& [key, v] : c.calls_noted) {
       char text[80];
       snprintf(text, sizeof text, " %u/%#x:%llux%.1fms", static_cast<unsigned>(key >> 32),
                static_cast<unsigned>(key & 0xffffffff), (unsigned long long)v.first, v.second / 1e3);
+      if (key == kAsleep) {
+        asleep = std::string(" asleep for completions:") + text;
+        continue;
+      }
       all += text;
       count += v.first, sum += v.second;
     }
     if (!c.submits_noted.empty()) all += "; submits by type";
     for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
     c.submits_noted.clear();
+    if (!all.empty() && !asleep.empty()) all += ";";
+    all += asleep;
     say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
         std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3, all.c_str());
     c.calls_noted.clear();
@@ -2047,7 +2056,9 @@ class Host {
         for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= record.size();) {
           RgfxOpHeader h;
           memcpy(&h, record.data() + o, sizeof h);
-          if (h.len < sizeof h || h.len % 8) break;
+          // The op is the record's, whole: a length past it is a record cut short, and its
+          // body is not read.
+          if (h.len < sizeof h || h.len % 8 || h.len > record.size() - o) break;
           if (h.tag == 1) {
             ++c.passes;
             if (g_trace) {

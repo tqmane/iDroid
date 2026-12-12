@@ -8,6 +8,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "torch.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -50,8 +51,12 @@ pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
+  torch::before_fork();
+  hostlink::torch_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  hostlink::torch_after_fork(child == 0);
+  torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
@@ -263,6 +268,66 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
+  // Support #! shebang scripts (e.g. giveMeRoot, uicache, dpkg maintainer scripts).
+  for (int depth = 0; depth < 4; ++depth) {
+    char host_path[path::kMax];
+    if (path::resolve(path_buf, host_path, sizeof host_path) != 0) break;
+    int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) break;
+    char hdr[256];
+    ssize_t n = read(sfd, hdr, sizeof hdr - 1);
+    close(sfd);
+    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
+    hdr[n] = '\0';
+    char* nl = strpbrk(hdr, "\r\n");
+    if (nl) *nl = '\0';
+    char* p = hdr + 2;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!*p) break;
+    char* interp = p;
+    while (*p && *p != ' ' && *p != '\t') ++p;
+    char* opt = nullptr;
+    if (*p) {
+      *p++ = '\0';
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p) {
+        opt = p;
+        char* end = opt + strlen(opt);
+        while (end > opt && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+      }
+    }
+    // Map /bin/sh or /bin/bash to rootless /var/jb/bin/* or /usr/libexec/idroid-sh if absent.
+    const char* resolved_interp = interp;
+    char check_host[path::kMax];
+    if (path::resolve(resolved_interp, check_host, sizeof check_host) != 0 || access(check_host, R_OK) != 0) {
+      if (strcmp(interp, "/bin/sh") == 0 || strcmp(interp, "/var/jb/bin/sh") == 0) {
+        if (path::resolve("/var/jb/bin/sh", check_host, sizeof check_host) == 0 && access(check_host, R_OK) == 0)
+          resolved_interp = "/var/jb/bin/sh";
+        else
+          resolved_interp = "/usr/libexec/idroid-sh";
+      } else if (strcmp(interp, "/bin/bash") == 0 || strcmp(interp, "/var/jb/bin/bash") == 0) {
+        if (path::resolve("/var/jb/bin/bash", check_host, sizeof check_host) == 0 && access(check_host, R_OK) == 0)
+          resolved_interp = "/var/jb/bin/bash";
+        else
+          resolved_interp = "/usr/libexec/idroid-sh";
+      }
+    }
+    int extra = opt ? 2 : 1;
+    int tail = argc > 1 ? argc - 1 : 0;
+    int new_argc = extra + 1 + tail;
+    char** new_argv = static_cast<char**>(calloc(new_argc + 1, sizeof(char*)));
+    int idx = 0;
+    new_argv[idx++] = strdup(resolved_interp);
+    if (opt) new_argv[idx++] = strdup(opt);
+    new_argv[idx++] = strdup(path_buf);
+    for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
+    if (argc > 0) free(argv[0]);
+    free(argv);
+    argv = new_argv;
+    argc = new_argc;
+    snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+  }
+
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
@@ -338,6 +403,7 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
+  torch::on_process_exit();
   ipc::task_destroy(self().task);
   self().task_gone = true;
 }
@@ -381,6 +447,7 @@ bool poll_children() {
       if (!p.task_gone) { task = p.task; p.task_gone = true; }
     }
     if (task >= 0) ipc::task_destroy(task);
+    torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
   return running;
@@ -712,6 +779,8 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool assumed_identity() { return assumed(); }
+
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
@@ -782,6 +851,12 @@ int32_t host_pid_of(int32_t pid) {
   return p ? p->host_pid : -1;
 }
 
+int32_t guest_pid_of(int32_t host_pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_host_pid(host_pid);
+  return p ? p->pid : -1;
+}
+
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -816,6 +891,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
+  if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
   if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);

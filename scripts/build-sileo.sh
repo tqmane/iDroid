@@ -145,6 +145,11 @@ chmod 0777 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/part
            "$JB/var/log/apt" "$JB/etc/apt/sources.list.d" "$JB/Library/dpkg" \
            "$JB/Library/dpkg/info" "$JB/Library/dpkg/updates" "$JB/Library/dpkg/triggers" "$JB/tmp" 2>/dev/null || true
 
+# Mark as Dopamine-compatible rootless Procursus so Sileo resolves mv/cp/rm/ln/mkdir/chmod
+# under /var/jb/usr/bin instead of falling back to nonexistent /bin/* paths.
+touch "$JB/.installed_dopamine"
+chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
+
 if [ -f "$JB/Applications/Sileo.app/giveMeRoot" ]; then
     printf '#!/var/jb/bin/sh\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
     chmod 0755 "$JB/Applications/Sileo.app/giveMeRoot"

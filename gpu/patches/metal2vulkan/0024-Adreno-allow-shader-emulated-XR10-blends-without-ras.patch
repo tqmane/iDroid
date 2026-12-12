@@ -8,24 +8,10 @@ On Qualcomm Adreno Vulkan drivers without VK_EXT_rasterization_order_attachment_
 
 Signed-off-by: iDroid <idroid@localhost>
 ---
- crates/metal2vulkan/src/cache/mod.rs                           | 2 +-
  crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs | 2 +-
  crates/metal2vulkan/src/pipeline/link/graphics.rs              | 2 --
- 3 files changed, 2 insertions(+), 4 deletions(-)
+ 2 files changed, 1 insertion(+), 3 deletions(-)
 
-diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 3229ec94483cdbcc8d9f3c806d0e4728a524166c..f8e6ef80399ba9936c319a783b82426220cb2490 100644
---- a/crates/metal2vulkan/src/cache/mod.rs
-+++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@ mod tests;
- /// unchanged version, and its bless records the version. Independent of the crate's version and of
- /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
- /// history.
--pub const SEMANTICS_VERSION: u32 = 2425;
-+pub const SEMANTICS_VERSION: u32 = 2426;
- 
- /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
- /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 index d8e76459a3da42b7e19bb663c305405fe55640f2..cc3f8fc71dcd5eefe4a30e94a3f42bbdc4bd3915 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
@@ -40,7 +26,7 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..cc3f8fc71dcd5eefe4a30e94a3f42bbd
      if cx.inputs.arrayed_fetches.contains(&color)
          || cx.inputs.input_attachments.get(&color) != Some(&SampledType::Float)
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 2dc36234f74af0025ff6f7e9c7d83350942147a1..f8ac2cc0e99c00346593fda534176f1e7c9d4d73 100644
+index b6daac0817b8f7f038ec1c9e96cb583d444ddacd..4dc5fed71f89ce1d852e2be137fdfeee16841c6e 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -422,8 +422,6 @@ pub fn graphics_state(

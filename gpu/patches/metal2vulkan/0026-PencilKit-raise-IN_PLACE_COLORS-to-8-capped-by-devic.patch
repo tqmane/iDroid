@@ -166,7 +166,7 @@ index 1520ed1f2a9259a9bb05008b6b0bf6e37fafc256..fd1f5e85bbcd7371885027add893f325
                  if crate::render_pass::own_input(t) {
                      t.layout = vk::ImageLayout::GENERAL;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 5aa73fe8a75fc8be2e68132bd7e1326d74f0ec9a..85ca5b0a7912c4ab2e2f9733772ee7864909b8fb 100644
+index 01f3c21e687ce1f3b60acb929f66b2eebffdf46a..83be0313d7eed42ef774877abe37bea39d7a7559 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -2003,6 +2003,9 @@ fn lowered_content(
