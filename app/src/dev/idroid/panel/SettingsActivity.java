@@ -55,10 +55,17 @@ public final class SettingsActivity extends Activity {
         super.onStop();
     }
     private boolean checking, collecting;
+    private java.io.File pendingLogs;
 
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == LogShare.SAVE_REQUEST && result == RESULT_OK && data != null
+                && data.getData() != null && pendingLogs != null) {
+            LogShare.saved(this, pendingLogs, data.getData());
+            pendingLogs = null;
+            return;
+        }
         InstallActivity.picked(this, request, result, data);
     }
 
@@ -505,7 +512,17 @@ public final class SettingsActivity extends Activity {
                     logsDetail.setText(z != null ? getString(R.string.settings_logs_detail) : getString(R.string.logs_failed, err));
                     logsDetail.setTextColor(z != null ? GREY : RED);
                 }
-                if (z != null) LogShare.share(this, z);
+                if (z != null) {
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.settings_logs)
+                            .setItems(new CharSequence[] {
+                                    getString(R.string.logs_share), getString(R.string.logs_save)},
+                                    (d, which) -> {
+                                        if (which == 0) LogShare.share(this, z);
+                                        else { pendingLogs = z; LogShare.save(this, z); }
+                                    })
+                            .show();
+                }
             });
         }, "logs").start();
     }

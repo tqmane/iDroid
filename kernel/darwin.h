@@ -87,6 +87,10 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// The Procursus rootless bootstrap lives in /private/var/jb, which on a jailbroken device
+// belongs to mobile. iDroid has no host root, so the guest is granted root authority there:
+// dpkg may chown and chmod as a package asks, or installing anything fails with EACCES/EPERM.
+bool is_rootless_jb(const char* host_path, int fd = -1);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);

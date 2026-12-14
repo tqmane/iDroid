@@ -79,6 +79,29 @@ final class LogShare {
         a.startActivity(chooser);
     }
 
+    static final int SAVE_REQUEST = 0x1065;
+
+    /** The system's save picker (ACTION_CREATE_DOCUMENT), for an archive collect made:
+     * the user chooses where the ZIP goes (Downloads, a file manager, ...). */
+    static void save(Activity a, File zip) {
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/zip")
+                .putExtra(Intent.EXTRA_TITLE, zip.getName());
+        a.startActivityForResult(create, SAVE_REQUEST);
+    }
+
+    /** Copies the archive to the place the save picker returned. */
+    static void saved(Activity a, File zip, android.net.Uri dst) {
+        new Thread(() -> {
+            try (InputStream in = new java.io.FileInputStream(zip);
+                 java.io.OutputStream out = a.getContentResolver().openOutputStream(dst)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) > 0;) out.write(buf, 0, n);
+            } catch (IOException | RuntimeException ignored) {}
+        }, "logs-save").start();
+    }
+
     /**
      * What files/ holds, one level down: which debugging files are there, how big things are,
      * and when each file was last written. A log is not always this boot's: gpu-probe.log is

@@ -4,12 +4,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blacktop/go-plist"
@@ -50,6 +52,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	}
 
 	if err := makeDisk(root, ikernel); err != nil {
+		return err
+	}
+
+	if err := ensureAccounts(root); err != nil {
 		return err
 	}
 
@@ -344,4 +350,280 @@ func dataCmd(args []string) error {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen)
+}
+
+// ensureAccounts seeds root/mobile passwd, group and dslocal records.
+// Called from prepareData and from fwprep job (every boot), so roots
+// prepared before this existed gain the accounts without a reinstall.
+func ensureAccounts(root string) error {
+	v := filepath.Join(root, "private/var")
+	// The accounts a jailbroken device has: root and mobile. The firmware
+	// image carries no usable /private/etc/passwd or group for them, so
+	// getpwuid(501) fails (NewTerm: no login account) and name-based
+	// chown root:wheel cannot resolve. Seed both files the way the macOS
+	// side seeds its darwin user. A stock root/mobile line already present
+	// is replaced, not kept: its shell (/bin/sh) and locked password are
+	// exactly what makes login(1) answer "Login incorrect" with no
+	// password prompt. /etc/shells lines carry no colon, so they are
+	// keyed by the whole line.
+	etc := filepath.Join(root, "private/etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		return err
+	}
+	for _, seed := range []struct {
+		file  string
+		lines []string
+	}{
+		{"passwd", []string{
+			"root:*:0:0:System Administrator:/var/root:/var/jb/bin/zsh",
+			"mobile:*:501:501:Mobile User:/var/mobile:/var/jb/bin/zsh",
+		}},
+		{"group", []string{
+			"wheel:*:0:root",
+			"mobile:*:501:",
+		}},
+		{"master.passwd", []string{
+			"root:/smx7MYTQIi2M:0:0::0:0:System Administrator:/var/root:/var/jb/bin/zsh",
+			"mobile:/smx7MYTQIi2M:501:501::0:0:Mobile User:/var/mobile:/var/jb/bin/zsh",
+		}},
+		{"shells", []string{
+			"/var/jb/bin/zsh",
+			"/var/jb/bin/bash",
+			"/var/jb/bin/sh",
+		}},
+	} {
+		path := filepath.Join(etc, seed.file)
+		b, _ := os.ReadFile(path)
+		var existing []string
+		if len(b) > 0 {
+			existing = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+		}
+		for _, line := range seed.lines {
+			key := line
+			if i := strings.IndexByte(line, ':'); i >= 0 {
+				key = line[:i+1]
+			}
+			replaced := false
+			for j, old := range existing {
+				if old == line || (strings.HasSuffix(key, ":") && strings.HasPrefix(old, key)) {
+					existing[j] = line
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				existing = append(existing, line)
+			}
+		}
+		s := strings.Join(existing, "\n") + "\n"
+		if s != string(b) {
+			if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Virtual system packages build-sileo.sh records in dpkg status
+	// (libkrw0-plugin etc.) can be lost on a clean root, after which
+	// apt refuses every install ("Depends libkrw0-plugin"). Re-seed
+	// any that are missing, every boot.
+	status := filepath.Join(root, "private/var/jb/Library/dpkg/status")
+	if b, err := os.ReadFile(status); err == nil {
+		// Stanzas must be blank-line separated; build-sileo.sh appends
+		// virtual packages without one when status lacks a trailing
+		// blank line, and apt then drops the stanza (libkrw0-plugin
+		// "missing" though present). Repair separation every boot.
+		lines := strings.Split(string(b), "\n")
+		var fixed []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, "Package: ") && len(fixed) > 0 &&
+				fixed[len(fixed)-1] != "" {
+				fixed = append(fixed, "")
+			}
+			fixed = append(fixed, line)
+		}
+		s := strings.Join(fixed, "\n")
+		for pkg, ver := range map[string]string{
+			"firmware": "27.2.1", "cy+os.ios": "27.2.1",
+			"cy+cpu.arm64": "0", "org.swift.libswift": "5.0",
+			"libkrw0-plugin": "1.0",
+		} {
+			if !strings.Contains(s, "\nPackage: "+pkg+"\n") &&
+				!strings.HasPrefix(s, "Package: "+pkg+"\n") {
+				s += "\nPackage: " + pkg +
+					"\nStatus: install ok installed" +
+					"\nPriority: required\nSection: System" +
+					"\nMaintainer: iDroid" +
+					"\nArchitecture: iphoneos-arm64" +
+					"\nVersion: " + ver +
+					"\nDescription: Virtual package (iDroid)\n"
+			}
+		}
+		if s != string(b) {
+			if err := os.WriteFile(status, []byte(s), 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Guest chown from installd does not stick for these files
+	// (sudoers stayed uid 501 on device though prep ran), so record
+	// root ownership host-side in the owner xattr ikernel reads
+	// (kernel/darwin.cpp kOwnerAttr, uid+gid little-endian).
+	for _, rel := range []string{
+		"usr/bin/sudo", "usr/bin/su", "usr/bin/login",
+		"etc/sudo.conf", "etc/sudoers",
+		"usr/lib/libpam.2.dylib", "usr/lib/pam",
+		"usr/lib/pam/pam_deny.so", "usr/lib/pam/pam_group.so",
+		"usr/lib/pam/pam_launchd.so", "usr/lib/pam/pam_nologin.so",
+		"usr/lib/pam/pam_permit.so", "usr/lib/pam/pam_rootok.so",
+		"usr/lib/pam/pam_sacl.so", "usr/lib/pam/pam_self.so",
+		"usr/lib/pam/pam_unix.so", "usr/lib/pam/pam_uwtmp.so",
+	} {
+		path := filepath.Join(root, "private/var/jb", rel)
+		if _, err := os.Stat(path); err == nil {
+			_ = syscall.Setxattr(path, "user.idroid.owner",
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0}, 0)
+		}
+	}
+	// libpam looks in /etc/pam.d, which the firmware does not carry:
+	// su answers "pam_start: System error" and login(1) exits silently
+	// once setuid exec works. Seed service files with relative module
+	// paths into the bootstrap.
+	pamd := filepath.Join(etc, "pam.d")
+	if err := os.MkdirAll(pamd, 0o755); err != nil {
+		return err
+	}
+	const pam = "/var/jb/usr/lib/pam/"
+	for file, body := range map[string]string{
+		"login": "auth required " + pam + "pam_unix.so\n" +
+			"account required " + pam + "pam_unix.so\n" +
+			"password required " + pam + "pam_unix.so\n" +
+			"",
+		"su": "auth sufficient " + pam + "pam_rootok.so no_warn\n" +
+			"auth required " + pam + "pam_unix.so\n" +
+			"account required " + pam + "pam_unix.so no_check_shell\n" +
+			"password required " + pam + "pam_unix.so\n" +
+			"",
+		"sudo": "auth required " + pam + "pam_unix.so\n" +
+			"account required " + pam + "pam_unix.so\n" +
+			"password required " + pam + "pam_unix.so\n" +
+			"",
+		"passwd": "password required " + pam + "pam_unix.so\n",
+		"other": "auth required " + pam + "pam_deny.so\n" +
+			"account required " + pam + "pam_deny.so\n" +
+			"password required " + pam + "pam_deny.so\n" +
+			"session required " + pam + "pam_deny.so\n",
+	} {
+		path := filepath.Join(pamd, file)
+		if b, _ := os.ReadFile(path); string(b) != body {
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	// login(1) authenticates through OpenDirectory, not /etc/passwd: seed
+	// Procursus login(1) reads /var/jb/etc, where root is locked ("!") and
+	// mobile has an unknown hash: seed the same accounts there too.
+	jbetc := filepath.Join(root, "private/var/jb/etc")
+	if _, err := os.Stat(jbetc); err == nil {
+		for file, lines := range map[string][]string{
+			"passwd": {
+				"root:*:0:0:System Administrator:/var/root:/var/jb/bin/zsh",
+				"mobile:*:501:501:Mobile User:/var/mobile:/var/jb/bin/zsh",
+			},
+			"master.passwd": {
+				"root:/smx7MYTQIi2M:0:0::0:0:System Administrator:/var/root:/var/jb/bin/zsh",
+				"mobile:/smx7MYTQIi2M:501:501::0:0:Mobile User:/var/mobile:/var/jb/bin/zsh",
+			},
+			"group": {"wheel:*:0:root", "mobile:*:501:"},
+			"shells": {"/var/jb/bin/zsh", "/var/jb/bin/bash", "/var/jb/bin/sh"},
+		} {
+			path := filepath.Join(jbetc, file)
+			b, _ := os.ReadFile(path)
+			var existing []string
+			if len(b) > 0 {
+				existing = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+			}
+			for _, line := range lines {
+				key := line
+				if i := strings.IndexByte(line, ':'); i >= 0 {
+					key = line[:i+1]
+				}
+				replaced := false
+				for j, old := range existing {
+					if old == line || (strings.HasSuffix(key, ":") && strings.HasPrefix(old, key)) {
+						existing[j] = line
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					existing = append(existing, line)
+				}
+			}
+			s := strings.Join(existing, "\n") + "\n"
+			if s != string(b) {
+				if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// dslocal records for root/mobile with the traditional jailbreak
+	// password "alpine", mirroring the macOS darwin user provisioning.
+	if err := os.MkdirAll(filepath.Join(v, "db/dslocal/nodes/Default/users"), 0o755); err != nil {
+		return err
+	}
+	accountPolicy := []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+		"<plist version=\"1.0\">\n<dict>\n" +
+		"\t<key>failedLoginCount</key>\n\t<integer>0</integer>\n" +
+		"\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n" +
+		"</dict>\n</plist>\n")
+	for _, acct := range []struct{ name, uid, gid, home, real, guid string }{
+		{"root", "0", "0", "/var/root", "System Administrator", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"},
+		{"mobile", "501", "501", "/var/mobile", "Mobile User", "DAC00501-0000-4000-8000-000000000501"},
+	} {
+		salt := sha256.Sum256([]byte("idroid-ios-" + acct.name + "-" + acct.uid))
+		const iterations = 40000
+		entropy := pbkdf2SHA512([]byte("alpine"), salt[:], iterations, 128)
+		shadowBytes, err := plist.Marshal(map[string]any{
+			"SALTED-SHA512-PBKDF2": map[string]any{
+				"entropy":    entropy,
+				"iterations": iterations,
+				"salt":       salt[:],
+			},
+		}, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		rec := map[string]any{
+			"name":     []string{acct.name},
+			"realname": []string{acct.real},
+			"uid":      []string{acct.uid},
+			"gid":      []string{acct.gid},
+			"home":     []string{acct.home},
+			"shell":    []string{"/var/jb/bin/zsh"},
+			"passwd":   []string{"********"},
+			"authentication_authority": []string{
+				";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+			},
+			"generateduid":          []string{acct.guid},
+			"record_daemon_version": []string{"10070000"},
+			"ShadowHashData":        [][]byte{shadowBytes},
+			"accountPolicyData":     [][]byte{accountPolicy},
+		}
+		p := filepath.Join(v, "db/dslocal/nodes/Default/users/"+acct.name+".plist")
+		// Written every boot, not only when missing, so a record seeded
+		// by an earlier incomplete version is replaced. This also resets
+		// the password to "alpine" on every boot.
+		if err := writePlist(p, rec); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o600)
+	}
+	return nil
 }

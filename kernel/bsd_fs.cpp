@@ -714,7 +714,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   const proc::Cred& cr = proc::cred();
   d::apply_guest_mode(st, host_path, fd, follow);
   const bool is_link = S_ISLNK(st.st_mode);
-  const bool root = cr.euid == 0;
+  const bool root = cr.euid == 0 || d::is_rootless_jb(host_path, fd);
   const bool owner = root || is_link || st.st_uid == cr.euid;
   // Any time for the owner; for the others only the current one (utimes(NULL), which
   // libsystem marks with FSOPT_UTIMES_NULL), and only on a file they may write.
@@ -815,6 +815,57 @@ int32_t volume_dev(int fd) {
   if (n <= 0) return -1;
   host_path[n] = 0;
   return volume_dev(host_path);
+}
+
+// Android refuses hard links in an app's own data directory (SELinux: no file:link on
+// app_data_file), so link(2) inside /var/jb answers EACCES. dpkg keeps its database that
+// way: it backs status up as status-old and, before replacing a packaged file, links the
+// old one aside. Copy the bytes instead: for both uses a copy of the file is what was
+// wanted, and the package database never notices the difference.
+int link_by_copy(const char* src, const char* dst) {
+  struct stat st;
+  if (lstat(src, &st) != 0) return d::err(errno);
+  if (!S_ISREG(st.st_mode)) return d::EPERM_;
+  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (in < 0) return d::err(errno);
+  int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (out < 0) {
+    int e2 = d::err(errno);
+    close(in);
+    return e2;
+  }
+  char buf[65536];
+  int error = 0;
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      error = d::err(errno);
+      break;
+    }
+    if (n == 0) break;
+    for (ssize_t w = 0; w < n;) {
+      ssize_t k = write(out, buf + w, n - w);
+      if (k < 0) {
+        if (errno == EINTR) continue;
+        error = d::err(errno);
+        break;
+      }
+      w += k;
+    }
+    if (error) break;
+  }
+  close(in);
+  if (close(out) != 0 && !error) error = d::err(errno);
+  if (error) {
+    unlink(dst);
+    return error;
+  }
+  if (int e3 = d::set_guest_mode(dst, -1, st.st_mode & 07777)) {
+    unlink(dst);
+    return e3;
+  }
+  return 0;
 }
 
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
@@ -923,7 +974,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
-        e = path::link_fallback(hp, hp2, errno);
+        int e0 = errno;
+        e = path::link_fallback(hp, hp2, e0);
+        if (e && (e0 == EACCES || e0 == EPERM) && d::is_rootless_jb(hp2)) e = link_by_copy(hp, hp2);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
       return true;
@@ -964,7 +1017,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       d::apply_guest_mode(st, fd >= 0 ? nullptr : hp, fd, follow);
       int k = n == B_fchownat ? 2 : 1;
       uint32_t uid = static_cast<uint32_t>(a[k]), gid = static_cast<uint32_t>(a[k + 1]);
-      if (proc::cred().euid != 0 && ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
+      if (proc::cred().euid != 0 && !d::is_rootless_jb(hp, fd) &&
+          ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }

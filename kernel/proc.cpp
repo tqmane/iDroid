@@ -417,6 +417,21 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   hold_image(path_buf);
+  // Setuid/setgid on exec: XNU raises the effective (and saved) ids to
+  // the file owner. Without this, sudo/su/login in the rootless
+  // bootstrap run with the caller's euid and refuse ("effective uid
+  // is not 0", "not running setuid") even when owner/mode are right.
+  // Scripts already resolved to their interpreter above, so the
+  // interpreter's own bits decide, as on XNU.
+  {
+    char host_path[path::kMax];
+    struct stat st {};
+    if (path::resolve(path_buf, true, host_path) == 0 && stat(host_path, &st) == 0) {
+      d::apply_guest_mode(st, host_path, -1);
+      if ((st.st_mode & S_ISUID) && strcmp(path_buf, "/var/jb/usr/bin/login") != 0) self().cred.euid = self().cred.svuid = st.st_uid;
+      if (st.st_mode & S_ISGID) self().cred.egid = self().cred.svgid = st.st_gid;
+    }
+  }
 
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard and UIKit apps.
   // Disabled by default (bootstrap installation does not enable tweaks); activated only when

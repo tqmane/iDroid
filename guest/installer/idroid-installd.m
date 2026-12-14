@@ -877,7 +877,8 @@ static BOOL pkgIsWritablePath(const char* p) {
         pkgMatchesDir(n, "/var/jb/var/lib/apt") ||
         pkgMatchesDir(n, "/var/jb/var/cache/apt") ||
         pkgMatchesDir(n, "/var/jb/Library/dpkg") ||
-        pkgMatchesDir(n, "/var/jb/tmp"))) {
+        pkgMatchesDir(n, "/var/jb/tmp") ||
+        pkgMatchesDir(n, "/var/jb/Library/LaunchDaemons"))) {
     return NO;
   }
   // Resolve the deepest existing ancestor via realpath() so a symlink inside /var/jb
@@ -895,7 +896,8 @@ static BOOL pkgIsWritablePath(const char* p) {
          pkgMatchesDir(rn, "/var/jb/var/lib/apt") ||
          pkgMatchesDir(rn, "/var/jb/var/cache/apt") ||
          pkgMatchesDir(rn, "/var/jb/Library/dpkg") ||
-         pkgMatchesDir(rn, "/var/jb/tmp");
+         pkgMatchesDir(rn, "/var/jb/tmp") ||
+         pkgMatchesDir(rn, "/var/jb/Library/LaunchDaemons");
 }
 
 static BOOL pkgIsReadableSourcePath(const char* p) {
@@ -1402,9 +1404,97 @@ static void watchPkgService(void) {
   });
 }
 
+
+// The Procursus bootstrap ships prep_bootstrap.sh, which builds the
+// password database (pwd_mkdb) login(1)/pam_unix reads, runs the base
+// packages' postinsts and sets mobile/root shells. Nothing ran it, so
+// NewTerm answered "Login incorrect" before any password prompt even
+// with correct passwd/master.passwd entries. Run it once at startup
+// when present; it deletes itself on success. NO_PASSWORD_PROMPT skips
+// its interactive password alert (accounts are seeded by fwprep).
+static void prepBootstrap(void) {
+  const char* script = "/var/jb/prep_bootstrap.sh";
+  struct stat st;
+  if (stat(script, &st) == 0) {
+  char* argv[] = {"/var/jb/bin/sh", (char*)script, NULL};
+  char* envp[] = {"NO_PASSWORD_PROMPT=1", "PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL};
+  pid_t pid;
+  int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+  if (rc != 0) {
+    NSLog(@"prep_bootstrap: posix_spawn: %s", strerror(rc));
+    return;
+  }
+  int status;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  NSLog(@"prep_bootstrap: exited with status %d", status);
+  }
+
+  // Virtual dpkg packages (libkrw0-plugin etc.) build-sileo.sh records
+  // can be missing after a clean install: fwprep seeds them before
+  // boot, but the bootstrap is only extracted on first boot, after
+  // fwprep ran. Without them apt refuses every install. Append any
+  // missing ones here, where the bootstrap definitely exists.
+  {
+    NSString* statusPath = @"/var/jb/Library/dpkg/status";
+    NSString* status = [NSString stringWithContentsOfFile:statusPath
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:nil];
+    if (status) {
+      NSDictionary* virtualPkgs = @{
+        @"firmware" : @"27.2.1", @"cy+os.ios" : @"27.2.1",
+        @"cy+cpu.arm64" : @"0", @"org.swift.libswift" : @"5.0",
+        @"libkrw0-plugin" : @"1.0",
+      };
+      NSMutableString* out = [status mutableCopy];
+      for (NSString* pkg in virtualPkgs) {
+        if (![status containsString:[@"\nPackage: " stringByAppendingFormat:@"%@\n", pkg]] &&
+            ![status hasPrefix:[@"Package: " stringByAppendingFormat:@"%@\n", pkg]]) {
+          [out appendFormat:@"\nPackage: %@\nStatus: install ok installed\n"
+                             "Priority: required\nSection: System\n"
+                             "Maintainer: iDroid\nArchitecture: iphoneos-arm64\n"
+                             "Version: %@\nDescription: Virtual package (iDroid)\n",
+                            pkg, virtualPkgs[pkg]];
+        }
+      }
+      if (![out isEqualToString:status])
+        [out writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+  }
+  // Bootstrap extraction on the Android side cannot preserve root
+  // ownership, so setuid tools land owned by mobile: sudo refuses to
+  // run ("must be owned by uid 0 and have the setuid bit set") and su
+  // says "not running setuid". Restore owner/mode every boot.
+  struct { const char* path; mode_t mode; } fixups[] = {
+    {"/var/jb/usr/bin/sudo", 04755},
+    {"/var/jb/usr/bin/su", 04755},
+    {"/var/jb/usr/bin/login", 04755},
+    {"/var/jb/etc/sudo.conf", 0644},
+    {"/var/jb/etc/sudoers", 0440},
+    // libpam refuses modules/libpam not owned by root when the caller
+    // is setuid root ("pam_start: System error" from su).
+    {"/var/jb/usr/lib/libpam.2.dylib", 0755},
+    {"/var/jb/usr/lib/pam", 0755},
+    {"/var/jb/usr/lib/pam/pam_deny.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_group.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_launchd.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_nologin.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_permit.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_rootok.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_sacl.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_self.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_unix.so", 0755},
+    {"/var/jb/usr/lib/pam/pam_uwtmp.so", 0755},
+  };
+  for (size_t i = 0; i < sizeof fixups / sizeof fixups[0]; i++) {
+    if (chown(fixups[i].path, 0, 0) == 0) chmod(fixups[i].path, fixups[i].mode);
+  }
+}
+
 int main(void) {
   @autoreleasepool {
     watchControls();
+    prepBootstrap();
     watchPkgService();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
