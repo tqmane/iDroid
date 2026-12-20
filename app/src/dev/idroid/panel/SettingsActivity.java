@@ -825,6 +825,11 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_device, grey);
         }
         if (current == Device.MAC) {
+            if (current.installed(this)) {
+                indexSetting(R.string.settings_mac_account,
+                        "macos password login sudo admin darwin system settings パスワード ログイン 管理者 設定 密码 登录 管理员",
+                        Page.DEVICE, R.drawable.ic_ui_home_device, grey);
+            }
             MacDesktop.Config macCfg = MacDesktopPrefs.load(this);
             boolean macSetupVisible = !macCfg.setupDone || showDesktopSetup;
             indexSetting(R.string.mac_desktop_title,
@@ -1054,10 +1059,13 @@ public final class SettingsActivity extends Activity {
         // APPS
         if (current == Device.MAC) {
             indexSetting(R.string.mac_dmg,
-                    "mac dmg disk image extract apps hfs apfs 安装 应用 解包 提取 磁盘映像", Page.APPS,
+                    "mac dmg zip disk image archive extract apps xcode hfs apfs 安装 应用 解包 提取 磁盘映像 展開", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
             indexSetting(R.string.files_mac_downloads,
                     "mac downloads files finder 文件 下载 访达 传输", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.folder_title,
+                    "android folder files shared directory volumes 文件 目录 共享 フォルダ", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
         } else if (available(Page.APPS)) {
             indexSetting(R.string.ipa_pick,
@@ -1253,9 +1261,14 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if ((current.ios() && current.installed(this)) || current == Device.WATCH) g = group(null);
+        if (((current.ios() || current == Device.MAC) && current.installed(this)) || current == Device.WATCH)
+            g = group(null);
         if (current.ios() && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
+        if (current == Device.MAC && current.installed(this))
+            row(g, getString(R.string.settings_mac_account),
+                    getString(R.string.settings_mac_account_summary),
+                    v -> showMacAccountDialog());
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
@@ -1654,6 +1667,12 @@ public final class SettingsActivity extends Activity {
                     v -> MacApps.choose(this));
             row(g, getString(R.string.files_mac_downloads), getString(R.string.mac_downloads_detail),
                     v -> MacApps.downloads(this));
+            row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
+                    v -> AndroidFolder.choose(this, current));
+            boolean storageGranted = hasAndroidStorageAccess();
+            row(g, getString(R.string.settings_android_storage),
+                    getString(storageGranted ? R.string.settings_android_storage_on : R.string.settings_android_storage_off),
+                    v -> openAndroidStorageSettings());
             return;
         }
         row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
@@ -2130,6 +2149,60 @@ public final class SettingsActivity extends Activity {
             });
         });
         dialog.show();
+    }
+
+    private void showMacAccountDialog() {
+        if (DownloadService.running() || Installer.busy()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_mac_account)
+                .setMessage(R.string.settings_mac_account_detail)
+                .setNegativeButton(android.R.string.ok, null)
+                .setPositiveButton(R.string.settings_mac_password_reset, (d, w) -> confirmMacPasswordReset())
+                .show();
+    }
+
+    private void confirmMacPasswordReset() {
+        Dialogs.danger(Dialogs.builder(this)
+                .setTitle(R.string.settings_mac_password_reset_title)
+                .setMessage(R.string.settings_mac_password_reset_confirm)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_mac_password_reset, (dialog, which) -> {
+                    final android.content.Context app = getApplicationContext();
+                    final java.io.File tool = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                    final java.io.File macRoot = new java.io.File(Device.MAC.home(app), "root");
+                    final boolean wasRunning = Kernel.panelAnswers(app);
+                    new Thread(() -> {
+                        Kernel.restart(app);
+                        boolean ok = false;
+                        try {
+                            Process p = new ProcessBuilder(tool.getPath(), "mac-password", "-root", macRoot.getPath())
+                                    .redirectErrorStream(true).start();
+                            try (java.io.InputStream in = p.getInputStream()) {
+                                byte[] buf = new byte[512];
+                                while (in.read(buf) >= 0) { }
+                            }
+                            ok = p.waitFor() == 0;
+                        } catch (IOException ignored) {
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        final boolean resetOk = ok;
+                        runOnUiThread(() -> {
+                            android.widget.Toast.makeText(app,
+                                    resetOk ? R.string.settings_mac_password_reset_done
+                                            : R.string.settings_mac_password_reset_failed,
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            if (resetOk && wasRunning && !isFinishing() && !isDestroyed()) {
+                                reopenMainActivityAfterRestart();
+                                finish();
+                            }
+                        });
+                    }, "mac-password-reset").start();
+                }).show());
     }
 
     private void offerSerialRestart(String system) {

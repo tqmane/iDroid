@@ -43,10 +43,16 @@ final class MacApps {
         message(a, R.string.files_mac_downloads, a.getString(R.string.mac_downloads_help));
     }
 
+    static boolean isSupportedArchive(String name) {
+        if (name == null || name.length() <= 4 || name.startsWith(".")) return false;
+        return name.regionMatches(true, name.length() - 4, ".dmg", 0, 4)
+                || name.regionMatches(true, name.length() - 4, ".zip", 0, 4);
+    }
+
     static String[] images(File downloads) {
         if (downloads == null) return null;
         String[] names = downloads.list((dir, name) ->
-                !name.startsWith(".") && name.regionMatches(true, name.length() - 4, ".dmg", 0, 4)
+                isSupportedArchive(name)
                 && Files.isRegularFile(new File(dir, name).toPath(), LinkOption.NOFOLLOW_LINKS));
         if (names != null) Arrays.sort(names, String.CASE_INSENSITIVE_ORDER);
         return names;

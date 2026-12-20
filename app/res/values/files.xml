@@ -6,10 +6,10 @@
     <string name="files_mac_downloads_summary">The Downloads folder in Finder</string>
     <string name="mac_downloads_detail">Open Downloads in Android Files to move files between Android and Finder</string>
     <string name="mac_downloads_help">After setting up macOS, open the location list in Android Files and choose Mac Downloads.</string>
-    <string name="mac_dmg">Extract apps from a DMG</string>
-    <string name="mac_dmg_detail">Choose a disk image in Mac Downloads. Apps go into a new folder beside the image.</string>
-    <string name="mac_dmg_pick">Choose an image to extract. Apps will stay in Downloads until you move or open them in Finder.</string>
-    <string name="mac_dmg_none">Save a .dmg file in Downloads on the Mac, or copy one to Mac Downloads in Android Files.</string>
+    <string name="mac_dmg">Extract apps from a DMG or ZIP</string>
+    <string name="mac_dmg_detail">Choose a .dmg or .zip archive in Mac Downloads. Apps go into a new folder beside it.</string>
+    <string name="mac_dmg_pick">Choose an archive to extract. Apps will stay in Downloads until you move or open them in Finder.</string>
+    <string name="mac_dmg_none">Save a .dmg or .zip file in Downloads on the Mac, or copy one to Mac Downloads in Android Files.</string>
     <string name="mac_dmg_busy">A disk image is being extracted. Try again when it is done.</string>
     <string name="mac_dmg_working">Extracting apps from %1$s…</string>
     <string name="mac_dmg_done">Open Downloads › %1$s in Finder and double-click an app to open it.</string>

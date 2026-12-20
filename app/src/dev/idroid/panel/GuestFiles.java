@@ -51,6 +51,7 @@ final class GuestFiles {
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            appCryptex(c, root, device);
             ensureAndroidStorageMountPoints(root, device);
             daemonJobs(c, root, false, null);
             timeZone(root, device);
@@ -216,12 +217,17 @@ final class GuestFiles {
     private static void appCryptex(Context c, File root, Device device) {
         String member = device.appCryptex();
         if (member == null) return;
-        File appRoot = new File(root, "private/preboot/Cryptexes/App");
+        boolean mac = device == Device.MAC;
+        String sentinel = mac
+                ? "System/Applications/Safari.app/Contents/Info.plist"
+                : "usr/libexec/AuthenticationServicesAgent";
+        File appRoot = new File(root, mac ? "System/Volumes/Preboot/Cryptexes/App" : "private/preboot/Cryptexes/App");
         File cryptexesDir = appRoot.getParentFile();
         File backfillDir = new File(cryptexesDir, ".app-backfill");
         File staging = new File(cryptexesDir, "App.new");
         File old = new File(cryptexesDir, "App.old");
-        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+        if (new File(appRoot, sentinel).isFile()) {
+            if (mac) ensureMacSafariLinks(root);
             cancelAppCryptexBackfill(root);
             FirmwareInstall.deleteTree(backfillDir);
             FirmwareInstall.deleteTree(staging);
@@ -280,7 +286,7 @@ final class GuestFiles {
                 Log.w(TAG, "App cryptex extraction timed out");
                 return;
             }
-            if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+            if (p.exitValue() != 0 || !new File(staging, sentinel).isFile()) {
                 Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
                 if (fromBackfill && !isLowSpaceExtractionFailure(c, home, extractLog)) stagedDmg.delete();
                 return;
@@ -296,6 +302,7 @@ final class GuestFiles {
                 if (old.exists()) old.renameTo(appRoot);
                 return;
             }
+            if (mac) ensureMacSafariLinks(root);
             FirmwareInstall.deleteTree(backfillDir);
             Log.i(TAG, "installed App cryptex into " + appRoot);
         } catch (IOException e) {
@@ -305,6 +312,38 @@ final class GuestFiles {
         } finally {
             FirmwareInstall.deleteTree(staging);
             FirmwareInstall.deleteTree(old);
+        }
+    }
+
+    private static void ensureMacSafariLinks(File root) {
+        for (String d : new String[] {
+                "System/Volumes",
+                "System/Volumes/Preboot",
+                "System/Volumes/Preboot/Cryptexes",
+                "System/Volumes/Preboot/Cryptexes/App"
+        }) {
+            File dir = new File(root, d);
+            if (dir.isDirectory()) chmodBestEffort(dir, 0755);
+        }
+        File cryptexDir = new File(root, "System/Cryptexes");
+        cryptexDir.mkdirs();
+        chmodBestEffort(cryptexDir, 0755);
+        File appLink = new File(cryptexDir, "App");
+        if (!java.nio.file.Files.exists(appLink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                android.system.Os.symlink("../Volumes/Preboot/Cryptexes/App", appLink.getPath());
+            } catch (android.system.ErrnoException ignored) {
+            }
+        }
+        File appsDir = new File(root, "Applications");
+        appsDir.mkdirs();
+        chmodBestEffort(appsDir, 0755);
+        File safariLink = new File(appsDir, "Safari.app");
+        if (!java.nio.file.Files.exists(safariLink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                android.system.Os.symlink("../System/Cryptexes/App/System/Applications/Safari.app", safariLink.getPath());
+            } catch (android.system.ErrnoException ignored) {
+            }
         }
     }
 

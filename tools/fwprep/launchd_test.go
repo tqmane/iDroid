@@ -4103,3 +4103,182 @@ func TestAppCryptexJobsPrunedWhenAbsentAndRestoredWhenPresent(t *testing.T) {
 		t.Error("webpushd was not pruned again after App cryptex removal")
 	}
 }
+
+func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
+	root := t.TempDir()
+	// Mark as a macOS root (System/Volumes/Data + System/Library/Templates/Data).
+	for _, d := range []string{
+		"System/Volumes/Data",
+		"System/Library/Templates/Data",
+		"System/Library/xpc",
+		"System/Library/CoreServices",
+		"System/Applications/Apps.app",
+		"System/Applications/Utilities/Terminal.app",
+		"usr/bin",
+		"usr/libexec",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{
+		"usr/bin/sudo",
+		"System/Library/PrivateFrameworks/SoftwareUpdate.framework/Resources/suhelperd",
+		"usr/sbin/systemkeychain",
+	} {
+		p := filepath.Join(root, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), map[string]any{"ProductName": "macOS"}); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	initialJobs := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.suhelperd.plist": map[string]any{
+				"Label":        "com.apple.suhelperd",
+				"Program":      "/System/Library/PrivateFrameworks/SoftwareUpdate.framework/Resources/suhelperd",
+				"MachServices": map[string]any{"com.apple.suhelperd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.systemkeychain.plist": map[string]any{
+				"Label":   "com.apple.systemkeychain",
+				"Program": "/usr/sbin/systemkeychain",
+			},
+			"/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist": map[string]any{
+				"Label":   "com.apple.SafariLaunchAgent",
+				"Program": "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/SafariLaunchAgent",
+			},
+		},
+		"SystemLibraryTreeState": map[string]any{
+			"AssetCache": map[string]any{
+				"_serviceBundles": []any{
+					map[string]any{"_infoPlist": map[string]any{"CFBundleIdentifier": "com.apple.AssetCacheLocatorService"}},
+				},
+			},
+		},
+	}
+	if err := writePlist(cachePath, initialJobs); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial prune without App Cryptex: suhelperd & systemkeychain kept on demand,
+	// AssetCacheLocatorService dropped, SafariLaunchAgent omitted until App Cryptex arrives.
+	if err := ensureMacApplicationsLinks(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	raw, _ := os.ReadFile(cachePath)
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	if lds["/System/Library/LaunchDaemons/com.apple.suhelperd.plist"] == nil {
+		t.Fatal("suhelperd must stay enabled on demand for Command Line Tools / softwareupdate")
+	}
+	if lds["/System/Library/LaunchDaemons/com.apple.systemkeychain.plist"] == nil {
+		t.Fatal("systemkeychain must stay enabled on demand")
+	}
+	if lds["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] != nil {
+		t.Fatal("SafariLaunchAgent should be omitted while App Cryptex is absent")
+	}
+	tree := doc["SystemLibraryTreeState"].(map[string]any)["AssetCache"].(map[string]any)
+	if len(tree["_serviceBundles"].([]any)) != 0 {
+		t.Fatalf("AssetCacheLocatorService was not dropped: %#v", tree)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "Applications/Utilities/Terminal.app")); err != nil {
+		t.Fatalf("Terminal.app link missing in /Applications/Utilities: %v", err)
+	}
+
+	// 2. Simulate App Cryptex backfill: ensureMacApplicationsLinks + refreshMacLaunchd
+	// automatically creates /Applications/Safari.app and restores SafariLaunchAgent from .orig!
+	safariDir := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS")
+	if err := os.MkdirAll(safariDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(safariDir, "../Info.plist"), []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(safariDir, "SafariLaunchAgent"), []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacApplicationsLinks(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Applications/Safari.app/Contents/Info.plist")); err != nil {
+		t.Fatalf("/Applications/Safari.app did not resolve to Safari Info.plist: %v", err)
+	}
+	raw, _ = os.ReadFile(cachePath)
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] == nil {
+		t.Fatal("SafariLaunchAgent was not restored after App Cryptex backfill")
+	}
+
+	// 3. Password repair & explicit reset + admin / _developer groups.
+	if err := refreshMacDarwinShadowHash(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacAdminGroup(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacDeveloperGroup(root); err != nil {
+		t.Fatal(err)
+	}
+	devRaw, err := os.ReadFile(filepath.Join(root, "private/var/db/dslocal/nodes/Default/groups/_developer.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var devGroup map[string]any
+	if _, err := plist.Unmarshal(devRaw, &devGroup); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(macPlistStrings(devGroup["users"]), []string{"darwin"}) {
+		t.Fatalf("_developer users = %#v", devGroup["users"])
+	}
+	// Simulate user changing password to "custom123": refreshMacDarwinShadowHash preserves it,
+	// while resetMacDarwinPassword restores "darwin".
+	salt := []byte("custom-salt-1234")
+	entropy := pbkdf2SHA512([]byte("custom123"), salt, 1000, 64)
+	customBlob, _ := plist.Marshal(map[string]any{
+		"SALTED-SHA512-PBKDF2": map[string]any{"entropy": entropy, "iterations": 1000, "salt": salt},
+	}, plist.BinaryFormat)
+	darwinPlist := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+	var userRec map[string]any
+	uRaw, _ := os.ReadFile(darwinPlist)
+	_, _ = plist.Unmarshal(uRaw, &userRec)
+	userRec["ShadowHashData"] = [][]byte{customBlob}
+	if err := writePlist(darwinPlist, userRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacDarwinShadowHash(root); err != nil {
+		t.Fatal(err)
+	}
+	uRaw, _ = os.ReadFile(darwinPlist)
+	userRec = nil
+	_, _ = plist.Unmarshal(uRaw, &userRec)
+	if !macUserMatchesPassword(userRec, "custom123") {
+		t.Fatal("refreshMacDarwinShadowHash clobbered valid user-changed password")
+	}
+	if err := resetMacDarwinPassword(root); err != nil {
+		t.Fatal(err)
+	}
+	uRaw, _ = os.ReadFile(darwinPlist)
+	userRec = nil
+	_, _ = plist.Unmarshal(uRaw, &userRec)
+	if !macUserMatchesPassword(userRec, "darwin") {
+		t.Fatal("resetMacDarwinPassword did not restore password to darwin")
+	}
+}

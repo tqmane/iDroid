@@ -275,6 +275,14 @@
     <string name="settings_serial_restart">今すぐ %1$s を再起動しますか？</string>
     <string name="settings_serial_restart_detail">新しいシリアル番号は次回の起動時に適用されます。%1$s を再起動すると、実行中のセッションは終了します。</string>
     <string name="settings_serial_restart_now">再起動</string>
+    <string name="settings_mac_account">macOS ログインと管理者パスワード</string>
+    <string name="settings_mac_account_summary">ユーザー: darwin · 初期パスワード: darwin</string>
+    <string name="settings_mac_account_detail">macOS は管理者アカウント「darwin」（初期パスワード「darwin」）で構成されています。システム設定（設定アプリ）、sudo、Xcode Command Line Tools、Homebrew などでパスワードを求められた場合は「darwin」を入力してください。</string>
+    <string name="settings_mac_password_reset">パスワードを darwin にリセット</string>
+    <string name="settings_mac_password_reset_title">macOS のパスワードをリセットしますか？</string>
+    <string name="settings_mac_password_reset_confirm">管理者「darwin」のパスワードを「darwin」に戻します（macOS が起動中の場合は一度再起動します）。</string>
+    <string name="settings_mac_password_reset_done">macOS のパスワードを「darwin」にリセットしました。</string>
+    <string name="settings_mac_password_reset_failed">macOS のパスワードをリセットできませんでした。</string>
     <string name="settings_device_busy">ファームウェアのダウンロードまたはインストールが進行中です。一時停止するか完了をお待ちください。</string>
     <string name="settings_delete_system">システムを削除</string>
     <string name="settings_delete_system_detail">インストール済みシステムが使っているストレージを解放します</string>

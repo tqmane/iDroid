@@ -275,6 +275,14 @@
     <string name="settings_serial_restart">Restart %1$s now?</string>
     <string name="settings_serial_restart_detail">The new serial number takes effect on the next boot. Restarting %1$s powers off the running session.</string>
     <string name="settings_serial_restart_now">Restart</string>
+    <string name="settings_mac_account">macOS login &amp; administrator</string>
+    <string name="settings_mac_account_summary">User: darwin · Initial password: darwin</string>
+    <string name="settings_mac_account_detail">macOS signs in as administrator “darwin” with initial password “darwin”. Enter “darwin” whenever System Settings, sudo, Command Line Tools, or Homebrew asks for an administrator password.</string>
+    <string name="settings_mac_password_reset">Reset password to darwin</string>
+    <string name="settings_mac_password_reset_title">Reset macOS password?</string>
+    <string name="settings_mac_password_reset_confirm">Restores the password for administrator “darwin” back to “darwin” and restarts macOS if it is running.</string>
+    <string name="settings_mac_password_reset_done">macOS password reset to “darwin”.</string>
+    <string name="settings_mac_password_reset_failed">Could not reset the macOS password.</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
     <string name="settings_delete_system">Delete a system</string>
     <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
