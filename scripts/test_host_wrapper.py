@@ -98,6 +98,7 @@ EXPECTED_HOST_ORDER = [
     "coalitionpolicytest",
     "systemeventtest",
     "diskimagetest",
+    "dirstatstest",
     "methodreplytest",
     "mmaptailtest",
     "workqueue_pending",
@@ -106,6 +107,7 @@ EXPECTED_HOST_ORDER = [
     "fseventsidtest",
     "vmfixedclaimtest",
     "qosnicetest",
+    "stacklayouttest",
     "workqtest",
     "locktest",
 ]

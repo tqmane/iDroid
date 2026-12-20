@@ -4290,3 +4290,31 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 		t.Fatal("resetMacDarwinPassword did not restore password to darwin")
 	}
 }
+
+func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist": map[string]any{
+				"Label":                   "com.apple.spaceattributiond",
+				"MachServices":            map[string]any{"com.apple.spaceattributiond": true},
+				"_LimitLoadToDeviceTree":  []any{"filesystems:e-apfs"},
+				"LaunchEvents":            map[string]any{"com.apple.bg.system.task": map[string]any{}},
+			},
+			"/System/Library/LaunchDaemons/com.apple.otherd.plist": map[string]any{
+				"Label":                  "com.apple.otherd",
+				"MachServices":           map[string]any{"com.apple.otherd": true},
+				"_LimitLoadToDeviceTree": []any{"filesystems:e-apfs"},
+			},
+		},
+	}
+	pruneLaunchdDocFor(doc, false)
+	daemons := doc["LaunchDaemons"].(map[string]any)
+	sa := daemons["/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist"].(map[string]any)
+	if _, ok := sa["_LimitLoadToDeviceTree"]; ok {
+		t.Fatalf("spaceattributiond still has _LimitLoadToDeviceTree: %#v", sa)
+	}
+	other := daemons["/System/Library/LaunchDaemons/com.apple.otherd.plist"].(map[string]any)
+	if _, ok := other["_LimitLoadToDeviceTree"]; !ok {
+		t.Fatalf("unrelated daemon lost _LimitLoadToDeviceTree: %#v", other)
+	}
+}

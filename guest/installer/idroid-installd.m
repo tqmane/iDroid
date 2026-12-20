@@ -122,6 +122,7 @@ static dispatch_queue_t orientationLockQueue(void) {
 static BOOL gSpringBoardReady = NO;
 static volatile int gBootScanReady = 0;
 static int gLastOrientationLock = -1;
+static BOOL gBootOrientationPending;
 
 static void wakeInstallerLoop(char token) {
   NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
@@ -1071,8 +1072,15 @@ static void runAction(char command) {
   if (command == 'R' || command == 'r') {
     const char *what = command == 'R' ? "lock" : "unlock";
     dispatch_async(orientationLockQueue(), ^{
+      BOOL boot = gBootOrientationPending;
+      gBootOrientationPending = NO;
       // The state after the command, changed or not: Android waits for it.
       int locked = runOrientationHelper(what);
+      // At Home Screen startup the first AX connection can still report unlocked
+      // after the setter and all its polls (#3727). Try once on a fresh connection
+      // before publishing that as a Control Center unlock. An initial unlock
+      // (including the iPad lift) consumes the opportunity too.
+      if (boot && command == 'R' && locked == 0) locked = runOrientationHelper(what);
       if (locked >= 0) reportOrientationLock(locked == 1);
     });
     return;
@@ -2162,6 +2170,8 @@ int main(int argc, char **argv) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }
   @autoreleasepool {
+    // The app removes the marker before boot, but not on a daemon restart.
+    gBootOrientationPending = access(kHomeReady, F_OK) != 0 && errno == ENOENT;
     watchControls();
     watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned

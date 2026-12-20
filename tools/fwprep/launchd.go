@@ -801,6 +801,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 			if watch || label != "com.apple.weatherd" {
 				delete(job, "LaunchEvents")
 			}
+			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data
+			// volume; spaceattributiond is the only daemon gated on filesystems:e-apfs, and
+			// without it Settings > General > iPhone Storage fails with "Unable to load app
+			// storage detail".
+			if label == "com.apple.spaceattributiond" {
+				delete(job, "_LimitLoadToDeviceTree")
+			}
 		}
 	}
 	if appex, ok := doc["AppExtensions"].(map[string]any); ok {
@@ -1077,6 +1084,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := seedAirPlayClock(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
+		}
+		if err := seedManagedGlobalPrefs(*root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set managed global preferences: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {

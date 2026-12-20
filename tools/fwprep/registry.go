@@ -297,8 +297,10 @@ var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
-// object storage).
-var removed = map[string]bool{"xART": true}
+// object storage; ane: no Apple Neural Engine driver — MobileGestalt's
+// HasAppleNeuralEngine reads ane-type from IODeviceTree, so omitting it keeps Measure,
+// CoreML, Espresso, and other frameworks off the ANE path).
+var removed = map[string]bool{"xART": true, "ane": true}
 
 func u32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 func u64(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
@@ -494,7 +496,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
 			{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}},
 		children: []*regNode{container}}}
-	services = append(services, physical)
+	blkDev := &regNode{name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain: []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(), children: []*regNode{physical}}
+	services = append(services, blkDev)
 
 	// Input. Touch: the panel's sensor as a generic HID digitizer (an IOHIDEventService the
 	// HID event system in backboardd opens through IOHIDEventServicePlugin). On the phone
@@ -864,11 +869,16 @@ func stylusServiceForDisplay(id *ids, name, displayUUID string) *regNode {
 }
 
 func motionServices(id *ids) []*regNode {
+	fastPath := vDict{
+		{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}
 	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
 		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
-		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
-			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
+		hidService(id, "compassmotion", "Compass Device Motion", 0xFF0C, 0x04, fastPath),
+		// MagSafe-capable accessory compass motion service (0xFF0C/0x08) queried by CLCompass7
+		// on newer iOS builds; shares the host's 9-axis NWU stream via dual fan-out.
+		hidService(id, "compassmotionaccessory", "Accessory Compass Device Motion", 0xFF0C, 0x08, fastPath),
+		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, fastPath),
 		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
 }
 
@@ -1052,21 +1062,21 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "14\n"
+const registryVersion = "17\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.2\n"
+const watchRegistryVersion = "3.4\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-5\n"
+const macRegistryVersion = "mac-6\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-6\n"
+const padRegistryVersion = "pad-8\n"
 
 // And of an iPhone Duo's tree.
-const duoRegistryVersion = "duo-5\n"
+const duoRegistryVersion = "duo-6\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1123,7 +1133,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
