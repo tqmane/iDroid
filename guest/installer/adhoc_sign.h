@@ -37,6 +37,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +109,11 @@ struct AdhocSignInfo {
   const uint8_t* ents_der;
   size_t ents_der_len;
   bool keep_existing_signature;
+#ifdef __cplusplus
+  bool force_resign = false;
+#else
+  bool force_resign;
+#endif
 };
 
 static inline uint32_t adhoc_le32(const uint8_t* p) {
@@ -200,6 +209,12 @@ static inline void adhoc_sha256_block(uint32_t state[8], const uint8_t block[64]
 }
 
 static inline void adhoc_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+#ifdef __APPLE__
+  if (len <= (size_t)UINT32_MAX) {
+    CC_SHA256(data, (CC_LONG)len, out);
+    return;
+  }
+#endif
   uint32_t state[8] = {
       0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
@@ -473,6 +488,43 @@ static inline const struct AdhocPlistVal* adhoc_plist_dict_find(const struct Adh
     if (strcmp(dict->u.dict.entries[i].key, key) == 0) return dict->u.dict.entries[i].val;
   }
   return NULL;
+}
+
+static inline void adhoc_plist_dict_remove(struct AdhocPlistVal* dict, const char* key) {
+  if (!dict || dict->kind != ADHOC_PLIST_DICT || !key) return;
+  for (size_t i = 0; i < dict->u.dict.count; ++i) {
+    if (strcmp(dict->u.dict.entries[i].key, key) == 0) {
+      free(dict->u.dict.entries[i].key);
+      adhoc_plist_free(dict->u.dict.entries[i].val);
+      for (size_t j = i + 1u; j < dict->u.dict.count; ++j) {
+        dict->u.dict.entries[j - 1u] = dict->u.dict.entries[j];
+      }
+      dict->u.dict.count--;
+      return;
+    }
+  }
+}
+
+static inline bool adhoc_plist_arr_contains_str(const struct AdhocPlistVal* arr, const char* s) {
+  if (!arr || arr->kind != ADHOC_PLIST_ARRAY || !s) return false;
+  for (size_t i = 0; i < arr->u.arr.count; ++i) {
+    const struct AdhocPlistVal* it = arr->u.arr.items[i];
+    if (it && it->kind == ADHOC_PLIST_STRING && it->u.s && strcmp(it->u.s, s) == 0) return true;
+  }
+  return false;
+}
+
+static inline bool adhoc_plist_arr_push_unique_str(struct AdhocPlistVal* arr, const char* s) {
+  if (!arr || arr->kind != ADHOC_PLIST_ARRAY || !s) return false;
+  if (adhoc_plist_arr_contains_str(arr, s)) return true;
+  struct AdhocPlistVal* item = adhoc_plist_new(ADHOC_PLIST_STRING, NULL);
+  if (!item) return false;
+  item->u.s = adhoc_strdup_len(s, strlen(s));
+  if (!item->u.s || !adhoc_plist_arr_push(arr, item)) {
+    adhoc_plist_free(item);
+    return false;
+  }
+  return true;
 }
 
 static inline void adhoc_plist_sort(struct AdhocPlistVal* v) {
@@ -1255,13 +1307,16 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
   }
   if (!has_xml && !has_der) return ADHOC_ENTS_USE_CALLER;
 
+  const bool force_resign = info && info->force_resign;
   struct AdhocPlistVal *xml_dict = NULL, *der_dict = NULL, *caller_dict = NULL, *base = NULL;
-  enum AdhocEntsPrep res = ADHOC_ENTS_SKIP;
+  enum AdhocEntsPrep res = force_resign ? ADHOC_ENTS_USE_CALLER : ADHOC_ENTS_SKIP;
   bool caller_ok = false;
-  if (has_der && (!adhoc_plist_parse_der(der_p, der_n, &der_dict) || adhoc_plist_has_keychain(der_dict))) {
-    goto done;
-  }
-  if (has_xml && (!adhoc_plist_parse_xml(xml_p, xml_n, &xml_dict) || adhoc_plist_has_keychain(xml_dict))) {
+  bool der_ok = !has_der || adhoc_plist_parse_der(der_p, der_n, &der_dict);
+  bool xml_ok = !has_xml || adhoc_plist_parse_xml(xml_p, xml_n, &xml_dict);
+  if (!force_resign) {
+    if (!der_ok || (der_dict && adhoc_plist_has_keychain(der_dict))) goto done;
+    if (!xml_ok || (xml_dict && adhoc_plist_has_keychain(xml_dict))) goto done;
+  } else if (!xml_dict && !der_dict) {
     goto done;
   }
 
@@ -1271,7 +1326,9 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
       const char* k = der_dict->u.dict.entries[i].key;
       const struct AdhocPlistVal* existing = adhoc_plist_dict_find(base, k);
       if (existing) {
-        if (!adhoc_plist_equal(existing, der_dict->u.dict.entries[i].val)) goto done;
+        if (!adhoc_plist_equal(existing, der_dict->u.dict.entries[i].val)) {
+          if (!force_resign) goto done;
+        }
       } else {
         struct AdhocPlistVal* clone = adhoc_plist_clone(der_dict->u.dict.entries[i].val);
         if (!clone || !adhoc_plist_dict_put(base, k, clone)) {
@@ -1289,12 +1346,104 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
                      adhoc_plist_parse_der(info->ents_der, info->ents_der_len, &caller_dict));
   if (!caller_ok) goto done;
 
-  for (size_t i = 0; i < caller_dict->u.dict.count; ++i) {
-    struct AdhocPlistVal* clone = adhoc_plist_clone(caller_dict->u.dict.entries[i].val);
-    if (!clone || !adhoc_plist_dict_put(base, caller_dict->u.dict.entries[i].key, clone)) {
-      adhoc_plist_free(clone);
+  if (force_resign) {
+    // Capture the original App Store / developer team prefix before overwriting so additional
+    // keychain-access-groups (e.g. OLDTEAM.com.example.shared) are re-prefixed to info->team_id.
+    char old_team[128] = {0};
+    const struct AdhocPlistVal* old_tid =
+        adhoc_plist_dict_find(base, "com.apple.developer.team-identifier");
+    if (old_tid && old_tid->kind == ADHOC_PLIST_STRING && old_tid->u.s && old_tid->u.s[0]) {
+      snprintf(old_team, sizeof old_team, "%s", old_tid->u.s);
+    } else {
+      const struct AdhocPlistVal* old_aid = adhoc_plist_dict_find(base, "application-identifier");
+      if (old_aid && old_aid->kind == ADHOC_PLIST_STRING && old_aid->u.s) {
+        const char* dot = strchr(old_aid->u.s, '.');
+        if (dot && (size_t)(dot - old_aid->u.s) < sizeof old_team) {
+          memcpy(old_team, old_aid->u.s, (size_t)(dot - old_aid->u.s));
+          old_team[dot - old_aid->u.s] = '\0';
+        }
+      }
+    }
+    const char* new_team = (info && info->team_id && info->team_id[0]) ? info->team_id : "IDROIDAPPS";
+    size_t old_tlen = strlen(old_team);
+
+    const struct AdhocPlistVal* old_kag = adhoc_plist_dict_find(base, "keychain-access-groups");
+    const struct AdhocPlistVal* new_kag = adhoc_plist_dict_find(caller_dict, "keychain-access-groups");
+    struct AdhocPlistVal* merged_kag = NULL;
+    if (old_kag && old_kag->kind == ADHOC_PLIST_ARRAY && new_kag && new_kag->kind == ADHOC_PLIST_ARRAY) {
+      merged_kag = adhoc_plist_new(ADHOC_PLIST_ARRAY, NULL);
+      if (!merged_kag) {
+        res = ADHOC_ENTS_ERROR;
+        goto done;
+      }
+      for (size_t i = 0; i < new_kag->u.arr.count; ++i) {
+        const struct AdhocPlistVal* it = new_kag->u.arr.items[i];
+        if (it && it->kind == ADHOC_PLIST_STRING && it->u.s) {
+          if (!adhoc_plist_arr_push_unique_str(merged_kag, it->u.s)) {
+            adhoc_plist_free(merged_kag);
+            res = ADHOC_ENTS_ERROR;
+            goto done;
+          }
+        }
+      }
+      for (size_t i = 0; i < old_kag->u.arr.count; ++i) {
+        const struct AdhocPlistVal* it = old_kag->u.arr.items[i];
+        if (!it || it->kind != ADHOC_PLIST_STRING || !it->u.s || !it->u.s[0]) continue;
+        const char* gs = it->u.s;
+        if (old_tlen > 0 && strncmp(gs, old_team, old_tlen) == 0 && gs[old_tlen] == '.') {
+          size_t rw_len = strlen(new_team) + strlen(gs + old_tlen) + 1u;
+          char* rw = (char*)malloc(rw_len);
+          if (!rw) {
+            adhoc_plist_free(merged_kag);
+            res = ADHOC_ENTS_ERROR;
+            goto done;
+          }
+          snprintf(rw, rw_len, "%s%s", new_team, gs + old_tlen);
+          bool ok_push = adhoc_plist_arr_push_unique_str(merged_kag, rw);
+          free(rw);
+          if (!ok_push) {
+            adhoc_plist_free(merged_kag);
+            res = ADHOC_ENTS_ERROR;
+            goto done;
+          }
+        } else if (strncmp(gs, "group.", 6) == 0 || strncmp(gs, new_team, strlen(new_team)) == 0) {
+          if (!adhoc_plist_arr_push_unique_str(merged_kag, gs)) {
+            adhoc_plist_free(merged_kag);
+            res = ADHOC_ENTS_ERROR;
+            goto done;
+          }
+        }
+      }
+    }
+
+    // Strip App Store hardware class-protection & TestFlight flags that reject sideloaded files.
+    adhoc_plist_dict_remove(base, "com.apple.developer.default-data-protection");
+    adhoc_plist_dict_remove(base, "beta-reports-active");
+
+    for (size_t i = 0; i < caller_dict->u.dict.count; ++i) {
+      const char* ck = caller_dict->u.dict.entries[i].key;
+      if (merged_kag && strcmp(ck, "keychain-access-groups") == 0) continue;
+      struct AdhocPlistVal* clone = adhoc_plist_clone(caller_dict->u.dict.entries[i].val);
+      if (!clone || !adhoc_plist_dict_put(base, ck, clone)) {
+        adhoc_plist_free(clone);
+        adhoc_plist_free(merged_kag);
+        res = ADHOC_ENTS_ERROR;
+        goto done;
+      }
+    }
+    if (merged_kag && !adhoc_plist_dict_put(base, "keychain-access-groups", merged_kag)) {
+      adhoc_plist_free(merged_kag);
       res = ADHOC_ENTS_ERROR;
       goto done;
+    }
+  } else {
+    for (size_t i = 0; i < caller_dict->u.dict.count; ++i) {
+      struct AdhocPlistVal* clone = adhoc_plist_clone(caller_dict->u.dict.entries[i].val);
+      if (!clone || !adhoc_plist_dict_put(base, caller_dict->u.dict.entries[i].key, clone)) {
+        adhoc_plist_free(clone);
+        res = ADHOC_ENTS_ERROR;
+        goto done;
+      }
     }
   }
   adhoc_plist_sort(base);
@@ -1363,7 +1512,8 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
       old_cs_off = adhoc_le32(slice + off + 8);
       old_cs_size = adhoc_le32(slice + off + 12);
       if (old_cs_size > 0) {
-        if (!want_ents || (info && info->keep_existing_signature)) {
+        if ((info && info->keep_existing_signature) ||
+            (!want_ents && !(info && info->force_resign))) {
           return ADHOC_SIGN_SKIPPED;
         }
       }
@@ -1458,16 +1608,18 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
     uint64_t check_off = adhoc_align_up(copy_len, 16u);
     if (check_off > UINT32_MAX || check_off < max_le_end) return ADHOC_SIGN_SKIPPED;
 
-    enum AdhocEntsPrep prep = adhoc_prepare_resign_entitlements(
-        slice, slice_len, old_cs_off, old_cs_size, info, &merged_xml, &merged_xml_len,
-        &merged_der, &merged_der_len);
-    if (prep == ADHOC_ENTS_SKIP) return ADHOC_SIGN_SKIPPED;
-    if (prep == ADHOC_ENTS_ERROR) return ADHOC_SIGN_ERROR;
-    if (prep == ADHOC_ENTS_USE_MERGED) {
-      use_xml = merged_xml;
-      use_xml_len = merged_xml_len;
-      use_der = merged_der;
-      use_der_len = merged_der_len;
+    if (want_ents) {
+      enum AdhocEntsPrep prep = adhoc_prepare_resign_entitlements(
+          slice, slice_len, old_cs_off, old_cs_size, info, &merged_xml, &merged_xml_len,
+          &merged_der, &merged_der_len);
+      if (prep == ADHOC_ENTS_SKIP) return ADHOC_SIGN_SKIPPED;
+      if (prep == ADHOC_ENTS_ERROR) return ADHOC_SIGN_ERROR;
+      if (prep == ADHOC_ENTS_USE_MERGED) {
+        use_xml = merged_xml;
+        use_xml_len = merged_xml_len;
+        use_der = merged_der;
+        use_der_len = merged_der_len;
+      }
     }
   }
 
@@ -1654,6 +1806,22 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
   // Hash each 16 KiB page of [0, dataoff).
   uint8_t* hash_dst = cd + cd_hash_offset;
+#ifdef __APPLE__
+  if (n_code_slots >= 128u) {
+    const uint32_t kPagesPerTask = 64u;
+    const size_t n_tasks = ((size_t)n_code_slots + kPagesPerTask - 1u) / kPagesPerTask;
+    dispatch_apply(n_tasks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+      uint32_t lo = (uint32_t)(t * kPagesPerTask);
+      uint32_t hi = lo + kPagesPerTask;
+      if (hi > n_code_slots) hi = n_code_slots;
+      for (uint32_t idx = lo; idx < hi; ++idx) {
+        uint64_t start = (uint64_t)idx * ADHOC_PAGE_SIZE;
+        size_t chunk = (size_t)((dataoff - start) < ADHOC_PAGE_SIZE ? (dataoff - start) : ADHOC_PAGE_SIZE);
+        adhoc_sha256(buf + start, chunk, hash_dst + (size_t)idx * ADHOC_CS_HASH_SIZE);
+      }
+    });
+  } else
+#endif
   for (uint32_t i = 0; i < n_code_slots; ++i) {
     uint64_t start = (uint64_t)i * ADHOC_PAGE_SIZE;
     size_t chunk = (size_t)((dataoff - start) < ADHOC_PAGE_SIZE ? (dataoff - start) : ADHOC_PAGE_SIZE);
@@ -1816,25 +1984,63 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return ADHOC_SIGN_ERROR;
 
-  uint8_t magic_bytes[4];
-  if (!adhoc_read_all(fd, magic_bytes, 4u)) {
+  size_t fsize = (size_t)st.st_size;
+  uint8_t hdr[32768];
+  size_t probe = fsize < sizeof hdr ? fsize : sizeof hdr;
+  if (!adhoc_read_all(fd, hdr, probe)) {
     close(fd);
     return ADHOC_SIGN_ERROR;
   }
-  if (adhoc_le32(magic_bytes) != ADHOC_MH_MAGIC_64 &&
-      adhoc_be32(magic_bytes) != ADHOC_FAT_MAGIC_BE) {
+  uint32_t top_magic = adhoc_le32(hdr);
+  if (top_magic != ADHOC_MH_MAGIC_64 && adhoc_be32(hdr) != ADHOC_FAT_MAGIC_BE) {
     close(fd);
     return ADHOC_SIGN_SKIPPED;
   }
+  if (top_magic == ADHOC_MH_MAGIC_64) {
+    uint32_t cputype = adhoc_le32(hdr + 4);
+    uint32_t filetype = adhoc_le32(hdr + 12);
+    uint32_t ncmds = adhoc_le32(hdr + 16);
+    uint32_t sizeofcmds = adhoc_le32(hdr + 20);
+    if (cputype != ADHOC_CPU_TYPE_ARM64 ||
+        (filetype != ADHOC_MH_EXECUTE && filetype != ADHOC_MH_DYLIB &&
+         filetype != ADHOC_MH_DYLINKER && filetype != ADHOC_MH_BUNDLE)) {
+      close(fd);
+      return ADHOC_SIGN_SKIPPED;
+    }
+    bool want_ents = info && ((info->ents_xml && info->ents_xml_len > 0) ||
+                              (info->ents_der && info->ents_der_len > 0));
+    bool can_fast_skip = (info && info->keep_existing_signature) ||
+                         (!want_ents && !(info && info->force_resign));
+    uint64_t cmds_end = 32u + (uint64_t)sizeofcmds;
+    if (can_fast_skip && cmds_end <= probe) {
+      uint64_t off = 32u;
+      bool bad_cmds = false, found_sig = false;
+      for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + 8u > cmds_end) { bad_cmds = true; break; }
+        uint32_t cmd = adhoc_le32(hdr + off);
+        uint32_t cmdsize = adhoc_le32(hdr + off + 4);
+        if (cmdsize < 8u || (cmdsize & 3u) != 0 || off + cmdsize > cmds_end) { bad_cmds = true; break; }
+        if (cmd == ADHOC_LC_CODE_SIGNATURE) {
+          if (cmdsize < 16u || found_sig) { bad_cmds = true; break; }
+          found_sig = true;
+          if (adhoc_le32(hdr + off + 12) > 0) {
+            close(fd);
+            return ADHOC_SIGN_SKIPPED;
+          }
+        }
+        off += cmdsize;
+      }
+      (void)bad_cmds;
+    }
+  }
 
-  size_t fsize = (size_t)st.st_size;
   uint8_t* raw = (uint8_t*)malloc(fsize);
   if (!raw) {
     close(fd);
     return ADHOC_SIGN_ERROR;
   }
-  memcpy(raw, magic_bytes, 4u);
-  if (!adhoc_read_all(fd, raw + 4u, fsize - 4u)) {
+  memcpy(raw, hdr, probe);
+  if (fsize > probe && !adhoc_read_all(fd, raw + probe, fsize - probe)) {
     free(raw);
     close(fd);
     return ADHOC_SIGN_ERROR;
@@ -1964,7 +2170,7 @@ static inline bool adhoc_app_entitlements(const char* team, const char* bundle_i
 
 // Ad-hoc signs `path` with only an identifier: no team ID, no entitlements.
 static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
-  struct AdhocSignInfo info = {identifier, NULL, NULL, 0, NULL, 0, false};
+  struct AdhocSignInfo info = {identifier, NULL, NULL, 0, NULL, 0, false, false};
   return adhoc_sign_file_info(path, &info);
 }
 

@@ -4021,11 +4021,39 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
         char target_path[256] = {};
-        proc::path_of(static_cast<int32_t>(a[0]), target_path, sizeof target_path);
+        const int32_t tpid = static_cast<int32_t>(a[0]);
+        proc::path_of(tpid, target_path, sizeof target_path);
         logf("ikernel: terminate_with_payload: pid %d (%s) ends pid %d (%s) namespace %llu code %#llx: %s",
-             proc::self_pid(), g_exe_path, static_cast<int32_t>(a[0]),
+             proc::self_pid(), g_exe_path, tpid,
              target_path[0] ? target_path : "?",
              (unsigned long long)a[1], (unsigned long long)a[2], str ? gstr(str) : "");
+        if (a[2] == 0x8badf00dULL) {
+          const int hpid = proc::host_pid_of(tpid);
+          if (hpid > 0) {
+            char tdir[64];
+            path::format_proc_pid(tdir, sizeof tdir, hpid, "/task");
+            if (DIR* td = opendir(tdir)) {
+              int logged = 0;
+              while (dirent* de = readdir(td)) {
+                if (de->d_name[0] < '1' || de->d_name[0] > '9' || logged >= 8) continue;
+                char spath[128], sbuf[192] = {};
+                snprintf(spath, sizeof spath, "%s/%s/syscall", tdir, de->d_name);
+                int sfd = open(spath, O_RDONLY | O_CLOEXEC);
+                if (sfd >= 0) {
+                  ssize_t sn = read(sfd, sbuf, sizeof sbuf - 1);
+                  close(sfd);
+                  if (sn > 0) {
+                    while (sn > 0 && (sbuf[sn - 1] == '\n' || sbuf[sn - 1] == '\r')) sbuf[--sn] = 0;
+                    logf("ikernel: 0x8badf00d target pid %d (host %d tid %s) syscall: %s",
+                         tpid, hpid, de->d_name, sbuf);
+                    ++logged;
+                  }
+                }
+              }
+              closedir(td);
+            }
+          }
+        }
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

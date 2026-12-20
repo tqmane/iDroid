@@ -114,8 +114,24 @@ uint32_t duo_flip_y_orient(uint32_t orient) {
   }
 }
 
+// On iPhone19,4 (V68AP), the inner unfolded display (dispsec, 1878x2670) has a +90-degree
+// physical sensor-to-panel quarter-turn relative to disp0 (1398x2034): SpringBoard maps
+// innerOrientation=3 -> UIInterfaceOrientationPortrait (1), 1 -> LandscapeLeft (4),
+// 2 -> LandscapeRight (3), and 4 -> PortraitUpsideDown (2). Thus host orientations 1..4
+// (Portrait, UpsideDown, LandscapeLeft, LandscapeRight) map via 1 -> 3 -> 2 -> 4 -> 1 when
+// unfolded, while face-up/down (5, 6) and folded cover disp0 remain identity.
+uint32_t duo_unfolded_inner_orient(uint32_t orient) {
+  switch (orient) {
+    case 1: return 3;
+    case 3: return 2;
+    case 2: return 4;
+    case 4: return 1;
+    default: return orient;
+  }
+}
+
 uint32_t duo_orient_for_fold(uint32_t orient) {
-  return orient;
+  return (identity::duo() && !is_duo_folded()) ? duo_unfolded_inner_orient(orient) : orient;
 }
 
 uint32_t active_duo_pipe() {
@@ -4792,10 +4808,11 @@ void fill_device_state_packet(HidDeviceStateEvent* q, uint64_t ts, uint64_t send
   q->usage_page = kUsagePageAppleVendor;  // 0xFF00 (matches openHidDevice template)
   q->usage = 0x0023;
   q->length = sizeof(q->report);
+  const uint32_t inner = folded ? orient : duo_unfolded_inner_orient(orient);
   q->report[0] = 2;  // CMDeviceStateReport::Type::DeviceState
-  q->report[1] = static_cast<uint8_t>(orient);  // deviceOrientation
-  q->report[2] = static_cast<uint8_t>(folded ? orient : duo_flip_y_orient(orient));  // outerOrientation (disp0)
-  q->report[3] = static_cast<uint8_t>(folded ? 0 : orient);  // innerOrientation (dispsec)
+  q->report[1] = static_cast<uint8_t>(inner);  // deviceOrientation
+  q->report[2] = static_cast<uint8_t>(folded ? orient : duo_flip_y_orient(inner));  // outerOrientation (disp0)
+  q->report[3] = static_cast<uint8_t>(folded ? 0 : inner);  // innerOrientation (dispsec)
   q->report[4] = static_cast<uint8_t>(folded ? 1 : 3);  // hingeState: 1=Closed, 3=OpenFlat
   q->report[5] = 0;  // tabletopPose: 0=Handheld/NotTabletop
   q->report[6] = 2;  // stableOrientationState: 2=Stable
@@ -4845,6 +4862,20 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   e.report.status_high = 1;  // the attitude is known
   float dm[10];
   memcpy(dm, m, sizeof dm);
+  if (identity::duo() && !is_duo_folded()) {
+    constexpr float kInvSqrt2 = 0.70710678f;
+    const float qx = dm[0], qy = dm[1], qz = dm[2], qw = dm[3];
+    dm[0] = (qx + qy) * kInvSqrt2;
+    dm[1] = (qy - qx) * kInvSqrt2;
+    dm[2] = (qz + qw) * kInvSqrt2;
+    dm[3] = (qw - qz) * kInvSqrt2;
+    const float rx = dm[4], ry = dm[5];
+    dm[4] = ry;
+    dm[5] = -rx;
+    const float ax = dm[7], ay = dm[8];
+    dm[7] = ay;
+    dm[8] = -ax;
+  }
   memcpy(e.report.attitude, dm, 16);
   memcpy(e.report.rotation_rate, dm + 4, 12);
   memcpy(e.report.user_acceleration, dm + 7, 12);
@@ -5859,7 +5890,14 @@ void input_from_host(const hostlink::Input& in) {
         return;
       }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
-      motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
+      double sx = in.x * k, sy = in.y * k, sz = in.z * k;
+      if (identity::duo() && !is_duo_folded()) {
+        const double rx = sy;
+        const double ry = -sx;
+        sx = rx;
+        sy = ry;
+      }
+      motion_from_host(*d, m.event_type, sx, sy, sz, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
     static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
@@ -5899,12 +5937,13 @@ void* deliver_orientation_resync(void*) {
   };
   auto target_orient = []() -> uint32_t {
     if (!g_buttons) return 0;
+    const uint32_t lo = (identity::duo() && !is_duo_folded()) ? 1u : 2u;
     // Prefer the last non-flat display orientation (1..4) so a landscape tablet lying flat
     // (FaceUp=5 / FaceDown=6) still receives a real landscape transition after respring.
     uint32_t disp = g_buttons->display_orientation.load(std::memory_order_acquire);
-    if (disp >= 2 && disp <= 4) return disp;
+    if (disp >= lo && disp <= 4) return disp;
     uint32_t cur = g_buttons->orientation.load(std::memory_order_acquire);
-    if (cur >= 2 && cur <= 4) return cur;
+    if (cur >= lo && cur <= 4) return cur;
     return 0;
   };
   for (;;) {
@@ -5930,7 +5969,9 @@ void* deliver_orientation_resync(void*) {
              proc_path, gpid, cur_resync, pass + 1, disp, raw);
         continue;
       }
-      bool sent1 = send_orient(1);
+      const uint32_t pre_orient =
+          (identity::duo() && !is_duo_folded()) ? (target == 4u ? 1u : 4u) : 1u;
+      bool sent1 = send_orient(pre_orient);
       if (!sent1) {
         logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u hid=0",
              proc_path, gpid, cur_resync, pass + 1, target);

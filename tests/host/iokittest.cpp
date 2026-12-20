@@ -2151,10 +2151,46 @@ int main() {
       };
       uint8_t rep[8] = {};
       expect("duo devicestate emits initial boot packet on open", pop_ds(rep) ? 1 : 0, 1);
-      expect("initial unfolded packet has type=2 hingeState=3 (OpenFlat) stable=2",
-             (rep[0] == 2 && rep[4] == 3 && rep[6] == 2 && rep[7] == 1) ? 1 : 0, 1);
+      expect("initial unfolded portrait (orient=1) maps to inner=3 outer=4 hingeState=3 (OpenFlat)",
+             (rep[0] == 2 && rep[1] == 3 && rep[2] == 4 && rep[3] == 3 &&
+              rep[4] == 3 && rep[6] == 2 && rep[7] == 1) ? 1 : 0, 1);
 
-      // Rotate to ROTATION_90 (q=1 -> orient=3 LandscapeLeft), even as a seed-only update when ORIENTATION micros==0.
+      // Open device-orientation (0x20, 0x8A) and accelerometer (0xFF00, 3) queues to verify unfolded +90 deg alignment.
+      std::string matchOr;
+      putCStr(matchOr, "<dict><key>PrimaryUsagePage</key><integer>32</integer>"
+                       "<key>PrimaryUsage</key><integer>138</integer></dict>");
+      const uint64_t or_node = ask_port(2873, mig::Kobj::kIoObject, 0, matchOr);
+      uint64_t or_conn = 0;
+      uint32_t* orq = or_node != ~0ull ? open_hid_queue(or_node, or_conn) : nullptr;
+      if (orq) hid_request(2818, mig::Kobj::kIoConnect, or_conn);
+
+      std::string matchAcc;
+      putCStr(matchAcc, "<dict><key>PrimaryUsagePage</key><integer>65280</integer>"
+                        "<key>PrimaryUsage</key><integer>3</integer></dict>");
+      const uint64_t acc_node = ask_port(2873, mig::Kobj::kIoObject, 0, matchAcc);
+      uint64_t acc_conn = 0;
+      uint32_t* accq = acc_node != ~0ull ? open_hid_queue(acc_node, acc_conn) : nullptr;
+      if (accq) hid_request(2818, mig::Kobj::kIoConnect, acc_conn);
+      uint32_t acc_off = accq ? accq[2] : 0;
+
+      // Unfolded vertical portrait (orient=1) -> accelerometer (0, -1, 0) rotates to (-1, 0, 0) matching inner=3.
+      if (hostlink::deliver_input && accq) {
+        hostlink::Input ain{};
+        ain.kind = hostlink::Input::kSensor;
+        ain.a = hostlink::kAccelerometer;
+        ain.x = 0.0f;
+        ain.y = -1.0f;
+        ain.z = 0.0f;
+        hostlink::deliver_input(ain);
+        const uint8_t* ae = reinterpret_cast<const uint8_t*>(accq + 3) + acc_off;
+        int32_t ax_fp = 0, ay_fp = 0;
+        memcpy(&ax_fp, ae + 4 + 28 + 16, 4);
+        memcpy(&ay_fp, ae + 4 + 28 + 20, 4);
+        expect("unfolded Duo rotates portrait gravity (0,-1) to (-1,0) fixed-point",
+               (ax_fp == -65536 && ay_fp == 0) ? 1 : 0, 1);
+      }
+
+      // Rotate to ROTATION_90 (q=1 -> orient=3) -> unfolded inner=2 (LandscapeRight), outer=2.
       if (hostlink::deliver_input) {
         hostlink::Input in{};
         in.kind = hostlink::Input::kSensor;
@@ -2163,10 +2199,22 @@ int main() {
         in.z = 1.0f;  // seed_only
         hostlink::deliver_input(in);
       }
-      expect("ROTATION_90 (orient=3) emits DeviceState with inner=3 outer=4 hinge=3",
-             (pop_ds(rep) && rep[1] == 3 && rep[2] == 4 && rep[3] == 3 && rep[4] == 3) ? 1 : 0, 1);
+      expect("ROTATION_90 (orient=3) emits unfolded DeviceState with inner=2 outer=2 hinge=3",
+             (pop_ds(rep) && rep[1] == 2 && rep[2] == 2 && rep[3] == 2 && rep[4] == 3) ? 1 : 0, 1);
 
-      // Rotate 180 deg to reverse landscape ROTATION_270 (q=3 -> orient=4 LandscapeRight).
+      // Rotate to upside-down portrait ROTATION_180 (q=2 -> orient=2) -> unfolded inner=4 (UpsideDown), outer=3.
+      if (hostlink::deliver_input) {
+        hostlink::Input in{};
+        in.kind = hostlink::Input::kSensor;
+        in.a = hostlink::kOrientation;
+        in.x = 2.0f;
+        in.z = 1.0f;
+        hostlink::deliver_input(in);
+      }
+      expect("ROTATION_180 (orient=2) emits unfolded DeviceState with inner=4 outer=3 hinge=3",
+             (pop_ds(rep) && rep[1] == 4 && rep[2] == 3 && rep[3] == 4 && rep[4] == 3) ? 1 : 0, 1);
+
+      // Rotate to reverse landscape ROTATION_270 (q=3 -> orient=4) -> unfolded inner=1 (LandscapeLeft), outer=1.
       if (hostlink::deliver_input) {
         hostlink::Input in{};
         in.kind = hostlink::Input::kSensor;
@@ -2175,21 +2223,30 @@ int main() {
         in.z = 1.0f;  // seed_only
         hostlink::deliver_input(in);
       }
-      expect("ROTATION_270 (orient=4) emits DeviceState with inner=4 outer=3 hinge=3",
-             (pop_ds(rep) && rep[1] == 4 && rep[2] == 3 && rep[3] == 4 && rep[4] == 3) ? 1 : 0, 1);
+      expect("ROTATION_270 (orient=4) emits unfolded DeviceState with inner=1 outer=1 hinge=3",
+             (pop_ds(rep) && rep[1] == 1 && rep[2] == 1 && rep[3] == 1 && rep[4] == 3) ? 1 : 0, 1);
 
-      // Verify copyEvent (selector 2, scalar[0]=1) returns matching 64-byte HidDeviceStateEvent.
+      // Verify orientation copyEvent (selector 2, scalar[0]=10) returns usage=101 (100 + inner=1) while unfolded at orient=4.
+      if (or_conn) {
+        auto oce = call_method(or_conn, 2, {10, 0}, nullptr, 0, 64, 0);
+        uint32_t oce_usage = 0;
+        if (!oce.ret && oce.payload.size() >= 4 + 28 + 16)
+          memcpy(&oce_usage, oce.payload.data() + 4 + 28 + 12, 4);
+        expect("orientation copyEvent maps unfolded orient=4 to usage 101", oce_usage, 101u);
+      }
+
+      // Verify devicestate copyEvent (selector 2, scalar[0]=1) returns matching 64-byte HidDeviceStateEvent.
       auto ce = call_method(ds_conn, 2, {1, 0}, nullptr, 0, 64, 0);
       uint32_t ce_len = 0;
       if (!ce.ret && ce.payload.size() >= 4) memcpy(&ce_len, ce.payload.data(), 4);
-      expect("devicestate copyEvent returns 64 bytes with inner=4 outer=3 hinge=3",
+      expect("devicestate copyEvent returns 64 bytes with inner=1 outer=1 hinge=3",
              (!ce.ret && ce_len == 64 && ce.payload.size() >= 4 + 64 &&
               static_cast<uint8_t>(ce.payload[4 + 56]) == 2 &&
-              static_cast<uint8_t>(ce.payload[4 + 58]) == 3 &&
-              static_cast<uint8_t>(ce.payload[4 + 59]) == 4 &&
+              static_cast<uint8_t>(ce.payload[4 + 58]) == 1 &&
+              static_cast<uint8_t>(ce.payload[4 + 59]) == 1 &&
               static_cast<uint8_t>(ce.payload[4 + 60]) == 3) ? 1 : 0, 1);
 
-      // Fold closed -> hingeState=1 (Closed), inner=0 (Ambiguous), outer=4.
+      // Fold closed -> hingeState=1 (Closed), inner=0 (Ambiguous), outer=4 (direct host orient=4!).
       if (hostlink::deliver_input) {
         hostlink::Input fold_in{};
         fold_in.kind = hostlink::Input::kFold;
@@ -2198,7 +2255,14 @@ int main() {
         hostlink::deliver_input(fold_in);
       }
       expect("folding Duo emits DeviceState with hinge=1 inner=0 outer=4",
-             (pop_ds(rep) && rep[2] == 4 && rep[3] == 0 && rep[4] == 1) ? 1 : 0, 1);
+             (pop_ds(rep) && rep[1] == 4 && rep[2] == 4 && rep[3] == 0 && rep[4] == 1) ? 1 : 0, 1);
+      if (or_conn) {
+        auto oce_f = call_method(or_conn, 2, {10, 0}, nullptr, 0, 64, 0);
+        uint32_t oce_f_usage = 0;
+        if (!oce_f.ret && oce_f.payload.size() >= 4 + 28 + 16)
+          memcpy(&oce_f_usage, oce_f.payload.data() + 4 + 28 + 12, 4);
+        expect("folded orientation copyEvent keeps direct usage 104", oce_f_usage, 104u);
+      }
 
       // Restore shared shm fold & orientation state before exiting child.
       if (hostlink::deliver_input) {
