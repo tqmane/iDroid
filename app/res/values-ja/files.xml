@@ -1,6 +1,22 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="files_root_files">このiPhone内</string>
+    <string name="files_mac_downloads">Mac のダウンロード</string>
+    <string name="files_mac_downloads_summary">Finder の「ダウンロード」フォルダ</string>
+    <string name="mac_downloads_detail">Android の「ファイル」アプリで開いて Android と Finder 間でファイルをやり取りします</string>
+    <string name="mac_downloads_help">macOS のセットアップ後、Android の「ファイル」アプリのメニューから「Mac のダウンロード」を選択してください。</string>
+    <string name="mac_dmg">DMG / ZIP からアプリを展開</string>
+    <string name="mac_dmg_detail">「Mac のダウンロード」内の .dmg または .zip を選び、同じ場所に .app を展開します。</string>
+    <string name="mac_dmg_pick">展開するファイルを選択してください。アプリは「ダウンロード」内に展開され、Finder から起動や移動ができます。</string>
+    <string name="mac_dmg_none">Mac の「ダウンロード」に .dmg または .zip を保存するか、Android の「ファイル」アプリで「Mac のダウンロード」にコピーしてください。</string>
+    <string name="mac_dmg_busy">別のアーカイブを展開中です。完了してからもう一度お試しください。</string>
+    <string name="mac_dmg_working">%1$s からアプリを展開しています…</string>
+    <string name="mac_dmg_done">Finder で「ダウンロード › %1$s」を開き、アプリをダブルクリックして起動してください。</string>
+    <string name="mac_dmg_exists">「ダウンロード」にすでに「%1$s」が存在します。ファイル名を変更するか既存の項目を移動してからやり直してください。</string>
+    <string name="mac_dmg_no_apps">最上位階層に .app が見つかりませんでした（.pkg インストーラは Mac 内で直接開いてください）。</string>
+    <string name="mac_dmg_unsupported">未対応の形式です。最上位に .app を含む暗号化されていない HFS+ / APFS の DMG または ZIP を選択してください。</string>
+    <string name="mac_dmg_space">空き容量が不足しています。Android のストレージを空けてからやり直してください。</string>
+    <string name="mac_dmg_failed">アプリを展開できませんでした。ダウンロードが完了しているか、ファイルが破損していないか確認してください。</string>
     <string name="files_root_files_summary">iOS の「ファイル」アプリのストレージ</string>
     <string name="files_root_mobile">iOS ユーザーフォルダ</string>
     <string name="files_root_mobile_summary">iOS のすべてのユーザーデータ：変更は慎重に</string>

@@ -6,6 +6,7 @@ package main
 // mounting a volume, installing a package, or running anything from it.
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"encoding/xml"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -30,7 +32,7 @@ var errDMGFormat = errors.New("unsupported disk image")
 
 func macAppsCmd(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: fwprep mac-apps HOME NAME.dmg")
+		return errors.New("usage: fwprep mac-apps HOME NAME.(dmg|zip)")
 	}
 	err := unpackMacApps(args[0], args[1])
 	if err != nil {
@@ -59,9 +61,14 @@ func dmgName(name string) bool {
 
 // Pin Downloads and open each component without following links. Keep the
 // staging directory outside the running guest until everything is complete.
+func isMacAppArchiveExt(ext string) bool {
+	return strings.EqualFold(ext, ".dmg") || strings.EqualFold(ext, ".zip")
+}
+
 func unpackMacApps(home, name string) error {
-	if !dmgName(name) || name[0] == '.' || !strings.EqualFold(filepath.Ext(name), ".dmg") {
-		return errors.New("expected a .dmg file in Downloads")
+	ext := filepath.Ext(name)
+	if !dmgName(name) || name[0] == '.' || !isMacAppArchiveExt(ext) {
+		return errors.New("expected a .dmg or .zip file in Downloads")
 	}
 	out := name[:len(name)-4]
 	if !dmgName(out) {
@@ -114,7 +121,7 @@ func unpackMacApps(home, name string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 4<<30 {
+	if !info.Mode().IsRegular() || info.Size() > 32<<30 {
 		return errDMGFormat
 	}
 	q, err := imageQuarantine(fd)
@@ -122,7 +129,12 @@ func unpackMacApps(home, name string) error {
 		return err
 	}
 
-	vol, err := appImage(file, info.Size())
+	var vol appVolume
+	if strings.EqualFold(ext, ".zip") {
+		vol, err = zipAppImage(file, info.Size())
+	} else {
+		vol, err = appImage(file, info.Size())
+	}
 	if err != nil {
 		return err
 	}
@@ -135,7 +147,7 @@ func unpackMacApps(home, name string) error {
 		return err
 	}
 	defer dest.Close()
-	w := appWriter{root: dest, quarantine: q, left: 4 << 30, buf: make([]byte, 128<<10)}
+	w := appWriter{root: dest, quarantine: q, left: 48 << 30, buf: make([]byte, 128<<10)}
 	if err := w.unpack(vol); err != nil {
 		return err
 	}
@@ -163,7 +175,7 @@ func appImage(file io.ReaderAt, size int64) (appVolume, error) {
 	if string(trailer[:4]) != "koly" {
 		return nil, errors.New("missing UDIF trailer")
 	}
-	if be.Uint32(trailer[60:]) > 1 || be.Uint64(trailer[224:]) > 8<<20 {
+	if be.Uint32(trailer[60:]) > 1 || be.Uint64(trailer[224:]) > 32<<20 {
 		return nil, errDMGFormat
 	}
 	if be.Uint32(trailer[80:]) == 2 { // CRC32 of the stored data fork
@@ -183,7 +195,7 @@ func appImage(file io.ReaderAt, size int64) (appVolume, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.size > 16<<30 {
+	if d.size > 64<<30 {
 		return nil, errDMGFormat
 	}
 	if part, n, err := apfsPartition(d, d.size); err == nil {
@@ -213,7 +225,7 @@ func checkAppPlist(raw []byte) error {
 		case xml.StartElement:
 			depth++
 			count++
-			if depth > 32 || count > 50000 || (depth == 1 && (count != 1 || t.Name.Local != "plist")) {
+			if depth > 32 || count > 250000 || (depth == 1 && (count != 1 || t.Name.Local != "plist")) {
 				return errDMGFormat
 			}
 		case xml.EndElement:
@@ -361,7 +373,7 @@ func (w *appWriter) checkApp(name string) error {
 
 func (w *appWriter) write(v appVolume, item apfs.Entry, name string, depth int) error {
 	w.entries++
-	if w.entries > 100000 || depth > 64 || len(name) >= 1024 || !dmgName(item.Name) {
+	if w.entries > 600000 || depth > 64 || len(name) >= 1024 || !dmgName(item.Name) {
 		return errDMGFormat
 	}
 	switch item.Type {
@@ -431,4 +443,198 @@ func (w *appWriter) write(v appVolume, item apfs.Entry, name string, depth int) 
 		return io.ErrUnexpectedEOF
 	}
 	return closeErr
+}
+
+type zipNode struct {
+	id       uint64
+	name     string
+	typ      uint16
+	file     *zip.File
+	children map[string]*zipNode
+}
+
+type zipApps struct {
+	nodes map[uint64]*zipNode
+}
+
+func zipAppImage(file io.ReaderAt, size int64) (appVolume, error) {
+	zr, err := zip.NewReader(file, size)
+	if err != nil {
+		return nil, errDMGFormat
+	}
+	if len(zr.File) > 600000 {
+		return nil, errDMGFormat
+	}
+	nextID := uint64(types.ROOT_DIR_INO_NUM) + 1
+	root := &zipNode{
+		id:       types.ROOT_DIR_INO_NUM,
+		typ:      uint16(types.DT_DIR),
+		children: map[string]*zipNode{},
+	}
+	nodes := map[uint64]*zipNode{types.ROOT_DIR_INO_NUM: root}
+	for _, zf := range zr.File {
+		raw := strings.TrimPrefix(zf.Name, "./")
+		isDir := strings.HasSuffix(raw, "/") || zf.Mode().IsDir()
+		raw = strings.TrimSuffix(raw, "/")
+		if raw == "" || raw == "__MACOSX" || strings.HasPrefix(raw, "__MACOSX/") {
+			continue
+		}
+		parts := strings.Split(raw, "/")
+		if len(parts) > 64 {
+			return nil, errDMGFormat
+		}
+		for _, seg := range parts {
+			if !dmgName(seg) {
+				return nil, errDMGFormat
+			}
+		}
+		// Ignore non-.app top-level items (like READMEs or detached AppleDouble metadata)
+		// just as DMG extraction ignores top-level non-.app items.
+		if strings.HasPrefix(parts[0], ".") || !strings.EqualFold(path.Ext(parts[0]), ".app") {
+			continue
+		}
+		cur := root
+		for i, seg := range parts {
+			last := i == len(parts)-1
+			if !last || isDir {
+				child, ok := cur.children[seg]
+				if !ok {
+					child = &zipNode{
+						id:       nextID,
+						name:     seg,
+						typ:      uint16(types.DT_DIR),
+						children: map[string]*zipNode{},
+					}
+					nextID++
+					cur.children[seg] = child
+					nodes[child.id] = child
+				} else if child.typ != uint16(types.DT_DIR) {
+					return nil, errDMGFormat
+				}
+				cur = child
+				continue
+			}
+			if _, exists := cur.children[seg]; exists {
+				return nil, errDMGFormat
+			}
+			mode := zf.Mode()
+			var typ uint16
+			switch {
+			case mode&os.ModeSymlink != 0:
+				typ = uint16(types.DT_LNK)
+			case mode.IsRegular():
+				typ = uint16(types.DT_REG)
+			default:
+				return nil, errDMGFormat
+			}
+			if zf.UncompressedSize64 > 48<<30 {
+				return nil, errDMGFormat
+			}
+			leaf := &zipNode{
+				id:   nextID,
+				name: seg,
+				typ:  typ,
+				file: zf,
+			}
+			nextID++
+			cur.children[seg] = leaf
+			nodes[leaf.id] = leaf
+		}
+	}
+	return zipApps{nodes: nodes}, nil
+}
+
+func (z zipApps) ReadDirID(id uint64) ([]apfs.Entry, error) {
+	n, ok := z.nodes[id]
+	if !ok || n.typ != uint16(types.DT_DIR) {
+		return nil, errDMGFormat
+	}
+	names := make([]string, 0, len(n.children))
+	for k := range n.children {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]apfs.Entry, 0, len(names))
+	for _, k := range names {
+		c := n.children[k]
+		out = append(out, apfs.Entry{ID: c.id, Name: c.name, Type: c.typ})
+	}
+	return out, nil
+}
+
+type streamReaderAt struct {
+	zf   *zip.File
+	size int64
+	rc   io.ReadCloser
+	off  int64
+}
+
+func (s *streamReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off != s.off || s.rc == nil {
+		if s.rc != nil {
+			_ = s.rc.Close()
+			s.rc = nil
+		}
+		rc, err := s.zf.Open()
+		if err != nil {
+			return 0, err
+		}
+		if off > 0 {
+			if _, err := io.CopyN(io.Discard, rc, off); err != nil {
+				_ = rc.Close()
+				return 0, err
+			}
+		}
+		s.rc = rc
+		s.off = off
+	}
+	total := 0
+	for total < len(p) {
+		n, err := s.rc.Read(p[total:])
+		total += n
+		s.off += int64(n)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				_ = s.rc.Close()
+				s.rc = nil
+				if s.off == s.size && total == len(p) {
+					return total, nil
+				}
+			}
+			return total, err
+		}
+	}
+	if s.off >= s.size && s.rc != nil {
+		_ = s.rc.Close()
+		s.rc = nil
+	}
+	return total, nil
+}
+
+func (z zipApps) open(item apfs.Entry) (appFile, error) {
+	n, ok := z.nodes[item.ID]
+	if !ok || n.file == nil {
+		return appFile{}, errDMGFormat
+	}
+	size := int64(n.file.UncompressedSize64)
+	if item.Type == uint16(types.DT_LNK) {
+		if size <= 0 || size > 1023 {
+			return appFile{}, errDMGFormat
+		}
+		rc, err := n.file.Open()
+		if err != nil {
+			return appFile{}, err
+		}
+		defer rc.Close()
+		b, err := io.ReadAll(io.LimitReader(rc, 1024))
+		if err != nil {
+			return appFile{}, err
+		}
+		if int64(len(b)) != size {
+			return appFile{}, io.ErrUnexpectedEOF
+		}
+		return appFile{bytes.NewReader(b), size, false}, nil
+	}
+	exec := n.file.Mode()&0111 != 0
+	return appFile{&streamReaderAt{zf: n.file, size: size}, size, exec}, nil
 }

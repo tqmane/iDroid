@@ -269,8 +269,12 @@ public final class SileoBootstrapTest {
                     StandardCharsets.UTF_8);
             check(status.contains("Version: 99:1.2.0-idroid\n\nPackage: dpkg\n"),
                     "missing blank line between launchctl and dpkg repaired");
+            check(status.contains("\n\nPackage: cy+cpu.arm64e\n"),
+                    "arm64e virtual package stanza present");
             check(status.contains("\n\nPackage: libkrw0-plugin\n"),
                     "virtual package stanzas blank-line separated");
+            check(new File(jb, "etc/apt/sources.list.d/ellekit.sources").isFile(),
+                    "ElleKit repository seeded on initial bootstrap");
             check("pkgclient-v1".equals(new String(
                     SileoBootstrap.readAll(new File(jb, "Applications/Sileo.app/giveMeRoot")),
                     StandardCharsets.UTF_8)), "giveMeRoot staged");
@@ -294,6 +298,7 @@ public final class SileoBootstrapTest {
             //    managed shims (sbreload/ldrestart/launchctl/reboot) update to v2.
             deleteTree(new File(jb, "Applications/Sileo.app").toPath());
             check(new File(jb, "etc/apt/sources.list.d/sileo.sources").delete(), "delete repo");
+            check(new File(jb, "etc/apt/sources.list.d/ellekit.sources").delete(), "delete ellekit repo");
             check(new File(jb, "usr/bin/bundled-tool").delete(), "delete bundled tool");
             Files.write(new File(libexec, "idroid-pkgclient").toPath(),
                     "pkgclient-v2".getBytes(StandardCharsets.UTF_8));
@@ -306,6 +311,8 @@ public final class SileoBootstrapTest {
                     "removed Sileo.app is not restored on upgrade");
             check(!new File(jb, "etc/apt/sources.list.d/sileo.sources").exists(),
                     "removed APT source list is not restored on upgrade");
+            check(!new File(jb, "etc/apt/sources.list.d/ellekit.sources").exists(),
+                    "removed ElleKit source list is not restored on upgrade");
             check(!new File(jb, "usr/bin/bundled-tool").exists(),
                     "removed package binary is not restored on upgrade");
             check("pkgclient-v2".equals(new String(
@@ -324,6 +331,33 @@ public final class SileoBootstrapTest {
                     "DynamicLibraries points to TweakInject");
             check(new File(ti, "AlreadyMoved.dylib").isFile()
                     && new File(ti, "Remaining.dylib").isFile(), "tweak files retained");
+
+            // Duplicate (path, org.coolstar.sileo) + (path, org.coolstar.sileo/noawait) entries
+            // in Library/dpkg/triggers/File make dpkg exit 2 before unpacking any tweak; boot
+            // refresh repairs both File and org.coolstar.sileo.triggers and creates var/lib/dpkg.
+            Files.write(new File(jb, "Library/dpkg/info/org.coolstar.sileo.list").toPath(),
+                    "/var/jb/Applications/Sileo.app\n".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(jb, "Library/dpkg/info/org.coolstar.sileo.triggers").toPath(),
+                    ("interest /Library/MobileSubstrate/DynamicLibraries\n"
+                     + "interest /var/jb/Library/MobileSubstrate/DynamicLibraries\n")
+                            .getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(jb, "Library/dpkg/triggers/File").toPath(),
+                    ("/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo\n"
+                     + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo\n"
+                     + "/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
+                     + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n")
+                            .getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.refreshManagedRuntime(root, jb, recorder);
+            check(Paths.get("../../Library/dpkg").equals(
+                    Files.readSymbolicLink(new File(jb, "var/lib/dpkg").toPath())),
+                    "var/lib/dpkg symlink points to ../../Library/dpkg");
+            String repairedTrig = new String(
+                    SileoBootstrap.readAll(new File(jb, "Library/dpkg/triggers/File")),
+                    StandardCharsets.UTF_8);
+            check(("/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
+                   + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n")
+                    .equals(repairedTrig),
+                    "duplicate Sileo dpkg triggers deduplicated to /noawait: " + repairedTrig);
 
             // 4. Legacy preference migration and host-side runtime markers.
             check(!SileoBootstrap.resolveSileoEnabled(false, false, false, false, false),

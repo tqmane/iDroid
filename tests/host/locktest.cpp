@@ -45,6 +45,7 @@ void task_destroy(int, int32_t) {}
 }  // namespace ipc
 namespace identity {
 bool duo() { return false; }
+bool watch() { return false; }
 }  // namespace identity
 namespace torch {
 void on_process_exit() {}
@@ -707,6 +708,24 @@ int main() {
     if (!excess.shed || excess.reported_level != 20 || excess.effective_pct < 12) {
       printf("plan_runtime_shed(16 GB, 1.85 GB avail, 33 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
              excess.shed ? 1 : 0, excess.reported_level, excess.effective_pct);
+      failures++;
+    }
+    // 3.0 GB free with 33 Duo widgets: keeps Normal level (>= 25) without churning chronod.
+    const proc::ShedAction duo_steady = proc::plan_runtime_shed(15811252, 3072000, 16777212, 8000000, 33);
+    if (duo_steady.shed || duo_steady.reported_level < 25 || duo_steady.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 3.0 GB avail, 33 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             duo_steady.shed ? 1 : 0, duo_steady.reported_level, duo_steady.effective_pct);
+      failures++;
+    }
+    // 3.0 GB free with 48 runaway widgets (> 44): trims excess at Warning (20).
+    const proc::ShedAction duo_excess = proc::plan_runtime_shed(15811252, 3072000, 16777212, 8000000, 48);
+    if (!duo_excess.shed || duo_excess.reported_level != 20 || duo_excess.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 3.0 GB avail, 48 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             duo_excess.shed ? 1 : 0, duo_excess.reported_level, duo_excess.effective_pct);
+      failures++;
+    }
+    if (!proc::is_protected_daemon("/System/Library/TextInput/kbd")) {
+      printf("is_protected_daemon(kbd): FAILED\n");
       failures++;
     }
     // Genuinely low RAM (< 900 MB free): enters full pressure shedding.

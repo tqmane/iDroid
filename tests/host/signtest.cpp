@@ -191,7 +191,7 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   }
   if (!found_cs || !found_le || off != 32u + sizeofcmds) return false;
   if ((cs_off & 15u) != 0 || (uint64_t)cs_off + cs_sz != len) return false;
-  if (le_foff + le_fsz != len || (le_vmsz & 0x3FFFu) != 0 || le_vmsz < le_fsz) return false;
+  if (le_foff + le_fsz != len || le_vmsz != adhoc_align_up(le_fsz, 0x4000u)) return false;
 
   const uint8_t* sb = d + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
@@ -259,7 +259,7 @@ static bool verify_entitled_slice(const uint8_t* d, size_t len, const char* want
   }
   if (!found_cs || !found_le || off != 32u + sizeofcmds) return false;
   if ((cs_off & 15u) != 0 || (uint64_t)cs_off + cs_sz != len) return false;
-  if (le_foff + le_fsz != len || (le_vmsz & 0x3FFFu) != 0 || le_vmsz < le_fsz) return false;
+  if (le_foff + le_fsz != len || le_vmsz != adhoc_align_up(le_fsz, 0x4000u)) return false;
 
   const uint8_t* sb = d + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
@@ -1060,6 +1060,181 @@ int main() {
       unlink(ro_bin.c_str());
       rmdir(ro_dir.c_str());
     }
+  }
+
+  // 7. force_resign: patched App Store binaries & frameworks re-sign cleanly to IDROIDAPPS,
+  //    preserving application-groups, rewriting OLDTEAM.* keychain groups, and stripping
+  //    default-data-protection / beta-reports-active.
+  {
+    auto raw_app = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x180);
+    std::string p_app = std::string(dir) + "/PatchedDiscord";
+    check(write_file(p_app, raw_app.data(), raw_app.size()), "7a: write App Store MH_EXECUTE");
+    static const char kStoreEntsXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>53Q6R32WPB.com.hammerandchisel.discord</string>"
+        "<key>aps-environment</key><string>production</string>"
+        "<key>beta-reports-active</key><true/>"
+        "<key>com.apple.developer.default-data-protection</key><string>NSFileProtectionComplete</string>"
+        "<key>com.apple.developer.team-identifier</key><string>53Q6R32WPB</string>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.com.hammerandchisel.discord</string></array>"
+        "<key>keychain-access-groups</key>"
+        "<array>"
+        "<string>53Q6R32WPB.com.hammerandchisel.discord</string>"
+        "<string>53Q6R32WPB.com.hammerandchisel.discord.shared</string>"
+        "</array>"
+        "</dict></plist>\n";
+    struct AdhocSignInfo store_sign = {
+        "com.hammerandchisel.discord", "53Q6R32WPB",
+        reinterpret_cast<const uint8_t*>(kStoreEntsXml), strlen(kStoreEntsXml),
+        nullptr, 0, false, false};
+    check(adhoc_sign_file_info(p_app.c_str(), &store_sign) == ADHOC_SIGN_SIGNED,
+          "7a: pre-sign with App Store entitlements");
+
+    // Simulate sunbird patching __TEXT without re-signing (invalidating old page hashes).
+    std::vector<uint8_t> patched;
+    check(read_file(p_app, &patched) && patched.size() > 0x4100, "7a: read store-signed binary");
+    patched[0x4000] ^= 0x5Au;
+    check(write_file(p_app, patched.data(), patched.size()), "7a: write patched binary");
+
+    uint8_t *new_xml = nullptr, *new_der = nullptr;
+    size_t new_xml_len = 0, new_der_len = 0;
+    check(adhoc_app_entitlements("IDROIDAPPS", "com.hammerandchisel.discord",
+                                 &new_xml, &new_xml_len, &new_der, &new_der_len),
+          "7a: build IDROIDAPPS entitlements");
+
+    // Without force_resign, existing keychain entitlements cause ADHOC_SIGN_SKIPPED.
+    struct AdhocSignInfo no_force = {
+        "com.hammerandchisel.discord", "IDROIDAPPS",
+        new_xml, new_xml_len, new_der, new_der_len, false, false};
+    check(adhoc_sign_file_info(p_app.c_str(), &no_force) == ADHOC_SIGN_SKIPPED,
+          "7a: non-forced sign skips binary that already has keychain entitlements");
+
+    // With force_resign=true, binary is re-signed with valid hashes, IDROIDAPPS team, preserved
+    // application-groups, rewritten keychain-access-groups, and stripped default-data-protection.
+    struct AdhocSignInfo forced = {
+        "com.hammerandchisel.discord", "IDROIDAPPS",
+        new_xml, new_xml_len, new_der, new_der_len, false, true};
+    check(adhoc_sign_file_info(p_app.c_str(), &forced) == ADHOC_SIGN_SIGNED,
+          "7a: force_resign re-signs patched App Store binary");
+
+    static const char kExpectedMergedXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>IDROIDAPPS.com.hammerandchisel.discord</string>"
+        "<key>aps-environment</key><string>production</string>"
+        "<key>com.apple.developer.team-identifier</key><string>IDROIDAPPS</string>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.com.hammerandchisel.discord</string></array>"
+        "<key>keychain-access-groups</key>"
+        "<array>"
+        "<string>IDROIDAPPS.com.hammerandchisel.discord</string>"
+        "<string>IDROIDAPPS.com.hammerandchisel.discord.shared</string>"
+        "</array>"
+        "</dict></plist>\n";
+    struct AdhocPlistVal* exp_ast = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(kExpectedMergedXml),
+                                strlen(kExpectedMergedXml), &exp_ast),
+          "7a: parse expected merged entitlements");
+    adhoc_plist_sort(exp_ast);
+    uint8_t *exp_xml = nullptr, *exp_der = nullptr;
+    size_t exp_xml_len = 0, exp_der_len = 0;
+    check(adhoc_plist_emit(exp_ast, &exp_xml, &exp_xml_len, &exp_der, &exp_der_len),
+          "7a: emit expected merged XML+DER");
+    std::vector<uint8_t> resigned_app;
+    check(read_file(p_app, &resigned_app) &&
+              verify_entitled_slice(resigned_app.data(), resigned_app.size(),
+                                    "com.hammerandchisel.discord", "IDROIDAPPS",
+                                    exp_xml, exp_xml_len, exp_der, exp_der_len, 1),
+          "7a: force_resign output matches expected merged XML+DER and valid page hashes");
+    adhoc_plist_free(exp_ast);
+    free(exp_xml);
+    free(exp_der);
+
+    // 7b: Patched framework/dylib (no entitlements) re-signs with IDROIDAPPS team under force_resign.
+    auto raw_fw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_DYLIB, 0x4000, 0x100);
+    std::string p_fw = std::string(dir) + "/PhoenixFatClient";
+    check(write_file(p_fw, raw_fw.data(), raw_fw.size()), "7b: write framework dylib");
+    struct AdhocSignInfo fw_old = {"org.phoenix.client", "53Q6R32WPB", nullptr, 0, nullptr, 0, false, false};
+    check(adhoc_sign_file_info(p_fw.c_str(), &fw_old) == ADHOC_SIGN_SIGNED, "7b: pre-sign framework");
+    std::vector<uint8_t> fw_bytes;
+    check(read_file(p_fw, &fw_bytes), "7b: read framework");
+    fw_bytes[0x2000] ^= 0x33u;
+    check(write_file(p_fw, fw_bytes.data(), fw_bytes.size()), "7b: patch framework");
+    struct AdhocSignInfo fw_no_force = {"org.phoenix.client", "IDROIDAPPS", nullptr, 0, nullptr, 0, false, false};
+    check(adhoc_sign_file_info(p_fw.c_str(), &fw_no_force) == ADHOC_SIGN_SKIPPED,
+          "7b: non-forced framework sign fast-skips already-signed header");
+    {
+      uint32_t ncmds_fw = adhoc_le32(fw_bytes.data() + 16);
+      size_t off_fw = 32, le_off_fw = 0, cs_off_cmd = 0;
+      for (uint32_t i = 0; i < ncmds_fw; ++i) {
+        uint32_t c = adhoc_le32(fw_bytes.data() + off_fw);
+        uint32_t csz = adhoc_le32(fw_bytes.data() + off_fw + 4);
+        if (c == ADHOC_LC_SEGMENT_64 && strncmp((const char*)(fw_bytes.data() + off_fw + 8), "__LINKEDIT", 16) == 0)
+          le_off_fw = off_fw;
+        else if (c == ADHOC_LC_CODE_SIGNATURE)
+          cs_off_cmd = off_fw;
+        off_fw += csz;
+      }
+      const size_t extra_pad = 0x30000;
+      fw_bytes.resize(fw_bytes.size() + extra_pad, 0);
+      uint64_t le_foff_fw = adhoc_le64(fw_bytes.data() + le_off_fw + 40);
+      uint64_t bloated_fsz = fw_bytes.size() - le_foff_fw;
+      adhoc_put_le64(fw_bytes.data() + le_off_fw + 32, adhoc_align_up(bloated_fsz, 0x4000));
+      adhoc_put_le64(fw_bytes.data() + le_off_fw + 48, bloated_fsz);
+      uint32_t old_cs_sz = adhoc_le32(fw_bytes.data() + cs_off_cmd + 12);
+      adhoc_put_le32(fw_bytes.data() + cs_off_cmd + 12, static_cast<uint32_t>(old_cs_sz + extra_pad));
+      check(write_file(p_fw, fw_bytes.data(), fw_bytes.size()), "7b: write bloated-signature framework");
+    }
+    struct AdhocSignInfo fw_force = {"org.phoenix.client", "IDROIDAPPS", nullptr, 0, nullptr, 0, false, true};
+    check(adhoc_sign_file_info(p_fw.c_str(), &fw_force) == ADHOC_SIGN_SIGNED,
+          "7b: force_resign re-signs patched framework with IDROIDAPPS team");
+    {
+      std::vector<uint8_t> shrunk_fw;
+      check(read_file(p_fw, &shrunk_fw) && shrunk_fw.size() < 0x10000,
+            "7b: force_resign truncates oversized old signature");
+      uint32_t ncmds_fw = adhoc_le32(shrunk_fw.data() + 16);
+      size_t off_fw = 32;
+      uint64_t got_vmsz = 0, got_fsz = 0;
+      for (uint32_t i = 0; i < ncmds_fw; ++i) {
+        uint32_t c = adhoc_le32(shrunk_fw.data() + off_fw);
+        uint32_t csz = adhoc_le32(shrunk_fw.data() + off_fw + 4);
+        if (c == ADHOC_LC_SEGMENT_64 && strncmp((const char*)(shrunk_fw.data() + off_fw + 8), "__LINKEDIT", 16) == 0) {
+          got_vmsz = adhoc_le64(shrunk_fw.data() + off_fw + 32);
+          got_fsz = adhoc_le64(shrunk_fw.data() + off_fw + 48);
+        }
+        off_fw += csz;
+      }
+      check(got_fsz > 0 && got_vmsz == adhoc_align_up(got_fsz, 0x4000u),
+            "7b: __LINKEDIT vmsize shrinks to match truncated filesize");
+    }
+
+    // 7c: Old signature carrying unsupported <data> tag falls back to caller entitlements under force_resign.
+    std::string p_data_force = std::string(dir) + "/DataEntsForced";
+    check(write_file(p_data_force, raw_app.data(), raw_app.size()), "7c: write MH_EXECUTE");
+    static const char kDataStoreXml[] =
+        "<plist version=\"1.0\"><dict><key>blob</key><data>AAAA</data></dict></plist>\n";
+    struct AdhocSignInfo pre_data = {
+        "com.hammerandchisel.discord", "53Q6R32WPB",
+        reinterpret_cast<const uint8_t*>(kDataStoreXml), strlen(kDataStoreXml),
+        nullptr, 0, false, false};
+    check(adhoc_sign_file_info(p_data_force.c_str(), &pre_data) == ADHOC_SIGN_SIGNED,
+          "7c: pre-sign with <data> entitlement");
+    check(adhoc_sign_file_info(p_data_force.c_str(), &forced) == ADHOC_SIGN_SIGNED,
+          "7c: force_resign falls back cleanly to caller entitlements when old plist uses <data>");
+    std::vector<uint8_t> resigned_data;
+    check(read_file(p_data_force, &resigned_data) &&
+              verify_entitled_slice(resigned_data.data(), resigned_data.size(),
+                                    "com.hammerandchisel.discord", "IDROIDAPPS",
+                                    new_xml, new_xml_len, new_der, new_der_len, 1),
+          "7c: fallback caller entitlements verified");
+
+    free(new_xml);
+    free(new_der);
+    unlink(p_app.c_str());
+    unlink(p_fw.c_str());
+    unlink(p_data_force.c_str());
   }
 
   rmdir(dir);

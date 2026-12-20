@@ -964,6 +964,9 @@ func jobCmd(args []string) (result error) {
 	// jobs (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
+		if err := ensureMacApplicationsLinks(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot link macOS Applications: %v\n", err)
+		}
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
@@ -982,11 +985,23 @@ func jobCmd(args []string) (result error) {
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
 		}
+		if err := refreshMacDockDefaults(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS Dock defaults: %v\n", err)
+		}
 		// Like Wi-Fi on iOS: a damaged preferences file must not stop the boot.
 		if err := syncMacEthernet(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set macOS's Ethernet address: %v\n", err)
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {
+			return err
+		}
+		if err := refreshMacDarwinShadowHash(*root); err != nil {
+			return err
+		}
+		if err := refreshMacAdminGroup(*root); err != nil {
+			return err
+		}
+		if err := refreshMacDeveloperGroup(*root); err != nil {
 			return err
 		}
 		if err := refreshMacLoginHint(*root); err != nil {

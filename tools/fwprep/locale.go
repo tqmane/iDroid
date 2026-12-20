@@ -34,8 +34,11 @@ type localeSettings struct {
 	// Not Android's: "yes" while the boot draws on the CPU (Locales.java), "no" on the GPU.
 	ReduceTransparency string `json:"reducetransparency,omitempty"` // "yes", "no", "": not said
 	// Keyboards for Android's languages (input modes such as de_DE), added to iOS's.
-	Keyboards []string `json:"keyboards,omitempty"`
+	Keyboards     []string `json:"keyboards,omitempty"`
+	KeyboardSetup int      `json:"keyboardsetup,omitempty"`
 }
+
+const currentKeyboardSetup = 1
 
 var kbName = regexp.MustCompile(`^[a-z]{2,3}_[A-Za-z]{2,8}(-[A-Za-z0-9]{1,16})*(@[A-Za-z0-9=;_.-]+)?$`)
 
@@ -114,13 +117,14 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	prefs := filepath.Join(v, "mobile/Library/Preferences")
 	globalPath := filepath.Join(prefs, ".GlobalPreferences.plist")
-	if len(want.Keyboards) > 0 && strings.Join(want.Keyboards, ",") != strings.Join(last.Keyboards, ",") {
+	needKeyboardSetup := len(want.Keyboards) > 0 && last.KeyboardSetup < currentKeyboardSetup
+	if len(want.Keyboards) > 0 && (strings.Join(want.Keyboards, ",") != strings.Join(last.Keyboards, ",") || needKeyboardSetup) {
 		// Settings > General > Keyboard > Keyboards: the ones there stay, Android's are added.
 		var have []any
+		existingGlobal := map[string]any{}
 		if raw, err := os.ReadFile(globalPath); err == nil {
-			doc := map[string]any{}
-			if _, err := plist.Unmarshal(raw, &doc); err == nil {
-				have, _ = doc["AppleKeyboards"].([]any)
+			if _, err := plist.Unmarshal(raw, &existingGlobal); err == nil {
+				have, _ = existingGlobal["AppleKeyboards"].([]any)
 			}
 		}
 		seeded := len(have) == 0
@@ -147,9 +151,33 @@ func applyLocale(root string, want localeSettings) error {
 			global["AppleKeyboardsExpanded"] = 1
 			changed = true
 		}
+		if needKeyboardSetup {
+			for _, pk := range []string{"UIKeyboardPredictionEnabled", "KeyboardPredictions", "KeyboardShowPredictionBar"} {
+				if _, exists := existingGlobal[pk]; !exists {
+					global[pk] = true
+					changed = true
+				}
+			}
+		}
 	}
 	if changed {
 		if err := mergePlist(globalPath, global); err != nil {
+			return err
+		}
+	}
+	if needKeyboardSetup {
+		if err := mergePlistDefaults(filepath.Join(prefs, "com.apple.keyboard.preferences.plist"), map[string]any{
+			"UIKeyboardPredictionEnabled":       true,
+			"KeyboardPredictions":               true,
+			"KeyboardShowPredictionBar":         true,
+			"DidShowContinuousPathIntroduction": true,
+		}); err != nil {
+			return err
+		}
+		if err := mergePlistDefaults(filepath.Join(prefs, "com.apple.Preferences.plist"), map[string]any{
+			"UIKeyboardPredictionEnabled": true,
+			"KeyboardPredictions":         true,
+		}); err != nil {
 			return err
 		}
 	}
@@ -212,6 +240,40 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	raw, _ := json.Marshal(stampAfter(last, want))
 	return os.WriteFile(stamp, raw, 0o644)
+}
+
+// mergePlistDefaults sets keys in path only where they are not already present, preserving
+// any explicit choice made in iOS Settings.
+func mergePlistDefaults(path string, defaults map[string]any) error {
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil {
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("%s: %v", path, err)
+		}
+		if doc == nil {
+			return fmt.Errorf("%s: not a dictionary", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	wrote := false
+	for k, val := range defaults {
+		if _, exists := doc[k]; !exists {
+			doc[k] = val
+			wrote = true
+		}
+	}
+	if !wrote {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := writePlist(tmp, doc); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // mergePlist sets keys in the dictionary plist at path (made where there is none; one that
@@ -300,6 +362,7 @@ func stampAfter(last, want localeSettings) localeSettings {
 	}
 	if len(want.Keyboards) > 0 {
 		next.Keyboards = want.Keyboards
+		next.KeyboardSetup = currentKeyboardSetup
 	}
 	return next
 }

@@ -270,6 +270,14 @@
     <string name="settings_serial_restart">立即重启 %1$s？</string>
     <string name="settings_serial_restart_detail">新的序列号会在下次启动时生效。重启会关闭当前运行中的 %1$s。</string>
     <string name="settings_serial_restart_now">立即重启</string>
+    <string name="settings_mac_account">macOS 登录与管理员密码</string>
+    <string name="settings_mac_account_summary">用户：darwin · 初始密码：darwin</string>
+    <string name="settings_mac_account_detail">macOS 默认使用管理员账户“darwin”（初始密码“darwin”）。当“系统设置”、sudo、Command Line Tools 或 Homebrew 要求输入管理员密码时，请输入“darwin”。</string>
+    <string name="settings_mac_password_reset">重置密码为 darwin</string>
+    <string name="settings_mac_password_reset_title">重置 macOS 密码？</string>
+    <string name="settings_mac_password_reset_confirm">将管理员“darwin”的密码恢复为“darwin”（如果 macOS 正在运行，将自动重启）。</string>
+    <string name="settings_mac_password_reset_done">已将 macOS 密码重置为“darwin”。</string>
+    <string name="settings_mac_password_reset_failed">无法重置 macOS 密码。</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_delete_system">删除系统</string>
     <string name="settings_delete_system_detail">释放已安装系统占用的存储空间</string>

@@ -444,6 +444,55 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   return remaining;
 }
 
+void fill_task_cpu_times(int32_t pid, int32_t ut[2], int32_t st[2]) {
+  ut[0] = ut[1] = st[0] = st[1] = 0;
+  if (pid <= 0 || pid == proc::self_pid()) {
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    ut[0] = static_cast<int32_t>(ru.ru_utime.tv_sec);
+    ut[1] = static_cast<int32_t>(ru.ru_utime.tv_usec);
+    st[0] = static_cast<int32_t>(ru.ru_stime.tv_sec);
+    st[1] = static_cast<int32_t>(ru.ru_stime.tv_usec);
+    return;
+  }
+  const int32_t hpid = proc::host_pid_of(pid);
+  const long clk = sysconf(_SC_CLK_TCK);
+  if (hpid <= 0 || clk <= 0) return;
+  char spath[64], line[1024];
+  snprintf(spath, sizeof spath, "/proc/%d/stat", hpid);
+  int fd = open(spath, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t nr = read(fd, line, sizeof line - 1);
+  close(fd);
+  if (nr <= 0) return;
+  line[nr] = '\0';
+  const char* p = strrchr(line, ')');
+  if (!p) return;
+  ++p;
+  uint64_t u_clk = 0, s_clk = 0;
+  for (int field = 3; field <= 15; ++field) {
+    while (*p == ' ') ++p;
+    if (!*p) return;
+    char* end = nullptr;
+    if (field == 14) {
+      u_clk = strtoull(p, &end, 10);
+      if (end == p) return;
+      p = end;
+    } else if (field == 15) {
+      s_clk = strtoull(p, &end, 10);
+      if (end == p) return;
+      p = end;
+    } else {
+      while (*p && *p != ' ') ++p;
+    }
+  }
+  const uint64_t hz = static_cast<uint64_t>(clk);
+  ut[0] = static_cast<int32_t>(u_clk / hz);
+  ut[1] = static_cast<int32_t>(((u_clk % hz) * 1000000ULL) / hz);
+  st[0] = static_cast<int32_t>(s_clk / hz);
+  st[1] = static_cast<int32_t>(((s_clk % hz) * 1000000ULL) / hz);
+}
+
 uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
@@ -473,10 +522,9 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 16:  // TASK_AFFINITY_TAG_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
       return cap < 4 ? 0 : 4;
     case 3: {  // TASK_THREAD_TIMES_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
-      rusage ru{};
-      if (pid <= 0 || pid == proc::self_pid()) getrusage(RUSAGE_SELF, &ru);
-      int32_t v[4] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
-                      static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      int32_t ut[2] = {}, st[2] = {};
+      fill_task_cpu_times(pid, ut, st);
+      int32_t v[4] = {ut[0], ut[1], st[0], st[1]};
       uint32_t n = cap < 4 ? cap : 4;
       memcpy(out, v, n * 4);
       return n;
@@ -487,12 +535,10 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
-      rusage ru{};
-      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
       uint8_t raw[40] = {};
       uint32_t zero = 0, policy = 1;
-      int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
-      int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      int32_t ut[2] = {}, st[2] = {};
+      fill_task_cpu_times(pid, ut, st);
       if (flavor == 4) {
         uint32_t v32 = vsize > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(vsize);
         uint32_t r32 = rss > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(rss);
@@ -560,14 +606,12 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
-      rusage ru{};
-      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
       uint8_t raw[48] = {};
       memcpy(raw + 0, &vsize, 8);
       memcpy(raw + 8, &rss, 8);
       memcpy(raw + 16, &rss_peak, 8);  // resident_size_max
-      int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
-      int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      int32_t ut[2] = {}, st[2] = {};
+      fill_task_cpu_times(pid, ut, st);
       memcpy(raw + 24, ut, 8);
       memcpy(raw + 32, st, 8);
       int32_t policy = 1;

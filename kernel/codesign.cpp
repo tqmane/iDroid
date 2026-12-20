@@ -505,16 +505,22 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
                // Opt-in managed tweak-injection targets and akd's Anisette bridge drop
                // CS_RESTRICT/LV/HARD/KILL and set CS_DEBUGGED.
       uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
+      bool user_app = false;
       if (!codesign_parse::is_system_binary_path(gpath)) {
         Hold lock(g_sig_mu);
         int open_err = 0;
         const Sig* s = sig_of(gpath, &img, &open_err);
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
         flags = codesign_parse::status_flags_for(gpath, s->parsed);
+        user_app = is_bundle_user_app(s);
       }
       if (proc::tweak_injected(target_pid) || proc::anisette_injected(target_pid)) {
         flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
         flags |= 0x10000000u;  // CS_DEBUGGED
+      } else if (user_app) {
+        // Sideloaded user IPAs (including patched bundles such as Sunbird/Phoenix + ElleKit)
+        // must be allowed to dlopen embedded/rootless dylibs without library-validation kills.
+        flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
       }
       if (uaddr == 0 && usize == 0) return Sys::ok();
       if (usize < 4) return Sys::fail(d::ERANGE_);

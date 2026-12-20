@@ -658,7 +658,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void onPanelWindowFocus(boolean hasFocus) {
         if (watch || mac) return;
         if (hasFocus) {
-            pointerCaptureUserReleased = false;
             updateMouseCapture();
         } else {
             mouseCursorAwake = false;
@@ -2886,8 +2885,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!watch && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         if (!watch && !mac && (e.getPointerCount() == 0 || !isStylus(e, 0))
                 && e.getActionMasked() == MotionEvent.ACTION_DOWN && hasPointerCapture()) {
-            // Finger touch releases mouse capture cleanly; moving the mouse again recaptures.
-            releaseMouseCapture(false);
+            // Finger touch releases mouse capture cleanly until the user clicks a physical mouse.
+            releaseMouseCapture(true);
         }
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             mouseHasLast = false;
@@ -2950,8 +2949,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD)) {
             if (link.gamepad.touch(e)) return true;
             // External keyboard-cover touchpad fired while a physical mouse held capture:
-            // release capture so Android's TouchpadInputMapper restores uncaptured gestures.
-            releaseMouseCapture(false);
+            // suspend capture until a dedicated mouse button is pressed again.
+            releaseMouseCapture(true);
             return true;
         }
         return Mouse.motion(e) && mouseEvent(e, true);
@@ -2966,8 +2965,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override public void mouseDevice(int slot, MouseState.Device device) {
         if (link != null) link.mouseDevice(slot, device);
-        // A keyboard's first real pointer sample can activate its mouse interface.
-        if (device != null && !hasPointerCapture() && mice.shouldCapture()) updateMouseCapture();
+        // Dedicated non-alphabetic mice may request capture on hotplug; alphabetic keyboard covers wait for a mouse click.
+        if (device != null && !device.isKeyboard() && !hasPointerCapture() && mice.shouldCapture()) updateMouseCapture();
     }
 
     @Override public void mouseReport(long nanos, int slot, int buttons, float dx, float dy, float sx, float sy) {

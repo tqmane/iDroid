@@ -29,6 +29,7 @@ import java.util.zip.ZipFile;
 final class GuestFiles {
     private static final String TAG = "iDroid";
     private static final long APP_CRYPTEX_BOOT_WAIT_MS = 8_000L;
+    private static final long MAC_APP_CRYPTEX_BOOT_WAIT_MS = 15_000L;
     private static final long APP_CRYPTEX_BG_DEADLINE_NS = 120_000_000_000L;
     private static final long APP_CRYPTEX_MIN_FREE_BYTES = 64L << 20;
     private static final Object BACKFILL_LOCK = new Object();
@@ -51,6 +52,7 @@ final class GuestFiles {
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            appCryptex(c, root, device);
             ensureAndroidStorageMountPoints(root, device);
             daemonJobs(c, root, false, null);
             timeZone(root, device);
@@ -216,12 +218,17 @@ final class GuestFiles {
     private static void appCryptex(Context c, File root, Device device) {
         String member = device.appCryptex();
         if (member == null) return;
-        File appRoot = new File(root, "private/preboot/Cryptexes/App");
+        boolean mac = device == Device.MAC;
+        String sentinel = mac
+                ? "System/Applications/Safari.app/Contents/Info.plist"
+                : "usr/libexec/AuthenticationServicesAgent";
+        File appRoot = new File(root, mac ? "System/Volumes/Preboot/Cryptexes/App" : "private/preboot/Cryptexes/App");
         File cryptexesDir = appRoot.getParentFile();
         File backfillDir = new File(cryptexesDir, ".app-backfill");
         File staging = new File(cryptexesDir, "App.new");
         File old = new File(cryptexesDir, "App.old");
-        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+        if (new File(appRoot, sentinel).isFile()) {
+            if (mac) ensureMacSafariLinks(root);
             cancelAppCryptexBackfill(root);
             FirmwareInstall.deleteTree(backfillDir);
             FirmwareInstall.deleteTree(staging);
@@ -247,21 +254,41 @@ final class GuestFiles {
         if (existing.isFile()) cancelAppCryptexBackfill(root);
         File dmg = existing.isFile() ? existing : (stagedDmg.isFile() ? stagedDmg : null);
         if (dmg == null) {
-            if (!hasUnmeteredInternet(c)) return;
+            if (!(mac ? hasActiveInternet(c) : hasUnmeteredInternet(c))) return;
             if (!hasAppCryptexSpace(c, home)) return;
-            BackfillTask task = startAppCryptexBackfill(key, root, cryptexesDir, backfillDir, device, member, stagedDmg);
+            BackfillTask task = startAppCryptexBackfill(
+                    c.getApplicationContext(), fwprep, key, root, cryptexesDir, backfillDir,
+                    appRoot, staging, old, sentinel, mac, device, member, stagedDmg);
             try {
-                task.thread.join(APP_CRYPTEX_BOOT_WAIT_MS);
+                task.thread.join(mac ? MAC_APP_CRYPTEX_BOOT_WAIT_MS : APP_CRYPTEX_BOOT_WAIT_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             }
             if (task.thread.isAlive()) {
-                Log.i(TAG, "App cryptex download continuing in background for next boot");
+                Log.i(TAG, "App cryptex download continuing in background");
+                return;
+            }
+            if (new File(appRoot, sentinel).isFile()) {
+                if (mac) ensureMacSafariLinks(root);
                 return;
             }
             if (!stagedDmg.isFile()) return;
             dmg = stagedDmg;
+        }
+        unpackAppCryptex(c, home, root, fwprep, cryptexesDir, backfillDir,
+                appRoot, staging, old, dmg, stagedDmg, sentinel, mac);
+    }
+
+    private static void unpackAppCryptex(Context c, File home, File root, File fwprep,
+                                         File cryptexesDir, File backfillDir, File appRoot,
+                                         File staging, File old, File dmg, File stagedDmg,
+                                         String sentinel, boolean mac) {
+        synchronized (BACKFILL_LOCK) {
+            if (new File(appRoot, sentinel).isFile()) {
+                if (mac) ensureMacSafariLinks(root);
+                return;
+            }
         }
         // Check extraction space for cached, deferred, and newly downloaded images alike;
         // preserve stagedDmg when space is low so a later boot can unpack it without re-downloading.
@@ -270,6 +297,8 @@ final class GuestFiles {
         File extractLog = new File(home, "fwprep-cryptex.log");
         try {
             cryptexesDir.mkdirs();
+            FirmwareInstall.deleteTree(staging);
+            FirmwareInstall.deleteTree(old);
             Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(extractLog)
@@ -280,21 +309,28 @@ final class GuestFiles {
                 Log.w(TAG, "App cryptex extraction timed out");
                 return;
             }
-            if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+            if (p.exitValue() != 0 || !new File(staging, sentinel).isFile()) {
                 Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
                 if (fromBackfill && !isLowSpaceExtractionFailure(c, home, extractLog)) stagedDmg.delete();
                 return;
             }
-            if (appRoot.exists() && !appRoot.renameTo(old)) {
-                if (!FirmwareInstall.deleteTree(appRoot)) {
-                    Log.w(TAG, "cannot replace incomplete App cryptex at " + appRoot);
+            synchronized (BACKFILL_LOCK) {
+                if (new File(appRoot, sentinel).isFile()) {
+                    if (mac) ensureMacSafariLinks(root);
                     return;
                 }
-            }
-            if (!staging.renameTo(appRoot)) {
-                Log.w(TAG, "cannot move App cryptex into " + appRoot);
-                if (old.exists()) old.renameTo(appRoot);
-                return;
+                if (appRoot.exists() && !appRoot.renameTo(old)) {
+                    if (!FirmwareInstall.deleteTree(appRoot)) {
+                        Log.w(TAG, "cannot replace incomplete App cryptex at " + appRoot);
+                        return;
+                    }
+                }
+                if (!staging.renameTo(appRoot)) {
+                    Log.w(TAG, "cannot move App cryptex into " + appRoot);
+                    if (old.exists()) old.renameTo(appRoot);
+                    return;
+                }
+                if (mac) ensureMacSafariLinks(root);
             }
             FirmwareInstall.deleteTree(backfillDir);
             Log.i(TAG, "installed App cryptex into " + appRoot);
@@ -308,8 +344,42 @@ final class GuestFiles {
         }
     }
 
-    private static BackfillTask startAppCryptexBackfill(String key, File root, File cryptexesDir,
-                                                        File backfillDir, Device device,
+    private static void ensureMacSafariLinks(File root) {
+        for (String d : new String[] {
+                "System/Volumes",
+                "System/Volumes/Preboot",
+                "System/Volumes/Preboot/Cryptexes",
+                "System/Volumes/Preboot/Cryptexes/App"
+        }) {
+            File dir = new File(root, d);
+            if (dir.isDirectory()) chmodBestEffort(dir, 0755);
+        }
+        File cryptexDir = new File(root, "System/Cryptexes");
+        cryptexDir.mkdirs();
+        chmodBestEffort(cryptexDir, 0755);
+        File appLink = new File(cryptexDir, "App");
+        if (!java.nio.file.Files.exists(appLink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                android.system.Os.symlink("../Volumes/Preboot/Cryptexes/App", appLink.getPath());
+            } catch (android.system.ErrnoException ignored) {
+            }
+        }
+        File appsDir = new File(root, "Applications");
+        appsDir.mkdirs();
+        chmodBestEffort(appsDir, 0755);
+        File safariLink = new File(appsDir, "Safari.app");
+        if (!java.nio.file.Files.exists(safariLink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                android.system.Os.symlink("../System/Cryptexes/App/System/Applications/Safari.app", safariLink.getPath());
+            } catch (android.system.ErrnoException ignored) {
+            }
+        }
+    }
+
+    private static BackfillTask startAppCryptexBackfill(Context appCtx, File fwprep, String key,
+                                                        File root, File cryptexesDir, File backfillDir,
+                                                        File appRoot, File staging, File old,
+                                                        String sentinel, boolean mac, Device device,
                                                         String member, File stagedDmg) {
         synchronized (BACKFILL_LOCK) {
             BackfillTask current = activeBackfills.get(key);
@@ -323,6 +393,10 @@ final class GuestFiles {
                     if (!cryptexesDir.isDirectory() && !cryptexesDir.mkdirs()) return;
                     if (!backfillDir.isDirectory() && !backfillDir.mkdir()) return;
                     download.fetchMemberResumable(member, stagedDmg);
+                    if (!download.isStopped() && root.isDirectory() && stagedDmg.isFile()) {
+                        unpackAppCryptex(appCtx, root.getParentFile(), root, fwprep, cryptexesDir,
+                                backfillDir, appRoot, staging, old, stagedDmg, stagedDmg, sentinel, mac);
+                    }
                 } catch (IOException e) {
                     if (!download.isStopped() || download.isTimedOut())
                         Log.w(TAG, "cannot fetch App cryptex " + member, e);
@@ -361,6 +435,19 @@ final class GuestFiles {
             return text.contains("no space left on device") || text.contains("enospc");
         } catch (IOException e) {
             return false;
+        }
+    }
+
+    private static boolean hasActiveInternet(Context c) {
+        try {
+            android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+            if (cm == null) return true;
+            android.net.Network network = cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null
+                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (RuntimeException e) {
+            return true;
         }
     }
 

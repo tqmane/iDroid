@@ -124,6 +124,24 @@ public final class InstallJobsTest {
                 payload.entry(staging, second);
                 throw new AssertionError("accepted a second application plist");
             } catch (IOException expected) { }
+            File canonicalRoot = new File(staging.getCanonicalFile(), "Payload");
+            InstallJobs.Payload fast = new InstallJobs.Payload();
+            check(fast.fastEntry(canonicalRoot, info).equals(InstallJobs.payloadFile(staging, info)));
+            check(fast.fastEntry(canonicalRoot, "Payload/Reader.app/./Resources//sub/../data")
+                    .equals(InstallJobs.payloadFile(staging, "Payload/Reader.app/Resources/data")));
+            check(fast.fastEntry(canonicalRoot, "iTunesMetadata.plist") == null);
+            check(fast.fastEntry(canonicalRoot, "./Payload/") == null);
+            fast.fastEntry(canonicalRoot, "Payload/Reader.app/PlugIns/Share.appex/Info.plist");
+            try {
+                fast.fastEntry(canonicalRoot, second);
+                throw new AssertionError("fastEntry accepted a second application plist");
+            } catch (IOException expected) { }
+            for (String bad : new String[]{"Payload/../.phase", "Payload/App.app/..", "Payload/a\0b"}) {
+                try {
+                    fast.fastEntry(canonicalRoot, bad);
+                    throw new AssertionError("fastEntry accepted " + bad);
+                } catch (IOException expected) { }
+            }
         }
     }
 

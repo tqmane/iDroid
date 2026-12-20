@@ -237,3 +237,54 @@ func TestApplyReduceTransparency(t *testing.T) {
 		t.Fatalf("not undone: %#v", doc)
 	}
 }
+
+func TestApplyLocaleRepairsRomajiAndPredictionOnce(t *testing.T) {
+	root := t.TempDir()
+	prefs := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	global := filepath.Join(prefs, ".GlobalPreferences.plist")
+	if err := os.MkdirAll(prefs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an older root whose locale.json already recorded want.Keyboards before
+	// KeyboardSetup existed, while iOS's keyboard migrator left only Kana without Romaji.
+	if err := writePlist(global, map[string]any{
+		"AppleKeyboards": []any{"en_US", "emoji@sw=Emoji", "ja_JP-Kana@sw=Kana-Japanese;hw=Automatic"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stamp := filepath.Join(root, localeStamp)
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stamp, []byte(`{"keyboards":["ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := localeSettings{Keyboards: []string{"ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic"}}
+	if err := applyLocale(root, want); err != nil {
+		t.Fatal(err)
+	}
+	doc := readDict(t, global)
+	kbs, _ := doc["AppleKeyboards"].([]any)
+	if len(kbs) != 4 || kbs[3] != "ja_JP-Romaji@sw=QWERTY-Japanese;hw=Automatic" {
+		t.Fatalf("Romaji keyboard not repaired alongside Kana: %#v", kbs)
+	}
+	if doc["UIKeyboardPredictionEnabled"] != true || doc["KeyboardPredictions"] != true || doc["KeyboardShowPredictionBar"] != true {
+		t.Fatalf("predictive text keys not seeded in GlobalPreferences: %#v", doc)
+	}
+	kbPrefs := readDict(t, filepath.Join(prefs, "com.apple.keyboard.preferences.plist"))
+	if kbPrefs["UIKeyboardPredictionEnabled"] != true || kbPrefs["KeyboardPredictions"] != true || kbPrefs["KeyboardShowPredictionBar"] != true {
+		t.Fatalf("predictive text keys not seeded in keyboard preferences: %#v", kbPrefs)
+	}
+	// If the user later disables predictive text or removes Romaji in iOS Settings, subsequent boots keep their choice.
+	if err := writePlist(filepath.Join(prefs, "com.apple.keyboard.preferences.plist"), map[string]any{
+		"UIKeyboardPredictionEnabled": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLocale(root, want); err != nil {
+		t.Fatal(err)
+	}
+	if readDict(t, filepath.Join(prefs, "com.apple.keyboard.preferences.plist"))["UIKeyboardPredictionEnabled"] != false {
+		t.Fatal("user-disabled predictive text was overwritten on subsequent boot")
+	}
+}

@@ -89,12 +89,13 @@ public final class BackgroundService extends Service {
                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                     getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
                     toggleFold).build());
+        } else {
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                    getString(R.string.running_notification_screenshot),
+                    screenshot).build());
         }
-        nb.addAction(new Notification.Action.Builder(
-                Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
-                getString(R.string.running_notification_screenshot),
-                screenshot).build());
-        if (device.ios() && !duo) {
+        if (device.ios()) {
             PendingIntent respring = PendingIntent.getBroadcast(this, 2,
                     new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),
                     PendingIntent.FLAG_IMMUTABLE);

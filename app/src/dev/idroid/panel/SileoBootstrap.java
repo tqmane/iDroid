@@ -208,7 +208,9 @@ final class SileoBootstrap {
             if (marker.createNewFile()) modes.setMode(marker, 0644, false);
         }
 
+        seedDefaultRepositoriesOnce(jb, modes);
         ensureVirtualPackages(new File(jb, "Library/dpkg/status"));
+        repairDpkgTriggers(jb, modes);
         normalizeTweakInjectLayout(jb, modes);
 
         byte[] uicacheShim = (
@@ -298,6 +300,118 @@ final class SileoBootstrap {
         }
     }
 
+    private static void seedDefaultRepositoriesOnce(File jb, ModeSetter modes) throws IOException {
+        File aptDir = new File(jb, "etc/apt");
+        File stamp = new File(aptDir, ".idroid-ellekit-seeded");
+        if (stamp.exists()) return;
+        File sourcesDir = new File(aptDir, "sources.list.d");
+        if (!sourcesDir.isDirectory() && !sourcesDir.mkdirs()) return;
+        modes.setMode(aptDir, 0755, true);
+        modes.setMode(sourcesDir, 0755, true);
+        File ellekit = new File(sourcesDir, "ellekit.sources");
+        if (!ellekit.exists()) {
+            byte[] stanza = ("Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = new FileOutputStream(ellekit)) {
+                out.write(stanza);
+            }
+            modes.setMode(ellekit, 0644, false);
+        }
+        try (OutputStream out = new FileOutputStream(stamp)) {
+            out.write("1\n".getBytes(StandardCharsets.UTF_8));
+        }
+        modes.setMode(stamp, 0644, false);
+    }
+
+    /**
+     * Repairs duplicate (path, basePackage) entries in {@code Library/dpkg/triggers/File}
+     * (for instance when both {@code org.coolstar.sileo} and {@code org.coolstar.sileo/noawait}
+     * were recorded, which makes dpkg exit 2 during {@code modstatdb_open}) and ensures
+     * {@code var/lib/dpkg} points to {@code ../../Library/dpkg}.
+     */
+    static void repairDpkgTriggers(File jb, ModeSetter modes) throws IOException {
+        File varLib = new File(jb, "var/lib");
+        if (!varLib.isDirectory()) varLib.mkdirs();
+        if (varLib.isDirectory()) modes.setMode(varLib, 0755, true);
+        Path varLibDpkg = new File(varLib, "dpkg").toPath();
+        if (!Files.exists(varLibDpkg, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createSymbolicLink(varLibDpkg, Paths.get("../../Library/dpkg"));
+        }
+
+        boolean hasSileo = new File(jb, "Library/dpkg/info/org.coolstar.sileo.list").isFile();
+        if (hasSileo) {
+            File infoTriggers = new File(jb, "Library/dpkg/info/org.coolstar.sileo.triggers");
+            String wantInfo = "interest-noawait /Library/MobileSubstrate/DynamicLibraries\n"
+                    + "interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n";
+            String curInfo = infoTriggers.isFile()
+                    ? new String(readAll(infoTriggers), StandardCharsets.UTF_8) : "";
+            if (!wantInfo.equals(curInfo)) {
+                File tmp = new File(infoTriggers.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(wantInfo.getBytes(StandardCharsets.UTF_8));
+                }
+                modes.setMode(tmp, 0644, false);
+                if (!tmp.renameTo(infoTriggers)) {
+                    Files.move(tmp.toPath(), infoTriggers.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        }
+
+        File fileTrig = new File(jb, "Library/dpkg/triggers/File");
+        if (!fileTrig.isFile() && !hasSileo) return;
+        String curTrig = fileTrig.isFile()
+                ? new String(readAll(fileTrig), StandardCharsets.UTF_8) : "";
+        java.util.List<String> ordered = new java.util.ArrayList<>();
+        java.util.Map<String, Integer> indexByKey = new java.util.HashMap<>();
+        java.util.function.BiConsumer<String, Boolean> addOrReplace = (rawLine, preferNew) -> {
+            String entry = rawLine.trim();
+            if (entry.isEmpty()) return;
+            String[] fields = entry.split("\\s+");
+            if (fields.length == 2 && fields[0].startsWith("/")) {
+                int slash = fields[1].indexOf('/');
+                String basePkg = slash >= 0 ? fields[1].substring(0, slash) : fields[1];
+                if (!basePkg.isEmpty()) {
+                    String canon = fields[0] + " " + fields[1];
+                    String key = fields[0] + " " + basePkg;
+                    Integer idx = indexByKey.get(key);
+                    if (idx != null) {
+                        if (preferNew || fields[1].endsWith("/noawait")) {
+                            ordered.set(idx, canon);
+                        }
+                        return;
+                    }
+                    indexByKey.put(key, ordered.size());
+                    ordered.add(canon);
+                    return;
+                }
+            }
+            if (!ordered.contains(entry)) ordered.add(entry);
+        };
+        for (String line : curTrig.split("\n")) {
+            addOrReplace.accept(line, Boolean.FALSE);
+        }
+        if (hasSileo) {
+            addOrReplace.accept("/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", Boolean.TRUE);
+            addOrReplace.accept("/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", Boolean.TRUE);
+        }
+        StringBuilder nextBuf = new StringBuilder();
+        for (String line : ordered) nextBuf.append(line).append('\n');
+        String nextTrig = nextBuf.toString();
+        if (!fileTrig.isFile() || !nextTrig.equals(curTrig)) {
+            File trigDir = fileTrig.getParentFile();
+            if (trigDir != null && !trigDir.isDirectory()) trigDir.mkdirs();
+            if (trigDir != null && trigDir.isDirectory()) modes.setMode(trigDir, 0755, true);
+            File tmp = new File(fileTrig.getPath() + ".new");
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                out.write(nextTrig.getBytes(StandardCharsets.UTF_8));
+            }
+            modes.setMode(tmp, 0644, false);
+            if (!tmp.renameTo(fileTrig)) {
+                Files.move(tmp.toPath(), fileTrig.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+
     static void ensureVirtualPackages(File statusFile) throws IOException {
         if (!statusFile.isFile()) return;
         String raw = new String(readAll(statusFile), StandardCharsets.UTF_8);
@@ -319,6 +433,7 @@ final class SileoBootstrap {
             {"firmware", "27.2.1", "Virtual iOS firmware version package"},
             {"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
             {"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
+            {"cy+cpu.arm64e", "0", "Virtual arm64e CPU architecture package"},
             {"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
             {"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
         };

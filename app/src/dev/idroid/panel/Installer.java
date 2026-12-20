@@ -296,16 +296,12 @@ final class Installer {
             long length = asset.getParcelFileDescriptor().getStatSize();
             boolean whole = length >= 0 && asset.getStartOffset() == 0
                     && (asset.getDeclaredLength() < 0 || asset.getDeclaredLength() == length);
-            File fd = new File("/proc/self/fd/" + asset.getParcelFileDescriptor().getFd());
-            space.check(whole ? IpaSpace.payloadBytes(fd) : 0);
-            IpaPayload.Symlinks symlinks = whole ? IpaPayload.readSymlinks(fd) : IpaPayload.Symlinks.EMPTY;
             if (whole) {
-                // Read through the central directory when the whole file is
-                // available: streaming local headers reject TrollDecrypt
-                // entries whose local header declares size 0 (real size in
-                // a data descriptor / the central directory), and reopening
-                // /proc/self/fd for ZipFile can answer EACCES. A dup of the
-                // descriptor gives a seekable channel to the same file.
+                // Read through the central directory in a single buffered pass when the whole
+                // file is available: streaming local headers reject TrollDecrypt entries whose
+                // local header declares size 0 (real size in a data descriptor / central directory),
+                // and folding payloadBytes + UNIX symlink detection into CdEntries avoids two extra
+                // central-directory passes over large IPAs.
                 android.os.ParcelFileDescriptor dup = null;
                 java.io.FileInputStream fis = null;
                 CdEntries cd = null;
@@ -314,23 +310,20 @@ final class Installer {
                     fis = new java.io.FileInputStream(dup.getFileDescriptor());
                     cd = new CdEntries(fis.getChannel());
                 } catch (IOException | RuntimeException notSeekable) {
-                    // Not a seekable whole file after all; fall through to
-                    // the streaming reader, whose position is untouched.
-                    // Only setup is forgiven: CdEntries parses before any
-                    // extraction, so a failure here has written nothing,
-                    // while a failure mid-extraction must not restart it.
-                    // fis wraps dup's descriptor; closing dup alone closes
-                    // the fd once (closing both could close a reused fd).
                     if (dup != null) try { dup.close(); } catch (IOException ignored) { }
                 }
                 if (cd != null) {
                     try {
-                        return extract(to, store, job, cd, space, symlinks);
+                        space.check(cd.payloadBytes);
+                        return extract(to, store, job, cd, space, IpaPayload.Symlinks.EMPTY);
                     } finally {
                         try { dup.close(); } catch (IOException ignored) { }
                     }
                 }
             }
+            File fd = new File("/proc/self/fd/" + asset.getParcelFileDescriptor().getFd());
+            space.check(whole ? IpaSpace.payloadBytes(fd) : 0);
+            IpaPayload.Symlinks symlinks = whole ? IpaPayload.readSymlinks(fd) : IpaPayload.Symlinks.EMPTY;
             try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(asset.createInputStream(), 1 << 16))) {
                 return extract(to, store, job, new Entries() {
                     @Override public ZipEntry next() throws IOException {
@@ -370,20 +363,26 @@ final class Installer {
             final long size;
             final long compressedSize;
             final long localOffset;
+            final boolean symlink;
             CdEntry(String name, int method, long crc, long size,
-                    long compressedSize, long localOffset) {
+                    long compressedSize, long localOffset, boolean symlink) {
                 super(name);
                 this.method = method;
                 this.crc = crc;
                 this.size = size;
                 this.compressedSize = compressedSize;
                 this.localOffset = localOffset;
+                this.symlink = symlink;
             }
         }
 
         private final java.nio.channels.FileChannel channel;
         private final java.util.List<CdEntry> list = new java.util.ArrayList<>();
+        final long payloadBytes;
         private int at;
+        private byte[] cdWin;
+        private long cdWinPos = -1;
+        private int cdWinLen;
 
         CdEntries(java.nio.channels.FileChannel channel) throws IOException {
             this.channel = channel;
@@ -430,13 +429,17 @@ final class Installer {
             long nameBytes = 0;
             // Parse entry by entry: a crafted directory must not force an
             // allocation the size of the archive.
+            cdWin = new byte[(int) Math.min(cdSize, 1L << 16)];
+            long totalPayloadBytes = 0;
+            boolean unknownPayloadBytes = false;
             long pos = cdOffset;
             long cdEnd = cdOffset + cdSize;
             for (long i = 0; i < count; i++) {
                 if (pos + 46 > cdEnd) throw new IOException("bad central directory entry");
-                byte[] cd = readAt(pos, 46);
+                byte[] cd = readCd(pos, 46, cdEnd);
                 if (le32(cd, 0) != 0x02014b50L)
                     throw new IOException("bad central directory entry");
+                int verMadeBy = le16(cd, 4);
                 int flags = le16(cd, 8);
                 if ((flags & 1) != 0 || le16(cd, 34) != 0)
                     throw new IOException("encrypted or multi-disk entry");
@@ -447,14 +450,13 @@ final class Installer {
                 int nameLen = le16(cd, 28);
                 int extraLen = le16(cd, 30);
                 int commentLen = le16(cd, 32);
+                long extAttrs = le32(cd, 38);
                 long localOffset = le32(cd, 42);
                 if (nameLen == 0 || pos + 46L + nameLen + extraLen + commentLen > cdEnd
                         || (nameBytes += nameLen) > (64L << 20))
                     throw new IOException("bad central directory entry");
-                byte[] rest = readAt(pos + 46, nameLen + extraLen + commentLen);
+                byte[] rest = readCd(pos + 46, nameLen + extraLen + commentLen, cdEnd);
                 int nameAt = 0;
-                // ZIP64 extra field carries the real values, in order, for
-                // whichever of size/compressed/offset are 0xffffffff.
                 int extraAt = nameAt + nameLen;
                 int extraEnd = extraAt + extraLen;
                 for (int x = extraAt; x + 4 <= extraEnd; ) {
@@ -484,18 +486,28 @@ final class Installer {
                         || localOffset > len - 30)
                     throw new IOException("entry out of range");
                 String name = new String(rest, nameAt, nameLen, StandardCharsets.UTF_8);
-                CdEntry e = new CdEntry(name, method, crc, size, compressed, localOffset);
+                boolean symlink = (verMadeBy >>> 8) == 3
+                        && (((extAttrs >>> 16) & 0170000) == 0120000);
+                if (!unknownPayloadBytes && !IpaPayload.sidecar(name) && !name.endsWith("/")) {
+                    int start = 0;
+                    while (name.startsWith("./", start)) start += 2;
+                    if (name.startsWith("Payload/", start)) {
+                        if (size < 0) unknownPayloadBytes = true;
+                        else if (size > Long.MAX_VALUE - totalPayloadBytes) totalPayloadBytes = Long.MAX_VALUE;
+                        else totalPayloadBytes += size;
+                    }
+                }
+                CdEntry e = new CdEntry(name, method, crc, size, compressed, localOffset, symlink);
                 e.setSize(size);
                 e.setCompressedSize(compressed);
                 e.setCrc(crc);
                 list.add(e);
                 pos += 46L + nameLen + extraLen + commentLen;
             }
-            // An understated count must not silently drop entries: any
-            // further directory record after the declared ones is a
-            // malformed archive, not padding.
-            if (pos + 4 <= cdEnd && le32(readAt(pos, 4), 0) == 0x02014b50L)
+            if (pos + 4 <= cdEnd && le32(readCd(pos, 4, cdEnd), 0) == 0x02014b50L)
                 throw new IOException("more entries than declared");
+            cdWin = null;
+            this.payloadBytes = unknownPayloadBytes ? 0 : totalPayloadBytes;
             // Extract in
             // local-header order, as the streaming reader did, so a later
             // duplicate entry still wins over an earlier one.
@@ -575,6 +587,24 @@ final class Installer {
             };
         }
 
+        private byte[] readCd(long pos, int len, long cdEnd) throws IOException {
+            if (cdWin == null || len > cdWin.length) return readAt(pos, len);
+            if (cdWinPos < 0 || pos < cdWinPos || pos + len > cdWinPos + cdWinLen) {
+                int chunk = (int) Math.min(cdWin.length, cdEnd - pos);
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(cdWin, 0, chunk);
+                while (buf.hasRemaining()) {
+                    int n = channel.read(buf, pos + buf.position());
+                    if (n < 0) throw new IOException("truncated archive");
+                }
+                cdWinPos = pos;
+                cdWinLen = chunk;
+            }
+            int off = (int) (pos - cdWinPos);
+            byte[] out = new byte[len];
+            System.arraycopy(cdWin, off, out, 0, len);
+            return out;
+        }
+
         private byte[] readAt(long pos, int len) throws IOException {
             if (pos < 0 || len < 0 || pos > channel.size() - len)
                 throw new IOException("truncated archive");
@@ -605,22 +635,25 @@ final class Installer {
         InstallJobs.Payload entries = new InstallJobs.Payload();
         File payloadRoot = new File(to.getCanonicalFile(), "Payload");
         Map<File, String> pendingSymlinks = new LinkedHashMap<>();
+        java.util.Set<File> madeDirs = new java.util.HashSet<>();
         final long progressMs = 350;
         long last = android.os.SystemClock.elapsedRealtime();
-        byte[] buf = new byte[1 << 16];
+        byte[] buf = new byte[1 << 18];
         for (ZipEntry e; (e = entries0.next()) != null; ) {
             any = true;
-            boolean isSymlink = symlinks.nextIsSymlink(e.getName());
+            boolean isSymlink = (e instanceof CdEntries.CdEntry)
+                    ? ((CdEntries.CdEntry) e).symlink
+                    : symlinks.nextIsSymlink(e.getName());
             // macOS stores a file's extended attributes as ._NAME beside it, and the daemon counts
             // Payload/._Name.app as a second app: leave them out, as scripts/install-ipa.sh does.
             if (IpaPayload.sidecar(e.getName())) continue;
-            File f = entries.entry(to, e.getName());
+            File f = entries.fastEntry(payloadRoot, e.getName());
             if (f == null) continue;
             payload = true;
             if (e.isDirectory()) {
                 pendingSymlinks.remove(f);
                 space.entry();
-                f.mkdirs();
+                if (madeDirs.add(f)) f.mkdirs();
                 continue;
             }
             if (isSymlink) {
@@ -635,7 +668,8 @@ final class Installer {
             }
             pendingSymlinks.remove(f);
             space.entry();
-            f.getParentFile().mkdirs();
+            File parent = f.getParentFile();
+            if (parent != null && madeDirs.add(parent)) parent.mkdirs();
             try (InputStream in = entries0.open(e);
                  OutputStream out = new FileOutputStream(f)) {
                 for (int n; (n = in.read(buf)) > 0; ) {

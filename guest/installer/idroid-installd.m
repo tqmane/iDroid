@@ -120,7 +120,17 @@ static dispatch_queue_t orientationLockQueue(void) {
 }
 
 static BOOL gSpringBoardReady = NO;
+static volatile int gBootScanReady = 0;
 static int gLastOrientationLock = -1;
+
+static void wakeInstallerLoop(char token) {
+  NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
+  int wfd = open(wake.fileSystemRepresentation, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  if (wfd >= 0) {
+    (void)write(wfd, &token, 1);
+    close(wfd);
+  }
+}
 
 // SpringBoard's accessibility server holds the orientation lock. Its client keeps the
 // connection it first made: once SpringBoard has started again (a respring), it answers
@@ -226,6 +236,8 @@ static void watchHome(void) {
       NSLog(@"%s: %s", kHomeReady, strerror(errno));
     else {
       NSLog(@"the Home Screen is up");
+      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+      wakeInstallerLoop('W');
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
         publishOrientationLock(YES);  // a new SpringBoard: what it has now
@@ -283,7 +295,8 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
 
 // Register a bundle's app-group entitlement with containermanagerd so LaunchServices
 // rebuilds populate LSBundleRecord.groupContainerURLs (required by FileProvider).
-static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* parentID, NSString* groupID) {
+static BOOL registerAppGroups(NSString* ident, uint64_t dataClass, NSString* parentID, NSArray<NSString*>* groupIDs) {
+  if (!ident.length || !groupIDs.count) return YES;
   static uint64_t (*setCS)(const char*, void*, void*);
   static void* (*cfToXpc)(CFTypeRef);
   static void (*xpcRel)(void*);
@@ -295,7 +308,7 @@ static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* pare
   if (!setCS || !cfToXpc || !xpcRel) return NO;
   NSDictionary* csInfo = @{
     @"com.apple.MobileContainerManager.Entitlements": @{
-      @"com.apple.security.application-groups": @[groupID],
+      @"com.apple.security.application-groups": groupIDs,
     },
   };
   NSMutableDictionary* opts = [NSMutableDictionary dictionaryWithObject:@(dataClass)
@@ -313,6 +326,96 @@ static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* pare
   xpcRel(xOpts);
   if (status != 1) NSLog(@"container_set_code_signing_info_for_identifier(%@) failed: %llu", ident, status);
   return status == 1;
+}
+
+static NSArray<NSString*>* extractBinaryAppGroups(NSString* binaryPath) {
+  NSData* d = [NSData dataWithContentsOfFile:binaryPath options:NSDataReadingMappedIfSafe error:nil];
+  if (d.length < sizeof(struct mach_header_64)) return @[];
+  const uint8_t* base = (const uint8_t*)d.bytes;
+  uint64_t sliceOff = 0, sliceLen = d.length;
+  uint32_t magic = *(const uint32_t*)base;
+  if (magic == FAT_CIGAM) {
+    uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
+    const struct fat_arch* a = (const struct fat_arch*)(base + sizeof(struct fat_header));
+    BOOL found = NO;
+    for (uint32_t i = 0; i < n && (const uint8_t*)(a + i + 1) <= base + d.length; ++i) {
+      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64) {
+        sliceOff = OSSwapBigToHostInt32(a[i].offset);
+        sliceLen = OSSwapBigToHostInt32(a[i].size);
+        found = YES;
+        break;
+      }
+    }
+    if (!found || sliceOff > d.length || sliceLen > d.length - sliceOff) return @[];
+  } else if (magic != MH_MAGIC_64) {
+    return @[];
+  }
+  if (sliceLen < sizeof(struct mach_header_64)) return @[];
+  const uint8_t* slice = base + sliceOff;
+  const struct mach_header_64* mh = (const struct mach_header_64*)slice;
+  if (mh->cputype != CPU_TYPE_ARM64 || sizeof(*mh) + (uint64_t)mh->sizeofcmds > sliceLen) return @[];
+  uint64_t at = sizeof(*mh), end = sizeof(*mh) + (uint64_t)mh->sizeofcmds;
+  uint32_t csOff = 0, csSize = 0;
+  for (uint32_t i = 0; i < mh->ncmds && at + sizeof(struct load_command) <= end; ++i) {
+    const struct load_command* lc = (const struct load_command*)(slice + at);
+    if (lc->cmdsize < sizeof(*lc) || at + lc->cmdsize > end) break;
+    if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+      const struct linkedit_data_command* cs = (const struct linkedit_data_command*)lc;
+      csOff = cs->dataoff;
+      csSize = cs->datasize;
+      break;
+    }
+    at += lc->cmdsize;
+  }
+  if (!csSize || csOff > sliceLen || csSize > sliceLen - csOff || csSize < 12u) return @[];
+  const uint8_t* sb = slice + csOff;
+  if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return @[];
+  uint32_t sbLen = adhoc_be32(sb + 4), count = adhoc_be32(sb + 8);
+  if (sbLen < 12u || sbLen > csSize || count > 64u || 12u + (uint64_t)count * 8u > sbLen) return @[];
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t type = adhoc_be32(sb + 12u + (size_t)i * 8u);
+    uint32_t boff = adhoc_be32(sb + 16u + (size_t)i * 8u);
+    if (type != ADHOC_CSSLOT_ENTITLEMENTS || boff > sbLen || sbLen - boff < 8u) continue;
+    uint32_t bmagic = adhoc_be32(sb + boff), blen = adhoc_be32(sb + boff + 4);
+    if (bmagic != ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS || blen < 8u || blen > sbLen - boff) break;
+    NSData* xml = [NSData dataWithBytesNoCopy:(void*)(sb + boff + 8u) length:(blen - 8u) freeWhenDone:NO];
+    NSDictionary* ents = [NSPropertyListSerialization propertyListWithData:xml
+                                                                   options:NSPropertyListImmutable
+                                                                    format:NULL
+                                                                     error:nil];
+    if (![ents isKindOfClass:NSDictionary.class]) break;
+    id rawGroups = ents[@"com.apple.security.application-groups"];
+    if (![rawGroups isKindOfClass:NSArray.class]) break;
+    NSMutableArray<NSString*>* out = [NSMutableArray array];
+    for (id g in (NSArray*)rawGroups) {
+      if ([g isKindOfClass:NSString.class] && ((NSString*)g).length > 0 && ![out containsObject:g])
+        [out addObject:g];
+    }
+    return out;
+  }
+  return @[];
+}
+
+static BOOL shouldInspectForSigning(NSString* rel) {
+  if ([rel hasPrefix:@"_CodeSignature/"] || [rel containsString:@"/_CodeSignature/"] ||
+      [rel hasPrefix:@"SC_Info/"] || [rel containsString:@"/SC_Info/"]) {
+    return NO;
+  }
+  NSString* ext = rel.pathExtension.lowercaseString;
+  if (!ext.length) return YES;
+  static NSSet<NSString*>* skipExts;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    skipExts = [NSSet setWithArray:@[
+      @"png", @"jpg", @"jpeg", @"gif", @"webp", @"heic", @"ico", @"svg", @"pdf",
+      @"car", @"nib", @"storyboardc", @"plist", @"strings", @"stringsdict", @"xcprivacy",
+      @"json", @"js", @"jsbundle", @"hbc", @"map", @"html", @"htm", @"css", @"xml",
+      @"txt", @"md", @"rtf", @"ttf", @"otf", @"woff", @"woff2",
+      @"mp3", @"m4a", @"wav", @"caf", @"aac", @"ogg", @"flac", @"mp4", @"mov", @"m4v",
+      @"sqlite", @"db", @"mom", @"omo", @"pem", @"cer", @"der", @"mobileprovision", @"entitlements"
+    ]];
+  });
+  return ![skipExts containsObject:ext];
 }
 
 // Android stores a job record before publishing the payload. Preserve alerts for
@@ -371,15 +474,22 @@ static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
 // own name. The main executable of an app or app extension bundle gets the team and
 // keychain entitlements.
-static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
-                                         BOOL allowResign) {
+static enum AdhocSignResult signBinaryLocked(NSString* path, NSDictionary<NSString*, id>* readonlyCache,
+                                             NSMutableDictionary<NSString*, id>* mutableCache,
+                                             BOOL allowResign) {
   NSString* dir = path.stringByDeletingLastPathComponent;
-  NSDictionary* info = bundleInfo(dir, cache);
+  NSDictionary* info = nil;
+  if (readonlyCache) {
+    id cached = readonlyCache[dir];
+    info = [cached isKindOfClass:NSDictionary.class] ? (NSDictionary*)cached : nil;
+  } else {
+    info = bundleInfo(dir, mutableCache);
+  }
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
   id exe = info[@"CFBundleExecutable"];
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
               ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
-  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
+  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign, allowResign ? true : false};
   uint8_t *xml = NULL, *der = NULL;
   if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
                                       &sign.ents_der_len))
@@ -392,6 +502,11 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   if (main && result == ADHOC_SIGN_SIGNED)
     NSLog(@"%@: signed with the keychain access group %s.%@", path.lastPathComponent, kSideloadTeam, ident);
   return result;
+}
+
+static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
+                                       BOOL allowResign) {
+  return signBinaryLocked(path, nil, cache, allowResign);
 }
 
 static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSString* path, BOOL required, NSDictionary* info) {
@@ -592,49 +707,129 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   if ([shown isKindOfClass:NSString.class]) *name = shown;
   NSString* problem = executableProblem([app stringByAppendingPathComponent:exe]);
   if (problem) return problem;
+  NSString* mainExePath = [app stringByAppendingPathComponent:exe];
+  NSMutableArray<NSString*>* mainAppGroups = [extractBinaryAppGroups(mainExePath) mutableCopy];
   chmod(app.fileSystemRepresentation, 0755);
   NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
   NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
   infoCache[app] = info;
-  unsigned signedCount = 0;
-  NSString* signError = nil;
-  // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
-  // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
-  BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
+  NSMutableArray<NSString*>* signCandidates = [NSMutableArray array];
+  NSMutableArray<NSString*>* appexDirs = [NSMutableArray array];
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
-      chmod(full.fileSystemRepresentation, 0755);
-      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign);
-      if (sr == ADHOC_SIGN_SIGNED) {
-        ++signedCount;
-      } else if (sr == ADHOC_SIGN_ERROR) {
-        NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
-        signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
-        break;
+      struct stat st;
+      if (lstat(full.fileSystemRepresentation, &st) != 0) continue;
+      if (S_ISDIR(st.st_mode)) {
+        chmod(full.fileSystemRepresentation, 0755);
+        if ([rel.pathExtension isEqualToString:@"appex"]) [appexDirs addObject:full];
+        continue;
       }
+      if (!S_ISREG(st.st_mode)) continue;
+      if (!shouldInspectForSigning(rel)) continue;
+      chmod(full.fileSystemRepresentation, 0755);
+      (void)bundleInfo(full.stringByDeletingLastPathComponent, infoCache);
+      [signCandidates addObject:rel];
     }
   }
+  NSMutableDictionary<NSString*, NSArray<NSString*>*>* preAppexGroups = [NSMutableDictionary dictionary];
+  for (NSString* extDir in appexDirs) {
+    NSDictionary* extInfo = bundleInfo(extDir, infoCache);
+    NSString* extID = extInfo[@"CFBundleIdentifier"];
+    NSString* extExe = extInfo[@"CFBundleExecutable"];
+    if ([extID isKindOfClass:NSString.class] && extID.length &&
+        [extExe isKindOfClass:NSString.class] && extExe.length) {
+      preAppexGroups[extID] = extractBinaryAppGroups([extDir stringByAppendingPathComponent:extExe]);
+    }
+  }
+
+  __block unsigned signedCount = 0;
+  __block NSString* signError = nil;
+  __block pthread_mutex_t errMu = PTHREAD_MUTEX_INITIALIZER;
+  // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
+  // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
+  BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
+  NSDictionary<NSString*, id>* frozenCache = [infoCache copy];
+  dispatch_apply(signCandidates.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+    @autoreleasepool {
+      pthread_mutex_lock(&errMu);
+      BOOL aborted = (signError != nil);
+      pthread_mutex_unlock(&errMu);
+      if (aborted) return;
+      NSString* rel = signCandidates[idx];
+      NSString* full = [app stringByAppendingPathComponent:rel];
+      enum AdhocSignResult sr = signBinaryLocked(full, frozenCache, nil, allowResign);
+      if (sr == ADHOC_SIGN_SIGNED) {
+        __atomic_fetch_add(&signedCount, 1u, __ATOMIC_RELAXED);
+      } else if (sr == ADHOC_SIGN_ERROR) {
+        pthread_mutex_lock(&errMu);
+        if (!signError) {
+          NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
+          signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
+        }
+        pthread_mutex_unlock(&errMu);
+      }
+    }
+  });
+  pthread_mutex_destroy(&errMu);
   if (signError) return signError;
-  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
+  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u Mach-O binaries", bundleID, signedCount);
 
   report(@"moving", nil);
   NSError* err = nil;
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
   if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
-  // Our install path skips MobileInstallation's provisioning of the document group.
-  if ([bundleID isEqual:@"dev.idroid.install"]) {
-    NSString* groupID = @"group.dev.idroid.install.folder";
-    NSString* extID = @"dev.idroid.install.folder";
-    NSURL* groupURL = container(@"MCMSharedDataContainer", groupID, &err);
-    if (!groupURL)
-      NSLog(@"Cannot create the Android folder group: %@", err.localizedDescription);
-    else if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
-      NSLog(@"Cannot create the Android folder container: %@", err.localizedDescription);
-    else if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
-             !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
-      NSLog(@"Cannot register the Android folder group with ContainerManager.");
+
+  // Provision shared App Group containers and embedded PlugIn (.appex) containers for both
+  // bundled helpers (dev.idroid.install) and third-party sideloaded IPAs (e.g. Discord).
+  for (NSString* g in extractBinaryAppGroups(mainExePath)) {
+    if (![mainAppGroups containsObject:g]) [mainAppGroups addObject:g];
+  }
+  if ([bundleID isEqual:@"dev.idroid.install"] &&
+      ![mainAppGroups containsObject:@"group.dev.idroid.install.folder"]) {
+    [mainAppGroups addObject:@"group.dev.idroid.install.folder"];
+  }
+  NSMutableSet<NSString*>* createdGroups = [NSMutableSet set];
+  for (NSString* groupID in mainAppGroups) {
+    if ([createdGroups containsObject:groupID]) continue;
+    [createdGroups addObject:groupID];
+    if (!container(@"MCMSharedDataContainer", groupID, &err))
+      NSLog(@"%@: cannot create shared group %@: %@", bundleID, groupID, err.localizedDescription);
+  }
+  if (mainAppGroups.count > 0) {
+    (void)registerAppGroups(bundleID, 2 /* app data */, nil, mainAppGroups);
+  }
+  for (NSString* extDir in appexDirs) {
+    NSDictionary* extInfo = bundleInfo(extDir, infoCache);
+    NSString* extID = extInfo[@"CFBundleIdentifier"];
+    NSString* extExe = extInfo[@"CFBundleExecutable"];
+    if (![extID isKindOfClass:NSString.class] || !extID.length) continue;
+    if (!container(@"MCMPluginKitPluginDataContainer", extID, &err)) {
+      NSLog(@"%@: cannot create plugin container %@: %@", bundleID, extID, err.localizedDescription);
+      continue;
+    }
+    NSMutableArray<NSString*>* extGroups = [NSMutableArray array];
+    if (preAppexGroups[extID]) [extGroups addObjectsFromArray:preAppexGroups[extID]];
+    if ([extExe isKindOfClass:NSString.class] && extExe.length) {
+      for (NSString* g in extractBinaryAppGroups([extDir stringByAppendingPathComponent:extExe])) {
+        if (![extGroups containsObject:g]) [extGroups addObject:g];
+      }
+    }
+    if ([extID isEqual:@"dev.idroid.install.folder"] &&
+        ![extGroups containsObject:@"group.dev.idroid.install.folder"]) {
+      [extGroups addObject:@"group.dev.idroid.install.folder"];
+    }
+    for (NSString* groupID in extGroups) {
+      if (![createdGroups containsObject:groupID]) {
+        [createdGroups addObject:groupID];
+        if (!container(@"MCMSharedDataContainer", groupID, &err))
+          NSLog(@"%@: cannot create plugin shared group %@: %@", extID, groupID, err.localizedDescription);
+      }
+    }
+    if (extGroups.count > 0) {
+      (void)registerAppGroups(extID, 4 /* plugin data */, bundleID, extGroups);
+    }
   }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   pthread_mutex_lock(&g_install_lock);
@@ -686,6 +881,26 @@ static void ensureManagedHelpers(void) {
   if (realDirectory(sileoSrc)) {
     (void)installPkgClientBinaryAt([sileoSrc stringByAppendingPathComponent:@"giveMeRoot"],
                                    kPkgClientBinary, signFn, cache);
+  }
+  NSFileManager* fm = NSFileManager.defaultManager;
+  static NSString* const kJbCodeDirs[] = {
+      @"/private/var/jb/usr/lib",
+      @"/private/var/jb/Library/Frameworks",
+      @"/private/var/jb/Library/PreferenceBundles",
+      @"/private/var/jb/Library/PreferenceLoader",
+  };
+  for (size_t i = 0; i < sizeof(kJbCodeDirs) / sizeof(kJbCodeDirs[0]); ++i) {
+    if (!realDirectory(kJbCodeDirs[i])) continue;
+    for (NSString* rel in [fm enumeratorAtPath:kJbCodeDirs[i]]) {
+      @autoreleasepool {
+        if (!shouldInspectForSigning(rel)) continue;
+        NSString* full = [kJbCodeDirs[i] stringByAppendingPathComponent:rel];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+          (void)signBinary(full, cache, NO);
+        }
+      }
+    }
   }
 }
 
@@ -848,6 +1063,7 @@ static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'S') {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      if (isPackagesServiceEnabled()) ensureManagedHelpers();
       pkgRestartSpringBoard();
     });
     return;
@@ -950,6 +1166,7 @@ static void repairDpkgStatusVirtualPackages(void) {
       {@"firmware", @"27.2.1", @"Virtual iOS firmware version package"},
       {@"cy+os.ios", @"27.2.1", @"Virtual iOS operating system package"},
       {@"cy+cpu.arm64", @"0", @"Virtual arm64 CPU architecture package"},
+      {@"cy+cpu.arm64e", @"0", @"Virtual arm64e CPU architecture package"},
       {@"org.swift.libswift", @"5.0", @"Virtual Swift runtime package"},
       {@"libkrw0-plugin", @"1.0", @"Virtual libkrw plugin placeholder"},
   };
@@ -1011,30 +1228,61 @@ static void repairSileoDpkgTriggers(void) {
     chmod(postinstPath.fileSystemRepresentation, 0755);
   }
 
+  NSString* varLibDir = @"/private/var/jb/var/lib";
+  [fm createDirectoryAtPath:varLibDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString* varLibDpkg = [varLibDir stringByAppendingPathComponent:@"dpkg"];
+  struct stat vlst;
+  if (lstat(varLibDpkg.fileSystemRepresentation, &vlst) != 0) {
+    symlink("../../Library/dpkg", varLibDpkg.fileSystemRepresentation);
+  }
+
   NSString* trigDir = @"/private/var/jb/Library/dpkg/triggers";
   [fm createDirectoryAtPath:trigDir withIntermediateDirectories:YES attributes:nil error:nil];
   NSString* fileTrigPath = [trigDir stringByAppendingPathComponent:@"File"];
   NSString* curFileTrig = [NSString stringWithContentsOfFile:fileTrigPath
                                                     encoding:NSUTF8StringEncoding
                                                        error:nil];
-  NSMutableString* nextFileTrig = curFileTrig ? [curFileTrig mutableCopy] : [NSMutableString string];
-  static NSString* const kEntries[] = {
-      @"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
-      @"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
-  };
-  BOOL changed = NO;
-  for (size_t i = 0; i < sizeof(kEntries) / sizeof(kEntries[0]); ++i) {
-    NSString* line = [kEntries[i] stringByAppendingString:@"\n"];
-    if (![nextFileTrig hasPrefix:line] &&
-        ![nextFileTrig containsString:[@"\n" stringByAppendingString:line]]) {
-      if (nextFileTrig.length > 0 && ![nextFileTrig hasSuffix:@"\n"]) {
-        [nextFileTrig appendString:@"\n"];
+  NSMutableArray<NSString*>* ordered = [NSMutableArray array];
+  NSMutableDictionary<NSString*, NSNumber*>* indexByKey = [NSMutableDictionary dictionary];
+  void (^addOrReplace)(NSString*, BOOL) = ^(NSString* rawLine, BOOL preferNew) {
+    NSString* entry = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (entry.length == 0) return;
+    NSArray<NSString*>* parts = [entry componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSMutableArray<NSString*>* fields = [NSMutableArray arrayWithCapacity:2];
+    for (NSString* p in parts) {
+      if (p.length > 0) [fields addObject:p];
+    }
+    if (fields.count == 2 && [fields[0] hasPrefix:@"/"]) {
+      NSString* pkgField = fields[1];
+      NSRange slash = [pkgField rangeOfString:@"/"];
+      NSString* basePkg = slash.location == NSNotFound ? pkgField : [pkgField substringToIndex:slash.location];
+      if (basePkg.length > 0) {
+        NSString* key = [NSString stringWithFormat:@"%@ %@", fields[0], basePkg];
+        NSNumber* existingIdx = indexByKey[key];
+        if (existingIdx != nil) {
+          if (preferNew || [pkgField hasSuffix:@"/noawait"]) {
+            ordered[existingIdx.unsignedIntegerValue] = [NSString stringWithFormat:@"%@ %@", fields[0], pkgField];
+          }
+          return;
+        }
+        indexByKey[key] = @(ordered.count);
+        [ordered addObject:[NSString stringWithFormat:@"%@ %@", fields[0], pkgField]];
+        return;
       }
-      [nextFileTrig appendString:line];
-      changed = YES;
+    }
+    if (![ordered containsObject:entry]) [ordered addObject:entry];
+  };
+  if (curFileTrig) {
+    for (NSString* line in [curFileTrig componentsSeparatedByString:@"\n"]) {
+      addOrReplace(line, NO);
     }
   }
-  if (changed) {
+  addOrReplace(@"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
+  addOrReplace(@"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
+  NSString* nextFileTrig = ordered.count > 0
+      ? [[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]
+      : @"";
+  if (!curFileTrig || ![curFileTrig isEqualToString:nextFileTrig]) {
     [nextFileTrig writeToFile:fileTrigPath
                    atomically:YES
                      encoding:NSUTF8StringEncoding
@@ -1047,6 +1295,11 @@ static void prepBootstrapOnce(void) {
   dispatch_once(&once, ^{
     @autoreleasepool {
       if (!realDirectory(@"/private/var/jb")) return;
+
+      // Repair duplicate trigger lines and virtual package stanzas before prep_bootstrap.sh
+      // invokes dpkg so modstatdb_open never aborts with exit code 2.
+      repairDpkgStatusVirtualPackages();
+      repairSileoDpkgTriggers();
 
       // Run Procursus's one-time prep_bootstrap.sh without interactive prompts so base package
       // postinst scripts and pwd_mkdb run while keeping the guest root account locked.
@@ -1068,6 +1321,43 @@ static void prepBootstrapOnce(void) {
         } else {
           NSLog(@"prep_bootstrap.sh spawn failed: %s", strerror(rc));
         }
+      }
+
+      NSFileManager* fm = NSFileManager.defaultManager;
+      NSString* tiDir = @"/private/var/jb/usr/lib/TweakInject";
+      NSString* msDir = @"/private/var/jb/Library/MobileSubstrate";
+      NSString* dlPath = [msDir stringByAppendingPathComponent:@"DynamicLibraries"];
+      [fm createDirectoryAtPath:tiDir withIntermediateDirectories:YES attributes:nil error:nil];
+      chmod(tiDir.fileSystemRepresentation, 0755);
+      [fm createDirectoryAtPath:msDir withIntermediateDirectories:YES attributes:nil error:nil];
+      chmod(msDir.fileSystemRepresentation, 0755);
+      struct stat dlst;
+      if (lstat(dlPath.fileSystemRepresentation, &dlst) != 0) {
+        symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
+      } else if (S_ISDIR(dlst.st_mode)) {
+        for (NSString* item in [fm contentsOfDirectoryAtPath:dlPath error:nil]) {
+          NSString* src = [dlPath stringByAppendingPathComponent:item];
+          NSString* dst = [tiDir stringByAppendingPathComponent:item];
+          [fm removeItemAtPath:dst error:nil];
+          [fm moveItemAtPath:src toPath:dst error:nil];
+        }
+        if (rmdir(dlPath.fileSystemRepresentation) == 0) {
+          symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
+        }
+      }
+
+      NSString* aptDir = @"/private/var/jb/etc/apt";
+      NSString* sourcesDir = [aptDir stringByAppendingPathComponent:@"sources.list.d"];
+      NSString* ekSeed = [aptDir stringByAppendingPathComponent:@".idroid-ellekit-seeded"];
+      if (![fm fileExistsAtPath:ekSeed]) {
+        [fm createDirectoryAtPath:sourcesDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString* ekSrc = [sourcesDir stringByAppendingPathComponent:@"ellekit.sources"];
+        if (![fm fileExistsAtPath:ekSrc]) {
+          NSString* stanza = @"Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n";
+          [stanza writeToFile:ekSrc atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          chmod(ekSrc.fileSystemRepresentation, 0644);
+        }
+        [@"1\n" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
       }
 
       repairDpkgStatusVirtualPackages();
@@ -1445,6 +1735,24 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     return 1;
   }
 
+  int pkgLogFd = -1;
+  {
+    const char* logPath = "/private/var/log/idroid-pkgd.log";
+    struct stat lst;
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC |
+                ((stat(logPath, &lst) == 0 && lst.st_size > (2 << 20)) ? O_TRUNC : O_APPEND);
+    pkgLogFd = open(logPath, flags, 0644);
+    if (pkgLogFd >= 0) {
+      NSMutableString* cmdLine = [NSMutableString stringWithFormat:@"\n=== pkgd exec (%d): %s", (int)child, binPath];
+      for (uint32_t i = 0; i < argc && argv[i]; ++i) {
+        [cmdLine appendFormat:@" %s", argv[i]];
+      }
+      [cmdLine appendString:@" ===\n"];
+      const char* hdrUtf8 = cmdLine.UTF8String;
+      if (hdrUtf8) (void)write(pkgLogFd, hdrUtf8, strlen(hdrUtf8));
+    }
+  }
+
   struct pollfd pfds[4] = {
       {outPipe[0], POLLIN, 0},
       {errPipe[0], POLLIN, 0},
@@ -1469,6 +1777,9 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
         if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
           ssize_t n = read(pfds[i].fd, buf, sizeof buf);
           if (n > 0) {
+            if (pkgLogFd >= 0 && (i == 0 || i == 1)) {
+              (void)write(pkgLogFd, buf, (size_t)n);
+            }
             pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
           } else if (n == 0 || (n < 0 && errno != EINTR)) {
             close(pfds[i].fd);
@@ -1497,6 +1808,12 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   }
   int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+  if (pkgLogFd >= 0) {
+    char tail[96];
+    int tlen = snprintf(tail, sizeof tail, "=== pkgd pid %d exit %d (raw 0x%x) ===\n", (int)child, (int)code, status);
+    if (tlen > 0) (void)write(pkgLogFd, tail, (size_t)tlen);
+    close(pkgLogFd);
+  }
   if (sendExitOnSuccess) pkgSendExit(cfd, code);
   return code;
 }
@@ -1860,13 +2177,85 @@ int main(int argc, char **argv) {
     }
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+    if (access(kHomeReady, F_OK) == 0) {
+      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+    } else {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!__atomic_exchange_n(&gBootScanReady, 1, __ATOMIC_ACQ_REL)) {
+          wakeInstallerLoop('W');
+        }
+      });
+    }
+    BOOL postBootMaintScheduled = NO;
     while (true) {
-      scan();
+      if (__atomic_load_n(&gBootScanReady, __ATOMIC_ACQUIRE) || access(kHomeReady, F_OK) == 0) {
+        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+        scan();
+        if (!postBootMaintScheduled && access(kHomeReady, F_OK) == 0) {
+          postBootMaintScheduled = YES;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+              NSFileManager* fm = NSFileManager.defaultManager;
+              NSString* stamp = @"/private/var/idroid/.linkedit-vmsize-repaired-v1";
+              if ([fm fileExistsAtPath:stamp]) return;
+              NSString* appsRoot = @"/private/var/containers/Bundle/Application";
+              for (NSString* rel in [fm enumeratorAtPath:appsRoot]) {
+                @autoreleasepool {
+                  if (!shouldInspectForSigning(rel)) continue;
+                  NSString* full = [appsRoot stringByAppendingPathComponent:rel];
+                  struct stat mst;
+                  if (lstat(full.fileSystemRepresentation, &mst) != 0 || !S_ISREG(mst.st_mode)) continue;
+                  int mfd = open(full.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+                  if (mfd < 0) continue;
+                  uint8_t hdr[8192];
+                  ssize_t hn = pread(mfd, hdr, sizeof hdr, 0);
+                  if (hn >= 32 && adhoc_le32(hdr) == ADHOC_MH_MAGIC_64 &&
+                      adhoc_le32(hdr + 4) == ADHOC_CPU_TYPE_ARM64) {
+                    uint32_t ncmds = adhoc_le32(hdr + 16), sizeofcmds = adhoc_le32(hdr + 20);
+                    if (32u + (uint64_t)sizeofcmds <= (uint64_t)hn) {
+                      uint64_t coff = 32u;
+                      for (uint32_t ci = 0; ci < ncmds; ++ci) {
+                        if (coff + 8u > 32u + (uint64_t)sizeofcmds) break;
+                        uint32_t cmd = adhoc_le32(hdr + coff), csz = adhoc_le32(hdr + coff + 4);
+                        if (csz < 8u || coff + csz > 32u + (uint64_t)sizeofcmds) break;
+                        if (cmd == ADHOC_LC_SEGMENT_64 && csz >= 72u &&
+                            strncmp((const char*)(hdr + coff + 8), "__LINKEDIT", 16) == 0) {
+                          uint64_t vmsz = adhoc_le64(hdr + coff + 32);
+                          uint64_t foff = adhoc_le64(hdr + coff + 40);
+                          uint64_t fsz = adhoc_le64(hdr + coff + 48);
+                          uint64_t want = adhoc_align_up(fsz, ADHOC_PAGE_SIZE);
+                          if (foff + fsz == (uint64_t)mst.st_size && vmsz > want) {
+                            uint8_t raw8[8];
+                            adhoc_put_le64(raw8, want);
+                            if (pwrite(mfd, raw8, 8, (off_t)(coff + 32u)) == 8) {
+                              NSLog(@"repaired bloated __LINKEDIT vmsize (%#llx -> %#llx) in %@",
+                                    (unsigned long long)vmsz, (unsigned long long)want, rel);
+                            }
+                          }
+                          break;
+                        }
+                        coff += csz;
+                      }
+                    }
+                  }
+                  close(mfd);
+                }
+              }
+              mkdir("/private/var/idroid", 0755);
+              [@"1\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+          });
+        }
+      }
       char buf[64];
-      if (fd < 0) sleep(10);
-      else {
+      if (fd < 0) {
+        sleep(10);
+        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+      } else {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
+        BOOL runInboxNow = NO;
         for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
           if (buf[i] == 'U') {
             if (!removeHelper(@"dev.idroid.install", @"Install.app"))
@@ -1875,8 +2264,11 @@ int main(int argc, char **argv) {
             openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
           } else if (buf[i] == 'c') {
             restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+          } else {
+            runInboxNow = YES;
           }
         }
+        if (runInboxNow) __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
       }
     }
   }

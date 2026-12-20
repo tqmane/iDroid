@@ -3,6 +3,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -302,5 +303,44 @@ func TestMacAppsHdiutil(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestMacAppsZip(t *testing.T) {
+	home, dir := appDownloads(t)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	addZipEntry := func(name string, mode os.FileMode, body []byte) {
+		h := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addZipEntry("__MACOSX/._Xcode.app", 0o644, []byte("ignore"))
+	addZipEntry("README.txt", 0o644, []byte("ignore"))
+	addZipEntry("Xcode.app/Contents/Info.plist", 0o644, []byte("<plist/>"))
+	addZipEntry("Xcode.app/Contents/MacOS/Xcode", 0o755, []byte("binary"))
+	addZipEntry("Xcode.app/Contents/Alias", os.ModeSymlink|0o777, []byte("MacOS/Xcode"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/Xcode.zip", buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackMacApps(home, "Xcode.zip"); err != nil {
+		t.Fatal(err)
+	}
+	bin := dir + "/Xcode/Xcode.app/Contents/MacOS/Xcode"
+	st, err := os.Stat(bin)
+	if err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("Xcode binary stat = %v, %v", st, err)
+	}
+	if got, err := os.Readlink(dir + "/Xcode/Xcode.app/Contents/Alias"); err != nil || got != "MacOS/Xcode" {
+		t.Fatalf("Xcode symlink = %q, %v", got, err)
 	}
 }

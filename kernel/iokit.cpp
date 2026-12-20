@@ -83,6 +83,8 @@ struct PanelState {
   std::atomic<bool> duo_folded;
   std::atomic<float> duo_angle;
   std::atomic<uint32_t> fold_seq{0};
+  std::atomic<uint32_t> state_seq{0};
+  std::atomic<uint32_t> state_orient{0};
   PanelState(bool initial_folded)
       : duo_folded(initial_folded), duo_angle(initial_folded ? 0.0f : 180.0f) {
     pipe_on[0].store(true, std::memory_order_relaxed);
@@ -97,17 +99,12 @@ bool is_duo_folded() {
   return g_panel_state && g_panel_state->duo_folded.load(std::memory_order_acquire);
 }
 
-// On iPhone Duo (iPhone19,4 / V68AP), the IMU and AOP orientation sensor live in the Cover
-// (disp0) housing. Unfolding 180 degrees around the vertical Y hinge flips the sensor X and
-// Z axes relative to the Inner display (dispsec), swapping LandscapeLeft (3) <->
-// LandscapeRight (4) and FaceUp (5) <-> FaceDown (6) while leaving Portrait (1) and
-// PortraitUpsideDown (2) upright.
-bool is_duo_unfolded() {
-  return identity::duo() && !is_duo_folded();
-}
-
-uint32_t duo_orient_for_fold(uint32_t orient) {
-  if (!is_duo_unfolded()) return orient;
+// Verified against +[CMDeviceStateEvent propertyAForConfigType:propertyA:propertyB:propertyC:]
+// in usr/libexec/locationd (24B91034, 0x100dca680): on iPhone19,4 (V68AP), the physical IMU
+// resides in the Inner (dispsec, configType=2) housing, so Inner orientation is identity (1..6)
+// when unfolded (hingeState=3 OpenFlat), while Cover/Outer orientation (disp0, configType=1)
+// is identity when folded (hingeState=1 Closed) and Y-hinge flipped (3<->4, 5<->6) when unfolded.
+uint32_t duo_flip_y_orient(uint32_t orient) {
   switch (orient) {
     case 3: return 4;
     case 4: return 3;
@@ -115,6 +112,26 @@ uint32_t duo_orient_for_fold(uint32_t orient) {
     case 6: return 5;
     default: return orient;
   }
+}
+
+// On iPhone19,4 (V68AP), the inner unfolded display (dispsec, 1878x2670) has a +90-degree
+// physical sensor-to-panel quarter-turn relative to disp0 (1398x2034): SpringBoard maps
+// innerOrientation=3 -> UIInterfaceOrientationPortrait (1), 1 -> LandscapeLeft (4),
+// 2 -> LandscapeRight (3), and 4 -> PortraitUpsideDown (2). Thus host orientations 1..4
+// (Portrait, UpsideDown, LandscapeLeft, LandscapeRight) map via 1 -> 3 -> 2 -> 4 -> 1 when
+// unfolded, while face-up/down (5, 6) and folded cover disp0 remain identity.
+uint32_t duo_unfolded_inner_orient(uint32_t orient) {
+  switch (orient) {
+    case 1: return 3;
+    case 3: return 2;
+    case 2: return 4;
+    case 4: return 1;
+    default: return orient;
+  }
+}
+
+uint32_t duo_orient_for_fold(uint32_t orient) {
+  return (identity::duo() && !is_duo_folded()) ? duo_unfolded_inner_orient(orient) : orient;
 }
 
 uint32_t active_duo_pipe() {
@@ -860,6 +877,30 @@ void add_virtual_services() {
   if (g_dt_root >= 0 && !g_nodes[g_dt_root].props.get("platform-name")) {
     set_node_prop(g_nodes[g_dt_root], "platform-name", data_cstr(plat_name));
   }
+  if (g_dt_root >= 0) {
+    int rom_idx = -1;
+    for (int c : g_nodes[g_dt_root].children) {
+      if ((g_nodes[c].planes & 2) && (g_nodes[c].name == "rom" || g_nodes[c].name.rfind("rom@", 0) == 0)) {
+        rom_idx = c;
+        break;
+      }
+    }
+    if (rom_idx < 0) {
+      Node rom;
+      rom.name = "rom";
+      rom.cls = "IOPlatformDevice";
+      rom.chain = {"IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+      rom.id = ++top;
+      rom.planes = 2;
+      rom.props.t = Value::kDict;
+      rom.props.dict = {{"name", data_cstr("rom")}, {"version", data_cstr("iBoot-13822.81.2")}};
+      rom.parent = g_dt_root;
+      g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+      g_nodes.push_back(std::move(rom));
+    } else if (!g_nodes[rom_idx].props.get("version")) {
+      set_node_prop(g_nodes[rom_idx], "version", data_cstr("iBoot-13822.81.2"));
+    }
+  }
 
   auto publish = [&](Node n) {
     n.id = ++top;
@@ -1046,6 +1087,9 @@ void add_virtual_services() {
             p->num == 0x20 && (u->num == 0x86 || u->num == 0xE4)) {
           set_node_prop(nd, "PrimaryUsage", make_num_v(0xE4));
           set_node_prop(nd, "DeviceUsagePairs", make_usage_pairs({{0x20, 0xE4}, {0xFF0C, 0x21}}));
+        } else if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+                   p->num == 0xFF0C && u->num == 0x1D) {
+          set_node_prop(nd, "DeviceUsagePairs", make_usage_pairs({{0xFF0C, 0x1D}}));
         }
       }
       auto publish_duo_hid = [&](const char* name, const char* product, uint64_t page, uint64_t usage,
@@ -1084,6 +1128,7 @@ void add_virtual_services() {
       publish_duo_hid("stylus", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoCoverUUID, 0x0265);
       publish_duo_hid("stylus-secondary", "Apple Pencil", 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}}, kDuoInnerUUID, 0x0265);
       publish_hid("hinge", "Hinge Angle", "SPI", true, 0x20, 0xE4, {{0x20, 0xE4}, {0xFF0C, 0x21}}, {});
+      publish_hid("devicestate", "Device State", "SPI", true, 0xFF0C, 0x1D, {{0xFF0C, 0x1D}}, {});
     } else {
       publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
                   {{"DisplayIntegrated", make_bool(true)}, {"ProductID", make_num_v(0x0265)}});
@@ -1594,8 +1639,8 @@ void normalize_duo_displays() {
     g_nodes[parent_idx].children.push_back(idx);
     g_nodes.push_back(std::move(fb));
   };
-  if (!has_disp0_fb) attach_fb(disp0_dt, "disp0", 0);
-  if (!has_dispsec_fb) attach_fb(dispsec_dt, "dispsec", 1);
+  if (!has_disp0_fb) attach_fb(disp0_dt >= 0 ? disp0_dt : 0, "disp0", 0);
+  if (!has_dispsec_fb) attach_fb(dispsec_dt >= 0 ? dispsec_dt : 0, "dispsec", 1);
 }
 
 void sync_duo_display_timing() {
@@ -1635,7 +1680,7 @@ void sync_duo_display_timing() {
 }
 
 void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  if ((identity::duo() || (!g_panel_width && !g_panel_height)) && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
@@ -1666,7 +1711,7 @@ void sync_display_timing() {
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
-    if (g_panel_width && g_panel_height) {
+    if (!identity::duo() && g_panel_width && g_panel_height) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
         set_prop(*ha, "Active", make_num(w, 32));
         set_prop(*ha, "Total", make_num(w + 80, 32));
@@ -3036,20 +3081,40 @@ struct FrameInfo {
   uint64_t told = 0;     // the last presentation time told: they do not go back
   uint64_t glass_ns = 0;  // when the last swap told of was on the glass, CLOCK_MONOTONIC: a refresh
 };
-FrameInfo g_frame_info;
+// Dual-display foldables (iPhone Duo: disp0 pipe 0 and dispsec pipe 1) open independent
+// IOMobileFramebufferUserClient connections in backboardd; each pipe owns its own IODataQueue,
+// Mach notify_port, mask, and enable flag so powering off disp0 on unfold never silences
+// dispsec's Presentation_time feedback.
+FrameInfo g_frame_info[2];
+std::atomic<bool> g_frame_info_carried{false};
+std::atomic<bool> g_frame_info_untold{false};
+std::atomic<uint64_t> g_swap_pipes[256]{};
+
+void record_swap_pipe(uint32_t swap, uint32_t pipe) {
+  if (!swap) return;
+  g_swap_pipes[swap & 255u].store((static_cast<uint64_t>(swap) << 1) | (pipe & 1u),
+                                  std::memory_order_relaxed);
+}
+
+uint32_t pipe_of_swap(uint32_t swap) {
+  if (swap) {
+    const uint64_t entry = g_swap_pipes[swap & 255u].load(std::memory_order_relaxed);
+    if ((entry >> 1) == swap) return static_cast<uint32_t>(entry & 1u);
+  }
+  return identity::duo() ? (active_duo_pipe() & 1u) : 0u;
+}
 
 // Whether the display can tell when a swap was on the glass: where the GPU's host shows them.
 bool frame_info_told() { return gpu::has_host() && !gpu::kept_from_here(); }
 
 // Whether the host tells nothing of the swaps it shows (carry_frame_info).
 bool frame_info_untold() {
-  std::lock_guard<std::mutex> hold(g_frame_info.lock);
-  return g_frame_info.untold;
+  return g_frame_info_untold.load(std::memory_order_acquire);
 }
 
 // A swap was given: what it asked for is told back with its report.
-void frame_info_asked(uint32_t swap, uint64_t requested) {
-  FrameInfo& f = g_frame_info;
+void frame_info_asked(uint32_t pipe, uint32_t swap, uint64_t requested) {
+  FrameInfo& f = g_frame_info[pipe & 1u];
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on) return;
   f.asked[f.asked_next++ % (sizeof f.asked / sizeof f.asked[0])] = {swap, requested};
@@ -3083,8 +3148,8 @@ uint64_t ns_of_mach_time(uint64_t mach) {
 // 2 ms at 60 Hz, and a refresh told longer ago says too little of where the screen's are now).
 // `*lead_ns`: how long before a refresh the screen's compositor takes its pictures, as
 // measured. 0 where nothing tells the swaps' times, or none was told yet.
-uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
-  FrameInfo& f = g_frame_info;
+uint64_t frame_info_asked_glass(uint32_t pipe, uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
+  FrameInfo& f = g_frame_info[pipe & 1u];
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
   const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
@@ -3101,9 +3166,9 @@ uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t
 // The report of swap `swap`: on the glass at `glass_ns` (CLOCK_MONOTONIC), which the screen's
 // compositor took `lead_ns` before (0: not known); a `glass_ns` of 0 is a swap whose time
 // nothing tells.
-void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_t budget = 0,
-                     uint64_t delivery = 0) {
-  FrameInfo& f = g_frame_info;
+void frame_info_tell_pipe(uint32_t pipe, uint32_t swap, uint64_t glass_ns, uint64_t lead_ns,
+                          uint64_t budget = 0, uint64_t delivery = 0) {
+  FrameInfo& f = g_frame_info[pipe & 1u];
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on || !f.queue || !f.notify_port || !f.mask) return;
   const uint64_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60;
@@ -3161,6 +3226,11 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
   data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
 }
 
+void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_t budget = 0,
+                     uint64_t delivery = 0) {
+  frame_info_tell_pipe(pipe_of_swap(swap), swap, glass_ns, lead_ns, budget, delivery);
+}
+
 // The swaps the host's screen has shown, each to its report, for as long as the process lives.
 void* carry_frame_info(void*) {
   int link = -1;
@@ -3176,8 +3246,7 @@ void* carry_frame_info(void*) {
       // way, and are reported there. So are the swaps a host from before kShown shows, which
       // it tells nothing of. One that is gone may come back.
       if (n == -2) {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.untold = true;
+        g_frame_info_untold.store(true, std::memory_order_release);
         return nullptr;
       }
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -3191,24 +3260,28 @@ void* carry_frame_info(void*) {
   return nullptr;
 }
 
-// The notification goes on or off. On, a thread of this process starts to carry the host's
-// reports, once.
-void frame_info_enable(bool on) {
-  FrameInfo& f = g_frame_info;
-  std::lock_guard<std::mutex> hold(f.lock);
-  if (!on) {
-    f.phase = {};
-    f.pace = {};
+// The notification goes on or off per display pipe. On, a thread of this process starts to
+// carry the host's reports, once.
+void frame_info_enable(uint32_t pipe, bool on) {
+  FrameInfo& f = g_frame_info[pipe & 1u];
+  {
+    std::lock_guard<std::mutex> hold(f.lock);
+    if (!on) {
+      f.phase = {};
+      f.pace = {};
+    }
+    f.on = on;
   }
-  f.on = on;
-  if (!on || f.carried || !frame_info_told()) return;
+  if (!on || !frame_info_told()) return;
+  bool expected = false;
+  if (!g_frame_info_carried.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
   pthread_t thread;
   if (create_host_thread(&thread, nullptr, carry_frame_info, nullptr) != 0) {
+    g_frame_info_carried.store(false, std::memory_order_release);
     logf("ikernel: no thread for the display's frame info (errno %d)", errno);
     return;
   }
   pthread_detach(thread);
-  f.carried = true;
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -3573,6 +3646,7 @@ void* show_swaps(void*) {
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
       if (swap.held) iosurface::unhold(swap.surface);
       for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+      frame_info_tell_pipe(swap.pipe_idx, swap.id, 0, 0);
       continue;
     }
     if (swap.duo_multi && gpu::has_host() && !gpu::kept_from_here()) {
@@ -3591,15 +3665,17 @@ void* show_swaps(void*) {
     bool copied = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
+    const uint32_t pipe = swap.pipe_idx & 1u;
+    FrameInfo& fi = g_frame_info[pipe];
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
     uint64_t asked_ns = 0, lead_ns = 0, not_before_ns = 0;
-    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.requested, period_ns, &lead_ns);
+    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(pipe, swap.requested, period_ns, &lead_ns);
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
     if (asked_ns) {
-      std::lock_guard<std::mutex> hold(g_frame_info.lock);
-      auto& pace = g_frame_info.pace;
+      std::lock_guard<std::mutex> hold(fi.lock);
+      auto& pace = fi.pace;
       not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
       kept = pace.later();
     }
@@ -3623,9 +3699,9 @@ void* show_swaps(void*) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
       {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.pace.returned(swap.id, replied_ns);
-        budget_ns = g_frame_info.pace.budget_ns();
+        std::lock_guard<std::mutex> hold(fi.lock);
+        fi.pace.returned(swap.id, replied_ns);
+        budget_ns = fi.pace.budget_ns();
       }
       if (trace_frames)
         logf("frame pace: swap %u asks for the refresh %lld us after it was given, its picture kept %u refreshes "
@@ -3696,11 +3772,13 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  record_swap_pipe(swap.id, swap.pipe_idx);
+  frame_info_asked(swap.pipe_idx, swap.id, swap.requested);
   if (swap.duo_multi && swap.pipe_idx != active_duo_pipe() && is_eventless_swap(swap)) {
     if (swap.held) iosurface::unhold(swap.surface);
+    frame_info_tell_pipe(swap.pipe_idx, swap.id, 0, 0);
     return;
   }
-  frame_info_asked(swap.id, swap.requested);
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
@@ -3832,6 +3910,10 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
   iosurface::unhold(sid);
 }
 
+namespace {
+std::atomic<pid_t> g_hinge_active_pid{0};
+}  // namespace
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
@@ -3845,8 +3927,12 @@ void reset_after_fork() {
     new (&g_default_serial) std::string();
     g_dt_root = g_battery = -1;
   }
-  // The frame info's client is the parent: its queue, its port, its thread.
-  new (&g_frame_info) FrameInfo();
+  // The frame info's client is the parent: its queues, its ports, its thread.
+  for (FrameInfo& f : g_frame_info) new (&f) FrameInfo();
+  g_frame_info_carried.store(false, std::memory_order_relaxed);
+  g_frame_info_untold.store(false, std::memory_order_relaxed);
+  for (auto& sp : g_swap_pipes) sp.store(0, std::memory_order_relaxed);
+  g_hinge_active_pid.store(0, std::memory_order_relaxed);
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_iter_lock) std::mutex();
@@ -3894,7 +3980,8 @@ constexpr uint32_t kUsageStylus = 0x20;
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
-constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A, kUsageHinge = 0xE4;
+constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceState = 0x1D, kUsageDeviceOrientation = 0x8A,
+                   kUsageHinge = 0xE4;
 // The AOP's ambient light sensor (tools/fwprep/registry.go lightService), on the vendor page.
 constexpr uint32_t kUsageAmbientLight = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
@@ -4593,10 +4680,6 @@ void pad_sensor(GamepadSlot& pad, const hostlink::Input& in) {
 // gives its clients radians), 21 compass (µT); x, y, z on the device's axes as iOS has them.
 void motion_from_host(HidService& d, uint32_t type, double x, double y, double z, uint64_t time_ns) {
   static uint32_t sequence;
-  if (is_duo_unfolded()) {
-    x = -x;
-    z = -z;
-  }
   struct {
     HidEventHeader h;
     HidMotionEventData e;
@@ -4721,6 +4804,45 @@ void hinge_angle_from_host(HidService& d, double angle_deg, uint8_t state, uint6
   hid_enqueue(d, &q, sizeof q);
 }
 
+// Physical foldable posture & orientation report (CMDeviceStateReport::DeviceState, 8 bytes)
+// consumed by locationd's CLDeviceStateNotifier ({PrimaryUsagePage=0xFF0C, PrimaryUsage=0x1D},
+// template event {0xFF00, 0x0023} at 0x1010950e8, parsed at 0x100b1eea4) -> CMDeviceStateManager ->
+// CMMagicPoseManager -> SpringBoardFoundation SBFDevicePoseProvider._handleMagicPose:.
+struct HidDeviceStateEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  uint8_t report[8];
+} __attribute__((packed));
+static_assert(sizeof(HidDeviceStateEvent) == 64);
+
+void fill_device_state_packet(HidDeviceStateEvent* q, uint64_t ts, uint64_t sender,
+                              uint32_t orient, bool folded) {
+  if (orient < 1 || orient > 6) orient = 1;
+  *q = {};
+  q->h.timestamp = ts;
+  q->h.sender = sender;
+  q->h.options = kHidOptAbsolute;
+  q->h.event_count = 1;
+  q->size = sizeof(*q) - sizeof(q->h);
+  q->type = 1;  // kIOHIDEventTypeVendorDefined
+  q->options = kHidOptAbsolute;
+  q->usage_page = kUsagePageAppleVendor;  // 0xFF00 (matches openHidDevice template)
+  q->usage = 0x0023;
+  q->length = sizeof(q->report);
+  const uint32_t inner = folded ? orient : duo_unfolded_inner_orient(orient);
+  q->report[0] = 2;  // CMDeviceStateReport::Type::DeviceState
+  q->report[1] = static_cast<uint8_t>(inner);  // deviceOrientation
+  q->report[2] = static_cast<uint8_t>(folded ? orient : duo_flip_y_orient(inner));  // outerOrientation (disp0)
+  q->report[3] = static_cast<uint8_t>(folded ? 0 : inner);  // innerOrientation (dispsec)
+  q->report[4] = static_cast<uint8_t>(folded ? 1 : 3);  // hingeState: 1=Closed, 3=OpenFlat
+  q->report[5] = 0;  // tabletopPose: 0=Handheld/NotTabletop
+  q->report[6] = 2;  // stableOrientationState: 2=Stable
+  q->report[7] = 1;
+}
+
 // Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
 // event of the motion page.
 struct DeviceMotionReport {
@@ -4764,17 +4886,19 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   e.report.status_high = 1;  // the attitude is known
   float dm[10];
   memcpy(dm, m, sizeof dm);
-  if (is_duo_unfolded()) {
-    // Post-multiply attitude quaternion [x, y, z, w] by q_y(180 deg) = (0, 1, 0, 0).
+  if (identity::duo() && !is_duo_folded()) {
+    constexpr float kInvSqrt2 = 0.70710678f;
     const float qx = dm[0], qy = dm[1], qz = dm[2], qw = dm[3];
-    dm[0] = -qz;
-    dm[1] = qw;
-    dm[2] = qx;
-    dm[3] = -qy;
-    dm[4] = -dm[4];
-    dm[6] = -dm[6];
-    dm[7] = -dm[7];
-    dm[9] = -dm[9];
+    dm[0] = (qx + qy) * kInvSqrt2;
+    dm[1] = (qy - qx) * kInvSqrt2;
+    dm[2] = (qz + qw) * kInvSqrt2;
+    dm[3] = (qw - qz) * kInvSqrt2;
+    const float rx = dm[4], ry = dm[5];
+    dm[4] = ry;
+    dm[5] = -rx;
+    const float ax = dm[7], ay = dm[8];
+    dm[7] = ay;
+    dm[8] = -ax;
   }
   memcpy(e.report.attitude, dm, 16);
   memcpy(e.report.rotation_rate, dm + 4, 12);
@@ -4933,6 +5057,15 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
   }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
+  if (const Value* p = g_nodes[node].props.get("PrimaryUsagePage");
+      p && p->num == kUsagePageAppleVendorMotion) {
+    if (const Value* u = g_nodes[node].props.get("PrimaryUsage");
+        u && u->num == kUsageDeviceState) {
+      if (interval->integer() > 0)
+        hostlink::sensor_interval(hostlink::kOrientation, static_cast<uint32_t>(interval->integer()));
+      return;
+    }
+  }
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
   ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
@@ -5283,6 +5416,27 @@ pid_t g_button_reader;
 pid_t g_orient_reader;
 pid_t g_hinge_reader;
 
+uint32_t effective_duo_device_orient(uint32_t override_orient = 0) {
+  if (override_orient >= 1 && override_orient <= 4) return override_orient;
+  const uint32_t disp = g_buttons ? g_buttons->display_orientation.load(std::memory_order_acquire) : 0;
+  if (override_orient == 5 || override_orient == 6) {
+    return (disp >= 1 && disp <= 4) ? disp : override_orient;
+  }
+  const uint32_t cur = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 0;
+  if (cur >= 1 && cur <= 4) return cur;
+  if (disp >= 1 && disp <= 4) return disp;
+  if (cur == 5 || cur == 6) return cur;
+  return 1;
+}
+
+void device_state_from_host(HidService& d, uint64_t time_ns, uint32_t override_orient = 0) {
+  HidDeviceStateEvent q{};
+  const uint64_t ts = mach_time_of(d.input_time, time_ns);
+  fill_device_state_packet(&q, ts, g_nodes[d.node].id,
+                           effective_duo_device_orient(override_orient), is_duo_folded());
+  hid_enqueue(d, &q, sizeof q);
+}
+
 // Under g_hid_lock. The ringer is a persistent switch, handled separately.
 std::map<uint32_t, std::set<int>> g_key_sources;
 std::set<int> g_trackpad_sources;
@@ -5546,7 +5700,7 @@ void input_from_host(const hostlink::Input& in) {
         g_trackpad.last_y[fi] = cy;
       } else if (!g_trackpad.down[fi] || g_trackpad.source != in.source) {
         return;
-      } else if (in.b == 1) {  // finger move
+      } else if (in.b == 1 || in.b == 4) {  // finger move (1 = MOVE, 4 = MOVE_BATCH)
         const double raw_dx = static_cast<double>(cx - g_trackpad.last_x[fi]) * kPanelWidth;
         const double raw_dy = static_cast<double>(cy - g_trackpad.last_y[fi]) * kPanelHeight;
         g_trackpad.last_x[fi] = cx;
@@ -5600,7 +5754,7 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
-      } else {  // finger up / cancel
+      } else if (in.b == 2 || in.b == 3) {  // finger up / cancel
         if (g_trackpad.pending && in.b == 2) finish_sample();
         g_trackpad.pending = false;
         if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
@@ -5652,11 +5806,16 @@ void input_from_host(const hostlink::Input& in) {
     if (g_panel_state) {
       g_panel_state->duo_folded.store(folded, std::memory_order_release);
       g_panel_state->duo_angle.store(static_cast<float>(angle), std::memory_order_release);
+      g_panel_state->state_orient.store(0, std::memory_order_release);
       shm::wake_all(&g_panel_state->fold_seq);
+      shm::wake_all(&g_panel_state->state_seq);
     }
-    if (!g_panel_state || g_hinge_reader != getpid()) {
+    if (!g_panel_state || g_hinge_active_pid.load(std::memory_order_acquire) != getpid()) {
       if (HidService* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
         hinge_angle_from_host(*h, angle, state, in.time_ns);
+      }
+      if (HidService* ds = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState)) {
+        if (ds->queue && ds->notify_port) device_state_from_host(*ds, in.time_ns);
       }
       if (folded != prev_folded && g_buttons) {
         if (HidService* od = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
@@ -5722,14 +5881,29 @@ void input_from_host(const hostlink::Input& in) {
         uint32_t orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
+        bool state_changed = false;
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons) {
-          g_buttons->orientation.store(orient, std::memory_order_release);
-          if (orient <= 4)
-            g_buttons->display_orientation.store(orient, std::memory_order_release);
+          const uint32_t prev_o = g_buttons->orientation.exchange(orient, std::memory_order_acq_rel);
+          if (prev_o != orient) state_changed = true;
+          if (orient <= 4) {
+            const uint32_t prev_d = g_buttons->display_orientation.exchange(orient, std::memory_order_acq_rel);
+            if (prev_d != orient) state_changed = true;
+          }
         }
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);
+        }
+        if ((!seed_only || state_changed) && orient >= 1 && orient <= 6) {
+          if (g_panel_state) {
+            g_panel_state->state_orient.store(orient, std::memory_order_release);
+            shm::wake_all(&g_panel_state->state_seq);
+          }
+          if (!g_panel_state || g_hinge_active_pid.load(std::memory_order_acquire) != getpid()) {
+            if (HidService* ds = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState)) {
+              if (ds->queue && ds->notify_port) device_state_from_host(*ds, in.time_ns, orient);
+            }
+          }
         }
         return;
       }
@@ -5740,7 +5914,14 @@ void input_from_host(const hostlink::Input& in) {
         return;
       }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
-      motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
+      double sx = in.x * k, sy = in.y * k, sz = in.z * k;
+      if (identity::duo() && !is_duo_folded()) {
+        const double rx = sy;
+        const double ry = -sx;
+        sx = rx;
+        sy = ry;
+      }
+      motion_from_host(*d, m.event_type, sx, sy, sz, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
     static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
@@ -5765,20 +5946,28 @@ void* deliver_orientation_resync(void*) {
   proc::path_of(gpid, proc_path, sizeof proc_path);
   auto send_orient = [](uint32_t o) -> bool {
     std::lock_guard<std::mutex> hold(g_hid_lock);
+    bool sent = false;
     if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
       orientation_from_host(*d, o, 0);
-      return true;
+      sent = true;
     }
-    return false;
+    if (auto* ds = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState)) {
+      if (ds->queue && ds->notify_port) {
+        device_state_from_host(*ds, 0, o);
+        sent = true;
+      }
+    }
+    return sent;
   };
   auto target_orient = []() -> uint32_t {
     if (!g_buttons) return 0;
+    const uint32_t lo = (identity::duo() && !is_duo_folded()) ? 1u : 2u;
     // Prefer the last non-flat display orientation (1..4) so a landscape tablet lying flat
     // (FaceUp=5 / FaceDown=6) still receives a real landscape transition after respring.
     uint32_t disp = g_buttons->display_orientation.load(std::memory_order_acquire);
-    if (disp >= 2 && disp <= 4) return disp;
+    if (disp >= lo && disp <= 4) return disp;
     uint32_t cur = g_buttons->orientation.load(std::memory_order_acquire);
-    if (cur >= 2 && cur <= 4) return cur;
+    if (cur >= lo && cur <= 4) return cur;
     return 0;
   };
   for (;;) {
@@ -5804,7 +5993,9 @@ void* deliver_orientation_resync(void*) {
              proc_path, gpid, cur_resync, pass + 1, disp, raw);
         continue;
       }
-      bool sent1 = send_orient(1);
+      const uint32_t pre_orient =
+          (identity::duo() && !is_duo_folded()) ? (target == 4u ? 1u : 4u) : 1u;
+      bool sent1 = send_orient(pre_orient);
       if (!sent1) {
         logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u hid=0",
              proc_path, gpid, cur_resync, pass + 1, target);
@@ -5822,28 +6013,40 @@ void* deliver_orientation_resync(void*) {
 
 void* deliver_hinge_updates(void*) {
   if (!g_panel_state) return nullptr;
-  uint32_t seen = g_panel_state->fold_seq.load(std::memory_order_acquire);
+  g_hinge_active_pid.store(getpid(), std::memory_order_release);
+  uint32_t seen_fold = g_panel_state->fold_seq.load(std::memory_order_acquire);
+  uint32_t seen_state = g_panel_state->state_seq.load(std::memory_order_acquire);
   for (;;) {
-    const uint32_t cur = g_panel_state->fold_seq.load(std::memory_order_acquire);
-    if (cur == seen) {
-      shm::wait(&g_panel_state->fold_seq, seen, -1);
+    const uint32_t cur_state = g_panel_state->state_seq.load(std::memory_order_acquire);
+    const uint32_t cur_fold = g_panel_state->fold_seq.load(std::memory_order_acquire);
+    if (cur_state == seen_state && cur_fold == seen_fold) {
+      shm::wait(&g_panel_state->state_seq, seen_state, -1);
       continue;
     }
-    seen = cur;
+    const bool fold_changed = (cur_fold != seen_fold);
+    seen_fold = cur_fold;
+    seen_state = cur_state;
+    const uint32_t req_orient = g_panel_state->state_orient.load(std::memory_order_acquire);
     const bool folded = g_panel_state->duo_folded.load(std::memory_order_acquire);
     const double angle = static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire));
     const uint8_t state = folded ? 1 : 2;
     std::lock_guard<std::mutex> hold(g_hid_lock);
-    if (auto* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
-      if (h->queue && h->notify_port) hinge_angle_from_host(*h, angle, state, 0);
-    }
-    if (g_buttons) {
-      if (auto* od = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
-        uint32_t cur = g_buttons->display_orientation.load(std::memory_order_acquire);
-        if (cur < 1 || cur > 4) cur = g_buttons->orientation.load(std::memory_order_acquire);
-        if (cur >= 1 && cur <= 6 && od->queue && od->notify_port)
-          orientation_from_host(*od, cur, 0);
+    if (fold_changed) {
+      if (auto* h = hid_service_for(kUsagePageSensor, kUsageHinge)) {
+        if (h->queue && h->notify_port) hinge_angle_from_host(*h, angle, state, 0);
       }
+      if (g_buttons) {
+        if (auto* od = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
+          uint32_t cur = g_buttons->display_orientation.load(std::memory_order_acquire);
+          if (cur < 1 || cur > 4) cur = g_buttons->orientation.load(std::memory_order_acquire);
+          if (cur >= 1 && cur <= 6 && od->queue && od->notify_port)
+            orientation_from_host(*od, cur, 0);
+        }
+      }
+    }
+    if (auto* ds = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState)) {
+      if (ds->queue && ds->notify_port)
+        device_state_from_host(*ds, 0, fold_changed ? 0 : req_orient);
     }
   }
 }
@@ -6407,22 +6610,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (n.cls == "IOMobileFramebufferShim" && mtype == kFrameInfoType) {
-        // The frame info's queue, where there is any to tell.
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        // The frame info's queue for this display pipe, where there is any to tell.
+        uint32_t fb_w = 0, fb_h = 0, fb_ppi = 0, pipe_idx = 0;
+        fb_panel_for_node(c.node, &fb_w, &fb_h, &fb_ppi, &pipe_idx);
+        FrameInfo& fi = g_frame_info[pipe_idx & 1u];
+        std::lock_guard<std::mutex> hold(fi.lock);
         if (!frame_info_told()) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
-        if (!g_frame_info.queue) {
+        if (!fi.queue) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFrameInfoQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
             out.ret = kIOReturnNoMemory;
             return true;
           }
-          g_frame_info.queue = reinterpret_cast<uint32_t*>(addr);
-          g_frame_info.queue[0] = kFrameInfoQueueSize;
+          fi.queue = reinterpret_cast<uint32_t*>(addr);
+          fi.queue[0] = kFrameInfoQueueSize;
         }
-        out.u64(reinterpret_cast<uint64_t>(g_frame_info.queue));
+        out.u64(reinterpret_cast<uint64_t>(fi.queue));
         out.u64(kFrameInfoQueueBytes);
         return true;
       }
@@ -6473,6 +6679,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                    ? static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire))
                                    : (folded ? 0.0 : 180.0);
           hinge_angle_from_host(*h, angle, folded ? 1 : 2, 0);
+        } else if (h->notify_port && h->usage_page == kUsagePageAppleVendorMotion &&
+                   h->usage == kUsageDeviceState) {
+          device_state_from_host(*h, 0);
         }
       }
       if (n.hotplug()) {
@@ -6510,11 +6719,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                      ? static_cast<double>(g_panel_state->duo_angle.load(std::memory_order_acquire))
                                      : (folded ? 0.0 : 180.0);
             hinge_angle_from_host(d, angle, folded ? 1 : 2, 0);
+          } else if (d.notify_port && d.queue && d.usage_page == kUsagePageAppleVendorMotion &&
+                     d.usage == kUsageDeviceState) {
+            device_state_from_host(d, 0);
           }
         }
       } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.notify_port = rq.nports ? rq.ports[0] : 0;
+        uint32_t fb_w = 0, fb_h = 0, fb_ppi = 0, pipe_idx = 0;
+        fb_panel_for_node(conn->node, &fb_w, &fb_h, &fb_ppi, &pipe_idx);
+        FrameInfo& fi = g_frame_info[pipe_idx & 1u];
+        std::lock_guard<std::mutex> hold(fi.lock);
+        fi.notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -6658,7 +6873,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
-        if (h->usage_page == kUsagePageSensor && h->usage == kUsageDeviceOrientation &&
+        if (((h->usage_page == kUsagePageSensor && h->usage == kUsageDeviceOrientation) ||
+             (h->usage_page == kUsagePageAppleVendorMotion && h->usage == kUsageDeviceState)) &&
             g_orient_reader != getpid()) {
           pthread_t orient_reader;
           if (create_host_thread(&orient_reader, nullptr, deliver_orientation_resync, nullptr) == 0) {
@@ -6666,7 +6882,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_orient_reader = getpid();
           }
         }
-        if (h->usage_page == kUsagePageSensor && h->usage == kUsageHinge &&
+        if (((h->usage_page == kUsagePageSensor && h->usage == kUsageHinge) ||
+             (h->usage_page == kUsagePageAppleVendorMotion && h->usage == kUsageDeviceState)) &&
             g_panel_state && g_hinge_reader != getpid()) {
           pthread_t hinge_reader;
           if (create_host_thread(&hinge_reader, nullptr, deliver_hinge_updates, nullptr) == 0) {
@@ -7014,10 +7231,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
         } else if (selector == 73 && scalars.size() >= 2 && scalars[0] == kFrameInfoType) {  // frame info: the values wanted
-          std::lock_guard<std::mutex> hold(g_frame_info.lock);
-          g_frame_info.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
+          FrameInfo& fi = g_frame_info[pipe_idx & 1u];
+          std::lock_guard<std::mutex> hold(fi.lock);
+          fi.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
-          frame_info_enable(scalars[0] != 0);
+          frame_info_enable(pipe_idx, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -7086,6 +7304,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
             }
             if (!has_events) {
+              record_swap_pipe(ids[0], pipe_idx);
+              frame_info_asked(pipe_idx, ids[0], delta ? 0 : stamps[0]);
+              frame_info_tell_pipe(pipe_idx, ids[0], 0, 0);
               oscal.assign(scalar_out, 0);
               method_reply(obytes.data(), inband_out, oscal);
               return true;
@@ -7341,6 +7562,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband_out < sizeof hq) { out.ret = kIOReturnBadArgument; return true; }
               inband_out = sizeof hq;
               memcpy(obytes.data(), &hq, sizeof hq);
+            }
+          } else if (page && page->num == kUsagePageAppleVendorMotion &&
+                     usage && usage->num == kUsageDeviceState &&
+                     !scalars.empty() && scalars[0] == 1) {
+            HidDeviceStateEvent dsq{};
+            fill_device_state_packet(&dsq, commpage::absolute_time(), g_nodes[cn.node].id,
+                                     effective_duo_device_orient(), is_duo_folded());
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof dsq || !vm::range_in_guest(ool_addr, sizeof dsq)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &dsq, sizeof dsq);
+              ool_written = sizeof dsq;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof dsq) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof dsq;
+              memcpy(obytes.data(), &dsq, sizeof dsq);
             }
           } else {
             struct {

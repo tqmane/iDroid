@@ -231,6 +231,464 @@ void x963_kdf_sha256_32(const uint8_t shared_x[32], const uint8_t* sinfo_a, size
 }
 
 // ---------------------------------------------------------------------------
+// Clean-room FIPS 202 (SHA3-256, SHA3-512, SHAKE128, SHAKE256) &
+// NIST FIPS 203 ML-KEM-768/1024 (kt = 13, 14) + CRYSTALS-Kyber-768/1024 (kt = 9, 10)
+// ---------------------------------------------------------------------------
+namespace mlkem {
+
+struct KeccakSponge {
+  uint64_t st[25];
+  size_t rate;
+  size_t pos;
+
+  static inline uint64_t rotl64(uint64_t x, unsigned n) {
+    return n ? ((x << n) | (x >> (64u - n))) : x;
+  }
+
+  static void permute(uint64_t a[25]) {
+    static constexpr uint64_t kRc[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+    };
+    static constexpr unsigned kRot[24] = {
+        1,  3,  6,  10, 15, 21, 28, 36, 45, 55, 2,  14,
+        27, 41, 56, 8,  25, 43, 62, 18, 39, 61, 20, 44,
+    };
+    static constexpr int kPi[24] = {
+        10, 7,  11, 17, 18, 3, 5,  16, 8,  21, 24, 4,
+        15, 23, 19, 13, 12, 2, 20, 14, 22, 9,  6,  1,
+    };
+    for (int r = 0; r < 24; ++r) {
+      uint64_t bc[5];
+      for (int i = 0; i < 5; ++i) bc[i] = a[i] ^ a[i + 5] ^ a[i + 10] ^ a[i + 15] ^ a[i + 20];
+      for (int i = 0; i < 5; ++i) {
+        uint64_t t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+        for (int j = 0; j < 25; j += 5) a[j + i] ^= t;
+      }
+      uint64_t t = a[1];
+      for (int i = 0; i < 24; ++i) {
+        int j = kPi[i];
+        uint64_t tmp = a[j];
+        a[j] = rotl64(t, kRot[i]);
+        t = tmp;
+      }
+      for (int j = 0; j < 25; j += 5) {
+        uint64_t r0 = a[j], r1 = a[j + 1], r2 = a[j + 2], r3 = a[j + 3], r4 = a[j + 4];
+        a[j]     ^= (~r1) & r2;
+        a[j + 1] ^= (~r2) & r3;
+        a[j + 2] ^= (~r3) & r4;
+        a[j + 3] ^= (~r4) & r0;
+        a[j + 4] ^= (~r0) & r1;
+      }
+      a[0] ^= kRc[r];
+    }
+  }
+
+  void init(size_t rate_bytes) {
+    memset(st, 0, sizeof st);
+    rate = rate_bytes;
+    pos = 0;
+  }
+
+  void absorb(const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (len > 0) {
+      st[pos >> 3] ^= static_cast<uint64_t>(*p++) << ((pos & 7u) * 8u);
+      ++pos;
+      --len;
+      if (pos == rate) {
+        permute(st);
+        pos = 0;
+      }
+    }
+  }
+
+  void pad(uint8_t suffix) {
+    st[pos >> 3] ^= static_cast<uint64_t>(suffix) << ((pos & 7u) * 8u);
+    st[(rate - 1u) >> 3] ^= 0x80ULL << (((rate - 1u) & 7u) * 8u);
+    permute(st);
+    pos = 0;
+  }
+
+  void squeeze(uint8_t* out, size_t len) {
+    while (len > 0) {
+      if (pos == rate) {
+        permute(st);
+        pos = 0;
+      }
+      *out++ = static_cast<uint8_t>(st[pos >> 3] >> ((pos & 7u) * 8u));
+      ++pos;
+      --len;
+    }
+  }
+};
+
+void sha3_256(const void* d1, size_t n1, const void* d2, size_t n2, uint8_t out[32]) {
+  KeccakSponge k;
+  k.init(136);
+  if (n1) k.absorb(d1, n1);
+  if (n2) k.absorb(d2, n2);
+  k.pad(0x06);
+  k.squeeze(out, 32);
+}
+
+void sha3_512(const void* d1, size_t n1, const void* d2, size_t n2, uint8_t out[64]) {
+  KeccakSponge k;
+  k.init(72);
+  if (n1) k.absorb(d1, n1);
+  if (n2) k.absorb(d2, n2);
+  k.pad(0x06);
+  k.squeeze(out, 64);
+}
+
+void shake256_2(const void* d1, size_t n1, const void* d2, size_t n2, uint8_t* out, size_t out_len) {
+  KeccakSponge k;
+  k.init(136);
+  if (n1) k.absorb(d1, n1);
+  if (n2) k.absorb(d2, n2);
+  k.pad(0x1f);
+  k.squeeze(out, out_len);
+}
+
+constexpr int32_t kQ = 3329;
+
+// FIPS 203 Appendix A: zetas[k] = 17^BitRev_7(k) mod 3329.
+constexpr int16_t kZetas[128] = {
+    1,    1729, 2580, 3289, 2642, 630,  1897, 848,  1062, 1919, 193,  797,  2786, 3260, 569,  1746,
+    296,  2447, 1339, 1476, 3046, 56,   2240, 1333, 1426, 2094, 535,  2882, 2393, 2879, 1974, 821,
+    289,  331,  3253, 1756, 1197, 2304, 2277, 2055, 650,  1977, 2513, 632,  2865, 33,   1320, 1915,
+    2319, 1435, 807,  452,  1438, 2868, 1534, 2402, 2647, 2617, 1481, 648,  2474, 3110, 1227, 910,
+    17,   2761, 583,  2649, 1637, 723,  2288, 1100, 1409, 2662, 3281, 233,  756,  2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952,  1461, 2687, 939,  2308, 2437, 2388, 733,  2337, 268,  641,
+    1584, 2298, 2037, 3220, 375,  2549, 2090, 1645, 1063, 319,  2773, 757,  2099, 561,  2466, 2594,
+    2804, 1092, 403,  1026, 1143, 2150, 2775, 886,  1722, 1212, 1874, 1029, 2110, 2935, 885,  2154,
+};
+
+struct Poly {
+  int16_t c[256];
+};
+
+inline int16_t mod_q(int32_t x) {
+  int32_t r = x % kQ;
+  return static_cast<int16_t>(r < 0 ? r + kQ : r);
+}
+
+void ntt(Poly* p) {
+  int k = 1;
+  for (int len = 128; len >= 2; len >>= 1) {
+    for (int start = 0; start < 256; start += 2 * len) {
+      const int32_t zeta = kZetas[k++];
+      for (int j = start; j < start + len; ++j) {
+        int32_t t = (zeta * p->c[j + len]) % kQ;
+        p->c[j + len] = mod_q(p->c[j] - t);
+        p->c[j] = mod_q(p->c[j] + t);
+      }
+    }
+  }
+}
+
+void inv_ntt(Poly* p) {
+  int k = 127;
+  for (int len = 2; len <= 128; len <<= 1) {
+    for (int start = 0; start < 256; start += 2 * len) {
+      const int32_t zeta = kZetas[k--];
+      for (int j = start; j < start + len; ++j) {
+        int32_t t = p->c[j];
+        p->c[j] = mod_q(t + p->c[j + len]);
+        p->c[j + len] = mod_q(zeta * (static_cast<int32_t>(p->c[j + len]) - t));
+      }
+    }
+  }
+  for (int i = 0; i < 256; ++i) p->c[i] = mod_q(static_cast<int32_t>(p->c[i]) * 3303);
+}
+
+void mul_ntt_acc(const Poly& a, const Poly& b, Poly* acc) {
+  for (int i = 0; i < 128; ++i) {
+    int32_t a0 = a.c[2 * i], a1 = a.c[2 * i + 1];
+    int32_t b0 = b.c[2 * i], b1 = b.c[2 * i + 1];
+    int32_t gamma = kZetas[64 + (i >> 1)];
+    if (i & 1) gamma = kQ - gamma;
+    int32_t c0 = (a0 * b0 + ((a1 * b1) % kQ) * gamma) % kQ;
+    int32_t c1 = (a0 * b1 + a1 * b0) % kQ;
+    acc->c[2 * i] = mod_q(acc->c[2 * i] + c0);
+    acc->c[2 * i + 1] = mod_q(acc->c[2 * i + 1] + c1);
+  }
+}
+
+void sample_ntt(const uint8_t rho[32], uint8_t j_col, uint8_t i_row, Poly* out) {
+  KeccakSponge xof;
+  xof.init(168);  // SHAKE128
+  xof.absorb(rho, 32);
+  const uint8_t ij[2] = {j_col, i_row};
+  xof.absorb(ij, 2);
+  xof.pad(0x1f);
+  int cnt = 0;
+  while (cnt < 256) {
+    uint8_t b[3];
+    xof.squeeze(b, 3);
+    uint16_t d1 = static_cast<uint16_t>(b[0]) | (static_cast<uint16_t>(b[1] & 0x0fu) << 8);
+    uint16_t d2 = (static_cast<uint16_t>(b[1]) >> 4) | (static_cast<uint16_t>(b[2]) << 4);
+    if (d1 < kQ) out->c[cnt++] = static_cast<int16_t>(d1);
+    if (d2 < kQ && cnt < 256) out->c[cnt++] = static_cast<int16_t>(d2);
+  }
+}
+
+void sample_cbd2(const uint8_t sigma[32], uint8_t nonce, Poly* out) {
+  uint8_t buf[128];
+  shake256_2(sigma, 32, &nonce, 1, buf, sizeof buf);
+  for (int i = 0; i < 32; ++i) {
+    uint32_t t = static_cast<uint32_t>(buf[4 * i]) |
+                 (static_cast<uint32_t>(buf[4 * i + 1]) << 8) |
+                 (static_cast<uint32_t>(buf[4 * i + 2]) << 16) |
+                 (static_cast<uint32_t>(buf[4 * i + 3]) << 24);
+    uint32_t d = (t & 0x55555555u) + ((t >> 1) & 0x55555555u);
+    for (int j = 0; j < 8; ++j) {
+      int16_t a = static_cast<int16_t>((d >> (4 * j)) & 0x3u);
+      int16_t b = static_cast<int16_t>((d >> (4 * j + 2)) & 0x3u);
+      out->c[8 * i + j] = mod_q(a - b);
+    }
+  }
+}
+
+void byte_encode_12(const Poly& p, uint8_t out[384]) {
+  for (int i = 0; i < 128; ++i) {
+    uint16_t c0 = static_cast<uint16_t>(p.c[2 * i]);
+    uint16_t c1 = static_cast<uint16_t>(p.c[2 * i + 1]);
+    out[3 * i] = static_cast<uint8_t>(c0 & 0xffu);
+    out[3 * i + 1] = static_cast<uint8_t>((c0 >> 8) | ((c1 & 0x0fu) << 4));
+    out[3 * i + 2] = static_cast<uint8_t>(c1 >> 4);
+  }
+}
+
+bool byte_decode_12_checked(const uint8_t in[384], Poly* out) {
+  for (int i = 0; i < 128; ++i) {
+    uint16_t c0 = static_cast<uint16_t>(in[3 * i]) | (static_cast<uint16_t>(in[3 * i + 1] & 0x0fu) << 8);
+    uint16_t c1 = (static_cast<uint16_t>(in[3 * i + 1]) >> 4) | (static_cast<uint16_t>(in[3 * i + 2]) << 4);
+    if (c0 >= kQ || c1 >= kQ) return false;
+    out->c[2 * i] = static_cast<int16_t>(c0);
+    out->c[2 * i + 1] = static_cast<int16_t>(c1);
+  }
+  return true;
+}
+
+inline uint16_t compress_d(int16_t x, int d) {
+  uint64_t num = (static_cast<uint64_t>(static_cast<uint16_t>(x)) << d) + (kQ / 2);
+  return static_cast<uint16_t>((num / kQ) & ((1u << d) - 1u));
+}
+
+inline int16_t decompress_d(uint16_t y, int d) {
+  uint32_t num = static_cast<uint32_t>(y) * kQ + (1u << (d - 1));
+  return static_cast<int16_t>(num >> d);
+}
+
+void encode_compressed(const Poly& p, int d, uint8_t* out) {
+  uint32_t acc = 0;
+  int bits = 0;
+  size_t pos = 0;
+  for (int i = 0; i < 256; ++i) {
+    acc |= static_cast<uint32_t>(compress_d(p.c[i], d)) << bits;
+    bits += d;
+    while (bits >= 8) {
+      out[pos++] = static_cast<uint8_t>(acc & 0xffu);
+      acc >>= 8;
+      bits -= 8;
+    }
+  }
+}
+
+void decode_decompressed(const uint8_t* in, int d, Poly* out) {
+  uint32_t acc = 0;
+  int bits = 0;
+  size_t pos = 0;
+  const uint32_t mask = (1u << d) - 1u;
+  for (int i = 0; i < 256; ++i) {
+    while (bits < d) {
+      acc |= static_cast<uint32_t>(in[pos++]) << bits;
+      bits += 8;
+    }
+    uint16_t y = static_cast<uint16_t>(acc & mask);
+    acc >>= d;
+    bits -= d;
+    out->c[i] = (d == 1) ? static_cast<int16_t>(y ? ((kQ + 1) / 2) : 0) : decompress_d(y, d);
+  }
+}
+
+struct Params {
+  int k;
+  int du;
+  int dv;
+  size_t ek_len;
+  size_t ct_len;
+  bool is_final_mlkem;  // false: CRYSTALS-Kyber Round 3 (kt=9,10); true: FIPS 203 ML-KEM (kt=13,14)
+};
+
+bool params_for_kt(int64_t kt, Params* out) {
+  switch (kt) {
+    case 9:  *out = {3, 10, 4, 1184, 1088, false}; return true;  // Kyber-768
+    case 10: *out = {4, 11, 5, 1568, 1568, false}; return true;  // Kyber-1024
+    case 13: *out = {3, 10, 4, 1184, 1088, true};  return true;  // ML-KEM-768
+    case 14: *out = {4, 11, 5, 1568, 1568, true};  return true;  // ML-KEM-1024
+    default: return false;
+  }
+}
+
+void kpke_keygen(const Params& pm, const uint8_t d_seed[32], Poly s_hat_out[4], uint8_t* ek_out) {
+  uint8_t g_out[64];
+  if (pm.is_final_mlkem) {
+    const uint8_t k_byte = static_cast<uint8_t>(pm.k);
+    sha3_512(d_seed, 32, &k_byte, 1, g_out);
+  } else {
+    sha3_512(d_seed, 32, nullptr, 0, g_out);
+  }
+  const uint8_t* rho = g_out;
+  const uint8_t* sigma = g_out + 32;
+
+  Poly e_hat[4];
+  uint8_t nonce = 0;
+  for (int i = 0; i < pm.k; ++i) {
+    sample_cbd2(sigma, nonce++, &s_hat_out[i]);
+    ntt(&s_hat_out[i]);
+  }
+  for (int i = 0; i < pm.k; ++i) {
+    sample_cbd2(sigma, nonce++, &e_hat[i]);
+    ntt(&e_hat[i]);
+  }
+  for (int i = 0; i < pm.k; ++i) {
+    Poly t_hat = e_hat[i];
+    for (int j = 0; j < pm.k; ++j) {
+      Poly a_ij;
+      sample_ntt(rho, static_cast<uint8_t>(j), static_cast<uint8_t>(i), &a_ij);
+      mul_ntt_acc(a_ij, s_hat_out[j], &t_hat);
+    }
+    byte_encode_12(t_hat, ek_out + static_cast<size_t>(i) * 384u);
+  }
+  memcpy(ek_out + static_cast<size_t>(pm.k) * 384u, rho, 32);
+}
+
+bool kpke_encrypt(const Params& pm, const uint8_t* ek, const uint8_t m[32],
+                  const uint8_t r_coins[32], uint8_t* ct_out) {
+  Poly t_hat[4];
+  for (int i = 0; i < pm.k; ++i) {
+    if (!byte_decode_12_checked(ek + static_cast<size_t>(i) * 384u, &t_hat[i])) return false;
+  }
+  const uint8_t* rho = ek + static_cast<size_t>(pm.k) * 384u;
+
+  Poly y_hat[4], e1[4], e2;
+  uint8_t nonce = 0;
+  for (int i = 0; i < pm.k; ++i) {
+    sample_cbd2(r_coins, nonce++, &y_hat[i]);
+    ntt(&y_hat[i]);
+  }
+  for (int i = 0; i < pm.k; ++i) sample_cbd2(r_coins, nonce++, &e1[i]);
+  sample_cbd2(r_coins, nonce++, &e2);
+
+  const size_t u_poly_bytes = static_cast<size_t>(32 * pm.du);
+  for (int i = 0; i < pm.k; ++i) {
+    Poly u = {};
+    for (int j = 0; j < pm.k; ++j) {
+      Poly a_ji;
+      sample_ntt(rho, static_cast<uint8_t>(i), static_cast<uint8_t>(j), &a_ji);
+      mul_ntt_acc(a_ji, y_hat[j], &u);
+    }
+    inv_ntt(&u);
+    for (int n = 0; n < 256; ++n) u.c[n] = mod_q(u.c[n] + e1[i].c[n]);
+    encode_compressed(u, pm.du, ct_out + static_cast<size_t>(i) * u_poly_bytes);
+  }
+
+  Poly v = {};
+  for (int j = 0; j < pm.k; ++j) mul_ntt_acc(t_hat[j], y_hat[j], &v);
+  inv_ntt(&v);
+  Poly mu;
+  decode_decompressed(m, 1, &mu);
+  for (int n = 0; n < 256; ++n) v.c[n] = mod_q(v.c[n] + e2.c[n] + mu.c[n]);
+  encode_compressed(v, pm.dv, ct_out + static_cast<size_t>(pm.k) * u_poly_bytes);
+  return true;
+}
+
+void kpke_decrypt(const Params& pm, const Poly s_hat[4], const uint8_t* ct, uint8_t m_out[32]) {
+  const size_t u_poly_bytes = static_cast<size_t>(32 * pm.du);
+  Poly su_hat = {};
+  for (int i = 0; i < pm.k; ++i) {
+    Poly u_i;
+    decode_decompressed(ct + static_cast<size_t>(i) * u_poly_bytes, pm.du, &u_i);
+    ntt(&u_i);
+    mul_ntt_acc(s_hat[i], u_i, &su_hat);
+  }
+  inv_ntt(&su_hat);
+  Poly v;
+  decode_decompressed(ct + static_cast<size_t>(pm.k) * u_poly_bytes, pm.dv, &v);
+  for (int n = 0; n < 256; ++n) v.c[n] = mod_q(v.c[n] - su_hat.c[n]);
+  encode_compressed(v, 1, m_out);
+}
+
+bool encapsulate(const Params& pm, const uint8_t* ek, size_t ek_len, const uint8_t m_rand[32],
+                 uint8_t shared_k[32], std::vector<uint8_t>* ct_out) {
+  if (ek_len != pm.ek_len) return false;
+  uint8_t h_ek[32], m_eff[32], kr[64];
+  sha3_256(ek, ek_len, nullptr, 0, h_ek);
+  if (pm.is_final_mlkem) {
+    memcpy(m_eff, m_rand, 32);
+  } else {
+    sha3_256(m_rand, 32, nullptr, 0, m_eff);
+  }
+  sha3_512(m_eff, 32, h_ek, 32, kr);
+  ct_out->resize(pm.ct_len);
+  if (!kpke_encrypt(pm, ek, m_eff, kr + 32, ct_out->data())) return false;
+  if (pm.is_final_mlkem) {
+    memcpy(shared_k, kr, 32);
+  } else {
+    uint8_t h_c[32];
+    sha3_256(ct_out->data(), ct_out->size(), nullptr, 0, h_c);
+    shake256_2(kr, 32, h_c, 32, shared_k, 32);
+  }
+  return true;
+}
+
+bool decapsulate(const Params& pm, const uint8_t d_seed[32], const uint8_t z_seed[32],
+                 const uint8_t* ct, size_t ct_len, uint8_t shared_k[32]) {
+  if (ct_len != pm.ct_len) return false;
+  Poly s_hat[4];
+  std::vector<uint8_t> ek(pm.ek_len);
+  kpke_keygen(pm, d_seed, s_hat, ek.data());
+
+  uint8_t h_ek[32], m_prime[32], kr_prime[64], k_reject[32];
+  sha3_256(ek.data(), ek.size(), nullptr, 0, h_ek);
+  kpke_decrypt(pm, s_hat, ct, m_prime);
+  sha3_512(m_prime, 32, h_ek, 32, kr_prime);
+
+  std::vector<uint8_t> ct_prime(pm.ct_len);
+  if (!kpke_encrypt(pm, ek.data(), m_prime, kr_prime + 32, ct_prime.data())) return false;
+
+  uint8_t diff = 0;
+  for (size_t i = 0; i < ct_len; ++i) diff |= (ct[i] ^ ct_prime[i]);
+  const uint8_t mask = static_cast<uint8_t>(-(diff != 0));
+
+  if (pm.is_final_mlkem) {
+    shake256_2(z_seed, 32, ct, ct_len, k_reject, 32);
+    for (int i = 0; i < 32; ++i) shared_k[i] = (kr_prime[i] & ~mask) | (k_reject[i] & mask);
+  } else {
+    uint8_t h_c[32], k_ok[32];
+    sha3_256(ct, ct_len, nullptr, 0, h_c);
+    shake256_2(kr_prime, 32, h_c, 32, k_ok, 32);
+    shake256_2(z_seed, 32, h_c, 32, k_reject, 32);
+    for (int i = 0; i < 32; ++i) shared_k[i] = (k_ok[i] & ~mask) | (k_reject[i] & mask);
+  }
+  return true;
+}
+
+bool params_for_ek_len(size_t ek_len, bool prefer_final, Params* out) {
+  if (ek_len == 1184) return params_for_kt(prefer_final ? 13 : 9, out);
+  if (ek_len == 1568) return params_for_kt(prefer_final ? 14 : 10, out);
+  return false;
+}
+
+}  // namespace mlkem
+
+// ---------------------------------------------------------------------------
 // Clean-room AES-128 / AES-256 (FIPS 197), RFC 3394 Key Wrap, and AES-GCM
 // ---------------------------------------------------------------------------
 struct AesCipher {
@@ -1201,10 +1659,11 @@ bool write_output(const uint8_t* data, size_t len, uint32_t* inband_out, uint64_
 // ---------------------------------------------------------------------------
 struct RefKeyMaterial {
   int64_t bc = 6;       // keyclass
-  int64_t kt = 1;       // key type: 1/10 = AES-256 symmetric, 4/5 = NIST P-256, 3/6 = 32B raw
+  int64_t kt = 1;       // key type: 1..3/6 = symmetric, 4/5/7/8 = NIST P-256, 9/10 = Kyber, 13/14 = ML-KEM
   uint8_t kid[16] = {};
-  uint8_t raw[32] = {}; // 32-byte symmetric key or big-endian P-256 private scalar d
+  uint8_t raw[32] = {}; // 32-byte symmetric key, P-256 private scalar d, or KEM seed d
   uint8_t compact_pub[32] = {};
+  std::vector<uint8_t> kem_pub;
   bool has_pub = false;
 };
 
@@ -1225,16 +1684,29 @@ bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
   RefKeyMaterial m;
   m.bc = bc;
   // securityd ks_crypt (0x1001aa1a4) passes kt = 0 for default symmetric wrap RefKeys.
+  // Reject non-P256 / post-quantum ML-KEM (Kyber768/1024, kt >= 9) types so AKSRefKey
+  // returns a recoverable error instead of an empty/32B pubkey that trips try! in MessageProtection.
   m.kt = (req_kt == 0) ? 1 : req_kt;
+  const bool is_p256 = (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8);
+  const bool is_sym = (m.kt == 1 || m.kt == 2 || m.kt == 3 || m.kt == 6);
+  mlkem::Params kem_pm{};
+  const bool is_kem = mlkem::params_for_kt(m.kt, &kem_pm);
+  if (!is_p256 && !is_sym && !is_kem) return false;
   uint8_t seed[32];
   if (!fill_random(m.kid, 16) || !fill_random(seed, 32)) return false;
 
-  if (m.kt == 4 || m.kt == 5 || m.kt == 7 || m.kt == 8) {
+  if (is_p256) {
     p256::U256 d{}, qx{}, qy{};
     p256::derive_scalar_from_seed(seed, &d);
     p256::normalize_compact_keypair(&d, &qx, &qy);
     p256::to_be(d, m.raw);
     p256::to_be(qx, m.compact_pub);
+    m.has_pub = true;
+  } else if (is_kem) {
+    memcpy(m.raw, seed, 32);
+    mlkem::Poly s_unused[4];
+    m.kem_pub.resize(kem_pm.ek_len);
+    mlkem::kpke_keygen(kem_pm, m.raw, s_unused, m.kem_pub.data());
     m.has_pub = true;
   } else {
     memcpy(m.raw, seed, 32);
@@ -1254,7 +1726,11 @@ bool create_ref_key(int64_t bc, int64_t req_kt, const DerField* ed_field,
   inner_elems.push_back(make_der_kv_int("kv", 1));
   inner_elems.push_back(make_der_kv_bytes("kid", m.kid, 16));
   inner_elems.push_back(make_der_kv_bytes("wk", wk, sizeof wk));
-  if (m.has_pub) {
+  if (!m.kem_pub.empty()) {
+    // Verified AppleKeyStore aks_ref_key_get_public_key: returns 'pub' bytes directly for KEM types
+    // (1184B for Kyber-768 / ML-KEM-768, 1568B for Kyber-1024 / ML-KEM-1024).
+    inner_elems.push_back(make_der_kv_bytes("pub", m.kem_pub.data(), m.kem_pub.size()));
+  } else if (m.has_pub) {
     // Verified AppleKeyStore +0x367c: P-256 'pub' MUST be 32-byte RFC 6090 compact X.
     inner_elems.push_back(make_der_kv_bytes("pub", m.compact_pub, 32));
   }
@@ -1286,6 +1762,9 @@ bool unwrap_ref_key_set(const std::vector<DerField>& rk_fields, RefKeyMaterial* 
   const DerField* pub_f = find_field(rk_fields, "pub");
   if (pub_f && pub_f->vlen == 32) {
     memcpy(m.compact_pub, pub_f->val, 32);
+    m.has_pub = true;
+  } else if (pub_f && (pub_f->vlen == 1184 || pub_f->vlen == 1568)) {
+    m.kem_pub.assign(pub_f->val, pub_f->val + pub_f->vlen);
     m.has_pub = true;
   }
   *mat_out = m;
@@ -1662,6 +2141,61 @@ bool handle_aks_operation(const std::string& inband, std::vector<uint8_t>* out_b
     std::vector<uint8_t> sig_der;
     if (!p256::ecdsa_sign_der(d, digest, 32, sig_der)) return false;
     *out_bytes = wrap_der_tlv(0x04, sig_der.data(), sig_der.size());
+    return true;
+  }
+
+  // 10b) 'okd' / 'oke': Post-quantum KEM decapsulate / encapsulate (Kyber-768/1024 & ML-KEM-768/1024).
+  // Verified TKLocalSEPRefKey.mm & AppleKeyStore_03.mm:
+  //   - 'okd' (aks_ref_key_decapsulate) returns RAW 32-byte shared secret K (no 0x04 TLV wrapper).
+  //   - 'oke' (aks_ref_key_encapsulate) returns DER SET {'ock': OCTET_STRING(K, 32), 'd': OCTET_STRING(c)}.
+  if (op == "okd") {
+    RefKeyMaterial m;
+    const DerField* df = find_field(fields, "d");
+    mlkem::Params pm{};
+    if (!df || !extract_ref_key(fields, &m) || !mlkem::params_for_kt(m.kt, &pm)) return false;
+    const uint8_t* ct_ptr = nullptr;
+    size_t ct_len = 0;
+    unwrap_optional_octet_string(df->val, df->vlen, &ct_ptr, &ct_len);
+    if (ct_len != pm.ct_len) return false;
+    uint8_t z_seed[32], z_msg[24];
+    memcpy(z_msg, "idroid-z", 8);
+    memcpy(z_msg + 8, m.kid, 16);
+    hmac_sha256(active_refkey_master(), 32, z_msg, sizeof z_msg, z_seed);
+    out_bytes->resize(32);
+    return mlkem::decapsulate(pm, m.raw, z_seed, ct_ptr, ct_len, out_bytes->data());
+  }
+  if (op == "oke") {
+    int64_t kt = 0;
+    const bool has_kt = field_int64(fields, "kt", &kt);
+    const DerField* pf = find_field(fields, "pub");
+    if (!pf) pf = find_field(fields, "d");
+    std::vector<uint8_t> rk_pub;
+    const uint8_t* ek_ptr = nullptr;
+    size_t ek_len = 0;
+    if (pf && pf->vlen > 0) {
+      unwrap_optional_octet_string(pf->val, pf->vlen, &ek_ptr, &ek_len);
+    } else {
+      RefKeyMaterial m;
+      if (!extract_ref_key(fields, &m) || m.kem_pub.empty()) return false;
+      if (!has_kt) kt = m.kt;
+      rk_pub = std::move(m.kem_pub);
+      ek_ptr = rk_pub.data();
+      ek_len = rk_pub.size();
+    }
+    mlkem::Params pm{};
+    if (has_kt || kt != 0) {
+      if (!mlkem::params_for_kt(kt, &pm)) return false;
+    } else if (!mlkem::params_for_ek_len(ek_len, true, &pm)) {
+      return false;
+    }
+    uint8_t m_rand[32], shared_k[32];
+    if (!fill_random(m_rand, 32)) return false;
+    std::vector<uint8_t> ct;
+    if (!mlkem::encapsulate(pm, ek_ptr, ek_len, m_rand, shared_k, &ct)) return false;
+    *out_bytes = make_der_set({
+        make_der_kv_bytes("d", ct.data(), ct.size()),
+        make_der_kv_bytes("ock", shared_k, 32),
+    });
     return true;
   }
 

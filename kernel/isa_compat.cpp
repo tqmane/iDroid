@@ -614,6 +614,21 @@ bool emulate(ucontext_t* uc) {
   }
   // Another thread may have rewritten a shared-cache PACGA or SoftPacga UDF to its stub after this thread trapped.
   if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
+  // Apple AMX coprocessor instructions (0x00201000..0x00201fff, e.g. 0x00201ac0 in arm64e.x1
+  // shared cache): non-Apple ARMv8/v9 hosts lack AMX. Zero destination memory on AMX stores
+  // (stx=2, sty=3, stz=5, stzi=7) and advance PC cleanly.
+  if ((insn & 0xfffff000u) == 0x00201000u) {
+    const unsigned amx_op = (insn >> 5) & 0x1fu;
+    if (amx_op == 2u || amx_op == 3u || amx_op == 5u || amx_op == 7u) {
+      const unsigned rn = insn & 0x1fu;
+      const uint64_t operand = (rn == 31u) ? 0ULL : m.regs[rn];
+      const uint64_t addr = operand & ((1ULL << 56) - 1ULL);
+      const size_t bytes = ((operand >> 62) & 1ULL) ? 128u : 64u;
+      if (vm::range_in_guest(addr, bytes)) memset(reinterpret_cast<void*>(addr), 0, bytes);
+    }
+    m.pc += 4;
+    return true;
+  }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 &&
       !g_pauth_lr && !g_cpa && !g_cssc && !g_mte)
     return false;

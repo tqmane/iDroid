@@ -283,15 +283,8 @@ func install(args []string) error {
 				return fmt.Errorf("App cryptex: %w", err)
 			}
 			if *device == macDevice {
-				linkDir := filepath.Join(*root, "System/Cryptexes")
-				if err := os.MkdirAll(linkDir, 0o755); err != nil {
+				if err := ensureMacApplicationsLinks(*root); err != nil {
 					return err
-				}
-				link := filepath.Join(linkDir, "App")
-				if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
-					if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", link); err != nil {
-						return err
-					}
 				}
 			}
 		}

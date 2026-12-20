@@ -576,6 +576,107 @@ int main() {
     check(sk_shared == rk_shared, "skck matches peer RefKey ock");
   }
 
+  // 5) Post-quantum CRYSTALS-Kyber (kt = 9, 10) & NIST FIPS 203 ML-KEM (kt = 13, 14):
+  //    verify encapsulation key sizes (1184B / 1568B), 12-bit coefficient < 3329 modulus check,
+  //    'oke' -> 'okd' round-trip (raw 32-byte shared secret), implicit rejection on tampered
+  //    ciphertext, and clean kIOReturnBadArgument on unsupported kt (11, 12, 15, -1).
+  {
+    struct KemCase {
+      int64_t kt;
+      size_t ek_len;
+      size_t ct_len;
+    };
+    const KemCase cases[] = {
+        {9, 1184, 1088},   // Kyber-768 (MessageProtection ratchet)
+        {10, 1568, 1568},  // Kyber-1024 (identityservicesd PQ3 registration key)
+        {13, 1184, 1088},  // ML-KEM-768 (CryptoKit / TKSEPKey)
+        {14, 1568, 1568},  // ML-KEM-1024 (CryptoKit / TKSEPKey)
+    };
+    constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
+
+    for (const auto& tc : cases) {
+      auto oc = call_aks_op(make_set_str({kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", tc.kt)}));
+      std::vector<uint8_t> rk, ek;
+      check(find_in_set(oc, "rk", nullptr, nullptr, &rk), "KEM oc returns 'rk'");
+      check(find_in_set(rk, "pub", nullptr, &ek) && ek.size() == tc.ek_len,
+            "KEM 'pub' matches exact FIPS 203 encapsulation key length");
+
+      // Every 12-bit polynomial coefficient in t_hat (first ek_len - 32 bytes) must be < 3329.
+      bool coeffs_valid = true;
+      for (size_t off = 0; off + 3 <= tc.ek_len - 32; off += 3) {
+        uint16_t c0 = uint16_t(ek[off]) | (uint16_t(ek[off + 1] & 0x0fu) << 8);
+        uint16_t c1 = (uint16_t(ek[off + 1]) >> 4) | (uint16_t(ek[off + 2]) << 4);
+        if (c0 >= 3329 || c1 >= 3329) coeffs_valid = false;
+      }
+      check(coeffs_valid, "KEM encapsulation key passes FIPS 203 < 3329 modulus check");
+
+      auto oke = call_aks_op(make_set_str({
+          kv_str("o", "oke"),
+          kv_int("kt", tc.kt),
+          kv_oct("pub", ek.data(), ek.size()),
+      }));
+      std::vector<uint8_t> ct, k_enc;
+      check(find_in_set(oke, "d", nullptr, &ct) && ct.size() == tc.ct_len, "oke ciphertext length");
+      check(find_in_set(oke, "ock", nullptr, &k_enc) && k_enc.size() == 32, "oke 32-byte shared secret");
+
+      auto k_dec = call_aks_op(make_set_str({
+          kv_str("o", "okd"),
+          kv_raw("rk", rk),
+          kv_oct("d", ct.data(), ct.size()),
+      }));
+      check(k_dec.size() == 32 && k_dec == k_enc,
+            "okd returns RAW 32-byte shared secret matching oke");
+
+      // Tampering with ciphertext triggers deterministic FIPS 203 implicit rejection (K_rej != K_enc).
+      std::vector<uint8_t> bad_ct = ct;
+      bad_ct[bad_ct.size() / 2] ^= 0x55u;
+      auto k_rej1 = call_aks_op(make_set_str({
+          kv_str("o", "okd"),
+          kv_raw("rk", rk),
+          kv_oct("d", bad_ct.data(), bad_ct.size()),
+      }));
+      auto k_rej2 = call_aks_op(make_set_str({
+          kv_str("o", "okd"),
+          kv_raw("rk", rk),
+          kv_oct("d", bad_ct.data(), bad_ct.size()),
+      }));
+      check(k_rej1.size() == 32 && k_rej1 != k_enc && k_rej1 == k_rej2,
+            "tampered KEM ciphertext triggers deterministic implicit rejection");
+
+      // Out-of-range 12-bit coefficient in ek (0xfff = 4095 >= 3329) must be rejected by oke.
+      std::vector<uint8_t> bad_ek = ek;
+      bad_ek[0] = 0xff;
+      bad_ek[1] = 0xff;
+      bad_ek[2] = 0xff;
+      uint32_t inband_out = 4096;
+      uint64_t ool_written = 0;
+      std::vector<uint64_t> oscal;
+      std::vector<uint8_t> obytes(4096);
+      int32_t ret = 0;
+      const std::string bad_oke = make_set_str({
+          kv_str("o", "oke"),
+          kv_int("kt", tc.kt),
+          kv_oct("pub", bad_ek.data(), bad_ek.size()),
+      });
+      check(idroid::sep::aks_method(0, 43, {0}, bad_oke, 0, &inband_out,
+                                    0, 0, &ool_written, oscal, obytes, &ret) &&
+                ret == kBadArg,
+            "oke rejects non-canonical >= 3329 encapsulation key coefficient");
+    }
+
+    for (int64_t bad_kt : {11LL, 12LL, 15LL, 16LL, -1LL}) {
+      uint32_t inband_out = 4096;
+      uint64_t ool_written = 0;
+      std::vector<uint64_t> oscal;
+      std::vector<uint8_t> obytes(4096);
+      int32_t ret = 0;
+      const std::string req = make_set_str({kv_str("o", "oc"), kv_int("bc", 6), kv_int("kt", bad_kt)});
+      bool handled = idroid::sep::aks_method(0, 43, {0}, req, 0, &inband_out,
+                                             0, 0, &ool_written, oscal, obytes, &ret);
+      check(handled && ret == kBadArg, "unknown kt rejected cleanly");
+    }
+  }
+
   printf("septest: all virtual SEP tests passed\n");
   return 0;
 }

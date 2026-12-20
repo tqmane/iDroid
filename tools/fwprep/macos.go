@@ -9,6 +9,8 @@ import (
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -613,7 +615,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.locationd":                        true,
 	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
@@ -642,7 +643,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.sysextd":                          true,
 	"com.apple.mdmclient.daemon":                 true,
 	"com.apple.mdmclient.daemon.runatboot":       true,
-	"com.apple.systemkeychain":                   true,
 	"com.apple.metadata.mds":                     true,
 	"com.apple.metadata.mds.index":               true,
 	"com.apple.metadata.mds.scan":                true,
@@ -670,7 +670,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.suhelperd":                        true,
 	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
@@ -761,10 +760,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.callservicesd":                                true,
 	"com.apple.telephonyutilities.callservicesd":             true,
 	"com.apple.CommCenter-osx":                               true,
-	"com.apple.remindd":                                      true,
 	"com.apple.suggestd":                                     true,
 	"com.apple.AppSSOAgent":                                  true,
-	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
@@ -773,11 +770,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.amsengagementd":                               true,
 	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
-	"com.apple.linkd":                                        true,
 	"com.apple.transparencyd":                                true,
-	"com.apple.ScreenTimeAgent":                              true,
 	"com.apple.knowledge-agent":                              true,
-	"com.apple.photoanalysisd":                               true,
 	"com.apple.mediaanalysisd":                               true,
 	"com.apple.photolibraryd":                                true,
 	"com.apple.askpermissiond":                               true,
@@ -809,7 +803,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SecureBackupDaemon":                           true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
-	"com.apple.dmd":                                          true,
 	"com.apple.ManagedSettingsAgent":                         true,
 	"com.apple.cmio.ContinuityCaptureAgent":                  true,
 	"com.apple.CryptoTokenKit.ahp.agent":                     true,
@@ -832,7 +825,19 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-13\n"
+const macLaunchdPruneVersion = "mac-15\n"
+
+func hasMacAppCryptex(root string) bool {
+	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
+	return err == nil
+}
+
+func macLaunchdPruneStamp(root string) string {
+	if hasMacAppCryptex(root) {
+		return "mac-15+app\n"
+	}
+	return macLaunchdPruneVersion
+}
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -867,11 +872,14 @@ func applyMacLaunchdPruning(root string) error {
 	if err := consolidateMacXPCInfoPlists(root); err != nil {
 		return err
 	}
+	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneVersion)); err != nil {
+	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneStamp(root))); err != nil {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
@@ -895,6 +903,26 @@ var macDroppedX86XPCs = map[string]bool{
 	"com.apple.automator.actionLoader.x86_64":                      true,
 	"com.apple.systempreferences.legacyLoader.x86_64":              true,
 	"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64": true,
+}
+
+// restoreMacAssetCacheLocatorXPC puts AssetCacheLocatorService.xpc back if an older
+// mac-14 prune moved it aside: softwareupdated otherwise blocks 30 s x 9 waiting for
+// com.apple.AssetCacheLocatorService during xcode-select --install / Homebrew setup,
+// whereas idroid-dns already answers DNS-SD browse requests immediately with
+// kDNSServiceErr_Unsupported (-65544).
+func restoreMacAssetCacheLocatorXPC(root string) error {
+	src := filepath.Join(root, "System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices/AssetCacheLocatorService.xpc")
+	disabled := src + ".disabled"
+	if _, err := os.Stat(disabled); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if _, err := os.Stat(src); os.IsNotExist(err) {
+		return os.Rename(disabled, src)
+	}
+	return os.RemoveAll(disabled)
 }
 
 // consolidateMacXPCInfoPlists mirrors the ServiceType=User change onto the on-disk
@@ -1015,7 +1043,7 @@ func refreshMacLaunchd(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion {
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneStamp(root) {
 		return nil
 	}
 	return applyMacLaunchdPruning(root)
@@ -1443,17 +1471,23 @@ func removeLegacyMacDesktopBackdrop(root string) error {
 }
 
 const (
-	macDefaultUser       = "darwin"
-	macDefaultPassword   = "darwin"
-	macPasswordHint      = "Password: darwin"
-	macDarwinGUID        = "DAC00501-0000-4000-8000-000000000501"
-	macAdminGroupGUID    = "DAC00080-0000-4000-8000-000000000080"
-	macLoginHintStamp    = "System/Library/Caches/idroid/login-hint.version"
-	macLoginHintVersion  = "1\n"
-	macAdminGroupStamp   = "System/Library/Caches/idroid/admin-group.version"
-	macAdminGroupVersion = "1\n"
-	macSetuidStamp       = "System/Library/Caches/idroid/setuid-modes.version"
-	macSetuidVersion     = "1\n"
+	macDefaultUser           = "darwin"
+	macDefaultPassword       = "darwin"
+	macPasswordHint          = "Password: darwin"
+	macDarwinGUID            = "DAC00501-0000-4000-8000-000000000501"
+	macAdminGroupGUID        = "DAC00080-0000-4000-8000-000000000080"
+	macDeveloperGroupGUID    = "DAC00204-0000-4000-8000-000000000204"
+	macLoginHintStamp        = "System/Library/Caches/idroid/login-hint.version"
+	macLoginHintVersion      = "1\n"
+	macAdminGroupStamp       = "System/Library/Caches/idroid/admin-group.version"
+	macAdminGroupVersion     = "1\n"
+	macDeveloperGroupStamp   = "System/Library/Caches/idroid/developer-group.version"
+	macDeveloperGroupVersion = "1\n"
+	macSetuidStamp           = "System/Library/Caches/idroid/setuid-modes.version"
+	macSetuidVersion         = "1\n"
+	macDockAppsStamp         = "System/Library/Caches/idroid/dock-apps.version"
+	macDockSafariStamp       = "System/Library/Caches/idroid/dock-safari.version"
+	macDockToolsStamp        = "System/Library/Caches/idroid/dock-tools.version"
 )
 
 func plistInt(v any) (int, bool) {
@@ -1567,6 +1601,554 @@ func ensureMacAdminGroup(root string) error {
 		return err
 	}
 	return writeFileAtomic(stampPath, []byte(macAdminGroupVersion))
+}
+
+func refreshMacAdminGroup(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return ensureMacAdminGroup(root)
+}
+
+// ensureMacDeveloperGroup adds the seeded local user to _developer (GID 204) so
+// Xcode, Command Line Tools, Instruments, and lldb debugging authorize cleanly.
+func ensureMacDeveloperGroup(root string) error {
+	stampPath := filepath.Join(root, macDeveloperGroupStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macDeveloperGroupVersion {
+		return nil
+	}
+	const rel = "private/var/db/dslocal/nodes/Default/groups/_developer.plist"
+	path := filepath.Join(root, rel)
+	rec := map[string]any{}
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if _, err := plist.Unmarshal(raw, &rec); err != nil {
+			return fmt.Errorf("decode %s: %w", rel, err)
+		}
+		if rec == nil {
+			rec = map[string]any{}
+		}
+	case os.IsNotExist(err):
+		rec = map[string]any{
+			"name":                  []string{"_developer"},
+			"realname":              []string{"Developer Group"},
+			"gid":                   []string{"204"},
+			"passwd":                []string{"*"},
+			"generateduid":          []string{macDeveloperGroupGUID},
+			"record_daemon_version": []string{"10070000"},
+		}
+	default:
+		return fmt.Errorf("read %s: %w", rel, err)
+	}
+	add := func(key, value string) {
+		list := plistStringSlice(rec[key])
+		for _, existing := range list {
+			if existing == value {
+				rec[key] = list
+				return
+			}
+		}
+		rec[key] = append(list, value)
+	}
+	add("users", macDefaultUser)
+	add("groupmembers", macDarwinGUID)
+	b, err := plist.Marshal(rec, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomicMode(path, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stampPath, []byte(macDeveloperGroupVersion))
+}
+
+func refreshMacDeveloperGroup(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return ensureMacDeveloperGroup(root)
+}
+
+func macDefaultShadowHash() ([]byte, error) {
+	salt := sha256.Sum256([]byte("idroid-macos-darwin-501"))
+	const iterations = 40000
+	entropy := pbkdf2SHA512([]byte(macDefaultPassword), salt[:], iterations, 128)
+	return plist.Marshal(map[string]any{
+		"SALTED-SHA512-PBKDF2": map[string]any{
+			"entropy":    entropy,
+			"iterations": iterations,
+			"salt":       salt[:],
+		},
+	}, plist.BinaryFormat)
+}
+
+func macDefaultAccountPolicy() []byte {
+	return []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+		"<plist version=\"1.0\">\n<dict>\n" +
+		"\t<key>failedLoginCount</key>\n\t<integer>0</integer>\n" +
+		"\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n" +
+		"</dict>\n</plist>\n")
+}
+
+func macDefaultUserRecord() (map[string]any, error) {
+	shadowBytes, err := macDefaultShadowHash()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"name":                  []string{macDefaultUser},
+		"realname":              []string{"Darwin"},
+		"uid":                   []string{"501"},
+		"gid":                   []string{"20"},
+		"home":                  []string{"/Users/darwin"},
+		"shell":                 []string{"/bin/zsh"},
+		"passwd":                []string{"********"},
+		"hint":                  []string{macPasswordHint},
+		"generateduid":          []string{macDarwinGUID},
+		"record_daemon_version": []string{"10070000"},
+		"authentication_authority": []string{
+			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+		},
+		"ShadowHashData":    [][]byte{shadowBytes},
+		"accountPolicyData": [][]byte{macDefaultAccountPolicy()},
+	}, nil
+}
+
+func macUserHasValidShadowHash(userRec map[string]any) bool {
+	var blobs [][]byte
+	switch raw := userRec["ShadowHashData"].(type) {
+	case [][]byte:
+		blobs = raw
+	case []any:
+		for _, item := range raw {
+			if b, ok := item.([]byte); ok {
+				blobs = append(blobs, b)
+			}
+		}
+	}
+	for _, blob := range blobs {
+		var shadow map[string]any
+		if _, err := plist.Unmarshal(blob, &shadow); err != nil || shadow == nil {
+			continue
+		}
+		pbkdf, _ := shadow["SALTED-SHA512-PBKDF2"].(map[string]any)
+		if pbkdf == nil {
+			continue
+		}
+		salt, _ := pbkdf["salt"].([]byte)
+		entropy, _ := pbkdf["entropy"].([]byte)
+		iter, ok := plistInt(pbkdf["iterations"])
+		if ok && iter > 0 && iter <= 1_000_000 && len(salt) > 0 && len(entropy) > 0 && len(entropy) <= 256 {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshMacDarwinShadowHash repairs missing or damaged local credentials for the
+// seeded "darwin" user on boot without clobbering a valid password set by the user.
+func refreshMacDarwinShadowHash(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	passwdPath := filepath.Join(root, "private/etc/passwd")
+	if passwdBytes, err := os.ReadFile(passwdPath); err == nil {
+		if !strings.Contains(string(passwdBytes), "\ndarwin:") && !strings.HasPrefix(string(passwdBytes), "darwin:") {
+			if len(passwdBytes) > 0 && passwdBytes[len(passwdBytes)-1] != '\n' {
+				passwdBytes = append(passwdBytes, '\n')
+			}
+			passwdBytes = append(passwdBytes, []byte("darwin:*:501:20:Darwin:/Users/darwin:/bin/zsh\n")...)
+			_ = writeFileAtomicMode(passwdPath, passwdBytes, 0o644)
+		}
+	}
+	sysKeychain := filepath.Join(root, "Library/Keychains/System.keychain")
+	if _, err := os.Stat(sysKeychain); os.IsNotExist(err) {
+		rootCerts := filepath.Join(root, "System/Library/Keychains/SystemRootCertificates.keychain")
+		if _, err := os.Stat(rootCerts); err == nil {
+			_ = os.MkdirAll(filepath.Dir(sysKeychain), 0o755)
+			_ = copyFile(rootCerts, sysKeychain)
+			_ = os.Chmod(sysKeychain, 0o644)
+		}
+	}
+
+	darwinPlist := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+	rawUser, err := os.ReadFile(darwinPlist)
+	if os.IsNotExist(err) {
+		rec, err := macDefaultUserRecord()
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(darwinPlist), 0o755); err != nil {
+			return err
+		}
+		b, err := plist.Marshal(rec, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomicMode(darwinPlist, b, 0o600)
+	}
+	if err != nil {
+		return fmt.Errorf("read darwin.plist: %w", err)
+	}
+	var userRec map[string]any
+	if _, err := plist.Unmarshal(rawUser, &userRec); err != nil || userRec == nil {
+		userRec = map[string]any{}
+	}
+	changed := false
+	hasShadowAuth := false
+	for _, a := range plistStringSlice(userRec["authentication_authority"]) {
+		if strings.Contains(a, ";ShadowHash;") {
+			hasShadowAuth = true
+			break
+		}
+	}
+	if !hasShadowAuth {
+		userRec["authentication_authority"] = []string{
+			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+		}
+		changed = true
+	}
+	if !macUserHasValidShadowHash(userRec) {
+		shadowBytes, err := macDefaultShadowHash()
+		if err != nil {
+			return err
+		}
+		userRec["ShadowHashData"] = [][]byte{shadowBytes}
+		userRec["passwd"] = []string{"********"}
+		userRec["accountPolicyData"] = [][]byte{macDefaultAccountPolicy()}
+		if !plistNonEmptyStringSlice(userRec["hint"]) {
+			userRec["hint"] = []string{macPasswordHint}
+		}
+		changed = true
+	}
+	if len(plistStringSlice(userRec["generateduid"])) == 0 {
+		userRec["generateduid"] = []string{macDarwinGUID}
+		changed = true
+	}
+	if !changed {
+		_ = os.Chmod(darwinPlist, 0o600)
+		return nil
+	}
+	b, err := plist.Marshal(userRec, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicMode(darwinPlist, b, 0o600)
+}
+
+// resetMacDarwinPassword restores the seeded "darwin" account's login and sudo
+// password back to "darwin", clears any lockout counters, and re-verifies group
+// membership and sudo setuid bits.
+func resetMacDarwinPassword(root string) error {
+	if !isMac(root) {
+		return errors.New("not a macOS root")
+	}
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	darwinPlist := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+	var userRec map[string]any
+	if raw, err := os.ReadFile(darwinPlist); err == nil {
+		_, _ = plist.Unmarshal(raw, &userRec)
+	}
+	if userRec == nil {
+		rec, err := macDefaultUserRecord()
+		if err != nil {
+			return err
+		}
+		userRec = rec
+	} else {
+		shadowBytes, err := macDefaultShadowHash()
+		if err != nil {
+			return err
+		}
+		userRec["name"] = []string{macDefaultUser}
+		userRec["uid"] = []string{"501"}
+		userRec["gid"] = []string{"20"}
+		userRec["passwd"] = []string{"********"}
+		userRec["hint"] = []string{macPasswordHint}
+		if len(plistStringSlice(userRec["generateduid"])) == 0 {
+			userRec["generateduid"] = []string{macDarwinGUID}
+		}
+		userRec["authentication_authority"] = []string{
+			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+		}
+		userRec["ShadowHashData"] = [][]byte{shadowBytes}
+		userRec["accountPolicyData"] = [][]byte{macDefaultAccountPolicy()}
+	}
+	if err := os.MkdirAll(filepath.Dir(darwinPlist), 0o755); err != nil {
+		return err
+	}
+	b, err := plist.Marshal(userRec, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomicMode(darwinPlist, b, 0o600); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(root, macAdminGroupStamp))
+	_ = os.Remove(filepath.Join(root, macDeveloperGroupStamp))
+	_ = os.Remove(filepath.Join(root, macSetuidStamp))
+	_ = os.Remove(filepath.Join(root, macLoginHintStamp))
+	if err := ensureMacAdminGroup(root); err != nil {
+		return err
+	}
+	if err := ensureMacDeveloperGroup(root); err != nil {
+		return err
+	}
+	if err := ensureMacSetuidModes(root); err != nil {
+		return err
+	}
+	return applyMacLoginHint(root)
+}
+
+func macPasswordCmd(args []string) error {
+	fs := flag.NewFlagSet("mac-password", flag.ExitOnError)
+	root := fs.String("root", "", "macOS root directory")
+	fs.Parse(args)
+	if *root == "" || fs.NArg() != 0 {
+		usage()
+	}
+	return resetMacDarwinPassword(*root)
+}
+
+// ensureMacApplicationsLinks maintains System/Cryptexes/{OS,App} symlinks,
+// /Applications/Safari.app, and Finder-visible links in /Applications and
+// /Applications/Utilities for bundled apps in /System/Applications on our flat
+// simulated root (where APFS VolumeGroup firmlinks are not mounted by XNU).
+func ensureMacApplicationsLinks(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	for _, d := range []string{
+		"System/Volumes",
+		"System/Volumes/Preboot",
+		"System/Volumes/Preboot/Cryptexes",
+		"System/Volumes/Preboot/Cryptexes/OS",
+		"System/Volumes/Preboot/Cryptexes/App",
+	} {
+		p := filepath.Join(root, d)
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		}
+	}
+	cryptexLinkDir := filepath.Join(root, "System/Cryptexes")
+	if _, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/OS")); err == nil {
+		if err := os.MkdirAll(cryptexLinkDir, 0o755); err != nil {
+			return err
+		}
+		osLink := filepath.Join(cryptexLinkDir, "OS")
+		if _, err := os.Lstat(osLink); os.IsNotExist(err) {
+			if err := os.Symlink("../Volumes/Preboot/Cryptexes/OS", osLink); err != nil {
+				return err
+			}
+		}
+	}
+	if hasMacAppCryptex(root) {
+		if err := os.MkdirAll(cryptexLinkDir, 0o755); err != nil {
+			return err
+		}
+		appLink := filepath.Join(cryptexLinkDir, "App")
+		if target, err := os.Readlink(appLink); err != nil || target != "../Volumes/Preboot/Cryptexes/App" {
+			if _, lerr := os.Lstat(appLink); lerr == nil {
+				_ = os.RemoveAll(appLink)
+			}
+			if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", appLink); err != nil {
+				return err
+			}
+		}
+		appsDir := filepath.Join(root, "Applications")
+		if err := os.MkdirAll(appsDir, 0o755); err != nil {
+			return err
+		}
+		safariLink := filepath.Join(appsDir, "Safari.app")
+		const wantSafari = "../System/Cryptexes/App/System/Applications/Safari.app"
+		if _, err := os.Lstat(safariLink); os.IsNotExist(err) {
+			if err := os.Symlink(wantSafari, safariLink); err != nil {
+				return err
+			}
+		}
+	}
+
+	linkBundledApps := func(srcRel, dstRel, relPrefix string) error {
+		srcDir := filepath.Join(root, srcRel)
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		dstDir := filepath.Join(root, dstRel)
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".app") {
+				continue
+			}
+			dst := filepath.Join(dstDir, name)
+			if _, err := os.Lstat(dst); os.IsNotExist(err) {
+				_ = os.Symlink(relPrefix+"/"+name, dst)
+			}
+		}
+		return nil
+	}
+	if err := linkBundledApps("System/Applications", "Applications", "../System/Applications"); err != nil {
+		return err
+	}
+	return linkBundledApps("System/Applications/Utilities", "Applications/Utilities", "../../System/Applications/Utilities")
+}
+
+func macDockDirectoryTile(guid int, label, url string, arrangement, displayAs, showAs int) map[string]any {
+	return map[string]any{
+		"GUID":      guid,
+		"tile-type": "directory-tile",
+		"tile-data": map[string]any{
+			"arrangement":       arrangement,
+			"displayas":         displayAs,
+			"showas":            showAs,
+			"file-label":        label,
+			"file-type":         2,
+			"preferreditemsize": -1,
+			"file-data":         map[string]any{"_CFURLString": url, "_CFURLStringType": 15},
+		},
+	}
+}
+
+// refreshMacDockDefaults upgrades older macOS roots' com.apple.dock.plist once to
+// expose Apps.app and (once App Cryptex is present) Safari.app without overwriting
+// user-customized Dock tiles.
+func refreshMacDockDefaults(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	dockPlist := filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist")
+	raw, err := os.ReadFile(dockPlist)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var dock map[string]any
+	if _, err := plist.Unmarshal(raw, &dock); err != nil || dock == nil {
+		return nil
+	}
+	tiles, _ := dock["persistent-apps"].([]any)
+	hasURL := func(want string) bool {
+		for _, item := range tiles {
+			m, _ := item.(map[string]any)
+			td, _ := m["tile-data"].(map[string]any)
+			fd, _ := td["file-data"].(map[string]any)
+			u, _ := fd["_CFURLString"].(string)
+			if strings.TrimSuffix(u, "/") == strings.TrimSuffix(want, "/") {
+				return true
+			}
+		}
+		return false
+	}
+	makeTile := func(guid int, label, url string) map[string]any {
+		return map[string]any{
+			"GUID":      guid,
+			"tile-type": "file-tile",
+			"tile-data": map[string]any{
+				"file-label": label,
+				"file-type":  41,
+				"file-data":  map[string]any{"_CFURLString": url, "_CFURLStringType": 15},
+			},
+		}
+	}
+
+	changed := false
+	appsStamp := filepath.Join(root, macDockAppsStamp)
+	if _, err := os.Stat(filepath.Join(root, "System/Applications/Apps.app")); err == nil {
+		if _, serr := os.Stat(appsStamp); os.IsNotExist(serr) {
+			if !hasURL("file:///System/Applications/Apps.app") {
+				tiles = append([]any{makeTile(1901, "Apps", "file:///System/Applications/Apps.app")}, tiles...)
+				changed = true
+			}
+			_ = os.MkdirAll(filepath.Dir(appsStamp), 0o755)
+			_ = writeFileAtomic(appsStamp, []byte("1\n"))
+		}
+	}
+	safariStamp := filepath.Join(root, macDockSafariStamp)
+	if hasMacAppCryptex(root) {
+		if _, serr := os.Stat(safariStamp); os.IsNotExist(serr) {
+			if !hasURL("file:///Applications/Safari.app") && !hasURL("file:///System/Cryptexes/App/System/Applications/Safari.app") {
+				insertAt := 0
+				if len(tiles) > 0 && hasURL("file:///System/Applications/Apps.app") {
+					insertAt = 1
+				}
+				safariTile := makeTile(1902, "Safari", "file:///Applications/Safari.app")
+				next := make([]any, 0, len(tiles)+1)
+				next = append(next, tiles[:insertAt]...)
+				next = append(next, safariTile)
+				next = append(next, tiles[insertAt:]...)
+				tiles = next
+				changed = true
+			}
+			_ = os.MkdirAll(filepath.Dir(safariStamp), 0o755)
+			_ = writeFileAtomic(safariStamp, []byte("1\n"))
+		}
+	}
+	others, _ := dock["persistent-others"].([]any)
+	hasOtherURL := func(want string) bool {
+		for _, item := range others {
+			m, _ := item.(map[string]any)
+			td, _ := m["tile-data"].(map[string]any)
+			fd, _ := td["file-data"].(map[string]any)
+			u, _ := fd["_CFURLString"].(string)
+			if strings.TrimSuffix(u, "/") == strings.TrimSuffix(want, "/") {
+				return true
+			}
+		}
+		return false
+	}
+	toolsStamp := filepath.Join(root, macDockToolsStamp)
+	if _, serr := os.Stat(toolsStamp); os.IsNotExist(serr) {
+		if _, perr := os.Stat(filepath.Join(root, "System/Applications/Preview.app")); perr == nil {
+			if !hasURL("file:///System/Applications/Preview.app") && !hasURL("file:///Applications/Preview.app") {
+				tiles = append(tiles, makeTile(1903, "Preview", "file:///System/Applications/Preview.app"))
+				changed = true
+			}
+		}
+		if !hasOtherURL("file:///Applications/") {
+			others = append([]any{macDockDirectoryTile(2001, "Applications", "file:///Applications/", 1, 1, 2)}, others...)
+			changed = true
+		}
+		if !hasOtherURL("file:///Users/darwin/Downloads/") {
+			others = append(others, macDockDirectoryTile(2002, "Downloads", "file:///Users/darwin/Downloads/", 2, 0, 1))
+			changed = true
+		}
+		_ = os.MkdirAll(filepath.Dir(toolsStamp), 0o755)
+		_ = writeFileAtomic(toolsStamp, []byte("1\n"))
+	}
+	if !changed {
+		return nil
+	}
+	dock["persistent-apps"] = tiles
+	dock["persistent-others"] = others
+	if mc, ok := plistInt(dock["mod-count"]); ok {
+		dock["mod-count"] = mc + 1
+	}
+	out, err := plist.Marshal(dock, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicMode(dockPlist, out, 0o600)
 }
 
 // ensureMacSetuidModes restores set-id bits that older fwprep extraction and system
@@ -2438,7 +3020,13 @@ func prepareMacOSData(root string) error {
 	if err := ensureMacAdminGroup(root); err != nil {
 		return err
 	}
+	if err := ensureMacDeveloperGroup(root); err != nil {
+		return err
+	}
 	if err := applyMacLoginHint(root); err != nil {
+		return err
+	}
+	if err := ensureMacApplicationsLinks(root); err != nil {
 		return err
 	}
 
@@ -2482,6 +3070,7 @@ func prepareMacOSData(root string) error {
 	dockApps := [][2]string{
 		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
+		{"Preview", "file:///System/Applications/Preview.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
@@ -2501,14 +3090,17 @@ func prepareMacOSData(root string) error {
 		})
 	}
 	dock := map[string]any{
-		"version":           1,
-		"mod-count":         2,
-		"loc":               "en_US:US",
-		"region":            "US",
-		"tilesize":          64,
-		"show-recents":      false,
-		"persistent-apps":   tiles,
-		"persistent-others": []any{},
+		"version":      1,
+		"mod-count":    2,
+		"loc":          "en_US:US",
+		"region":       "US",
+		"tilesize":     64,
+		"show-recents": false,
+		"persistent-apps": tiles,
+		"persistent-others": []any{
+			macDockDirectoryTile(2001, "Applications", "file:///Applications/", 1, 1, 2),
+			macDockDirectoryTile(2002, "Downloads", "file:///Users/darwin/Downloads/", 2, 0, 1),
+		},
 	}
 	dockPlist := filepath.Join(prefsDir, "com.apple.dock.plist")
 	if err := writePlistIfMissing(dockPlist, dock); err != nil {
@@ -2669,6 +3261,15 @@ func repairMacOSData(root string) error {
 	}
 	_ = os.Chmod(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600)
 	if err := ensureMacAdminGroup(root); err != nil {
+		return err
+	}
+	if err := ensureMacDeveloperGroup(root); err != nil {
+		return err
+	}
+	if err := refreshMacDarwinShadowHash(root); err != nil {
+		return err
+	}
+	if err := ensureMacApplicationsLinks(root); err != nil {
 		return err
 	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)

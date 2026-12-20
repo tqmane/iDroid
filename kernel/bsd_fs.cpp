@@ -3231,14 +3231,38 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_setgroups: case B_initgroups: case B_setlogin:
       *out = Sys::ok();
       return true;
-    case B_getgroups:
-      if (a[0] && a[1]) { uint32_t g0 = proc::cred().egid; memcpy(gp<uint8_t>(a[1]), &g0, 4); }
-      *out = Sys::ok(1);
+    case B_getgroups: {
+      uint32_t gids[8];
+      int ngroups = 1;
+      const auto cr = proc::cred();
+      gids[0] = cr.egid;
+      if (d::g_macos_ssv && (cr.euid == 501 || cr.ruid == 501)) {
+        static constexpr uint32_t kDarwinGroups[] = {12, 61, 79, 80, 81, 98, 204};
+        for (uint32_t g : kDarwinGroups) {
+          if (g != gids[0]) gids[ngroups++] = g;
+        }
+      }
+      int32_t maxgroups = static_cast<int32_t>(a[0]);
+      if (maxgroups == 0) {
+        *out = Sys::ok(ngroups);
+        return true;
+      }
+      if (maxgroups < ngroups) {
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
+      if (a[1]) memcpy(gp<uint8_t>(a[1]), gids, static_cast<size_t>(ngroups) * 4);
+      *out = Sys::ok(ngroups);
       return true;
-    case B_getlogin:
-      if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
+    }
+    case B_getlogin: {
+      const auto cr = proc::cred();
+      const char* login = (d::g_macos_ssv && (cr.euid == 501 || cr.ruid == 501)) ? "darwin" : "root";
+      size_t need = strlen(login) + 1;
+      if (a[0] && a[1] >= need) memcpy(gp<char>(a[0]), login, need);
       *out = Sys::ok();
       return true;
+    }
     case B_getpriority:
       *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
       return true;

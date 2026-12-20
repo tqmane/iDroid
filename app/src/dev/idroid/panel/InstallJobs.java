@@ -186,6 +186,41 @@ final class InstallJobs {
             }
             return file;
         }
+
+        /**
+         * Lexical equivalent of {@link #entry(File, String)} for a freshly created staging directory
+         * whose symlinks are deferred until regular extraction completes: avoids 3 {@code realpath}
+         * JNI syscalls per archive entry on 4,000+ file IPAs.
+         */
+        File fastEntry(File canonicalPayloadRoot, String name) throws IOException {
+            if (name.indexOf('\0') >= 0) throw new IOException("Invalid IPA payload path");
+            int start = 0;
+            while (name.startsWith("./", start)) start += 2;
+            if (!name.startsWith("Payload/", start) || name.length() == start + "Payload/".length())
+                return null;
+            List<String> segs = new ArrayList<>(8);
+            int pos = start + "Payload/".length(), len = name.length();
+            while (pos < len) {
+                int slash = name.indexOf('/', pos);
+                String seg = slash < 0 ? name.substring(pos) : name.substring(pos, slash);
+                pos = slash < 0 ? len : slash + 1;
+                if (seg.isEmpty() || ".".equals(seg)) continue;
+                if ("..".equals(seg)) {
+                    if (segs.isEmpty()) throw new IOException("Invalid IPA payload path");
+                    segs.remove(segs.size() - 1);
+                } else {
+                    segs.add(seg);
+                }
+            }
+            if (segs.isEmpty()) throw new IOException("Invalid IPA payload path");
+            if (segs.size() == 2 && "Info.plist".equals(segs.get(1)) && segs.get(0).endsWith(".app")) {
+                if (metadata) throw new IOException("Multiple application Info.plist entries");
+                metadata = true;
+            }
+            File cur = canonicalPayloadRoot;
+            for (int i = 0; i < segs.size(); i++) cur = new File(cur, segs.get(i));
+            return cur;
+        }
     }
 
     static File payloadFile(File staging, String name) throws IOException {

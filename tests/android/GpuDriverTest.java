@@ -310,10 +310,9 @@ public class GpuDriverTest {
     }
 
     private static void checkRenderBoxGpu() {
-        if (!Gpu.supportsRenderBoxGpu(new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES)))
-            throw new AssertionError("expected RenderBox GPU enabled on full-floor system driver");
         Gpu.Attempt[] disabled = {
             null,
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES),
             new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES),
             new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
             new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS),
@@ -324,7 +323,7 @@ public class GpuDriverTest {
         };
         for (Gpu.Attempt a : disabled) {
             if (Gpu.supportsRenderBoxGpu(a))
-                throw new AssertionError("expected RenderBox GPU disabled for " + (a == null ? "null" : a.name() + "/" + a.probe));
+                throw new AssertionError("expected RenderBox GPU disabled by default for " + (a == null ? "null" : a.name() + "/" + a.probe));
         }
     }
 
