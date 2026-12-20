@@ -745,7 +745,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
 
   __block unsigned signedCount = 0;
   __block NSString* signError = nil;
-  pthread_mutex_t errMu = PTHREAD_MUTEX_INITIALIZER;
+  __block pthread_mutex_t errMu = PTHREAD_MUTEX_INITIALIZER;
   // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
@@ -1316,16 +1316,11 @@ static void prepBootstrapOnce(void) {
         [fm createDirectoryAtPath:sourcesDir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString* ekSrc = [sourcesDir stringByAppendingPathComponent:@"ellekit.sources"];
         if (![fm fileExistsAtPath:ekSrc]) {
-          NSString* stanza = @"Types: deb
-URIs: https://ellekit.space/
-Suites: ./
-Components:
-";
+          NSString* stanza = @"Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n";
           [stanza writeToFile:ekSrc atomically:YES encoding:NSUTF8StringEncoding error:nil];
           chmod(ekSrc.fileSystemRepresentation, 0644);
         }
-        [@"1
-" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"1\n" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
       }
 
       repairDpkgStatusVirtualPackages();
@@ -2184,8 +2179,7 @@ int main(int argc, char **argv) {
                 }
               }
               mkdir("/private/var/idroid", 0755);
-              [@"1
-" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              [@"1\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
           });
         }
