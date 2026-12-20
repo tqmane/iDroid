@@ -1486,7 +1486,7 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
   bool has_text = false, has_linkedit = false;
   uint64_t text_fileoff = 0, text_filesize = 0;
-  uint64_t le_vmaddr = 0, le_vmsize = 0, le_fileoff = 0, le_filesize = 0;
+  uint64_t le_vmaddr = 0, le_fileoff = 0, le_filesize = 0;
   uint64_t le_cmd_off = 0;
   uint64_t max_vm_end_other = 0;
   uint64_t min_sect_off = UINT64_MAX;
@@ -1531,7 +1531,6 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
         has_linkedit = true;
         le_cmd_off = off;
         le_vmaddr = vmaddr;
-        le_vmsize = vmsize;
         le_fileoff = fileoff;
         le_filesize = filesize;
       } else {
@@ -1698,7 +1697,6 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
 
   uint64_t new_le_filesize = new_slice_len - le_fileoff;
   uint64_t new_le_vmsize = adhoc_align_up(new_le_filesize, ADHOC_PAGE_SIZE);
-  if (new_le_vmsize < le_vmsize) new_le_vmsize = le_vmsize;
 
   uint8_t* buf = (uint8_t*)calloc(1, (size_t)new_slice_len);
   if (!buf) {

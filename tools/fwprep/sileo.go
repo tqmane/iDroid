@@ -163,6 +163,13 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 			return err
 		}
 	}
+	const ellekitSource = "Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n"
+	if err := tarFile(tw, "etc/apt/sources.list.d/ellekit.sources", 0644, []byte(ellekitSource)); err != nil {
+		return err
+	}
+	if err := tarFile(tw, "etc/apt/.idroid-ellekit-seeded", 0644, []byte("1\n")); err != nil {
+		return err
+	}
 	return tw.Close()
 }
 

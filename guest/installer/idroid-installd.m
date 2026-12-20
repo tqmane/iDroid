@@ -120,7 +120,17 @@ static dispatch_queue_t orientationLockQueue(void) {
 }
 
 static BOOL gSpringBoardReady = NO;
+static volatile int gBootScanReady = 0;
 static int gLastOrientationLock = -1;
+
+static void wakeInstallerLoop(char token) {
+  NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
+  int wfd = open(wake.fileSystemRepresentation, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  if (wfd >= 0) {
+    (void)write(wfd, &token, 1);
+    close(wfd);
+  }
+}
 
 // SpringBoard's accessibility server holds the orientation lock. Its client keeps the
 // connection it first made: once SpringBoard has started again (a respring), it answers
@@ -226,6 +236,8 @@ static void watchHome(void) {
       NSLog(@"%s: %s", kHomeReady, strerror(errno));
     else {
       NSLog(@"the Home Screen is up");
+      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+      wakeInstallerLoop('W');
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
         publishOrientationLock(YES);  // a new SpringBoard: what it has now
@@ -870,6 +882,26 @@ static void ensureManagedHelpers(void) {
     (void)installPkgClientBinaryAt([sileoSrc stringByAppendingPathComponent:@"giveMeRoot"],
                                    kPkgClientBinary, signFn, cache);
   }
+  NSFileManager* fm = NSFileManager.defaultManager;
+  static NSString* const kJbCodeDirs[] = {
+      @"/private/var/jb/usr/lib",
+      @"/private/var/jb/Library/Frameworks",
+      @"/private/var/jb/Library/PreferenceBundles",
+      @"/private/var/jb/Library/PreferenceLoader",
+  };
+  for (size_t i = 0; i < sizeof(kJbCodeDirs) / sizeof(kJbCodeDirs[0]); ++i) {
+    if (!realDirectory(kJbCodeDirs[i])) continue;
+    for (NSString* rel in [fm enumeratorAtPath:kJbCodeDirs[i]]) {
+      @autoreleasepool {
+        if (!shouldInspectForSigning(rel)) continue;
+        NSString* full = [kJbCodeDirs[i] stringByAppendingPathComponent:rel];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
+          (void)signBinary(full, cache, NO);
+        }
+      }
+    }
+  }
 }
 
 static BOOL isPackagesServiceEnabled(void) {
@@ -1133,6 +1165,7 @@ static void repairDpkgStatusVirtualPackages(void) {
       {@"firmware", @"27.2.1", @"Virtual iOS firmware version package"},
       {@"cy+os.ios", @"27.2.1", @"Virtual iOS operating system package"},
       {@"cy+cpu.arm64", @"0", @"Virtual arm64 CPU architecture package"},
+      {@"cy+cpu.arm64e", @"0", @"Virtual arm64e CPU architecture package"},
       {@"org.swift.libswift", @"5.0", @"Virtual Swift runtime package"},
       {@"libkrw0-plugin", @"1.0", @"Virtual libkrw plugin placeholder"},
   };
@@ -1251,6 +1284,48 @@ static void prepBootstrapOnce(void) {
         } else {
           NSLog(@"prep_bootstrap.sh spawn failed: %s", strerror(rc));
         }
+      }
+
+      NSFileManager* fm = NSFileManager.defaultManager;
+      NSString* tiDir = @"/private/var/jb/usr/lib/TweakInject";
+      NSString* msDir = @"/private/var/jb/Library/MobileSubstrate";
+      NSString* dlPath = [msDir stringByAppendingPathComponent:@"DynamicLibraries"];
+      [fm createDirectoryAtPath:tiDir withIntermediateDirectories:YES attributes:nil error:nil];
+      chmod(tiDir.fileSystemRepresentation, 0755);
+      [fm createDirectoryAtPath:msDir withIntermediateDirectories:YES attributes:nil error:nil];
+      chmod(msDir.fileSystemRepresentation, 0755);
+      struct stat dlst;
+      if (lstat(dlPath.fileSystemRepresentation, &dlst) != 0) {
+        symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
+      } else if (S_ISDIR(dlst.st_mode)) {
+        for (NSString* item in [fm contentsOfDirectoryAtPath:dlPath error:nil]) {
+          NSString* src = [dlPath stringByAppendingPathComponent:item];
+          NSString* dst = [tiDir stringByAppendingPathComponent:item];
+          [fm removeItemAtPath:dst error:nil];
+          [fm moveItemAtPath:src toPath:dst error:nil];
+        }
+        if (rmdir(dlPath.fileSystemRepresentation) == 0) {
+          symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
+        }
+      }
+
+      NSString* aptDir = @"/private/var/jb/etc/apt";
+      NSString* sourcesDir = [aptDir stringByAppendingPathComponent:@"sources.list.d"];
+      NSString* ekSeed = [aptDir stringByAppendingPathComponent:@".idroid-ellekit-seeded"];
+      if (![fm fileExistsAtPath:ekSeed]) {
+        [fm createDirectoryAtPath:sourcesDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString* ekSrc = [sourcesDir stringByAppendingPathComponent:@"ellekit.sources"];
+        if (![fm fileExistsAtPath:ekSrc]) {
+          NSString* stanza = @"Types: deb
+URIs: https://ellekit.space/
+Suites: ./
+Components:
+";
+          [stanza writeToFile:ekSrc atomically:YES encoding:NSUTF8StringEncoding error:nil];
+          chmod(ekSrc.fileSystemRepresentation, 0644);
+        }
+        [@"1
+" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
       }
 
       repairDpkgStatusVirtualPackages();
@@ -2043,13 +2118,86 @@ int main(int argc, char **argv) {
     }
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+    if (access(kHomeReady, F_OK) == 0) {
+      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+    } else {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!__atomic_exchange_n(&gBootScanReady, 1, __ATOMIC_ACQ_REL)) {
+          wakeInstallerLoop('W');
+        }
+      });
+    }
+    BOOL postBootMaintScheduled = NO;
     while (true) {
-      scan();
+      if (__atomic_load_n(&gBootScanReady, __ATOMIC_ACQUIRE) || access(kHomeReady, F_OK) == 0) {
+        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+        scan();
+        if (!postBootMaintScheduled && access(kHomeReady, F_OK) == 0) {
+          postBootMaintScheduled = YES;
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+              NSFileManager* fm = NSFileManager.defaultManager;
+              NSString* stamp = @"/private/var/idroid/.linkedit-vmsize-repaired-v1";
+              if ([fm fileExistsAtPath:stamp]) return;
+              NSString* appsRoot = @"/private/var/containers/Bundle/Application";
+              for (NSString* rel in [fm enumeratorAtPath:appsRoot]) {
+                @autoreleasepool {
+                  if (!shouldInspectForSigning(rel)) continue;
+                  NSString* full = [appsRoot stringByAppendingPathComponent:rel];
+                  struct stat mst;
+                  if (lstat(full.fileSystemRepresentation, &mst) != 0 || !S_ISREG(mst.st_mode)) continue;
+                  int mfd = open(full.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+                  if (mfd < 0) continue;
+                  uint8_t hdr[8192];
+                  ssize_t hn = pread(mfd, hdr, sizeof hdr, 0);
+                  if (hn >= 32 && adhoc_le32(hdr) == ADHOC_MH_MAGIC_64 &&
+                      adhoc_le32(hdr + 4) == ADHOC_CPU_TYPE_ARM64) {
+                    uint32_t ncmds = adhoc_le32(hdr + 16), sizeofcmds = adhoc_le32(hdr + 20);
+                    if (32u + (uint64_t)sizeofcmds <= (uint64_t)hn) {
+                      uint64_t coff = 32u;
+                      for (uint32_t ci = 0; ci < ncmds; ++ci) {
+                        if (coff + 8u > 32u + (uint64_t)sizeofcmds) break;
+                        uint32_t cmd = adhoc_le32(hdr + coff), csz = adhoc_le32(hdr + coff + 4);
+                        if (csz < 8u || coff + csz > 32u + (uint64_t)sizeofcmds) break;
+                        if (cmd == ADHOC_LC_SEGMENT_64 && csz >= 72u &&
+                            strncmp((const char*)(hdr + coff + 8), "__LINKEDIT", 16) == 0) {
+                          uint64_t vmsz = adhoc_le64(hdr + coff + 32);
+                          uint64_t foff = adhoc_le64(hdr + coff + 40);
+                          uint64_t fsz = adhoc_le64(hdr + coff + 48);
+                          uint64_t want = adhoc_align_up(fsz, ADHOC_PAGE_SIZE);
+                          if (foff + fsz == (uint64_t)mst.st_size && vmsz > want) {
+                            uint8_t raw8[8];
+                            adhoc_put_le64(raw8, want);
+                            if (pwrite(mfd, raw8, 8, (off_t)(coff + 32u)) == 8) {
+                              NSLog(@"repaired bloated __LINKEDIT vmsize (%#llx -> %#llx) in %@",
+                                    (unsigned long long)vmsz, (unsigned long long)want, rel);
+                            }
+                          }
+                          break;
+                        }
+                        coff += csz;
+                      }
+                    }
+                  }
+                  close(mfd);
+                }
+              }
+              mkdir("/private/var/idroid", 0755);
+              [@"1
+" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+          });
+        }
+      }
       char buf[64];
-      if (fd < 0) sleep(10);
-      else {
+      if (fd < 0) {
+        sleep(10);
+        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
+      } else {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
+        BOOL runInboxNow = NO;
         for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
           if (buf[i] == 'U') {
             if (!removeHelper(@"dev.idroid.install", @"Install.app"))
@@ -2058,8 +2206,11 @@ int main(int argc, char **argv) {
             openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
           } else if (buf[i] == 'c') {
             restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+          } else {
+            runInboxNow = YES;
           }
         }
+        if (runInboxNow) __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
       }
     }
   }

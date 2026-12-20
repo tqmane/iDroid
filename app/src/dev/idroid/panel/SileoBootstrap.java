@@ -208,6 +208,7 @@ final class SileoBootstrap {
             if (marker.createNewFile()) modes.setMode(marker, 0644, false);
         }
 
+        seedDefaultRepositoriesOnce(jb, modes);
         ensureVirtualPackages(new File(jb, "Library/dpkg/status"));
         normalizeTweakInjectLayout(jb, modes);
 
@@ -298,6 +299,29 @@ final class SileoBootstrap {
         }
     }
 
+    private static void seedDefaultRepositoriesOnce(File jb, ModeSetter modes) throws IOException {
+        File aptDir = new File(jb, "etc/apt");
+        File stamp = new File(aptDir, ".idroid-ellekit-seeded");
+        if (stamp.exists()) return;
+        File sourcesDir = new File(aptDir, "sources.list.d");
+        if (!sourcesDir.isDirectory() && !sourcesDir.mkdirs()) return;
+        modes.setMode(aptDir, 0755, true);
+        modes.setMode(sourcesDir, 0755, true);
+        File ellekit = new File(sourcesDir, "ellekit.sources");
+        if (!ellekit.exists()) {
+            byte[] stanza = ("Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = new FileOutputStream(ellekit)) {
+                out.write(stanza);
+            }
+            modes.setMode(ellekit, 0644, false);
+        }
+        try (OutputStream out = new FileOutputStream(stamp)) {
+            out.write("1\n".getBytes(StandardCharsets.UTF_8));
+        }
+        modes.setMode(stamp, 0644, false);
+    }
+
     static void ensureVirtualPackages(File statusFile) throws IOException {
         if (!statusFile.isFile()) return;
         String raw = new String(readAll(statusFile), StandardCharsets.UTF_8);
@@ -319,6 +343,7 @@ final class SileoBootstrap {
             {"firmware", "27.2.1", "Virtual iOS firmware version package"},
             {"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
             {"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
+            {"cy+cpu.arm64e", "0", "Virtual arm64e CPU architecture package"},
             {"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
             {"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
         };

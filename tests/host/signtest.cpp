@@ -191,7 +191,7 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   }
   if (!found_cs || !found_le || off != 32u + sizeofcmds) return false;
   if ((cs_off & 15u) != 0 || (uint64_t)cs_off + cs_sz != len) return false;
-  if (le_foff + le_fsz != len || (le_vmsz & 0x3FFFu) != 0 || le_vmsz < le_fsz) return false;
+  if (le_foff + le_fsz != len || le_vmsz != adhoc_align_up(le_fsz, 0x4000u)) return false;
 
   const uint8_t* sb = d + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
@@ -259,7 +259,7 @@ static bool verify_entitled_slice(const uint8_t* d, size_t len, const char* want
   }
   if (!found_cs || !found_le || off != 32u + sizeofcmds) return false;
   if ((cs_off & 15u) != 0 || (uint64_t)cs_off + cs_sz != len) return false;
-  if (le_foff + le_fsz != len || (le_vmsz & 0x3FFFu) != 0 || le_vmsz < le_fsz) return false;
+  if (le_foff + le_fsz != len || le_vmsz != adhoc_align_up(le_fsz, 0x4000u)) return false;
 
   const uint8_t* sb = d + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
@@ -1165,9 +1165,50 @@ int main() {
     struct AdhocSignInfo fw_no_force = {"org.phoenix.client", "IDROIDAPPS", nullptr, 0, nullptr, 0, false, false};
     check(adhoc_sign_file_info(p_fw.c_str(), &fw_no_force) == ADHOC_SIGN_SKIPPED,
           "7b: non-forced framework sign fast-skips already-signed header");
+    {
+      uint32_t ncmds_fw = adhoc_le32(fw_bytes.data() + 16);
+      size_t off_fw = 32, le_off_fw = 0, cs_off_cmd = 0;
+      for (uint32_t i = 0; i < ncmds_fw; ++i) {
+        uint32_t c = adhoc_le32(fw_bytes.data() + off_fw);
+        uint32_t csz = adhoc_le32(fw_bytes.data() + off_fw + 4);
+        if (c == ADHOC_LC_SEGMENT_64 && strncmp((const char*)(fw_bytes.data() + off_fw + 8), "__LINKEDIT", 16) == 0)
+          le_off_fw = off_fw;
+        else if (c == ADHOC_LC_CODE_SIGNATURE)
+          cs_off_cmd = off_fw;
+        off_fw += csz;
+      }
+      const size_t extra_pad = 0x30000;
+      fw_bytes.resize(fw_bytes.size() + extra_pad, 0);
+      uint64_t le_foff_fw = adhoc_le64(fw_bytes.data() + le_off_fw + 40);
+      uint64_t bloated_fsz = fw_bytes.size() - le_foff_fw;
+      adhoc_put_le64(fw_bytes.data() + le_off_fw + 32, adhoc_align_up(bloated_fsz, 0x4000));
+      adhoc_put_le64(fw_bytes.data() + le_off_fw + 48, bloated_fsz);
+      uint32_t old_cs_sz = adhoc_le32(fw_bytes.data() + cs_off_cmd + 12);
+      adhoc_put_le32(fw_bytes.data() + cs_off_cmd + 12, static_cast<uint32_t>(old_cs_sz + extra_pad));
+      check(write_file(p_fw, fw_bytes.data(), fw_bytes.size()), "7b: write bloated-signature framework");
+    }
     struct AdhocSignInfo fw_force = {"org.phoenix.client", "IDROIDAPPS", nullptr, 0, nullptr, 0, false, true};
     check(adhoc_sign_file_info(p_fw.c_str(), &fw_force) == ADHOC_SIGN_SIGNED,
           "7b: force_resign re-signs patched framework with IDROIDAPPS team");
+    {
+      std::vector<uint8_t> shrunk_fw;
+      check(read_file(p_fw, &shrunk_fw) && shrunk_fw.size() < 0x10000,
+            "7b: force_resign truncates oversized old signature");
+      uint32_t ncmds_fw = adhoc_le32(shrunk_fw.data() + 16);
+      size_t off_fw = 32;
+      uint64_t got_vmsz = 0, got_fsz = 0;
+      for (uint32_t i = 0; i < ncmds_fw; ++i) {
+        uint32_t c = adhoc_le32(shrunk_fw.data() + off_fw);
+        uint32_t csz = adhoc_le32(shrunk_fw.data() + off_fw + 4);
+        if (c == ADHOC_LC_SEGMENT_64 && strncmp((const char*)(shrunk_fw.data() + off_fw + 8), "__LINKEDIT", 16) == 0) {
+          got_vmsz = adhoc_le64(shrunk_fw.data() + off_fw + 32);
+          got_fsz = adhoc_le64(shrunk_fw.data() + off_fw + 48);
+        }
+        off_fw += csz;
+      }
+      check(got_fsz > 0 && got_vmsz == adhoc_align_up(got_fsz, 0x4000u),
+            "7b: __LINKEDIT vmsize shrinks to match truncated filesize");
+    }
 
     // 7c: Old signature carrying unsupported <data> tag falls back to caller entitlements under force_resign.
     std::string p_data_force = std::string(dir) + "/DataEntsForced";

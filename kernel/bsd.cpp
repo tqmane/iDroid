@@ -1216,7 +1216,8 @@ Sys do_mmap(const uint64_t* a) {
     return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
   }();
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
-  const bool need_meta = !anon && !shared && off >= 0 && (code || host_page < vm::kPage);
+  const bool ro_fixed_slice = !anon && !shared && prot == PROT_READ && (flags & d::MAP_FIXED_) && off > 0;
+  const bool need_meta = !anon && !shared && off >= 0 && (code || ro_fixed_slice || host_page < vm::kPage);
   MapFileMeta meta{};
   void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                      anon ? -1 : fd, anon ? 0 : off, need_meta ? &meta : nullptr);
@@ -1256,6 +1257,33 @@ Sys do_mmap(const uint64_t* a) {
         }
         memobj::bump_maps_gen();
         return Sys::fail(d::err(e));
+      }
+    }
+  }
+  // Binaries re-signed by older adhoc_sign builds kept the pre-truncation __LINKEDIT vmsize
+  // after stripping a larger App Store signature, leaving whole 16 KiB pages past EOF inside
+  // dyld's read-only __LINKEDIT mapping (e.g. Discord's PhoenixFatClient). Back those pages
+  // with anonymous zero pages for user bundle containers and /var/jb without altering system
+  // Spotlight/database SIGBUS semantics.
+  if (ro_fixed_slice && meta.is_reg && meta.size > off) {
+    const uint64_t guest_end = vm::round_up(static_cast<uint64_t>(meta.size - off));
+    if (len > guest_end) {
+      char gpath[path::kMax];
+      if (fd_guest_path(fd, gpath) &&
+          (strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+           strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0 ||
+           strncmp(gpath, "/private/var/jb/", 16) == 0 ||
+           strncmp(gpath, "/var/jb/", 8) == 0)) {
+        void* p = reinterpret_cast<void*>(addr + guest_end);
+        size_t n = static_cast<size_t>(len - guest_end);
+        if (mmap(p, n, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+          int e = errno;
+          (void)mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+          vm::mark(addr, len, false);
+          memobj::bump_maps_gen();
+          return Sys::fail(d::err(e));
+        }
       }
     }
   }

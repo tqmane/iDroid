@@ -1173,8 +1173,6 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   snprintf(g_exe_path, 1024, "%s", resolved);
   if (strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
     iokit::note_springboard_exec();
-  } else if (is_early_shed_appex(resolved)) {
-    setpriority(PRIO_PROCESS, 0, 10);
   }
   apply_managed_tweaks(resolved, &envp, &nenv);
   {

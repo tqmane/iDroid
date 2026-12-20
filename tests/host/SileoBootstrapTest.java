@@ -269,8 +269,12 @@ public final class SileoBootstrapTest {
                     StandardCharsets.UTF_8);
             check(status.contains("Version: 99:1.2.0-idroid\n\nPackage: dpkg\n"),
                     "missing blank line between launchctl and dpkg repaired");
+            check(status.contains("\n\nPackage: cy+cpu.arm64e\n"),
+                    "arm64e virtual package stanza present");
             check(status.contains("\n\nPackage: libkrw0-plugin\n"),
                     "virtual package stanzas blank-line separated");
+            check(new File(jb, "etc/apt/sources.list.d/ellekit.sources").isFile(),
+                    "ElleKit repository seeded on initial bootstrap");
             check("pkgclient-v1".equals(new String(
                     SileoBootstrap.readAll(new File(jb, "Applications/Sileo.app/giveMeRoot")),
                     StandardCharsets.UTF_8)), "giveMeRoot staged");
@@ -294,6 +298,7 @@ public final class SileoBootstrapTest {
             //    managed shims (sbreload/ldrestart/launchctl/reboot) update to v2.
             deleteTree(new File(jb, "Applications/Sileo.app").toPath());
             check(new File(jb, "etc/apt/sources.list.d/sileo.sources").delete(), "delete repo");
+            check(new File(jb, "etc/apt/sources.list.d/ellekit.sources").delete(), "delete ellekit repo");
             check(new File(jb, "usr/bin/bundled-tool").delete(), "delete bundled tool");
             Files.write(new File(libexec, "idroid-pkgclient").toPath(),
                     "pkgclient-v2".getBytes(StandardCharsets.UTF_8));
@@ -306,6 +311,8 @@ public final class SileoBootstrapTest {
                     "removed Sileo.app is not restored on upgrade");
             check(!new File(jb, "etc/apt/sources.list.d/sileo.sources").exists(),
                     "removed APT source list is not restored on upgrade");
+            check(!new File(jb, "etc/apt/sources.list.d/ellekit.sources").exists(),
+                    "removed ElleKit source list is not restored on upgrade");
             check(!new File(jb, "usr/bin/bundled-tool").exists(),
                     "removed package binary is not restored on upgrade");
             check("pkgclient-v2".equals(new String(

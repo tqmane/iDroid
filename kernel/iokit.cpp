@@ -1680,7 +1680,7 @@ void sync_duo_display_timing() {
 }
 
 void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  if ((identity::duo() || (!g_panel_width && !g_panel_height)) && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
     if (dict.t != Value::kDict) return nullptr;
     for (auto& kv : dict.dict)
@@ -1711,7 +1711,7 @@ void sync_display_timing() {
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
-    if (g_panel_width && g_panel_height) {
+    if (!identity::duo() && g_panel_width && g_panel_height) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
         set_prop(*ha, "Active", make_num(w, 32));
         set_prop(*ha, "Total", make_num(w + 80, 32));
