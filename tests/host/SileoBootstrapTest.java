@@ -332,6 +332,33 @@ public final class SileoBootstrapTest {
             check(new File(ti, "AlreadyMoved.dylib").isFile()
                     && new File(ti, "Remaining.dylib").isFile(), "tweak files retained");
 
+            // Duplicate (path, org.coolstar.sileo) + (path, org.coolstar.sileo/noawait) entries
+            // in Library/dpkg/triggers/File make dpkg exit 2 before unpacking any tweak; boot
+            // refresh repairs both File and org.coolstar.sileo.triggers and creates var/lib/dpkg.
+            Files.write(new File(jb, "Library/dpkg/info/org.coolstar.sileo.list").toPath(),
+                    "/var/jb/Applications/Sileo.app\n".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(jb, "Library/dpkg/info/org.coolstar.sileo.triggers").toPath(),
+                    ("interest /Library/MobileSubstrate/DynamicLibraries\n"
+                     + "interest /var/jb/Library/MobileSubstrate/DynamicLibraries\n")
+                            .getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(jb, "Library/dpkg/triggers/File").toPath(),
+                    ("/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo\n"
+                     + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo\n"
+                     + "/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
+                     + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n")
+                            .getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.refreshManagedRuntime(root, jb, recorder);
+            check(Paths.get("../../Library/dpkg").equals(
+                    Files.readSymbolicLink(new File(jb, "var/lib/dpkg").toPath())),
+                    "var/lib/dpkg symlink points to ../../Library/dpkg");
+            String repairedTrig = new String(
+                    SileoBootstrap.readAll(new File(jb, "Library/dpkg/triggers/File")),
+                    StandardCharsets.UTF_8);
+            check(("/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
+                   + "/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n")
+                    .equals(repairedTrig),
+                    "duplicate Sileo dpkg triggers deduplicated to /noawait: " + repairedTrig);
+
             // 4. Legacy preference migration and host-side runtime markers.
             check(!SileoBootstrap.resolveSileoEnabled(false, false, false, false, false),
                     "Sileo stays off when neither installed nor downloaded");

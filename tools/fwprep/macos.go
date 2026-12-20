@@ -615,7 +615,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.locationd":                        true,
 	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
@@ -761,10 +760,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.callservicesd":                                true,
 	"com.apple.telephonyutilities.callservicesd":             true,
 	"com.apple.CommCenter-osx":                               true,
-	"com.apple.remindd":                                      true,
 	"com.apple.suggestd":                                     true,
 	"com.apple.AppSSOAgent":                                  true,
-	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
@@ -773,11 +770,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.amsengagementd":                               true,
 	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
-	"com.apple.linkd":                                        true,
 	"com.apple.transparencyd":                                true,
-	"com.apple.ScreenTimeAgent":                              true,
 	"com.apple.knowledge-agent":                              true,
-	"com.apple.photoanalysisd":                               true,
 	"com.apple.mediaanalysisd":                               true,
 	"com.apple.photolibraryd":                                true,
 	"com.apple.askpermissiond":                               true,
@@ -809,7 +803,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SecureBackupDaemon":                           true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
-	"com.apple.dmd":                                          true,
 	"com.apple.ManagedSettingsAgent":                         true,
 	"com.apple.cmio.ContinuityCaptureAgent":                  true,
 	"com.apple.CryptoTokenKit.ahp.agent":                     true,
@@ -832,7 +825,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-14\n"
+const macLaunchdPruneVersion = "mac-15\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -841,7 +834,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-14+app\n"
+		return "mac-15+app\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -879,7 +872,7 @@ func applyMacLaunchdPruning(root string) error {
 	if err := consolidateMacXPCInfoPlists(root); err != nil {
 		return err
 	}
-	if err := disableMacAssetCacheLocatorXPC(root); err != nil {
+	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
@@ -910,26 +903,26 @@ var macDroppedX86XPCs = map[string]bool{
 	"com.apple.automator.actionLoader.x86_64":                      true,
 	"com.apple.systempreferences.legacyLoader.x86_64":              true,
 	"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64": true,
-	// AssetCacheLocatorService queries LAN Content Caching DNS-SD records and blocks
-	// softwareupdated / xcode-select --install for 60 s (two 30 s timeouts) when
-	// idroid-dns owns com.apple.dnssd.service. Dropping it lets softwareupdated fall
-	// back immediately to Apple's CDN.
-	"com.apple.AssetCacheLocatorService": true,
 }
 
-func disableMacAssetCacheLocatorXPC(root string) error {
+// restoreMacAssetCacheLocatorXPC puts AssetCacheLocatorService.xpc back if an older
+// mac-14 prune moved it aside: softwareupdated otherwise blocks 30 s x 9 waiting for
+// com.apple.AssetCacheLocatorService during xcode-select --install / Homebrew setup,
+// whereas idroid-dns already answers DNS-SD browse requests immediately with
+// kDNSServiceErr_Unsupported (-65544).
+func restoreMacAssetCacheLocatorXPC(root string) error {
 	src := filepath.Join(root, "System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices/AssetCacheLocatorService.xpc")
-	if _, err := os.Stat(src); err != nil {
+	disabled := src + ".disabled"
+	if _, err := os.Stat(disabled); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	dst := src + ".disabled"
-	if err := os.RemoveAll(dst); err != nil {
-		return err
+	if _, err := os.Stat(src); os.IsNotExist(err) {
+		return os.Rename(disabled, src)
 	}
-	return os.Rename(src, dst)
+	return os.RemoveAll(disabled)
 }
 
 // consolidateMacXPCInfoPlists mirrors the ServiceType=User change onto the on-disk
@@ -1494,6 +1487,7 @@ const (
 	macSetuidVersion         = "1\n"
 	macDockAppsStamp         = "System/Library/Caches/idroid/dock-apps.version"
 	macDockSafariStamp       = "System/Library/Caches/idroid/dock-safari.version"
+	macDockToolsStamp        = "System/Library/Caches/idroid/dock-tools.version"
 )
 
 func plistInt(v any) (int, bool) {
@@ -2018,6 +2012,22 @@ func ensureMacApplicationsLinks(root string) error {
 	return linkBundledApps("System/Applications/Utilities", "Applications/Utilities", "../../System/Applications/Utilities")
 }
 
+func macDockDirectoryTile(guid int, label, url string, arrangement, displayAs, showAs int) map[string]any {
+	return map[string]any{
+		"GUID":      guid,
+		"tile-type": "directory-tile",
+		"tile-data": map[string]any{
+			"arrangement":       arrangement,
+			"displayas":         displayAs,
+			"showas":            showAs,
+			"file-label":        label,
+			"file-type":         2,
+			"preferreditemsize": -1,
+			"file-data":         map[string]any{"_CFURLString": url, "_CFURLStringType": 15},
+		},
+	}
+}
+
 // refreshMacDockDefaults upgrades older macOS roots' com.apple.dock.plist once to
 // expose Apps.app and (once App Cryptex is present) Safari.app without overwriting
 // user-customized Dock tiles.
@@ -2094,10 +2104,43 @@ func refreshMacDockDefaults(root string) error {
 			_ = writeFileAtomic(safariStamp, []byte("1\n"))
 		}
 	}
+	others, _ := dock["persistent-others"].([]any)
+	hasOtherURL := func(want string) bool {
+		for _, item := range others {
+			m, _ := item.(map[string]any)
+			td, _ := m["tile-data"].(map[string]any)
+			fd, _ := td["file-data"].(map[string]any)
+			u, _ := fd["_CFURLString"].(string)
+			if strings.TrimSuffix(u, "/") == strings.TrimSuffix(want, "/") {
+				return true
+			}
+		}
+		return false
+	}
+	toolsStamp := filepath.Join(root, macDockToolsStamp)
+	if _, serr := os.Stat(toolsStamp); os.IsNotExist(serr) {
+		if _, perr := os.Stat(filepath.Join(root, "System/Applications/Preview.app")); perr == nil {
+			if !hasURL("file:///System/Applications/Preview.app") && !hasURL("file:///Applications/Preview.app") {
+				tiles = append(tiles, makeTile(1903, "Preview", "file:///System/Applications/Preview.app"))
+				changed = true
+			}
+		}
+		if !hasOtherURL("file:///Applications/") {
+			others = append([]any{macDockDirectoryTile(2001, "Applications", "file:///Applications/", 1, 1, 2)}, others...)
+			changed = true
+		}
+		if !hasOtherURL("file:///Users/darwin/Downloads/") {
+			others = append(others, macDockDirectoryTile(2002, "Downloads", "file:///Users/darwin/Downloads/", 2, 0, 1))
+			changed = true
+		}
+		_ = os.MkdirAll(filepath.Dir(toolsStamp), 0o755)
+		_ = writeFileAtomic(toolsStamp, []byte("1\n"))
+	}
 	if !changed {
 		return nil
 	}
 	dock["persistent-apps"] = tiles
+	dock["persistent-others"] = others
 	if mc, ok := plistInt(dock["mod-count"]); ok {
 		dock["mod-count"] = mc + 1
 	}
@@ -3027,6 +3070,7 @@ func prepareMacOSData(root string) error {
 	dockApps := [][2]string{
 		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
+		{"Preview", "file:///System/Applications/Preview.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
@@ -3046,14 +3090,17 @@ func prepareMacOSData(root string) error {
 		})
 	}
 	dock := map[string]any{
-		"version":           1,
-		"mod-count":         2,
-		"loc":               "en_US:US",
-		"region":            "US",
-		"tilesize":          64,
-		"show-recents":      false,
-		"persistent-apps":   tiles,
-		"persistent-others": []any{},
+		"version":      1,
+		"mod-count":    2,
+		"loc":          "en_US:US",
+		"region":       "US",
+		"tilesize":     64,
+		"show-recents": false,
+		"persistent-apps": tiles,
+		"persistent-others": []any{
+			macDockDirectoryTile(2001, "Applications", "file:///Applications/", 1, 1, 2),
+			macDockDirectoryTile(2002, "Downloads", "file:///Users/darwin/Downloads/", 2, 0, 1),
+		},
 	}
 	dockPlist := filepath.Join(prefsDir, "com.apple.dock.plist")
 	if err := writePlistIfMissing(dockPlist, dock); err != nil {

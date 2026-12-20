@@ -1915,7 +1915,7 @@ bool is_protected_daemon(const char* path) {
       "PosterBoard",          "CARenderServer",      "MTLCompilerService", "IOMFB_bics_daemon",
       "mediaserverd",         "mediaremoted",        "pasteboardd",      "nsurlsessiond",
       "symptomsd",            "chronod",             "assertiond",       "frontboardd",
-      "pointeruid",
+      "pointeruid",           "kbd",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -2033,7 +2033,10 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
   // widget + DockFolderViewService kill-respawn storm.
   if (avail_kb >= 1350L * 1024) {
     const long eff = std::max(pct, levels.interactive_pct);
-    if (tier0_appex_count <= 24) {
+    // Unfolded Duo / iPad Home Screen + Today View hosts ~30 stock widgets; when >= 2.4 GB
+    // is genuinely free, avoid dropping memorystatus to Warning (20) and thrashing chronod.
+    const int gentle_cap = avail_kb >= 2400L * 1024 ? 44 : 24;
+    if (tier0_appex_count <= gentle_cap) {
       return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
     }
     const int32_t rep = static_cast<int32_t>(raw_shed ? 20 : std::max<long>(pct, 25));
@@ -2134,7 +2137,8 @@ void shed_under_pressure() {
     int64_t at_ns;
   } shed[kCooldownCap];
   const int raw_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - 24)) : std::max(1, raw_budget));
+  const int gentle_target = avail_kb >= 2400L * 1024 ? 40 : 24;
+  const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - gentle_target)) : std::max(1, raw_budget));
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
@@ -3247,12 +3251,12 @@ void set_sandboxed() { self().sandboxed = true; }
 bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  // On the phone, locationd needs LaunchServices' store to resolve the apps in its
-  // authorization registry. ikernel models a profile as one bit. Reporting that bit
-  // to lsd here makes it refuse the mapping (-54), so even granted clients have no
-  // effective registration. Model the store access for this pair only. locationd
-  // still sees its own profile and decides each client's location authorization.
-  if (p && identity::phone() && !strcmp(self().path, "/usr/libexec/lsd") &&
+  // On iOS, Duo, iPadOS, and macOS, locationd needs LaunchServices' store to resolve
+  // the apps in its authorization registry. ikernel models a profile as one bit.
+  // Reporting that bit to lsd here makes it refuse the mapping (-54), so even granted
+  // clients (Maps.app, Weather) have no effective registration. Model the store access
+  // for this pair on every non-watch platform. locationd still sees its own profile.
+  if (p && !identity::watch() && !strcmp(self().path, "/usr/libexec/lsd") &&
       !strcmp(p->path, "/usr/libexec/locationd"))
     return false;
   return p && p->sandboxed;

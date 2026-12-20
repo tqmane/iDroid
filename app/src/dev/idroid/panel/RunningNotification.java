@@ -73,12 +73,13 @@ final class RunningNotification {
                     Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
                     app.getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
                     toggleFold).build());
+        } else {
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
+                    app.getString(R.string.running_notification_screenshot),
+                    screenshot).build());
         }
-        nb.addAction(new Notification.Action.Builder(
-                Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
-                app.getString(R.string.running_notification_screenshot),
-                screenshot).build());
-        if (device.ios() && !duo) {
+        if (device.ios()) {
             PendingIntent respring = PendingIntent.getBroadcast(
                     app, 2,
                     new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),

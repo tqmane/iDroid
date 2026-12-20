@@ -95,6 +95,7 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	meta.triggers = normalizeNoawaitTriggers(meta.triggers)
 	triggerFileLines := sileoTriggerFileLines("org.coolstar.sileo", meta.triggers)
 
 	tw := tar.NewWriter(w)
@@ -431,19 +432,84 @@ func sileoTriggerFileLines(pkg string, triggers []byte) []string {
 	return out
 }
 
-func mergeTriggerLines(existing []byte, lines []string) []byte {
-	s := string(existing)
-	for _, entry := range lines {
-		needle := entry + "\n"
-		if strings.HasPrefix(s, needle) || strings.Contains(s, "\n"+needle) {
+func normalizeNoawaitTriggers(triggers []byte) []byte {
+	if len(triggers) == 0 {
+		return nil
+	}
+	var out []string
+	for _, rawLine := range strings.Split(string(triggers), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
-			s += "\n"
+		fields := strings.Fields(line)
+		if len(fields) == 2 && strings.HasPrefix(fields[1], "/") {
+			switch fields[0] {
+			case "interest", "interest-await", "interest-noawait":
+				out = append(out, "interest-noawait "+fields[1])
+				continue
+			}
 		}
-		s += needle
+		out = append(out, line)
 	}
-	return []byte(s)
+	if len(out) == 0 {
+		return nil
+	}
+	return []byte(strings.Join(out, "\n") + "\n")
+}
+
+func triggerLineKey(line string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "/") {
+		return "", false
+	}
+	basePkg, _, _ := strings.Cut(fields[1], "/")
+	if basePkg == "" {
+		return "", false
+	}
+	return fields[0] + " " + basePkg, true
+}
+
+// mergeTriggerLines merges dpkg Library/dpkg/triggers/File lines while deduplicating by
+// (path, basePackage). dpkg's trig_file_interests_add aborts with exit code 2 if the same
+// (path, package) pair appears twice (for instance once with and once without /noawait).
+func mergeTriggerLines(existing []byte, lines []string) []byte {
+	var ordered []string
+	indexByKey := map[string]int{}
+	addOrReplace := func(raw string, preferNew bool) {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return
+		}
+		key, ok := triggerLineKey(entry)
+		if !ok {
+			for _, cur := range ordered {
+				if cur == entry {
+					return
+				}
+			}
+			ordered = append(ordered, entry)
+			return
+		}
+		if idx, exists := indexByKey[key]; exists {
+			if preferNew || strings.HasSuffix(entry, "/noawait") {
+				ordered[idx] = entry
+			}
+			return
+		}
+		indexByKey[key] = len(ordered)
+		ordered = append(ordered, entry)
+	}
+	for _, raw := range strings.Split(string(existing), "\n") {
+		addOrReplace(raw, false)
+	}
+	for _, entry := range lines {
+		addOrReplace(entry, true)
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+	return []byte(strings.Join(ordered, "\n") + "\n")
 }
 
 // rewriteRootlessScript adapts maintainer scripts to Procursus rootless (/var/jb/bin/sh = dash).

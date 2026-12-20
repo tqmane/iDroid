@@ -35,6 +35,7 @@ final class LogShare {
         "ikernel.log", "gpu-host.log", "gpu-probe.log",
         "fwprep.log", "fwprep-job.log", "fwprep-registry.log",
         "fwprep-refresh.log", "fwprep-camera.log",
+        "fwprep-cryptex.log", "fwprep-locale.log",
     };
     private static final String[] SETTINGS = {
         "ikernel.args", "ikernel.run", "gpu-host.args", "gpu-driver", "camera-capabilities.json",
@@ -45,6 +46,7 @@ final class LogShare {
         "root/System/Library/Caches/idroid/.sileo-stamp",
         "root/System/Library/xpc/.launchd.pruned",
         "root/private/var/log/idroid-installd.log",
+        "root/private/var/log/idroid-pkgd.log",
         "root/private/var/log/idroid-dns.log",
         "root/private/var/jb/var/log/dpkg.log",
     };

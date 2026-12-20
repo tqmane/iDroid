@@ -45,6 +45,10 @@ final class MouseState {
         private int buttonCount = 5;
         private boolean vertical, horizontal;
 
+        boolean isKeyboard() {
+            return keyboard;
+        }
+
         int flags() {
             return 1 | (vertical ? 0x20 : 0) | (horizontal ? 0x40 : 0) | buttonCount << 8;
         }

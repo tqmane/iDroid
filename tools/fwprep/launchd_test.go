@@ -4166,8 +4166,13 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Initial prune without App Cryptex: suhelperd & systemkeychain kept on demand,
-	// AssetCacheLocatorService dropped, SafariLaunchAgent omitted until App Cryptex arrives.
+	// Simulate an older mac-14 root where AssetCacheLocatorService.xpc was renamed to .disabled.
+	assetXpcDir := filepath.Join(root, "System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices")
+	if err := os.MkdirAll(filepath.Join(assetXpcDir, "AssetCacheLocatorService.xpc.disabled"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Initial prune without App Cryptex: suhelperd, systemkeychain, and AssetCacheLocatorService
+	// kept on demand (preventing softwareupdated's 270 s XPC timeout), SafariLaunchAgent omitted until App Cryptex arrives.
 	if err := ensureMacApplicationsLinks(root); err != nil {
 		t.Fatal(err)
 	}
@@ -4190,8 +4195,11 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 		t.Fatal("SafariLaunchAgent should be omitted while App Cryptex is absent")
 	}
 	tree := doc["SystemLibraryTreeState"].(map[string]any)["AssetCache"].(map[string]any)
-	if len(tree["_serviceBundles"].([]any)) != 0 {
-		t.Fatalf("AssetCacheLocatorService was not dropped: %#v", tree)
+	if len(tree["_serviceBundles"].([]any)) != 1 {
+		t.Fatalf("AssetCacheLocatorService must remain registered so softwareupdated does not stall: %#v", tree)
+	}
+	if _, err := os.Stat(filepath.Join(assetXpcDir, "AssetCacheLocatorService.xpc")); err != nil {
+		t.Fatalf("AssetCacheLocatorService.xpc was not restored from .disabled: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "Applications/Utilities/Terminal.app")); err != nil {
 		t.Fatalf("Terminal.app link missing in /Applications/Utilities: %v", err)

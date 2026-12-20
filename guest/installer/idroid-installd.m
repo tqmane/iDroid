@@ -1063,6 +1063,7 @@ static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'S') {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      if (isPackagesServiceEnabled()) ensureManagedHelpers();
       pkgRestartSpringBoard();
     });
     return;
@@ -1227,30 +1228,61 @@ static void repairSileoDpkgTriggers(void) {
     chmod(postinstPath.fileSystemRepresentation, 0755);
   }
 
+  NSString* varLibDir = @"/private/var/jb/var/lib";
+  [fm createDirectoryAtPath:varLibDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString* varLibDpkg = [varLibDir stringByAppendingPathComponent:@"dpkg"];
+  struct stat vlst;
+  if (lstat(varLibDpkg.fileSystemRepresentation, &vlst) != 0) {
+    symlink("../../Library/dpkg", varLibDpkg.fileSystemRepresentation);
+  }
+
   NSString* trigDir = @"/private/var/jb/Library/dpkg/triggers";
   [fm createDirectoryAtPath:trigDir withIntermediateDirectories:YES attributes:nil error:nil];
   NSString* fileTrigPath = [trigDir stringByAppendingPathComponent:@"File"];
   NSString* curFileTrig = [NSString stringWithContentsOfFile:fileTrigPath
                                                     encoding:NSUTF8StringEncoding
                                                        error:nil];
-  NSMutableString* nextFileTrig = curFileTrig ? [curFileTrig mutableCopy] : [NSMutableString string];
-  static NSString* const kEntries[] = {
-      @"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
-      @"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait",
-  };
-  BOOL changed = NO;
-  for (size_t i = 0; i < sizeof(kEntries) / sizeof(kEntries[0]); ++i) {
-    NSString* line = [kEntries[i] stringByAppendingString:@"\n"];
-    if (![nextFileTrig hasPrefix:line] &&
-        ![nextFileTrig containsString:[@"\n" stringByAppendingString:line]]) {
-      if (nextFileTrig.length > 0 && ![nextFileTrig hasSuffix:@"\n"]) {
-        [nextFileTrig appendString:@"\n"];
+  NSMutableArray<NSString*>* ordered = [NSMutableArray array];
+  NSMutableDictionary<NSString*, NSNumber*>* indexByKey = [NSMutableDictionary dictionary];
+  void (^addOrReplace)(NSString*, BOOL) = ^(NSString* rawLine, BOOL preferNew) {
+    NSString* entry = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (entry.length == 0) return;
+    NSArray<NSString*>* parts = [entry componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSMutableArray<NSString*>* fields = [NSMutableArray arrayWithCapacity:2];
+    for (NSString* p in parts) {
+      if (p.length > 0) [fields addObject:p];
+    }
+    if (fields.count == 2 && [fields[0] hasPrefix:@"/"]) {
+      NSString* pkgField = fields[1];
+      NSRange slash = [pkgField rangeOfString:@"/"];
+      NSString* basePkg = slash.location == NSNotFound ? pkgField : [pkgField substringToIndex:slash.location];
+      if (basePkg.length > 0) {
+        NSString* key = [NSString stringWithFormat:@"%@ %@", fields[0], basePkg];
+        NSNumber* existingIdx = indexByKey[key];
+        if (existingIdx != nil) {
+          if (preferNew || [pkgField hasSuffix:@"/noawait"]) {
+            ordered[existingIdx.unsignedIntegerValue] = [NSString stringWithFormat:@"%@ %@", fields[0], pkgField];
+          }
+          return;
+        }
+        indexByKey[key] = @(ordered.count);
+        [ordered addObject:[NSString stringWithFormat:@"%@ %@", fields[0], pkgField]];
+        return;
       }
-      [nextFileTrig appendString:line];
-      changed = YES;
+    }
+    if (![ordered containsObject:entry]) [ordered addObject:entry];
+  };
+  if (curFileTrig) {
+    for (NSString* line in [curFileTrig componentsSeparatedByString:@"\n"]) {
+      addOrReplace(line, NO);
     }
   }
-  if (changed) {
+  addOrReplace(@"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
+  addOrReplace(@"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
+  NSString* nextFileTrig = ordered.count > 0
+      ? [[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]
+      : @"";
+  if (!curFileTrig || ![curFileTrig isEqualToString:nextFileTrig]) {
     [nextFileTrig writeToFile:fileTrigPath
                    atomically:YES
                      encoding:NSUTF8StringEncoding
@@ -1263,6 +1295,11 @@ static void prepBootstrapOnce(void) {
   dispatch_once(&once, ^{
     @autoreleasepool {
       if (!realDirectory(@"/private/var/jb")) return;
+
+      // Repair duplicate trigger lines and virtual package stanzas before prep_bootstrap.sh
+      // invokes dpkg so modstatdb_open never aborts with exit code 2.
+      repairDpkgStatusVirtualPackages();
+      repairSileoDpkgTriggers();
 
       // Run Procursus's one-time prep_bootstrap.sh without interactive prompts so base package
       // postinst scripts and pwd_mkdb run while keeping the guest root account locked.
@@ -1698,6 +1735,24 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     return 1;
   }
 
+  int pkgLogFd = -1;
+  {
+    const char* logPath = "/private/var/log/idroid-pkgd.log";
+    struct stat lst;
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC |
+                ((stat(logPath, &lst) == 0 && lst.st_size > (2 << 20)) ? O_TRUNC : O_APPEND);
+    pkgLogFd = open(logPath, flags, 0644);
+    if (pkgLogFd >= 0) {
+      NSMutableString* cmdLine = [NSMutableString stringWithFormat:@"\n=== pkgd exec (%d): %s", (int)child, binPath];
+      for (uint32_t i = 0; i < argc && argv[i]; ++i) {
+        [cmdLine appendFormat:@" %s", argv[i]];
+      }
+      [cmdLine appendString:@" ===\n"];
+      const char* hdrUtf8 = cmdLine.UTF8String;
+      if (hdrUtf8) (void)write(pkgLogFd, hdrUtf8, strlen(hdrUtf8));
+    }
+  }
+
   struct pollfd pfds[4] = {
       {outPipe[0], POLLIN, 0},
       {errPipe[0], POLLIN, 0},
@@ -1722,6 +1777,9 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
         if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
           ssize_t n = read(pfds[i].fd, buf, sizeof buf);
           if (n > 0) {
+            if (pkgLogFd >= 0 && (i == 0 || i == 1)) {
+              (void)write(pkgLogFd, buf, (size_t)n);
+            }
             pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
           } else if (n == 0 || (n < 0 && errno != EINTR)) {
             close(pfds[i].fd);
@@ -1750,6 +1808,12 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   }
   int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+  if (pkgLogFd >= 0) {
+    char tail[96];
+    int tlen = snprintf(tail, sizeof tail, "=== pkgd pid %d exit %d (raw 0x%x) ===\n", (int)child, (int)code, status);
+    if (tlen > 0) (void)write(pkgLogFd, tail, (size_t)tlen);
+    close(pkgLogFd);
+  }
   if (sendExitOnSuccess) pkgSendExit(cfd, code);
   return code;
 }

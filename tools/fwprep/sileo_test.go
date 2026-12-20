@@ -82,6 +82,7 @@ func sileoFixture(t *testing.T) (string, []sileoInput) {
 		{name: "./var/jb/bin/sh", kind: tar.TypeSymlink, mode: 0777, link: "/var/jb/usr/bin/dash"},
 		{name: "./var/jb/usr/bin/ldrestart", kind: tar.TypeReg, mode: 0755, body: "stock"},
 		{name: "./var/jb/Library/dpkg/status", kind: tar.TypeReg, mode: 0644, body: "Package: launchctl\nVersion: 1:1.1.1\nStatus: install ok installed\n\nPackage: dpkg\nStatus: install ok installed\n"},
+		{name: "./var/jb/Library/dpkg/triggers/File", kind: tar.TypeReg, mode: 0644, body: "/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo\n"},
 		{name: "./etc/outside", kind: tar.TypeReg, mode: 0644, body: "no"},
 		{name: "./var/jb/../../escape", kind: tar.TypeReg, mode: 0644, body: "no"},
 	})
@@ -92,7 +93,7 @@ func sileoFixture(t *testing.T) (string, []sileoInput) {
 
 	control := makeTar(t, []tarEntry{
 		{name: "./control", kind: tar.TypeReg, mode: 0644, body: "Package: org.coolstar.sileo\nVersion: 2.5.1\n"},
-		{name: "./triggers", kind: tar.TypeReg, mode: 0644, body: "interest-noawait /Library/MobileSubstrate/DynamicLibraries\ninterest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n"},
+		{name: "./triggers", kind: tar.TypeReg, mode: 0644, body: "interest /Library/MobileSubstrate/DynamicLibraries\ninterest /var/jb/Library/MobileSubstrate/DynamicLibraries\n"},
 		{name: "./postinst", kind: tar.TypeReg, mode: 0755, body: "#!/bin/sh\nif [ \"$1\" = \"triggered\" ]; then\n  cydia=($CYDIA)\n  echo \"finish:restart\" >&${cydia[0]}\nfi\nexit 0\n"},
 	})
 	data := makeTar(t, []tarEntry{
@@ -169,6 +170,11 @@ func TestSileoTar(t *testing.T) {
 		"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait\n"
 	if got["Library/dpkg/triggers/File"] != wantTrigFile {
 		t.Errorf("Library/dpkg/triggers/File = %q, want %q", got["Library/dpkg/triggers/File"], wantTrigFile)
+	}
+	wantInfoTriggers := "interest-noawait /Library/MobileSubstrate/DynamicLibraries\n" +
+		"interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n"
+	if got["Library/dpkg/info/org.coolstar.sileo.triggers"] != wantInfoTriggers {
+		t.Errorf("org.coolstar.sileo.triggers = %q, want %q", got["Library/dpkg/info/org.coolstar.sileo.triggers"], wantInfoTriggers)
 	}
 	// The command that works here comes after the bootstrap's, so it is the one left.
 	if !strings.Contains(got["usr/bin/ldrestart"], "kill_proc SpringBoard") {

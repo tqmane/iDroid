@@ -5700,7 +5700,7 @@ void input_from_host(const hostlink::Input& in) {
         g_trackpad.last_y[fi] = cy;
       } else if (!g_trackpad.down[fi] || g_trackpad.source != in.source) {
         return;
-      } else if (in.b == 1) {  // finger move
+      } else if (in.b == 1 || in.b == 4) {  // finger move (1 = MOVE, 4 = MOVE_BATCH)
         const double raw_dx = static_cast<double>(cx - g_trackpad.last_x[fi]) * kPanelWidth;
         const double raw_dy = static_cast<double>(cy - g_trackpad.last_y[fi]) * kPanelHeight;
         g_trackpad.last_x[fi] = cx;
@@ -5754,7 +5754,7 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
-      } else {  // finger up / cancel
+      } else if (in.b == 2 || in.b == 3) {  // finger up / cancel
         if (g_trackpad.pending && in.b == 2) finish_sample();
         g_trackpad.pending = false;
         if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap

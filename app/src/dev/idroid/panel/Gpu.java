@@ -99,17 +99,15 @@ final class Gpu {
     }
 
     /**
-     * Whether RenderBox GPU rendering (RB_DISABLE_GPU=0) is enabled by default for a boot attempt:
-     * requires the full Vulkan runtime floor (not small-floor or the 1.3 adapter) on the device's
-     * system driver with full compositor acceleration ({@link Probe#YES}). Bundled Mesa fallbacks
-     * (Turnip, PanVK) and reduced-floor or apps-only modes keep RB_DISABLE_GPU=1 (Turnip SAFE on
-     * Adreno 830 produces rendering corruption and excessive render-pass restarts). Overridable via
-     * files/ikernel.args.
+     * Whether RenderBox GPU rendering (RB_DISABLE_GPU=0) is enabled by default for a boot attempt.
+     * Kept false (RB_DISABLE_GPU=1) by default because ikernel shares 32 Metal context slots
+     * (kernel/gpu.cpp kContexts = 32) across the entire guest OS: enabling RenderBox Metal across
+     * ~30 WidgetKit/Poster extensions saturates all 32 slots (leaving macOS Maps VKMapView without
+     * a Metal context) and triggers multi-gigabyte rt-attachment-read-copies stalls on Adreno.
+     * Users may still opt in via files/ikernel.args (--system-env RB_DISABLE_GPU=0).
      */
     static boolean supportsRenderBoxGpu(Attempt a) {
-        return a != null && !a.small && !a.adapt
-                && a.driver == Driver.SYSTEM
-                && a.probe == Probe.YES;
+        return false;
     }
 
     enum TurnipMode {

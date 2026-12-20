@@ -646,6 +646,20 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(0, 2);
   expect("lifting one finger ends scrolling without a click", pointer[2], offset);
   offset = pointer[2];
+  // Batched historical move samples arrive with phase 4 (PanelLink.MOVE_BATCH) before the final phase 1.
+  // They must scroll continuously instead of releasing fingers and synthesizing a right-click.
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 4, .5f, .46f);
+  contact(1, 4, .5f, .46f, true);
+  contact(0, 1, .5f, .44f);
+  contact(1, 1, .5f, .44f, true);
+  expect("batched two-finger move samples (phase 4) scroll instead of right-clicking",
+         scrolled(0, 1, identity::get().panel_height * .06), 1);
+  contact(0, 2);
+  contact(1, 2);
+  expect("lifting after batched two-finger scroll emits no secondary click", pointer[2], offset);
+  offset = pointer[2];
   contact(0, 0);
   contact(1, 0);
   contact(1, 3);

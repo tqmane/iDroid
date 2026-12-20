@@ -81,6 +81,18 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
 		return err
 	}
+	// Seed predictive text bar defaults on fresh Data volumes (kept where the user changes them).
+	kbPrefs := filepath.Join(v, "mobile/Library/Preferences/com.apple.keyboard.preferences.plist")
+	if _, err := os.Lstat(kbPrefs); os.IsNotExist(err) {
+		if err := writePlist(kbPrefs, map[string]any{
+			"UIKeyboardPredictionEnabled":      true,
+			"KeyboardPredictions":              true,
+			"KeyboardShowPredictionBar":        true,
+			"DidShowContinuousPathIntroduction": true,
+		}); err != nil {
+			return err
+		}
+	}
 	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
 	// com.apple.nanobuddy is the firmware's own switch for it ("PSSetupAssistantNeedsToRun
 	// is NO due to ForceNoBuddy", and the same for NanoRegistry's wish to pair and for the
