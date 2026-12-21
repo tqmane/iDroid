@@ -34,8 +34,11 @@
 // image attaches it, and then it becomes a shell that announces the volume and opens it.
 // hdiutil info lists the images attached. Encrypted images are refused with a message.
 #pragma once
+#include <cctype>
 #include <cstddef>
 #include <cstring>
+#include <string>
+#include <string_view>
 
 namespace idroid::diskimage {
 
@@ -59,6 +62,20 @@ inline constexpr char kDetachPrefix[] = ".idroid-detach-";
 // moving its folder into place left a volume, which is mounted, not freed.
 inline constexpr char kMarkAttr[] = "user.idroid.volume";
 inline constexpr size_t kTokenBytes = 16;
+
+inline bool is_image_path(std::string_view p) {
+  if (size_t b = p.find(".sparsebundle"); b != std::string_view::npos &&
+      (b + 13 == p.size() || p[b + 13] == '/'))
+    return true;
+  size_t dot = p.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  size_t slash = p.rfind('/');
+  if (slash != std::string_view::npos && dot < slash) return false;
+  std::string ext(p.substr(dot + 1));
+  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return ext == "dmg" || ext == "cdr" || ext == "iso" || ext == "img" || ext == "toast" || ext == "udif" ||
+         ext == "sparseimage" || ext == "sparsebundle";
+}
 
 // Whether a guest path is one of those folders or in one.
 inline bool in_hidden_folder(const char* guest) {

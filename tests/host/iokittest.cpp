@@ -118,6 +118,17 @@ const Smbios& smbios() {
 }  // namespace identity
 
 namespace proc {
+void* shared_slot(const char* name, size_t size) {
+  static std::mutex lock;
+  static std::vector<std::pair<std::string, void*>> slots;
+  std::lock_guard<std::mutex> guard(lock);
+  for (auto& [n, p] : slots)
+    if (n == name) return p;
+  void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) abort();
+  slots.emplace_back(name, p);
+  return p;
+}
 Transfers& transfers() {
   static Transfers t{};
   return t;
@@ -1706,6 +1717,41 @@ static void test_credential_manager() {
            static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
   }
   expect("other env var returns zero", acm_call(conn, env_req(69), 128, reply, logged), 0);
+  std::string ctx;
+  expect("create context", acm_call(conn, command(0x24), 21, ctx, logged), 0);
+  expect("context reply size", static_cast<int32_t>(ctx.size()), 21);
+  if (ctx.size() == 21) {
+    const std::string id = ctx.substr(0, 16);
+    const std::string verify = command(0x03) + id + std::string("DeviceOwnerAuthentication\0", 26);
+    uint32_t verdict = ~0u;
+    expect("new context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
+    expect("unsatisfied reply size", static_cast<int32_t>(reply.size()),
+           static_cast<int32_t>(sizeof acm::kUnsatisfiedPasscode));
+    if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
+    expect("unsatisfied verdict", static_cast<int32_t>(verdict), 0);
+
+    expect("add credential to context", acm_call(conn, command(0x05) + id + "SECRETMARKER", 0, reply, logged), 0);
+    expect("context secret is not logged", logged.find("SECRET") != std::string::npos, 0);
+    verdict = ~0u;
+    expect("authenticated context satisfied", acm_call(conn, verify, 64, reply, logged), 0);
+    expect("satisfied reply size", static_cast<int32_t>(reply.size()),
+           static_cast<int32_t>(sizeof acm::kSatisfiedPolicy));
+    if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
+    expect("satisfied verdict", static_cast<int32_t>(verdict), 1);
+
+    expect("remove credentials", acm_call(conn, command(0x06) + id, 0, reply, logged), 0);
+    verdict = ~0u;
+    expect("cleared context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
+    if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
+    expect("cleared verdict", static_cast<int32_t>(verdict), 0);
+
+    expect("re-authenticate context", acm_call(conn, command(0x05) + id + "OK", 0, reply, logged), 0);
+    expect("delete context", acm_call(conn, command(0x02) + id, 0, reply, logged), 0);
+    verdict = ~0u;
+    expect("deleted context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
+    if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
+    expect("deleted verdict", static_cast<int32_t>(verdict), 0);
+  }
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which

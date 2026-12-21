@@ -1423,6 +1423,7 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
     if (cr.euid != st.st_uid && !guest_may_write(st, cr)) return Sys::fail(d::EACCES_);
     return host(setxattr(file, name, buf + 2, a.size - 3, 0));
   }
+  if (d::g_macos_ssv && diskimage::is_image_path(hp)) return Sys::fail(d::ENOATTR_);
   uint64_t cap;
   if (!copy_in(&cap, a.size, sizeof cap)) return Sys::fail(d::EFAULT_);
   ssize_t n = getxattr(file, name, buf + 2, sizeof buf - 3);
@@ -3169,11 +3170,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (path|fd, name, value, size, position, options)
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      const bool ask_quarantine = d::g_macos_ssv && strcmp(nm, "user.com.apple.quarantine") == 0;
       ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
-      else {
+      if (n == B_fgetxattr) {
+        if (ask_quarantine) {
+          char fdlink[64];
+          path::format_proc_self_fd(fdlink, sizeof fdlink, static_cast<int>(a[0]));
+          ssize_t len = readlink(fdlink, hp, sizeof hp - 1);
+          if (len > 0) {
+            hp[len] = 0;
+            if (diskimage::is_image_path(hp)) { *out = Sys::fail(d::ENOATTR_); return true; }
+          }
+        }
+        r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+      } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (ask_quarantine && diskimage::is_image_path(hp)) { *out = Sys::fail(d::ENOATTR_); return true; }
         r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EACCES || errno == EPERM)) { *out = Sys::fail(d::ENOATTR_); return true; }
@@ -3237,6 +3250,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
+      bool hide_quarantine = false;
+      if (d::g_macos_ssv) {
+        if (n == B_flistxattr) {
+          char fdlink[64];
+          path::format_proc_self_fd(fdlink, sizeof fdlink, static_cast<int>(a[0]));
+          ssize_t len = readlink(fdlink, hp, sizeof hp - 1);
+          if (len > 0) {
+            hp[len] = 0;
+            hide_quarantine = diskimage::is_image_path(hp);
+          }
+        } else {
+          hide_quarantine = diskimage::is_image_path(hp);
+        }
+      }
       auto list = [&](char* buf, size_t size) {
         if (n == B_flistxattr) {
           int fd = static_cast<int>(a[0]);
@@ -3267,8 +3294,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       size_t used = 0;
       for (char* cur = names; cur < names + bytes;) {
         size_t len = strlen(cur) + 1;
-        // Match the clone path: omit host namespaces and private iDroid metadata.
-        if (!strncmp(cur, "user.", 5) && strncmp(cur, "user.idroid.", 12)) {
+        // Match the clone path: omit host namespaces and private iDroid metadata, and hide
+        // quarantine on macOS disk images so CoreServicesUIAgent does not flag them damaged.
+        if (!strncmp(cur, "user.", 5) && strncmp(cur, "user.idroid.", 12) &&
+            (!hide_quarantine || strcmp(cur, "user.com.apple.quarantine") != 0)) {
           memmove(names + used, cur + 5, len - 5);
           used += len - 5;
         }

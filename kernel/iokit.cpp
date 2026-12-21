@@ -744,6 +744,20 @@ bool conforms(const Node& n, const std::string& cls);
 // service here: ACMContextCreate fails with -5, and Photos' Recently Deleted then asks for a
 // passcode that was never set. The service is published so the library gets its connection;
 // each command's id is logged (--log missing).
+struct SharedAcm {
+  shm::Lock lock;
+  acm::ContextTable table;
+};
+static_assert(sizeof(SharedAcm) <= 8 * 1024);  // preallocated by proc::init_first
+
+SharedAcm* acm_state() {
+  static std::atomic<SharedAcm*> s_acm{nullptr};
+  if (auto* t = s_acm.load(std::memory_order_acquire)) return t;
+  auto* t = static_cast<SharedAcm*>(proc::shared_slot("acm", sizeof(SharedAcm)));
+  s_acm.store(t, std::memory_order_release);
+  return t;
+}
+
 void add_credential_manager() {
   int parent = -1;
   uint64_t top = 0;
@@ -2250,8 +2264,9 @@ void load() {
   size_disk();
   add_virtual_services();
   configure_platform();
-  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
-  if (!identity::mac()) add_credential_manager();
+  // absent_env_variable() in kernel/acm.h answers macOS preboot/SmartCard variables 16 and 20
+  // with kIOReturnNotFound so SecurityAgent does not stall before login.
+  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
@@ -7260,7 +7275,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // fifty megabytes of log an hour at 120 frames a second.
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
-                               (cls == "IOSurfaceRoot" && selector == 58));
+                               (cls == "IOSurfaceRoot" && (selector == 58 || selector == 61)));
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
@@ -7727,11 +7742,27 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const int32_t r = aks::unwrap_key(handle, cls_wanted,
                                           reinterpret_cast<const uint8_t*>(inband.data()),
                                           inband.size(), plain);
-        if (r) { out.ret = r; return true; }
-        if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(plain.size());
-        obytes.assign(plain.begin(), plain.end());
-        aks::crypto::secure_zero(plain.data(), plain.size());
+        if (r) {
+          // Existing Data volumes created before aks.key (e.g. Duo/Mac) may still hold
+          // keychain metadatakeys wrapped under vSEP's sep.key. Fall back only for non-akpu classes.
+          if (r == aks::kReturnBadArgument &&
+              aks::check_key_class(static_cast<int64_t>(cls_wanted), aks::kReturnBadArgument) ==
+                  aks::kReturnSuccess &&
+              sep::is_initialized()) {
+            int32_t sr = 0;
+            sep::aks_method(cn.type, selector, scalars, inband, scalar_out, &inband_out,
+                            ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
+            if (sr) { out.ret = sr; return true; }
+          } else {
+            out.ret = r;
+            return true;
+          }
+        } else {
+          if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+          inband_out = static_cast<uint32_t>(plain.size());
+          obytes.assign(plain.begin(), plain.end());
+          aks::crypto::secure_zero(plain.data(), plain.size());
+        }
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
@@ -7746,7 +7777,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
-        if (r == kIOReturnUnsupported && sep::is_initialized()) {
+        const bool vsep_legacy_decrypt =
+            r == aks::kReturnDecodeError &&
+            aks::is_vsep_ref_key_decrypt_request(reinterpret_cast<const uint8_t*>(inband.data()),
+                                                 inband.size());
+        if ((r == kIOReturnUnsupported || vsep_legacy_decrypt) && sep::is_initialized()) {
           int32_t sr = 0;
           sep::aks_method(cn.type, selector, scalars, inband, scalar_out, &inband_out,
                           ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
@@ -7948,22 +7983,54 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          if (auto* st = acm_state()) {
+            shm::Hold h(st->lock);
+            st->table.create(obytes.data());
+          }
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
-          // library's own code says which reply it reads). No passcode is set, so no
-          // credential is held and no variable has a value.
+          // library's own code says which reply it reads).
           //   0x02 ContextDelete(id), 0x05 ContextAddCredentialWithScope, 0x06 and 0x09
-          //   RemoveCredentialsBy..., no output: done;
+          //   RemoveCredentialsBy..., no output: updates the shared context table;
           //   0x19 GetEnvironmentVariable(id u32) -> kIOReturnNotFound for absent macOS
           //   preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
           //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
           //   identifier itself, which the library copies once the call succeeds;
-          //   0x03 ContextVerifyPolicy(id, policy, ...) -> whether it is satisfied (u32)
-          //   and the requirement that would satisfy it (acm.h).
+          //   0x03 ContextVerifyPolicy(id, policy, ...) -> satisfied (4 bytes) when the
+          //   shared context has received credentials, otherwise unsatisfied passcode (acm.h).
+          const uint8_t* ctx_id = nullptr;
+          const bool has_ctx = acm::extract_context_id(inband.data(), inband.size(), ctx_id);
           switch (static_cast<uint8_t>(inband[4])) {
-            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+            case 0x02:
+              if (has_ctx) {
+                if (auto* st = acm_state()) {
+                  shm::Hold h(st->lock);
+                  st->table.remove(ctx_id);
+                }
+              }
+              inband_out = 0;
+              break;
+            case 0x05:
+              if (has_ctx) {
+                if (auto* st = acm_state()) {
+                  shm::Hold h(st->lock);
+                  st->table.set_authenticated(ctx_id, true);
+                }
+              }
+              inband_out = 0;
+              break;
+            case 0x06: case 0x09:
+              if (has_ctx) {
+                if (auto* st = acm_state()) {
+                  shm::Hold h(st->lock);
+                  st->table.set_authenticated(ctx_id, false);
+                }
+              }
+              inband_out = 0;
+              break;
+            case 0x13:
               inband_out = 0;
               break;
             case 0x19:
@@ -7978,6 +8045,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               obytes.assign(4, 0);
               break;
             case 0x03: {
+              bool authenticated = false;
+              if (has_ctx) {
+                if (auto* st = acm_state()) {
+                  shm::Hold h(st->lock);
+                  authenticated = st->table.is_authenticated(ctx_id);
+                }
+              }
+              if (authenticated) {
+                if (inband_out < sizeof acm::kSatisfiedPolicy) { out.ret = kIOReturnNoSpace; return true; }
+                inband_out = sizeof acm::kSatisfiedPolicy;
+                obytes.assign(inband_out, 0);
+                memcpy(obytes.data(), acm::kSatisfiedPolicy, inband_out);
+                break;
+              }
               if (!acm::device_owner_policy(inband.data(), inband.size())) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -8002,6 +8083,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               break;
             }
             default:
+              logf("ikernel: ACM unsupported command %#x (in %zu, out %u)",
+                   static_cast<uint8_t>(inband[4]), inband.size(), inband_out);
               out.ret = kIOReturnUnsupported;
               return true;
           }

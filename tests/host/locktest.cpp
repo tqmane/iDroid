@@ -728,11 +728,18 @@ int main() {
              duo_steady.shed ? 1 : 0, duo_steady.reported_level, duo_steady.effective_pct);
       failures++;
     }
-    // 3.0 GB free with 48 runaway widgets (> 44): trims excess at Warning (20).
+    // 3.0 GB free with 48 widgets and healthy swap (< 85% used): still avoids churning chronod.
     const proc::ShedAction duo_excess = proc::plan_runtime_shed(15811252, 3072000, 16777212, 8000000, 48);
-    if (!duo_excess.shed || duo_excess.reported_level != 20 || duo_excess.effective_pct < 12) {
-      printf("plan_runtime_shed(16 GB, 3.0 GB avail, 48 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+    if (duo_excess.shed || duo_excess.reported_level < 25 || duo_excess.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 3.0 GB avail, healthy swap, 48 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
              duo_excess.shed ? 1 : 0, duo_excess.reported_level, duo_excess.effective_pct);
+      failures++;
+    }
+    // 3.0 GB free with 48 runaway widgets AND critical swap (>= 85% used): trims excess at Warning (20).
+    const proc::ShedAction duo_swap_crit = proc::plan_runtime_shed(15811252, 3072000, 16777212, 2000000, 48);
+    if (!duo_swap_crit.shed || duo_swap_crit.reported_level != 20 || duo_swap_crit.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 3.0 GB avail, critical swap, 48 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             duo_swap_crit.shed ? 1 : 0, duo_swap_crit.reported_level, duo_swap_crit.effective_pct);
       failures++;
     }
     if (!proc::is_protected_daemon("/System/Library/TextInput/kbd")) {

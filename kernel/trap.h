@@ -75,6 +75,8 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+// True when an entitlement's string value or string array contains `value` exactly.
+bool entitlement_contains(const char* guest_path, const char* key, const char* value);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 

@@ -210,7 +210,8 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
   posix_spawnattr_setsigmask(&at, &none);  // not the trap handler's blocked signals
   posix_spawnattr_setsigdefault(&at, &all);
   posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-  char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"), const_cast<char*>(image),
+  char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"),
+                  const_cast<char*>("-no-quarantine"), const_cast<char*>(image),
                   const_cast<char*>(dest), nullptr};
   // FWPREP_PARENT: fwprep ends with this thread (parent_linux.go), so an extraction does not
   // go on after the guest is powered off or the program asking is killed.
@@ -290,14 +291,7 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
 
 bool ends_with(std::string_view s, std::string_view t) { return s.size() >= t.size() && s.substr(s.size() - t.size()) == t; }
 
-bool image_name(std::string_view p) {
-  size_t dot = p.rfind('.');
-  if (dot == std::string_view::npos) return false;
-  std::string ext(p.substr(dot + 1));
-  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-  return ext == "dmg" || ext == "cdr" || ext == "iso" || ext == "img" || ext == "toast" || ext == "udif" ||
-         ext == "sparseimage" || ext == "sparsebundle";
-}
+bool image_name(std::string_view p) { return is_image_path(p); }
 
 std::string xml_escape(const std::string& s) {
   std::string r;

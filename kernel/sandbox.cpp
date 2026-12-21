@@ -35,6 +35,8 @@ SharedKey* g_shared = nullptr;
 std::mutex g_ext_mu;
 ExtensionTable g_exts;
 bool g_bypass_entitlement = false;
+bool g_fs_bypass_entitlement = false;
+bool g_read_bypass_entitlement = false;
 bool g_container_manager_entitlement = false;
 char g_exe_path[path::kMax] = {};
 
@@ -92,7 +94,8 @@ bool current_self_container(char* out, size_t cap) {
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
   const uint32_t euid = proc::cred().euid;
-  if (euid == 0 || g_bypass_entitlement) return false;
+  if (euid == 0 || g_bypass_entitlement || g_fs_bypass_entitlement) return false;
+  if (!need_write && g_read_bypass_entitlement) return false;
   if (!is_potentially_protected_path(guest_path)) return false;
   if (!proc::has_container()) return false;
 
@@ -127,6 +130,8 @@ void on_exec(const char* canonical_exe_path) {
     g_exts.clear();
   }
   g_bypass_entitlement = false;
+  g_fs_bypass_entitlement = false;
+  g_read_bypass_entitlement = false;
   g_container_manager_entitlement = false;
   g_exe_path[0] = '\0';
   if (!canonical_exe_path || !canonical_exe_path[0]) {
@@ -150,7 +155,21 @@ void on_exec(const char* canonical_exe_path) {
                          val, sizeof val))) {
     g_bypass_entitlement = true;
   }
-  proc::set_sandbox_bypass(g_bypass_entitlement);
+  // Temporary absolute-path exceptions grant filesystem access without container-management rights.
+  if (!g_bypass_entitlement &&
+      trap::entitlement_contains(
+          canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-write",
+          "/")) {
+    g_fs_bypass_entitlement = true;
+  }
+  if (!g_bypass_entitlement && !g_fs_bypass_entitlement &&
+      (trap::entitlement_contains(
+           canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-only",
+           "/") ||
+       trap::entitlement(canonical_exe_path, "com.apple.chrono.widgetRenderer", val, sizeof val))) {
+    g_read_bypass_entitlement = true;
+  }
+  proc::set_sandbox_bypass(g_bypass_entitlement || g_fs_bypass_entitlement);
 }
 
 bool host_path_denied(const char* host_path, bool need_write) {

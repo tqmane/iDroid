@@ -476,6 +476,65 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   return true;
 }
 
+bool entitlement_contains(const char* guest_path, const char* key, const char* value) {
+  if (!guest_path || !key || !value) return false;
+  proc::ExecImage img;
+  char own[path::kMax];
+  const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
+  Hold lock(g_sig_mu);
+  const Sig* s = sig_of(guest_path, self ? &img : nullptr);
+  if (!s) return false;
+  const uint8_t* ents = sig_ents(g_state, *s);
+  if (!ents || s->parsed.ents_len <= 8) return false;
+  char want[200];
+  int n = snprintf(want, sizeof want, "<key>%s</key>", key);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof want) return false;
+  const char* p = static_cast<const char*>(memmem(ents + 8, s->parsed.ents_len - 8, want, static_cast<size_t>(n)));
+  if (!p) return false;
+  const char* end = reinterpret_cast<const char*>(ents) + s->parsed.ents_len;
+  p += n;
+  auto skip_ws = [&]() {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p;
+  };
+  auto consume = [&](const char* tag) {
+    skip_ws();
+    size_t len = strlen(tag);
+    if (static_cast<size_t>(end - p) < len || memcmp(p, tag, len)) return false;
+    p += len;
+    return true;
+  };
+  const size_t vlen = strlen(value);
+  auto match_string = [&]() {
+    if (!consume("<string>")) return false;
+    const char* e = static_cast<const char*>(memmem(p, static_cast<size_t>(end - p), "</string>", 9));
+    if (!e) return false;
+    bool hit = static_cast<size_t>(e - p) == vlen && memcmp(p, value, vlen) == 0;
+    p = e + 9;
+    return hit;
+  };
+  if (consume("<array>")) {
+    const char* arr_end = static_cast<const char*>(memmem(p, static_cast<size_t>(end - p), "</array>", 8));
+    if (!arr_end) return false;
+    const char* saved_end = end;
+    end = arr_end;
+    while (p < end) {
+      skip_ws();
+      if (p >= end) break;
+      if (static_cast<size_t>(end - p) >= 8 && !memcmp(p, "<string>", 8)) {
+        if (match_string()) return true;
+        continue;
+      }
+      // Skip non-string elements without walking past </array>.
+      const char* next = static_cast<const char*>(memchr(p + 1, '<', static_cast<size_t>(end - p - 1)));
+      if (!next) break;
+      p = next;
+    }
+    end = saved_end;
+    return false;
+  }
+  return match_string();
+}
+
 // csops(pid, ops, useraddr, usersize) / csops_audittoken(pid, ops, useraddr, usersize, token)
 Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   int32_t pid = static_cast<int32_t>(a[0]);

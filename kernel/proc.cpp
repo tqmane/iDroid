@@ -668,7 +668,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit", "loopback"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback", "acm"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -738,7 +738,8 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
-  shared_slot("audit", 16 * 1024);
+  shared_slot("audit", 32 * 1024);
+  shared_slot("acm", 8 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
   Proc& p = g->procs[0];
   p.used = true;
@@ -2079,8 +2080,16 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
   // widget + DockFolderViewService kill-respawn storm.
   if (avail_kb >= 1350L * 1024) {
     const long eff = std::max(pct, levels.interactive_pct);
-    // Unfolded Duo / iPad Home Screen + Today View hosts ~30 stock widgets; when >= 2.4 GB
-    // is genuinely free, avoid dropping memorystatus to Warning (20) and thrashing chronod.
+    // Unfolded Duo / iPad Home Screen + Today View hosts ~30-50 stock widgets; when >= 2.4 GB
+    // is genuinely free and swap is not critically exhausted (< 85% used), keep memorystatus
+    // Normal (>= 25) and avoid churning chronod with widget kill-respawn storms.
+    const long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
+                                  ? (swap_total_kb - swap_free_kb)
+                                  : 0;
+    const bool swap_critical = swap_total_kb > 0 && (swap_used_kb * 100 / swap_total_kb) >= 85;
+    if (avail_kb >= 2400L * 1024 && !swap_critical) {
+      return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
+    }
     const int gentle_cap = avail_kb >= 2400L * 1024 ? 44 : 24;
     if (tier0_appex_count <= gentle_cap) {
       return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};

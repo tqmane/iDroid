@@ -477,6 +477,7 @@ class ExtensionTable {
 struct PolicyContext {
   uint32_t euid = 0;
   bool bypass_entitlement = false;
+  bool read_bypass_entitlement = false;
   const char* self_container = nullptr;
   const ExtensionTable* extensions = nullptr;
 };
@@ -505,6 +506,7 @@ inline bool target_requires_extension(const char* self_container, const char* gu
 // or /private/var/{Keychains,keybags} unless covered by a consumed sandbox extension.
 inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write) {
   if (ctx.euid == 0 || ctx.bypass_entitlement) return false;
+  if (!need_write && ctx.read_bypass_entitlement) return false;
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm)) return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;

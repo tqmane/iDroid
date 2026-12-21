@@ -102,6 +102,40 @@ int main() {
   auto bad = request({1, 2, 0}, {4});
   memset(bad.data() + 32, 0xff, 4);  // the parameter's length
   check(answer(bad) == -1, "a parameter longer than the request is refused");
+
+  // ContextTable lifecycle: create -> unsatisfied -> 0x05 add -> satisfied -> 0x06 remove -> unsatisfied -> 0x02 delete.
+  static idroid::acm::ContextTable table{};
+  std::vector<uint8_t> ctx_req = {'D', 'R', 'C', 'S', 0x05, 0, 0, 2};
+  const uint8_t id_a[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  const uint8_t id_b[16] = {2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  ctx_req.insert(ctx_req.end(), id_a, id_a + 16);
+  const uint8_t* parsed = nullptr;
+  check(idroid::acm::extract_context_id(ctx_req.data(), ctx_req.size(), parsed) &&
+            !memcmp(parsed, id_a, 16),
+        "extract_context_id reads the 16-byte id at offset 8");
+  check(!idroid::acm::extract_context_id(ctx_req.data(), 23, parsed),
+        "truncated request has no context id");
+  table.create(id_a);
+  check(!table.is_authenticated(id_a), "fresh context is not authenticated");
+  table.set_authenticated(id_a, true);
+  check(table.is_authenticated(id_a), "context becomes authenticated after credential add");
+  check(!table.is_authenticated(id_b), "unrelated context stays unauthenticated");
+  check(sizeof idroid::acm::kSatisfiedPolicy == 4 && idroid::acm::kSatisfiedPolicy[0] == 1,
+        "satisfied policy reply is 4 bytes with verdict 1");
+  table.set_authenticated(id_a, false);
+  check(!table.is_authenticated(id_a), "removing credentials clears authentication");
+  table.set_authenticated(id_a, true);
+  table.remove(id_a);
+  check(!table.is_authenticated(id_a), "deleting context clears authentication");
+  for (size_t i = 0; i < idroid::acm::ContextTable::kCapacity + 4; ++i) {
+    uint8_t id[16] = {};
+    id[0] = static_cast<uint8_t>(i);
+    table.create(id);
+    table.set_authenticated(id, true);
+  }
+  uint8_t newest[16] = {};
+  newest[0] = static_cast<uint8_t>(idroid::acm::ContextTable::kCapacity + 3);
+  check(table.is_authenticated(newest), "context table evicts oldest slot on overflow");
   if (failures) {
     fprintf(stderr, "acmtest: %d failed\n", failures);
     return 1;

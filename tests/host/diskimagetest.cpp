@@ -427,7 +427,8 @@ static std::string fake_fwprep(const std::string& top) {
   std::string p = top + "/fwprep";
   FILE* f = fopen(p.c_str(), "w");
   if (!f) fatal("%s: %s", p.c_str(), strerror(errno));
-  fprintf(f, "#!%s\n%s -p \"$3/App.app\" || exit 1\necho data > \"$3/App.app/file\"\n"
+  fprintf(f, "#!%s\nshift\n[ \"$1\" = \"-no-quarantine\" ] && shift\n"
+             "%s -p \"$2/App.app\" || exit 1\necho data > \"$2/App.app/file\"\n"
              "echo 'capacity 1048576 0'\necho 'volume Fake'\n", sh, mk);
   fclose(f);
   chmod(p.c_str(), 0755);
@@ -1128,6 +1129,7 @@ static void test_quarantine_container(const std::string& top) {
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
+  check(proc::shared_slot("acm", 8 * 1024) != nullptr, "proc::shared_slot allocates acm slot");
   test_mount_source();
 
   const char* dir = getenv("TMPDIR");
@@ -1153,6 +1155,20 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  check(diskimage::is_image_path("/Users/darwin/Downloads/googlechrome.dmg"),
+        "recognizes .dmg image path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/App.DMG"),
+        "recognizes uppercase .DMG image path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/archive.sparseimage"),
+        "recognizes .sparseimage path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/disk.sparsebundle/Info.plist"),
+        "recognizes file inside .sparsebundle");
+  check(!diskimage::is_image_path("/Volumes/Google Chrome/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        "does not treat ordinary app binary on mounted volume as disk image");
+  check(!diskimage::is_image_path("/Users/darwin/Downloads/foo.dmg.txt"),
+        "does not treat .dmg.txt as disk image");
+  check(!diskimage::is_image_path("/Users/darwin/dir.dmg/file"),
+        "does not match directory extension for child file");
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

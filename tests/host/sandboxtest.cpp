@@ -234,6 +234,17 @@ static void test_extension_table_and_policy() {
   entitled_ctx.bypass_entitlement = true;
   check("bypass-entitled app allowed other container", !sb::should_deny_path(entitled_ctx, app_b, true));
 
+  // Read-only bypass (e.g. NotificationCenter widgetRenderer / absolute-path.read-only ["/"])
+  // allows reading other containers but still denies writing.
+  sb::PolicyContext ro_bypass_ctx = ctx;
+  ro_bypass_ctx.read_bypass_entitlement = true;
+  check("read-bypass allows reading other container",
+        !sb::should_deny_path(ro_bypass_ctx, "/private/var/mobile/Containers/Data/Application/UUID-B/Data/SystemData/t", false));
+  check("read-bypass still denies writing other container",
+        sb::should_deny_path(ro_bypass_ctx, "/private/var/mobile/Containers/Data/Application/UUID-B/Data/SystemData/t", true));
+  check("read-bypass does not grant container management",
+        !sb::may_manage_containers(501, false, false, app_a, "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter"));
+
   // Consumed read-only extension grants read (and only read) inside its subtree.
   int64_t h_ro = exts.add(sb::Access::kReadOnly, "/var/mobile/Containers/Data/Application/UUID-B/Shared");
   check("consume read-only extension", h_ro > 0 && exts.count() == 1);

@@ -20,8 +20,87 @@ constexpr uint32_t kRatchetStateSize = 0x200;
 // type 1, state 1 (not met), 1 (the two words its own new requirements start with), then 4
 // bytes of data, 0. coreauthd (ModuleACM) turns that requirement into its passcode
 // mechanism, which finds no passcode set and answers LAErrorPasscodeNotSet (-5): what
-// Photos takes to mean there is nothing to ask for. Nothing is ever answered as satisfied.
+// Photos takes to mean there is nothing to ask for.
 constexpr uint32_t kUnsatisfiedPasscode[] = {0, 1, 1, 1, 4, 0};
+
+// Satisfied verdict for a context that has received credentials via command 0x05.
+constexpr uint32_t kSatisfiedPolicy[] = {1};
+
+inline bool extract_context_id(const void* request, size_t size, const uint8_t*& id) {
+  if (!request || size < 8 + 16) return false;
+  id = static_cast<const uint8_t*>(request) + 8;
+  return true;
+}
+
+// Fixed-size table of live authentication contexts kept in shared memory across processes
+// (coreauthd -> tccd/authd) and guarded by an external shm::Lock.
+struct ContextTable {
+  static constexpr size_t kCapacity = 64;
+  struct Entry {
+    bool used;
+    bool authenticated;
+    uint64_t seq;
+    uint8_t id[16];
+  };
+  uint64_t next_seq;
+  Entry entries[kCapacity];
+
+  void create(const uint8_t id[16]) {
+    if (!id) return;
+    Entry* slot = find(id);
+    if (!slot) {
+      slot = &entries[0];
+      for (auto& e : entries) {
+        if (!e.used) {
+          slot = &e;
+          break;
+        }
+        if (e.seq < slot->seq) slot = &e;
+      }
+    }
+    slot->used = true;
+    slot->authenticated = false;
+    slot->seq = ++next_seq;
+    memcpy(slot->id, id, 16);
+  }
+
+  void remove(const uint8_t id[16]) {
+    if (Entry* e = find(id)) {
+      e->used = false;
+      e->authenticated = false;
+      e->seq = 0;
+      memset(e->id, 0, sizeof e->id);
+    }
+  }
+
+  void set_authenticated(const uint8_t id[16], bool auth) {
+    if (!id) return;
+    Entry* e = find(id);
+    if (!e && auth) {
+      create(id);
+      e = find(id);
+    }
+    if (e) {
+      e->authenticated = auth;
+      e->seq = ++next_seq;
+    }
+  }
+
+  bool is_authenticated(const uint8_t id[16]) const {
+    if (!id) return false;
+    for (const auto& e : entries)
+      if (e.used && !memcmp(e.id, id, 16)) return e.authenticated;
+    return false;
+  }
+
+ private:
+  Entry* find(const uint8_t id[16]) {
+    if (!id) return nullptr;
+    for (auto& e : entries)
+      if (e.used && !memcmp(e.id, id, 16)) return &e;
+    return nullptr;
+  }
+};
 
 // The request: the command header (8 bytes), the context (16), the policy's name and its
 // NUL, then flags and parameters. True where the request holds a name and it is one of the

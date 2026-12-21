@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -70,13 +71,13 @@ struct AuditSession {
   uint64_t flags;
 };
 struct AuditTable {
-  static constexpr int kCapacity = 128;
+  static constexpr int kCapacity = 512;
   shm::Lock changes;  // serialize creation, adoption and new port references
   shm::Lock lock;
   int32_t next_asid;
   AuditSession sessions[kCapacity];
 };
-static_assert(sizeof(AuditTable) <= 16 * 1024);  // preallocated by proc::init_first
+static_assert(sizeof(AuditTable) <= 32 * 1024);  // preallocated by proc::init_first
 std::atomic<AuditTable*> g_audit;
 
 AuditTable* audit_table() {
@@ -120,19 +121,19 @@ AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
 // Caller holds changes. IPC message construction reads the audit table
 // with the IPC lock held, so never query ports under the table lock.
 void audit_make_room(AuditTable* t, int32_t requested) {
-  int32_t ids[AuditTable::kCapacity];
-  int n = 0;
+  std::vector<int32_t> ids;
+  ids.reserve(AuditTable::kCapacity);
   {
     shm::Hold h(t->lock);
     for (const auto& s : t->sessions) {
       if (!s.used || s.asid == requested) return;
-      if (s.asid != 100000) ids[n++] = s.asid;
+      if (s.asid != 100000) ids.push_back(s.asid);
     }
   }
-  for (int i = 0; i < n; ++i) {
-    if (proc::audit_session_in_use(ids[i])) continue;
+  for (int32_t id : ids) {
+    if (proc::audit_session_in_use(id)) continue;
     shm::Hold h(t->lock);
-    if (auto* s = audit_find_locked(t, ids[i])) s->used = false;
+    if (auto* s = audit_find_locked(t, id)) s->used = false;
     return;
   }
 }
