@@ -4,6 +4,7 @@ Date: Tue, 22 Dec 2026 00:07:52 +0900
 Subject: [PATCH] rt_platform: report copy refusal reason instead of prior
  HostMemory limit
 
+Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
 ---
  crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs | 2 +-
