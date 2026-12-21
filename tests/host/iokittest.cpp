@@ -1752,6 +1752,61 @@ static void test_credential_manager() {
     expect("deleted context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
     if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
     expect("deleted verdict", static_cast<int32_t>(verdict), 0);
+
+    // Command 0x16 (getServerVersion): 9 bytes in, 1 byte out.
+    expect("server version", acm_call(conn, command(0x16) + std::string(1, '\0'), 1, reply, logged), 0);
+    expect("server version byte", reply.size() == 1 ? static_cast<int32_t>(reply[0]) : -1,
+           static_cast<int32_t>(acm::kServerVersion));
+
+    // Command 0x04 (ContextContainsCredentialTypeEx).
+    std::string has_cred = command(0x04) + id;
+    put32(has_cred, 1);
+    uint32_t present = ~0u;
+    expect("contains cred unauthenticated", acm_call(conn, has_cred, 4, reply, logged), 0);
+    if (reply.size() == 4) memcpy(&present, reply.data(), 4);
+    expect("contains cred is 0 before auth", static_cast<int32_t>(present), 0);
+    expect("add credential for contains check", acm_call(conn, command(0x05) + id + "OK", 0, reply, logged), 0);
+    expect("contains cred authenticated", acm_call(conn, has_cred, 4, reply, logged), 0);
+    if (reply.size() == 4) memcpy(&present, reply.data(), 4);
+    expect("contains cred is 1 after auth", static_cast<int32_t>(present), 1);
+
+    // Commands 0x28 / 0x29 / 0x35 (SetData / GetData / CopyData).
+    std::string ctx2;
+    expect("create second context", acm_call(conn, command(0x24), 21, ctx2, logged), 0);
+    const std::string id2 = ctx2.substr(0, 16);
+    const std::string data_val = "hello-acm";
+    std::string set_data = command(0x28) + id;
+    put32(set_data, 55);
+    put32(set_data, static_cast<uint32_t>(data_val.size()));
+    set_data += data_val;
+    expect("context set data", acm_call(conn, set_data, 0, reply, logged), 0);
+    std::string get_data = command(0x29) + id;
+    put32(get_data, 55);
+    expect("context get data", acm_call(conn, get_data, 64, reply, logged), 0);
+    expect("context get data matches", reply == data_val, 1);
+    std::string copy_data = command(0x35);
+    put32(copy_data, 1);
+    copy_data += id + id2;
+    put32(copy_data, 55);
+    put32(copy_data, 0);
+    expect("context copy data", acm_call(conn, copy_data, 0, reply, logged), 0);
+    std::string get_data2 = command(0x29) + id2;
+    put32(get_data2, 55);
+    expect("context get copied data", acm_call(conn, get_data2, 64, reply, logged), 0);
+    expect("context copied data matches", reply == data_val, 1);
+    expect("delete second context", acm_call(conn, command(0x02) + id2, 0, reply, logged), 0);
+
+    // Command 0x2c / 0x19 (SetEnvironmentVariable / GetEnvironmentVariable).
+    const std::string env_val = "env-ok";
+    std::string set_env = command(0x2c);
+    put32(set_env, 99);
+    put32(set_env, 2);
+    put32(set_env, static_cast<uint32_t>(env_val.size()));
+    set_env.resize(52, '\0');
+    set_env += env_val;
+    expect("set env var", acm_call(conn, set_env, 0, reply, logged), 0);
+    expect("get stored env var", acm_call(conn, env_req(99), 64, reply, logged), 0);
+    expect("stored env var matches", reply == env_val, 1);
   }
 }
 

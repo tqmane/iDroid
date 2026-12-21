@@ -15,6 +15,7 @@
 #include <string>
 
 #include "aks.h"
+#include "authdb_repair.h"
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
@@ -57,7 +58,37 @@ namespace idroid {
 char g_exe_path[1024];
 }
 
+#ifdef __ANDROID__
+// Suppress static bionic's atrace writes: after fork() without execve(), a cached
+// trace_marker fd number can be closed and reused by a guest file (such as auth.db),
+// letting pthread contention overwrite guest data with "B|<pid>|...".
+extern "C" void __wrap__Z18bionic_trace_beginPKc(const char*) {}
+extern "C" void __wrap__Z16bionic_trace_endv() {}
+#endif
+
 namespace {
+
+void close_inherited_trace_markers() {
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) return;
+  const int self_fd = dirfd(dir);
+  struct dirent* ent;
+  while ((ent = readdir(dir)) != nullptr) {
+    char* end = nullptr;
+    long fd = strtol(ent->d_name, &end, 10);
+    if (!end || *end != '\0' || fd < 3 || fd == self_fd) continue;
+    char link[64], target[256];
+    snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n <= 0) continue;
+    target[n] = '\0';
+    if (strcmp(target, "/sys/kernel/tracing/trace_marker") == 0 ||
+        strcmp(target, "/sys/kernel/debug/tracing/trace_marker") == 0) {
+      close(static_cast<int>(fd));
+    }
+  }
+  closedir(dir);
+}
 
 void usage() {
   fprintf(stderr,
@@ -97,6 +128,7 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  close_inherited_trace_markers();
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;
@@ -283,6 +315,9 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  if (!scratch && darwin::g_macos_ssv && authdb::repair_corrupt_auth_db(path::root())) {
+    logf("ikernel: removed corrupt /private/var/db/auth.db so authd rebuilds it");
+  }
   // Load or persist the per-installation AppleKeyStore master key outside the canonical guest
   // rootfs once before the first fork so every guest process shares the same key material.
   // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext

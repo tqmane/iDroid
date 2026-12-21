@@ -748,7 +748,7 @@ struct SharedAcm {
   shm::Lock lock;
   acm::ContextTable table;
 };
-static_assert(sizeof(SharedAcm) <= 8 * 1024);  // preallocated by proc::init_first
+static_assert(sizeof(SharedAcm) <= 128 * 1024);  // preallocated by proc::init_first
 
 SharedAcm* acm_state() {
   static std::atomic<SharedAcm*> s_acm{nullptr};
@@ -7992,9 +7992,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // library's own code says which reply it reads).
           //   0x02 ContextDelete(id), 0x05 ContextAddCredentialWithScope, 0x06 and 0x09
           //   RemoveCredentialsBy..., no output: updates the shared context table;
-          //   0x19 GetEnvironmentVariable(id u32) -> kIOReturnNotFound for absent macOS
-          //   preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
-          //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
+          //   0x04 ContextContainsCredentialTypeEx(id, type) -> 4-byte boolean;
+          //   0x16 getServerVersion -> 1-byte protocol version;
+          //   0x19 GetEnvironmentVariable(id u32) -> stored value, kIOReturnNotFound for
+          //   absent macOS preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
+          //   0x28 ContextSetData(id, type, len, data, ...), no output: stores in context;
+          //   0x29 ContextGetData(id, type, ...) -> stored value, otherwise 4 bytes, 0;
+          //   0x2c SetEnvironmentVariable(id, ver, len, ..., data), no output;
+          //   0x35 ContextCopyData(flags, src, dst, type, ...), no output;
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
           //   identifier itself, which the library copies once the call succeeds;
@@ -8012,6 +8017,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               inband_out = 0;
               break;
+            case 0x04: {
+              uint32_t cred_type = 0;
+              if (!acm::parse_context_type(inband.data(), inband.size(), ctx_id, cred_type)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              uint32_t present = 0;
+              if (auto* st = acm_state()) {
+                shm::Hold h(st->lock);
+                present = st->table.is_authenticated(ctx_id) ? 1u : 0u;
+              }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              memcpy(obytes.data(), &present, 4);
+              break;
+            }
             case 0x05:
               if (has_ctx) {
                 if (auto* st = acm_state()) {
@@ -8033,17 +8055,108 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x13:
               inband_out = 0;
               break;
-            case 0x19:
+            case 0x16:
+              if (inband.size() < 9 || inband_out < 1) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = 1;
+              obytes.assign(1, acm::kServerVersion);
+              break;
+            case 0x19: {
+              uint32_t var_id = 0;
+              if (acm::parse_env_id(inband.data(), inband.size(), var_id)) {
+                if (auto* st = acm_state()) {
+                  uint8_t buf[acm::ContextTable::kMaxEnvLen];
+                  uint32_t len = 0;
+                  acm::LookupResult found;
+                  {
+                    shm::Hold h(st->lock);
+                    found = st->table.get_env(var_id, buf, sizeof buf, len);
+                  }
+                  if (found == acm::LookupResult::kFound) {
+                    if (inband_out < len) { out.ret = kIOReturnNoSpace; return true; }
+                    inband_out = len;
+                    obytes.assign(buf, buf + len);
+                    break;
+                  }
+                  if (found == acm::LookupResult::kNoSpace) { out.ret = kIOReturnNoSpace; return true; }
+                }
+              }
               if (acm::absent_env_variable(inband.data(), inband.size())) {
                 out.ret = kIOReturnNotFound;
                 return true;
               }
-              [[fallthrough]];
-            case 0x29:
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
               break;
+            }
+            case 0x28: {
+              uint32_t type = 0, len = 0;
+              const uint8_t* data = nullptr;
+              if (!acm::parse_set_data(inband.data(), inband.size(), ctx_id, type, data, len)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (auto* st = acm_state()) {
+                shm::Hold h(st->lock);
+                st->table.set_data(ctx_id, type, data, len);
+              }
+              inband_out = 0;
+              break;
+            }
+            case 0x29: {
+              uint32_t type = 0;
+              if (acm::parse_context_type(inband.data(), inband.size(), ctx_id, type)) {
+                if (auto* st = acm_state()) {
+                  uint8_t buf[acm::ContextTable::kMaxDataLen];
+                  uint32_t len = 0;
+                  acm::LookupResult found;
+                  {
+                    shm::Hold h(st->lock);
+                    found = st->table.get_data(ctx_id, type, buf, sizeof buf, len);
+                  }
+                  if (found == acm::LookupResult::kFound) {
+                    if (inband_out < len) { out.ret = kIOReturnNoSpace; return true; }
+                    inband_out = len;
+                    obytes.assign(buf, buf + len);
+                    break;
+                  }
+                  if (found == acm::LookupResult::kNoSpace) { out.ret = kIOReturnNoSpace; return true; }
+                }
+              }
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            }
+            case 0x2c: {
+              uint32_t var_id = 0, len = 0;
+              const uint8_t* data = nullptr;
+              if (!acm::parse_set_env(inband.data(), inband.size(), var_id, data, len)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (auto* st = acm_state()) {
+                shm::Hold h(st->lock);
+                st->table.set_env(var_id, data, len);
+              }
+              inband_out = 0;
+              break;
+            }
+            case 0x35: {
+              const uint8_t* src_id = nullptr;
+              const uint8_t* dst_id = nullptr;
+              uint32_t type = 0;
+              if (!acm::parse_copy_data(inband.data(), inband.size(), src_id, dst_id, type)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (auto* st = acm_state()) {
+                shm::Hold h(st->lock);
+                st->table.copy_data(src_id, dst_id, type);
+              }
+              inband_out = 0;
+              break;
+            }
             case 0x03: {
               bool authenticated = false;
               if (has_ctx) {

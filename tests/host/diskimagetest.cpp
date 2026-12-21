@@ -1129,7 +1129,7 @@ static void test_quarantine_container(const std::string& top) {
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
-  check(proc::shared_slot("acm", 8 * 1024) != nullptr, "proc::shared_slot allocates acm slot");
+  check(proc::shared_slot("acm", 128 * 1024) != nullptr, "proc::shared_slot allocates acm slot");
   test_mount_source();
 
   const char* dir = getenv("TMPDIR");

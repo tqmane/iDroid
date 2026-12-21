@@ -101,6 +101,7 @@ HOST_TESTS="
   regiontest
   akstest
   acmtest
+  authdbrepairtest
   commpagetest
   aiotest
   shareabletest
@@ -272,6 +273,7 @@ if [ -x "$CXX" ]; then
   link_test regiontest     tests/host/regiontest.cpp
   link_test akstest        tests/host/akstest.cpp
   link_test acmtest        tests/host/acmtest.cpp
+  link_test authdbrepairtest tests/host/authdbrepairtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -523,6 +525,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/acmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/acmtest.cpp -o build/host/acmtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/authdbrepairtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/authdbrepairtest.cpp -o build/host/authdbrepairtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/audiolinktest ]; then
     "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

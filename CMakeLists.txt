@@ -72,3 +72,8 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+if(ANDROID)
+  target_link_options(ikernel PRIVATE
+    -Wl,--wrap=_Z18bionic_trace_beginPKc
+    -Wl,--wrap=_Z16bionic_trace_endv)
+endif()

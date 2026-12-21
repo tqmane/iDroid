@@ -14,6 +14,9 @@ namespace idroid::acm {
 // takes exactly this many bytes, and reads the status from offset 0x100 of them.
 constexpr uint32_t kRatchetStateSize = 0x200;
 
+// Protocol version reported to getServerVersion (command 0x16).
+constexpr uint8_t kServerVersion = 2;
+
 // The answer to "verify policy" (command 0x03) for a device owner's policy on a device
 // with no passcode: not satisfied (the word the library reads as the verdict), then the one
 // requirement that would satisfy it, a validated passcode, as the library deserializes it:
@@ -26,24 +29,109 @@ constexpr uint32_t kUnsatisfiedPasscode[] = {0, 1, 1, 1, 4, 0};
 // Satisfied verdict for a context that has received credentials via command 0x05.
 constexpr uint32_t kSatisfiedPolicy[] = {1};
 
+enum class LookupResult {
+  kNotFound,
+  kFound,
+  kNoSpace,
+};
+
 inline bool extract_context_id(const void* request, size_t size, const uint8_t*& id) {
   if (!request || size < 8 + 16) return false;
   id = static_cast<const uint8_t*>(request) + 8;
   return true;
 }
 
-// Fixed-size table of live authentication contexts kept in shared memory across processes
-// (coreauthd -> tccd/authd) and guarded by an external shm::Lock.
+// Parses (ctx_id[16], type u32) at offset 8 (used by commands 0x04 and 0x29).
+inline bool parse_context_type(const void* request, size_t size, const uint8_t*& ctx_id,
+                               uint32_t& type) {
+  if (!request || size < 28) return false;
+  const auto* in = static_cast<const uint8_t*>(request);
+  ctx_id = in + 8;
+  memcpy(&type, in + 24, 4);
+  return true;
+}
+
+// Parses ACMContextSetData (command 0x28): header (8), ctx_id (16), type (u32), len (u32),
+// data (len bytes), plus optional trailing parameter metadata.
+inline bool parse_set_data(const void* request, size_t size, const uint8_t*& ctx_id,
+                           uint32_t& type, const uint8_t*& data, uint32_t& len) {
+  if (!request || size < 32) return false;
+  const auto* in = static_cast<const uint8_t*>(request);
+  ctx_id = in + 8;
+  memcpy(&type, in + 24, 4);
+  memcpy(&len, in + 28, 4);
+  if (len > size - 32) return false;
+  data = in + 32;
+  return true;
+}
+
+// Parses ACMContextCopyData (command 0x35): header (8), flags/version (u32), src_id (16),
+// dst_id (16), type (u32), trailing u32.
+inline bool parse_copy_data(const void* request, size_t size, const uint8_t*& src_id,
+                            const uint8_t*& dst_id, uint32_t& type) {
+  if (!request || size < 52) return false;
+  const auto* in = static_cast<const uint8_t*>(request);
+  src_id = in + 12;
+  dst_id = in + 28;
+  memcpy(&type, in + 44, 4);
+  return true;
+}
+
+// Parses ACMGetEnvironmentVariable (command 0x19): header (8), var_id (u32).
+inline bool parse_env_id(const void* request, size_t size, uint32_t& var_id) {
+  if (!request || size < 12) return false;
+  memcpy(&var_id, static_cast<const uint8_t*>(request) + 8, 4);
+  return true;
+}
+
+// Parses ACMSetEnvironmentVariable (command 0x2c): header (8), var_id (u32), version (u32),
+// len (u32), two 16-byte access policy/context slots (32), data (len bytes).
+inline bool parse_set_env(const void* request, size_t size, uint32_t& var_id,
+                          const uint8_t*& data, uint32_t& len) {
+  if (!request || size < 52) return false;
+  const auto* in = static_cast<const uint8_t*>(request);
+  memcpy(&var_id, in + 8, 4);
+  memcpy(&len, in + 16, 4);
+  if (len > size - 52) return false;
+  data = in + 52;
+  return true;
+}
+
+// Fixed-size table of live authentication contexts and environment variables kept in shared
+// memory across processes (coreauthd -> tccd/authd) and guarded by an external shm::Lock.
 struct ContextTable {
   static constexpr size_t kCapacity = 64;
+  static constexpr size_t kMaxDataItems = 8;
+  static constexpr size_t kMaxDataLen = 128;
+  static constexpr size_t kMaxEnvVars = 16;
+  static constexpr size_t kMaxEnvLen = 128;
+
+  struct DataItem {
+    bool used;
+    uint32_t type;
+    uint32_t len;
+    uint8_t bytes[kMaxDataLen];
+  };
+
+  struct EnvItem {
+    bool used;
+    uint32_t var_id;
+    uint32_t len;
+    uint64_t seq;
+    uint8_t bytes[kMaxEnvLen];
+  };
+
   struct Entry {
     bool used;
     bool authenticated;
     uint64_t seq;
     uint8_t id[16];
+    DataItem data[kMaxDataItems];
   };
+
   uint64_t next_seq;
   Entry entries[kCapacity];
+  EnvItem env[kMaxEnvVars];
 
   void create(const uint8_t id[16]) {
     if (!id) return;
@@ -62,6 +150,7 @@ struct ContextTable {
     slot->authenticated = false;
     slot->seq = ++next_seq;
     memcpy(slot->id, id, 16);
+    memset(slot->data, 0, sizeof slot->data);
   }
 
   void remove(const uint8_t id[16]) {
@@ -70,6 +159,7 @@ struct ContextTable {
       e->authenticated = false;
       e->seq = 0;
       memset(e->id, 0, sizeof e->id);
+      memset(e->data, 0, sizeof e->data);
     }
   }
 
@@ -91,6 +181,119 @@ struct ContextTable {
     for (const auto& e : entries)
       if (e.used && !memcmp(e.id, id, 16)) return e.authenticated;
     return false;
+  }
+
+  void set_data(const uint8_t id[16], uint32_t type, const uint8_t* bytes, uint32_t len) {
+    if (!id) return;
+    Entry* e = find(id);
+    if (!e) {
+      if (len == 0) return;
+      create(id);
+      e = find(id);
+    }
+    e->seq = ++next_seq;
+    if (len == 0) {
+      for (auto& item : e->data) {
+        if (item.used && item.type == type) {
+          memset(&item, 0, sizeof item);
+          return;
+        }
+      }
+      return;
+    }
+    if (len > kMaxDataLen || !bytes) return;
+    DataItem* slot = nullptr;
+    for (auto& item : e->data) {
+      if (item.used && item.type == type) {
+        slot = &item;
+        break;
+      }
+      if (!slot && !item.used) slot = &item;
+    }
+    if (!slot) slot = &e->data[0];
+    slot->used = true;
+    slot->type = type;
+    slot->len = len;
+    memset(slot->bytes, 0, sizeof slot->bytes);
+    memcpy(slot->bytes, bytes, len);
+  }
+
+  LookupResult get_data(const uint8_t id[16], uint32_t type, uint8_t* out_buf, size_t out_cap,
+                        uint32_t& out_len) const {
+    out_len = 0;
+    if (!id) return LookupResult::kNotFound;
+    for (const auto& e : entries) {
+      if (!e.used || memcmp(e.id, id, 16) != 0) continue;
+      for (const auto& item : e.data) {
+        if (!item.used || item.type != type) continue;
+        out_len = item.len;
+        if (out_cap < item.len) return LookupResult::kNoSpace;
+        if (item.len > 0 && out_buf) memcpy(out_buf, item.bytes, item.len);
+        return LookupResult::kFound;
+      }
+      return LookupResult::kNotFound;
+    }
+    return LookupResult::kNotFound;
+  }
+
+  void copy_data(const uint8_t src_id[16], const uint8_t dst_id[16], uint32_t type) {
+    if (!src_id || !dst_id) return;
+    for (const auto& e : entries) {
+      if (!e.used || memcmp(e.id, src_id, 16) != 0) continue;
+      for (const auto& item : e.data) {
+        if (!item.used || item.type != type) continue;
+        uint8_t tmp[kMaxDataLen];
+        const uint32_t len = item.len;
+        memcpy(tmp, item.bytes, len);
+        set_data(dst_id, type, tmp, len);
+        return;
+      }
+      return;
+    }
+  }
+
+  void set_env(uint32_t var_id, const uint8_t* bytes, uint32_t len) {
+    if (len == 0) {
+      for (auto& item : env) {
+        if (item.used && item.var_id == var_id) {
+          memset(&item, 0, sizeof item);
+          return;
+        }
+      }
+      return;
+    }
+    if (len > kMaxEnvLen || !bytes) return;
+    EnvItem* slot = nullptr;
+    for (auto& item : env) {
+      if (item.used && item.var_id == var_id) {
+        slot = &item;
+        break;
+      }
+      if (!item.used) {
+        slot = &item;
+        break;
+      }
+      if (!slot || item.seq < slot->seq) slot = &item;
+    }
+    slot->used = true;
+    slot->var_id = var_id;
+    slot->len = len;
+    slot->seq = ++next_seq;
+    memset(slot->bytes, 0, sizeof slot->bytes);
+    memcpy(slot->bytes, bytes, len);
+  }
+
+  LookupResult get_env(uint32_t var_id, uint8_t* out_buf, size_t out_cap,
+                       uint32_t& out_len) const {
+    out_len = 0;
+    for (const auto& item : env) {
+      if (!item.used || item.var_id != var_id) continue;
+      out_len = item.len;
+      if (out_cap < item.len) return LookupResult::kNoSpace;
+      if (item.len > 0 && out_buf) memcpy(out_buf, item.bytes, item.len);
+      return LookupResult::kFound;
+    }
+    return LookupResult::kNotFound;
   }
 
  private:

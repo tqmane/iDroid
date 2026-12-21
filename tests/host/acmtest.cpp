@@ -136,6 +136,108 @@ int main() {
   uint8_t newest[16] = {};
   newest[0] = static_cast<uint8_t>(idroid::acm::ContextTable::kCapacity + 3);
   check(table.is_authenticated(newest), "context table evicts oldest slot on overflow");
+
+  // Parsers & storage for 0x04, 0x16, 0x19, 0x28, 0x29, 0x2c, 0x35.
+  check(idroid::acm::kServerVersion == 2, "getServerVersion reports protocol version 2");
+  const uint8_t id_src[16] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+  const uint8_t id_dst[16] = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45};
+  const uint8_t payload[5] = {0xde, 0xad, 0xbe, 0xef, 0x42};
+  std::vector<uint8_t> set_req = {'D', 'R', 'C', 'S', 0x28, 0, 0, 2};
+  set_req.insert(set_req.end(), id_src, id_src + 16);
+  add(set_req, 77);
+  add(set_req, sizeof payload);
+  set_req.insert(set_req.end(), payload, payload + sizeof payload);
+  set_req.resize(set_req.size() + 8);  // trailing parameter metadata
+  const uint8_t* p_ctx = nullptr;
+  const uint8_t* p_data = nullptr;
+  uint32_t p_type = 0, p_len = 0;
+  check(idroid::acm::parse_set_data(set_req.data(), set_req.size(), p_ctx, p_type, p_data, p_len) &&
+            !memcmp(p_ctx, id_src, 16) && p_type == 77 && p_len == sizeof payload &&
+            !memcmp(p_data, payload, sizeof payload),
+        "parse_set_data parses header, context, type, len, and trailing bytes");
+  check(!idroid::acm::parse_set_data(set_req.data(), 31, p_ctx, p_type, p_data, p_len),
+        "parse_set_data rejects truncated header");
+  check(!idroid::acm::parse_set_data(set_req.data(), 32 + 4, p_ctx, p_type, p_data, p_len),
+        "parse_set_data rejects truncated payload");
+
+  table.create(id_src);
+  table.set_data(id_src, 77, payload, sizeof payload);
+  uint8_t out_buf[16] = {};
+  uint32_t out_len = 0;
+  check(table.get_data(id_src, 77, out_buf, 4, out_len) == idroid::acm::LookupResult::kNoSpace &&
+            out_len == sizeof payload,
+        "get_data reports kNoSpace when buffer is too small");
+  check(table.get_data(id_src, 77, out_buf, sizeof out_buf, out_len) ==
+                idroid::acm::LookupResult::kFound &&
+            out_len == sizeof payload && !memcmp(out_buf, payload, sizeof payload),
+        "get_data returns stored bytes");
+
+  std::vector<uint8_t> get_req = {'D', 'R', 'C', 'S', 0x29, 0, 0, 2};
+  get_req.insert(get_req.end(), id_src, id_src + 16);
+  add(get_req, 77);
+  check(idroid::acm::parse_context_type(get_req.data(), get_req.size(), p_ctx, p_type) &&
+            !memcmp(p_ctx, id_src, 16) && p_type == 77,
+        "parse_context_type parses 0x29/0x04 requests");
+  check(!idroid::acm::parse_context_type(get_req.data(), 27, p_ctx, p_type),
+        "parse_context_type rejects truncated request");
+
+  std::vector<uint8_t> copy_req = {'D', 'R', 'C', 'S', 0x35, 0, 0, 2};
+  add(copy_req, 1);
+  copy_req.insert(copy_req.end(), id_src, id_src + 16);
+  copy_req.insert(copy_req.end(), id_dst, id_dst + 16);
+  add(copy_req, 77);
+  add(copy_req, 0);
+  const uint8_t* p_src = nullptr;
+  const uint8_t* p_dst = nullptr;
+  check(idroid::acm::parse_copy_data(copy_req.data(), copy_req.size(), p_src, p_dst, p_type) &&
+            !memcmp(p_src, id_src, 16) && !memcmp(p_dst, id_dst, 16) && p_type == 77,
+        "parse_copy_data parses src, dst, and type");
+  check(!idroid::acm::parse_copy_data(copy_req.data(), 51, p_src, p_dst, p_type),
+        "parse_copy_data rejects truncated request");
+  table.copy_data(id_src, id_dst, 77);
+  memset(out_buf, 0, sizeof out_buf);
+  check(table.get_data(id_dst, 77, out_buf, sizeof out_buf, out_len) ==
+                idroid::acm::LookupResult::kFound &&
+            out_len == sizeof payload && !memcmp(out_buf, payload, sizeof payload),
+        "copy_data duplicates item to destination context");
+  table.set_data(id_dst, 77, nullptr, 0);
+  check(table.get_data(id_dst, 77, out_buf, sizeof out_buf, out_len) ==
+            idroid::acm::LookupResult::kNotFound,
+        "set_data with zero length deletes item");
+
+  // Environment variable 0x2c / 0x19.
+  const uint8_t env_val[4] = {1, 2, 3, 4};
+  std::vector<uint8_t> env_set = {'D', 'R', 'C', 'S', 0x2c, 0, 0, 2};
+  add(env_set, 42);
+  add(env_set, 2);
+  add(env_set, sizeof env_val);
+  env_set.resize(52, 0);
+  env_set.insert(env_set.end(), env_val, env_val + sizeof env_val);
+  uint32_t var_id = 0;
+  check(idroid::acm::parse_set_env(env_set.data(), env_set.size(), var_id, p_data, p_len) &&
+            var_id == 42 && p_len == sizeof env_val && !memcmp(p_data, env_val, sizeof env_val),
+        "parse_set_env parses var_id, len, and data");
+  check(!idroid::acm::parse_set_env(env_set.data(), 51, var_id, p_data, p_len),
+        "parse_set_env rejects truncated header");
+  check(!idroid::acm::parse_set_env(env_set.data(), 54, var_id, p_data, p_len),
+        "parse_set_env rejects truncated payload");
+  uint32_t parsed_var = 0;
+  const auto env_get = env_var(42);
+  check(idroid::acm::parse_env_id(env_get.data(), env_get.size(), parsed_var) && parsed_var == 42,
+        "parse_env_id reads var_id");
+  check(!idroid::acm::parse_env_id(env_get.data(), 11, parsed_var),
+        "parse_env_id rejects truncated request");
+  table.set_env(42, env_val, sizeof env_val);
+  memset(out_buf, 0, sizeof out_buf);
+  check(table.get_env(42, out_buf, 2, out_len) == idroid::acm::LookupResult::kNoSpace &&
+            out_len == sizeof env_val,
+        "get_env reports kNoSpace when buffer is too small");
+  check(table.get_env(42, out_buf, sizeof out_buf, out_len) == idroid::acm::LookupResult::kFound &&
+            out_len == sizeof env_val && !memcmp(out_buf, env_val, sizeof env_val),
+        "get_env returns stored bytes");
+  table.set_env(42, nullptr, 0);
+  check(table.get_env(42, out_buf, sizeof out_buf, out_len) == idroid::acm::LookupResult::kNotFound,
+        "set_env with zero length removes env variable");
   if (failures) {
     fprintf(stderr, "acmtest: %d failed\n", failures);
     return 1;
