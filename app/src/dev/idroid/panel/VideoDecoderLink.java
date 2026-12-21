@@ -187,7 +187,7 @@ final class VideoDecoderLink implements Closeable {
             // client should take over from the guest's existing decoder factory.
             socket.getOutputStream().write(available);
             if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
-            DataInputStream in = new DataInputStream(socket.getInputStream());
+            DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
             int magic = in.readInt();
             if (magic != AvcProtocol.AERIAL_REQUEST) {
                 new Session().run(socket, in, magic, null);
@@ -542,16 +542,22 @@ final class VideoDecoderLink implements Closeable {
             ByteBuffer y = origin(p[0], crop.left, crop.top);
             ByteBuffer u = origin(p[1], crop.left / 2, crop.top / 2);
             ByteBuffer v = origin(p[2], crop.left / 2, crop.top / 2);
+            boolean nativePlanes = DisplayLink.LOADED && frames.width == stream.width
+                    && y.isDirect() && u.isDirect() && v.isDirect();
             if (p010) {
                 if (p[0].getPixelStride() != 2 || p[1].getPixelStride() != 4 || p[2].getPixelStride() != 4)
                     throw new IOException("Bad P010 pixel strides");
+                if (nativePlanes) {
+                    frames.write(out, tag, y, u, v, p, fullRange);
+                    return true;
+                }
                 if (pixels == null) pixels = new byte[stream.width * stream.height * 3];
                 stream.packP010(pixels, y, p[0].getRowStride(), u, p[1].getRowStride(), v, p[2].getRowStride());
                 return false;
             }
             boolean nv12 = semiPlanar && p[0].getPixelStride() == 1
                     && CameraYuv.isInterleavedNv12(u, p[1].getRowStride(), p[1].getPixelStride(),
-                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height);
+                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height, DisplayLink.LOADED);
             // Send tight, video-range NV12 directly before releasing the Image.
             // The Cb view can end one byte before the last interleaved Cr.
             int row = stream.width, luma = row * stream.height, chroma = luma / 2;
@@ -562,6 +568,10 @@ final class VideoDecoderLink implements Closeable {
                 u.limit(u.position() + chroma - 1);
                 v.limit(v.position() + chroma - 1);
                 frames.write(out, tag, y, u, v);
+                return true;
+            }
+            if (nv12 && nativePlanes) {
+                frames.write(out, tag, y, u, v, p, fullRange);
                 return true;
             }
             if (pixels == null) pixels = new byte[luma + chroma];

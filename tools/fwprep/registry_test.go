@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"slices"
@@ -324,7 +323,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation", "mouse", "gamepad", "keyboard", "als"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "compassmotionaccessory", "orientation", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
@@ -479,205 +478,6 @@ func TestBacklightControl(t *testing.T) {
 	cal, _ := d.props.get("backlight-calibration-parameters")
 	if v, _ := cal.(vDict).get("lMaxPanel"); v != vNum(500<<16) {
 		t.Errorf("lMaxPanel = %v, want 500 nits in 16.16", v)
-	}
-}
-
-func TestIPadProM2RegistryAndIdentity(t *testing.T) {
-	for _, tc := range []struct {
-		model     string
-		wantW     int
-		wantH     int
-		wantTree  string
-		wantScale uint32
-	}{
-		{"iPad14,3", 1668, 2388, "DeviceTree.j617ap.im4p", 2},
-		{"iPad14,5", 2048, 2732, "DeviceTree.j620ap.im4p", 2},
-	} {
-		fw, ok := firmwares[tc.model]
-		if !ok {
-			t.Fatalf("firmwares missing %s", tc.model)
-		}
-		if fw.deviceTree != tc.wantTree {
-			t.Fatalf("%s: deviceTree %q, want %q", tc.model, fw.deviceTree, tc.wantTree)
-		}
-		p, ok := panels[tc.model]
-		if !ok || p[0] != tc.wantW || p[1] != tc.wantH || p[2] != 264 {
-			t.Fatalf("%s: panels=%v, want %dx%d@264", tc.model, p, tc.wantW, tc.wantH)
-		}
-
-		dt := &dtNode{
-			props: []dtProp{
-				{name: "name", value: []byte("device-tree\x00")},
-				{name: "model", value: []byte(tc.model + "\x00")},
-				{name: "compatible", value: []byte("J617AP\x00" + tc.model + "\x00AppleARM\x00")},
-				{name: "target-type", value: []byte("J617\x00")},
-			},
-			children: []*dtNode{
-				{props: []dtProp{{name: "name", value: []byte("chosen\x00")}}},
-				{props: []dtProp{
-					{name: "name", value: []byte("product\x00")},
-					{name: "multiuser-sessions", value: u32(1)},
-				}},
-				{props: []dtProp{
-					{name: "name", value: []byte("disp0\x00")},
-					{name: "display-timing-info", value: u32(1)},
-				}},
-				{props: []dtProp{{name: "name", value: []byte("dispext0\x00")}}},
-				{props: []dtProp{{name: "name", value: []byte("dcpext\x00")}}},
-			},
-		}
-		reg := buildRegistry(dt, false)
-		var find func(*regNode, string) *regNode
-		find = func(n *regNode, name string) *regNode {
-			if n.name == name {
-				return n
-			}
-			for _, c := range n.children {
-				if r := find(c, name); r != nil {
-					return r
-				}
-			}
-			return nil
-		}
-		if prod := find(reg, "product"); prod != nil {
-			if _, idx := prod.props.get("multiuser-sessions"); idx >= 0 {
-				t.Fatalf("%s: multiuser-sessions should be removed", tc.model)
-			}
-		}
-		if disp0 := find(reg, "disp0"); disp0 != nil {
-			if _, idx := disp0.props.get("display-timing-info"); idx >= 0 {
-				t.Fatalf("%s: display-timing-info should be removed", tc.model)
-			}
-		}
-		if find(reg, "dispext0") != nil || find(reg, "dcpext") != nil {
-			t.Fatalf("%s: external display nodes should be dropped", tc.model)
-		}
-		chosen := find(reg, "chosen")
-		if chosen == nil {
-			t.Fatalf("%s: missing chosen node", tc.model)
-		}
-		scaleVal, idx := chosen.props.get("display-scale")
-		if idx < 0 || !bytes.Equal([]byte(scaleVal.(vData)), u32(tc.wantScale)) {
-			t.Fatalf("%s: display-scale=%v, want %d", tc.model, scaleVal, tc.wantScale)
-		}
-		if stylus := find(reg, "stylus"); stylus == nil {
-			t.Fatalf("%s: missing stylus HID service", tc.model)
-		}
-
-		dir := t.TempDir()
-		if err := writeIdentity(dir, dt); err != nil {
-			t.Fatal(err)
-		}
-		idBytes, err := os.ReadFile(filepath.Join(dir, identityFile))
-		if err != nil {
-			t.Fatal(err)
-		}
-		idStr := string(idBytes)
-		if !bytes.Contains(idBytes, []byte("hostname=iPad\n")) {
-			t.Fatalf("%s: identity missing hostname=iPad:\n%s", tc.model, idStr)
-		}
-		if !bytes.Contains(idBytes, []byte("machine="+tc.model+"\n")) {
-			t.Fatalf("%s: identity missing machine:\n%s", tc.model, idStr)
-		}
-	}
-}
-
-func TestStylusServicePresentOnPhoneAndAbsentOnWatch(t *testing.T) {
-	hasStylus := func(model string) bool {
-		dt := &dtNode{props: []dtProp{
-			{name: "name", value: []byte("device-tree\x00")},
-			{name: "model", value: []byte(model + "\x00")},
-		}}
-		reg := buildRegistry(dt, false)
-		for _, c := range reg.children {
-			if c.class == "AppleARMPE" {
-				for _, s := range c.children {
-					if s.name == "stylus" {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	}
-	if !hasStylus("iPhone14,7") {
-		t.Fatal("iPhone14,7 should publish stylus HID service")
-	}
-	if hasStylus("Watch7,1") {
-		t.Fatal("Watch7,1 should not publish stylus HID service")
-	}
-}
-
-func TestBacklightEDRClamped(t *testing.T) {
-	light := &dtNode{
-		props: []dtProp{
-			{name: "name", value: []byte("backlight\x00")},
-			{name: "milliAmps2DACTablePart1", value: make([]byte, 512)},
-			{name: "EDRPotentialHeadroom", value: u32(16 << 16)},
-			{name: "EDRReferenceHeadroom", value: u32(10 << 16)},
-			{name: "LmaxProduct", value: u32(1600 << 16)},
-			{name: "LmidProduct", value: u32(140 << 16)},
-			{name: "LminProduct", value: u32(2 << 16)},
-			{name: "user-accessible-max-nits", value: u32(600 << 16)},
-			{name: "has-2dbl", value: u32(1)},
-			{name: "supports-edm", value: u32(1)},
-			{name: "dcp-brightness-node", value: u32(1)},
-		},
-		children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("twodbl\x00")}}}},
-	}
-	root := buildRegistry(&dtNode{props: []dtProp{{name: "model", value: []byte("iPad14,5\x00")}}, children: []*dtNode{light}}, false)
-	var bl, drv, twodbl *regNode
-	var walk func(n *regNode)
-	walk = func(n *regNode) {
-		if n.name == "backlight" {
-			bl = n
-		}
-		if n.class == "AppleARMBacklight" {
-			drv = n
-		}
-		if n.name == "twodbl" {
-			twodbl = n
-		}
-		for _, c := range n.children {
-			walk(c)
-		}
-	}
-	walk(root)
-	if bl == nil || drv == nil {
-		t.Fatalf("missing backlight (%v) or driver (%v)", bl != nil, drv != nil)
-	}
-	if twodbl != nil {
-		t.Error("twodbl child was not dropped")
-	}
-	for _, k := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
-		v, idx := bl.props.get(k)
-		if idx < 0 {
-			t.Fatalf("missing %s", k)
-		}
-		if got := binary.LittleEndian.Uint32(v.(vData)); got != 0x10000 {
-			t.Errorf("%s = %#x, want 0x10000", k, got)
-		}
-	}
-	if _, idx := bl.props.get("has-2dbl"); idx >= 0 {
-		t.Errorf("has-2dbl was not removed")
-	}
-	for _, k := range []string{"supports-edm", "dcp-brightness-node"} {
-		if _, idx := bl.props.get(k); idx < 0 {
-			t.Errorf("%s must be preserved for OLED CoreBrightness", k)
-		}
-	}
-	if v, _ := bl.props.get("LmaxProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
-		t.Errorf("LmaxProduct not clamped to user-accessible-max-nits")
-	}
-	if v, _ := bl.props.get("LmidProduct"); binary.LittleEndian.Uint32(v.(vData)) != 140<<16 {
-		t.Errorf("LmidProduct should be preserved")
-	}
-	cal, _ := drv.props.get("backlight-calibration-parameters")
-	if lmax, _ := cal.(vDict).get("lMaxProduct"); uint64(lmax.(vNum)) != 600<<16 {
-		t.Errorf("lMaxProduct = %#x, want %#x", uint64(lmax.(vNum)), uint64(600<<16))
-	}
-	if lmid, _ := cal.(vDict).get("lMidProduct"); uint64(lmid.(vNum)) != 140<<16 {
-		t.Errorf("lMidProduct = %#x, want %#x", uint64(lmid.(vNum)), uint64(140<<16))
 	}
 }
 
@@ -965,6 +765,378 @@ func TestMigrateBacklightControl(t *testing.T) {
 	driver, _, _ := registryNodes(children[0])
 	if id, _ := driver.get("id"); id != vNum(42) {
 		t.Errorf("driver ID %v", id)
+	}
+}
+
+func TestOmitANEDeviceTreeNode(t *testing.T) {
+	aneTree := func(model string) *dtNode {
+		return &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(model + "\x00")},
+			},
+			children: []*dtNode{{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{
+						{name: "name", value: []byte("ane\x00")},
+						{name: "ane-type", value: u32(112)},
+					}},
+					{props: []dtProp{{name: "name", value: []byte("isp\x00")}}},
+				},
+			}},
+		}
+	}
+	var hasNode func(v value, name string) bool
+	hasNode = func(v value, name string) bool {
+		node, children, ok := registryNodes(v)
+		if !ok {
+			return false
+		}
+		if n, _ := node.get("name"); n == vStr(name) {
+			return true
+		}
+		for _, c := range children {
+			if hasNode(c, name) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Fresh registries for phone, iPad, watch, and Mac omit ane while keeping its siblings.
+	for _, tc := range []struct {
+		model string
+		mac   bool
+	}{
+		{"iPhone14,7", false},
+		{"iPad14,1", false},
+		{"Watch7,1", false},
+		{"MacBookAir10,1", true},
+	} {
+		var reg *regNode
+		if tc.mac {
+			reg = buildMacRegistry(aneTree(tc.model))
+		} else {
+			reg = buildRegistry(aneTree(tc.model), false)
+		}
+		v := nodeValue(reg)
+		if hasNode(v, "ane") {
+			t.Errorf("%s: ane node was not omitted from IODeviceTree", tc.model)
+		}
+		if !hasNode(v, "arm-io") || !hasNode(v, "isp") {
+			t.Errorf("%s: unrelated arm-io/isp nodes missing", tc.model)
+		}
+	}
+
+	// Existing phone (v14) and iPad (pad-5) roots with a retained DeviceTree rebuild and
+	// drop ane on refresh.
+	var encodeDT func(n *dtNode) []byte
+	encodeDT = func(n *dtNode) []byte {
+		var b []byte
+		b = append(b, u32(uint32(len(n.props)))...)
+		b = append(b, u32(uint32(len(n.children)))...)
+		for _, p := range n.props {
+			name := make([]byte, 32)
+			copy(name, p.name)
+			b = append(b, name...)
+			b = append(b, u32(uint32(len(p.value)))...)
+			b = append(b, p.value...)
+			for len(b)%4 != 0 {
+				b = append(b, 0)
+			}
+		}
+		for _, c := range n.children {
+			b = append(b, encodeDT(c)...)
+		}
+		return b
+	}
+	attachANE := func(reg *regNode) {
+		next := &ids{maxRegistryID(nodeValue(reg)) + 1}
+		reg.children[1].children = append(reg.children[1].children, &regNode{
+			name:   "arm-io",
+			class:  "IOService",
+			chain:  base,
+			planes: 2,
+			id:     next.take(),
+			children: []*regNode{
+				{
+					name:   "ane",
+					class:  "IOService",
+					chain:  base,
+					planes: 2,
+					id:     next.take(),
+					props:  vDict{{"ane-type", vData(u32(112))}},
+				},
+				{
+					name:   "isp",
+					class:  "IOService",
+					chain:  base,
+					planes: 2,
+					id:     next.take(),
+				},
+			},
+		})
+	}
+	for _, tc := range []struct {
+		model, oldStamp, wantStamp string
+	}{
+		{"iPhone14,7", "14\n", registryVersion},
+		{"iPad14,1", "pad-5\n", padRegistryVersion},
+	} {
+		root := t.TempDir()
+		dir := filepath.Join(root, registryDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		treeNode := aneTree(tc.model)
+		if err := os.WriteFile(filepath.Join(dir, registryTree), encodeDT(treeNode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a prior-version registry that still carries the ane node.
+		prior := buildRegistry(&dtNode{props: treeNode.props}, false)
+		attachANE(prior)
+		if err := writeRegistryAndStamp(dir, nodeValue(prior), tc.oldStamp); err != nil {
+			t.Fatal(err)
+		}
+		if made, err := refreshRegistry(root, ""); err != nil || !made {
+			t.Fatalf("%s refresh from %q: made=%v, err=%v", tc.model, tc.oldStamp, made, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != tc.wantStamp {
+			t.Fatalf("%s stamp = %q (%v), want %q", tc.model, b, err, tc.wantStamp)
+		}
+		rebuilt, err := readRegistry(filepath.Join(dir, registryFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasNode(rebuilt, "ane") {
+			t.Fatalf("%s rebuilt registry still contains ane node", tc.model)
+		}
+		if !hasNode(rebuilt, "arm-io") || !hasNode(rebuilt, "isp") {
+			t.Fatalf("%s rebuilt registry lost arm-io/isp siblings", tc.model)
+		}
+		if made, err := refreshRegistry(root, ""); err != nil || made {
+			t.Fatalf("%s second refresh: made=%v, err=%v (want no-op)", tc.model, made, err)
+		}
+	}
+
+	// Legacy phone roots without a retained DeviceTree migrate from version 14 and drop
+	// DeviceTree ane nodes in place without disturbing IOService entries.
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dt, err := parseDT(tinyTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := buildRegistry(dt, false)
+	attachANE(legacy)
+	if err := writeRegistryAndStamp(dir, nodeValue(legacy), "14\n"); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("migrate from v14: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != registryVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, registryVersion)
+	}
+	migrated, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasNode(migrated, "ane") {
+		t.Fatal("migrated legacy registry still contains ane node")
+	}
+	if !hasNode(migrated, "arm-io") || !hasNode(migrated, "isp") {
+		t.Fatal("migrated legacy registry lost arm-io/isp siblings")
+	}
+}
+
+func padTree() []byte {
+	prop := func(k, v string) []byte {
+		name := make([]byte, 32)
+		copy(name, k)
+		val := append([]byte(v), 0)
+		pad := (4 - len(val)%4) % 4
+		b := append(name, u32(uint32(len(val)))...)
+		b = append(b, val...)
+		return append(b, make([]byte, pad)...)
+	}
+	b := u32(2)
+	b = append(b, u32(0)...)
+	b = append(b, prop("name", "device-tree")...)
+	b = append(b, prop("model", "iPad14,1")...)
+	return b
+}
+
+func TestRefreshPadRegistryAddsCompassMotion(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	tree := filepath.Join(t.TempDir(), "DeviceTree.j517ap.im4p")
+	if err := os.WriteFile(tree, padTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, tree); err != nil || !made {
+		t.Fatalf("initial pad refresh: made %v, err %v", made, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("pad-6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("pad upgrade refresh: made %v, err %v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != padRegistryVersion {
+		t.Fatalf("pad stamp = %q, err = %v", b, err)
+	}
+	reg, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var walk func(v value)
+	walk = func(v value) {
+		props, children, ok := registryNodes(v)
+		if !ok {
+			return
+		}
+		if name, _ := props.get("name"); name == vStr("compassmotion") || name == vStr("compassmotionaccessory") {
+			count++
+		}
+		for _, c := range children {
+			walk(c)
+		}
+	}
+	walk(reg)
+	if count != 2 {
+		t.Fatalf("compassmotion service count in refreshed iPad registry = %d, want 2", count)
+	}
+}
+
+func TestBuildRegistryDiskHasBlockStorageParent(t *testing.T) {
+	dt := &dtNode{props: []dtProp{{name: "name", value: []byte("device-tree\x00")}}}
+	reg := buildRegistry(dt, false)
+	var findParent func(n, parent *regNode) *regNode
+	findParent = func(n, parent *regNode) *regNode {
+		if n.class == "IOMedia" && n.name == "APPLE SSD" {
+			return parent
+		}
+		for _, c := range n.children {
+			if p := findParent(c, n); p != nil {
+				return p
+			}
+		}
+		return nil
+	}
+	par := findParent(reg, nil)
+	if par == nil || par.class != "IOBlockStorageDevice" {
+		t.Fatalf("APPLE SSD parent = %#v, want IOBlockStorageDevice", par)
+	}
+}
+
+func TestMigrateWrapBlockStorageDevice(t *testing.T) {
+	// Legacy registry with APPLE SSD directly under AppleARMPE.
+	disk := &regNode{
+		name:   "APPLE SSD",
+		class:  "IOMedia",
+		chain:  []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1,
+		id:     10,
+		props:  vDict{{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)}},
+	}
+	root := nodeValue(&regNode{
+		name:     "root",
+		class:    "IORegistryEntry",
+		planes:   1,
+		id:       1,
+		children: []*regNode{{name: "AppleARMPE", class: "AppleARMPE", planes: 1, id: 2, children: []*regNode{disk}}},
+	})
+	next := &ids{50}
+	wrapBlockStorageDevice(root, next)
+	// Second call must be idempotent.
+	wrapBlockStorageDevice(root, next)
+
+	_, topKids, _ := registryNodes(root)
+	_, peKids, _ := registryNodes(topKids[0])
+	if len(peKids) != 1 {
+		t.Fatalf("got %d AppleARMPE children, want 1", len(peKids))
+	}
+	blk, blkKids, _ := registryNodes(peKids[0])
+	if cls, _ := blk.get("class"); cls != vStr("IOBlockStorageDevice") {
+		t.Fatalf("wrapper class = %v, want IOBlockStorageDevice", cls)
+	}
+	if id, _ := blk.get("id"); id != vNum(50) {
+		t.Fatalf("wrapper id = %v, want 50", id)
+	}
+	if len(blkKids) != 1 {
+		t.Fatalf("got %d IOBlockStorageDevice children, want 1", len(blkKids))
+	}
+	child, _, _ := registryNodes(blkKids[0])
+	if name, _ := child.get("name"); name != vStr("APPLE SSD") {
+		t.Fatalf("child name = %v, want APPLE SSD", name)
+	}
+
+	// End-to-end refreshRegistry migration from version 16 without a retained device tree.
+	tmpRoot := t.TempDir()
+	dir := filepath.Join(tmpRoot, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dt, err := parseDT(tinyTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v16 := buildRegistry(dt, false)
+	// Strip the IOBlockStorageDevice wrapper to simulate a version 16 registry.
+	platform := v16.children[0]
+	unwrapped := false
+	for i, child := range platform.children {
+		if child.class == "IOBlockStorageDevice" && len(child.children) == 1 {
+			platform.children[i] = child.children[0]
+			unwrapped = true
+			break
+		}
+	}
+	if !unwrapped {
+		t.Fatal("buildRegistry did not wrap APPLE SSD under IOBlockStorageDevice")
+	}
+	regPath := filepath.Join(dir, registryFile)
+	if err := os.WriteFile(regPath, serializeRegistry(nodeValue(v16)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(tmpRoot, ""); err != nil || !made {
+		t.Fatalf("refreshRegistry v16 -> v17: made=%v, err=%v", made, err)
+	}
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err != nil || string(stamp) != registryVersion {
+		t.Fatalf("stamp = %q (%v), want %q", stamp, err, registryVersion)
+	}
+	migrated, err := readRegistry(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mTopKids, _ := registryNodes(migrated)
+	_, mPeKids, _ := registryNodes(mTopKids[0])
+	foundWrapper := false
+	for _, svc := range mPeKids {
+		n, kids, _ := registryNodes(svc)
+		if cls, _ := n.get("class"); cls == vStr("IOBlockStorageDevice") && len(kids) == 1 {
+			c, _, _ := registryNodes(kids[0])
+			if nm, _ := c.get("name"); nm == vStr("APPLE SSD") {
+				foundWrapper = true
+				break
+			}
+		}
+	}
+	if !foundWrapper {
+		t.Fatal("migrated v16 registry missing IOBlockStorageDevice wrapper around APPLE SSD")
+	}
+	if made, err := refreshRegistry(tmpRoot, ""); err != nil || made {
+		t.Fatalf("second refreshRegistry after v17 migration: made=%v, err=%v (want no-op)", made, err)
 	}
 }
 

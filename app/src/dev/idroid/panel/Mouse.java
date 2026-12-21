@@ -35,7 +35,8 @@ final class Mouse {
         if (Build.VERSION.SDK_INT >= 29 && e.getClassification() != 0) return false;
         InputDevice d = e.getDevice();
         if (d != null && d.supportsSource(InputDevice.SOURCE_TOUCHPAD)) return false;
-        return MouseState.mouseEventSource(e.getSource());
+        return MouseState.mouseEventSource(e.getSource())
+                && (e.getPointerCount() <= 0 || MouseState.mouseTool(e.getToolType(0)));
     }
 
     /** Do not sum a batch. Each hardware sample has its own time and axes, including
