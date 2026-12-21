@@ -99,6 +99,7 @@
 
 #include "gpu_link.h"
 
+#include "block_pool.hpp"
 #include "control_wait.hpp"
 #include "display_events.hpp"
 #include "display_out.hpp"
@@ -368,6 +369,7 @@ struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
+  bool compositor = false;  // WindowServer / backboardd: allowed into the tail reserve
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -510,7 +512,7 @@ class Host {
       return false;
     }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
-    free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    block_pool_.init(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end, kPage);
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
@@ -1535,6 +1537,7 @@ class Host {
   Client* new_client(int peer) {
     auto c = std::make_unique<Client>();
     c->name = peer_name(peer);
+    c->compositor = BlockPool::is_compositor_peer(c->name);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -1646,18 +1649,8 @@ class Host {
 
   // ---- blocks (blocks_lock_ held) ----------------------------------------------------------
 
-  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset) {
-    for (auto it = free_.begin(); it != free_.end(); ++it) {
-      const uint64_t at = (it->first + align - 1) & ~(align - 1);
-      if (at < it->first || at - it->first > it->second || it->second - (at - it->first) < bytes) continue;
-      const uint64_t lo = it->first, len = it->second;
-      free_.erase(it);
-      if (at > lo) free_[lo] = at - lo;
-      if (lo + len > at + bytes) free_[at + bytes] = lo + len - (at + bytes);
-      *offset = at;
-      return true;
-    }
-    return false;
+  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset, bool privileged = false) {
+    return block_pool_.take(bytes, align, offset, privileged);
   }
 
   // Reclaim detached pages before taking blocks_lock_ so madvise/memset never stalls
@@ -1684,19 +1677,7 @@ class Host {
 
   // Returns an already-zeroed block to free_ (blocks_lock_ held).
   void give_block(uint64_t offset, uint64_t bytes) {
-    auto next = free_.lower_bound(offset);
-    if (next != free_.end() && next->first == offset + bytes) {
-      bytes += next->second;
-      next = free_.erase(next);
-    }
-    if (next != free_.begin()) {
-      auto prev = std::prev(next);
-      if (prev->first + prev->second == offset) {
-        prev->second += bytes;
-        return;
-      }
-    }
-    free_[offset] = bytes;
+    block_pool_.give(offset, bytes);
   }
 
   // Whether [offset, offset + length) lies in one of the client's blocks (lock_ held).
@@ -1897,13 +1878,14 @@ class Host {
             {
               std::lock_guard<std::mutex> hold(lock_);
               if (!c.has_context) return kIOReturnBadArgument;
-              if (take_block(bytes, align, &offset)) {
+              if (take_block(bytes, align, &offset, c.compositor)) {
                 c.blocks[offset] = bytes;
                 break;
               }
             }
             if (reclaiming_ == 0) {
-              say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
+              say("context %u (%s): no room for a block of %llu bytes%s", c.context, c.name.c_str(),
+                  (unsigned long long)bytes, c.compositor ? "" : " (general pool)");
               return kIOReturnNoMemory;
             }
             blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
@@ -3125,7 +3107,11 @@ class Host {
           std::lock(hold, blocks);
           if (surfaces_.count(surface)) continue;
         }
-        if (take_block(kSurfaceTaken, kPage, &offset)) break;
+        // Keep small surface metadata blocks out of the compositor tail reserve unless
+        // the general pool is completely exhausted.
+        if (take_block(kSurfaceTaken, kPage, &offset, false) ||
+            take_block(kSurfaceTaken, kPage, &offset, true))
+          break;
         if (reclaiming_ == 0) return kIOReturnNoResources;
         hold.unlock();
         blocks_changed_.wait_for(blocks, std::chrono::milliseconds(200));
@@ -3555,7 +3541,7 @@ class Host {
     uint32_t context;
     {
       std::unique_lock<std::mutex> blocks(blocks_lock_);
-      while (!take_block(kDisplayBlock, kPage, &offset)) {
+      while (!take_block(kDisplayBlock, kPage, &offset, true)) {
         if (reclaiming_ == 0) {
           say("the display: no room for its queue's rings");
           return false;
@@ -3963,7 +3949,7 @@ class Host {
   std::mutex blocks_lock_;
   std::condition_variable blocks_changed_;
   uint32_t reclaiming_ = 0;  // detached blocks currently being zeroed off blocks_lock_
-  std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
+  BlockPool block_pool_;
 
   void on_peer_gone(uint64_t watch_id) {
     std::lock_guard<std::mutex> hold(lock_);

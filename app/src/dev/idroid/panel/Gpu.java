@@ -843,7 +843,7 @@ final class Gpu {
             if (saved == null) {
                 if (prefs.contains(LEGACY_CAP_60)) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
                 Device d = Device.current(c);
-                return (d.ipad() || ((d == Device.PHONE || d.duo()) && isMidRangeSoC())) ? HZ60 : AUTO;
+                return (d.ipad() || d.duo() || (d == Device.PHONE && isMidRangeSoC())) ? HZ60 : AUTO;
             }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
