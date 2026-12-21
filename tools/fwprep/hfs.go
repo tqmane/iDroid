@@ -46,6 +46,11 @@ import (
 )
 
 func dmgCmd(args []string) error {
+	noQuarantine := false
+	if len(args) > 0 && args[0] == "-no-quarantine" {
+		noQuarantine = true
+		args = args[1:]
+	}
 	if len(args) != 2 {
 		usage()
 	}
@@ -57,9 +62,12 @@ func dmgCmd(args []string) error {
 		return err
 	}
 	defer source.Close()
-	q, err := imageQuarantine(int(source.Fd()))
-	if err != nil {
-		return err
+	var q []byte
+	if !noQuarantine {
+		q, err = imageQuarantine(int(source.Fd()))
+		if err != nil {
+			return err
+		}
 	}
 	disk, size, closer, err := openDiskImage(source)
 	if err != nil {

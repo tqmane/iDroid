@@ -4149,6 +4149,14 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 				"Label":   "com.apple.systemkeychain",
 				"Program": "/usr/sbin/systemkeychain",
 			},
+			"/System/Library/LaunchDaemons/com.apple.AssetCacheLocatorService.plist": map[string]any{
+				"Label":   "com.apple.AssetCacheLocatorService",
+				"Program": "/System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices/AssetCacheLocatorService.xpc/Contents/MacOS/AssetCacheLocatorService",
+			},
+			"/System/Library/LaunchAgents/com.apple.AssetCacheLocatorService.plist": map[string]any{
+				"Label":   "com.apple.AssetCacheLocatorService",
+				"Program": "/System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices/AssetCacheLocatorService.xpc/Contents/MacOS/AssetCacheLocatorService",
+			},
 			"/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist": map[string]any{
 				"Label":   "com.apple.SafariLaunchAgent",
 				"Program": "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/SafariLaunchAgent",
@@ -4168,7 +4176,11 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 
 	// Simulate an older mac-14 root where AssetCacheLocatorService.xpc was renamed to .disabled.
 	assetXpcDir := filepath.Join(root, "System/Library/PrivateFrameworks/AssetCacheServices.framework/Versions/A/XPCServices")
-	if err := os.MkdirAll(filepath.Join(assetXpcDir, "AssetCacheLocatorService.xpc.disabled"), 0o755); err != nil {
+	assetBinDir := filepath.Join(assetXpcDir, "AssetCacheLocatorService.xpc.disabled/Contents/MacOS")
+	if err := os.MkdirAll(assetBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetBinDir, "AssetCacheLocatorService"), []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// 1. Initial prune without App Cryptex: suhelperd, systemkeychain, and AssetCacheLocatorService
@@ -4191,6 +4203,12 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 	if lds["/System/Library/LaunchDaemons/com.apple.systemkeychain.plist"] == nil {
 		t.Fatal("systemkeychain must stay enabled on demand")
 	}
+	if lds["/System/Library/LaunchDaemons/com.apple.AssetCacheLocatorService.plist"] == nil {
+		t.Fatal("AssetCacheLocatorService LaunchDaemon was pruned before .disabled restoration")
+	}
+	if lds["/System/Library/LaunchAgents/com.apple.AssetCacheLocatorService.plist"] == nil {
+		t.Fatal("AssetCacheLocatorService LaunchAgent was pruned before .disabled restoration")
+	}
 	if lds["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] != nil {
 		t.Fatal("SafariLaunchAgent should be omitted while App Cryptex is absent")
 	}
@@ -4203,6 +4221,9 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(root, "Applications/Utilities/Terminal.app")); err != nil {
 		t.Fatalf("Terminal.app link missing in /Applications/Utilities: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(root, "Applications")); err != nil || fi.Mode().Perm() != 0o775 {
+		t.Fatalf("/Applications mode = %v (%v), want 0775", fi, err)
 	}
 
 	// 2. Simulate App Cryptex backfill: ensureMacApplicationsLinks + refreshMacLaunchd
@@ -4233,6 +4254,67 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 	}
 	if doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] == nil {
 		t.Fatal("SafariLaunchAgent was not restored after App Cryptex backfill")
+	}
+
+	// 2b. Existing Safari Dock tile pointing to the /Applications/Safari.app symlink (file-type 12)
+	// is rewritten to the real bundle directory URL even when macDockSafariStamp already exists.
+	dockPath := filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist")
+	if err := os.MkdirAll(filepath.Dir(dockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(macDockSafariStamp)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, macDockSafariStamp), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initialDock := map[string]any{
+		"mod-count": 5,
+		"persistent-apps": []any{
+			map[string]any{
+				"GUID":      1902,
+				"tile-type": "file-tile",
+				"tile-data": map[string]any{
+					"file-label":      "Safari",
+					"file-type":       12,
+					"book":            []byte("stale-bookmark"),
+					"file-mod-date":   123,
+					"parent-mod-date": 456,
+					"file-data": map[string]any{
+						"_CFURLString":     "file:///Applications/Safari.app",
+						"_CFURLStringType": 15,
+					},
+				},
+			},
+		},
+	}
+	if err := writePlist(dockPath, initialDock); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacDockDefaults(root); err != nil {
+		t.Fatal(err)
+	}
+	rawDock, err := os.ReadFile(dockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updatedDock map[string]any
+	if _, err := plist.Unmarshal(rawDock, &updatedDock); err != nil {
+		t.Fatal(err)
+	}
+	safariTD := updatedDock["persistent-apps"].([]any)[0].(map[string]any)["tile-data"].(map[string]any)
+	safariURL := safariTD["file-data"].(map[string]any)["_CFURLString"].(string)
+	wantSafariURL := "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"
+	if safariURL != wantSafariURL {
+		t.Fatalf("Safari Dock URL = %q, want %q", safariURL, wantSafariURL)
+	}
+	if ft, ok := plistInt(safariTD["file-type"]); !ok || ft != 41 {
+		t.Fatalf("Safari Dock file-type = %#v, want 41", safariTD["file-type"])
+	}
+	for _, k := range []string{"book", "file-mod-date", "parent-mod-date"} {
+		if _, exists := safariTD[k]; exists {
+			t.Fatalf("stale Safari Dock key %q was not removed", k)
+		}
 	}
 
 	// 3. Password repair & explicit reset + admin / _developer groups.

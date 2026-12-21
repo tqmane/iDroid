@@ -343,6 +343,18 @@ func TestDMGVolumes(t *testing.T) {
 			if fi, _ := os.Stat(filepath.Join(out, "App.app/Contents/small")); fi == nil || fi.Mode().Perm() != 0o755 {
 				t.Errorf("mode %v", fi)
 			}
+			outNoQ := filepath.Join(dir, "out-no-quarantine")
+			cmd := exec.Command(os.Args[0], "-test.run=TestHelperDMG", "--", "-no-quarantine", img, outNoQ)
+			cmd.Env = append(os.Environ(), "FWPREP_DMG_HELPER=1")
+			if got, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(got), "volume Test Volume\n") {
+				t.Fatalf("fwprep dmg -no-quarantine %s: %v\n%s", filepath.Base(img), err, got)
+			}
+			for _, entry := range []string{".", "App.app", "App.app/Contents", "App.app/Contents/small"} {
+				var buf [128]byte
+				if n, err := unix.Getxattr(filepath.Join(outNoQ, entry), quarantineAttr, buf[:]); err == nil || n > 0 {
+					t.Fatalf("unexpected quarantine on %s with -no-quarantine (n=%d err=%v)", entry, n, err)
+				}
+			}
 		})
 	}
 }

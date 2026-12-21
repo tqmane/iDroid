@@ -825,7 +825,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-15\n"
+const macLaunchdPruneVersion = "mac-16\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -834,7 +834,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-15+app\n"
+		return "mac-16+app\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -863,6 +863,11 @@ func applyMacLaunchdPruning(root string) error {
 	if err := enableMacMenuBarHost(root); err != nil {
 		return err
 	}
+	// Restore AssetCacheLocatorService.xpc before pruneMacLaunchd checks job binaries on disk,
+	// so upgrading from mac-14 keeps both its LaunchDaemon and LaunchAgent entries.
+	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
@@ -870,9 +875,6 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := consolidateMacXPCInfoPlists(root); err != nil {
-		return err
-	}
-	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
@@ -1488,6 +1490,7 @@ const (
 	macDockAppsStamp         = "System/Library/Caches/idroid/dock-apps.version"
 	macDockSafariStamp       = "System/Library/Caches/idroid/dock-safari.version"
 	macDockToolsStamp        = "System/Library/Caches/idroid/dock-tools.version"
+	macSafariAppURL          = "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"
 )
 
 func plistInt(v any) (int, bool) {
@@ -2006,6 +2009,12 @@ func ensureMacApplicationsLinks(root string) error {
 		}
 		return nil
 	}
+	// Ensure /Applications is root:admin 0775 so admin users (darwin) can install apps.
+	appsDir := filepath.Join(root, "Applications")
+	if err := os.MkdirAll(appsDir, 0o775); err == nil {
+		_ = os.Chmod(appsDir, 0o775)
+		clearGuestModeXattr(appsDir)
+	}
 	if err := linkBundledApps("System/Applications", "Applications", "../System/Applications"); err != nil {
 		return err
 	}
@@ -2086,13 +2095,29 @@ func refreshMacDockDefaults(root string) error {
 	}
 	safariStamp := filepath.Join(root, macDockSafariStamp)
 	if hasMacAppCryptex(root) {
+		for _, item := range tiles {
+			m, _ := item.(map[string]any)
+			td, _ := m["tile-data"].(map[string]any)
+			fd, _ := td["file-data"].(map[string]any)
+			u, _ := fd["_CFURLString"].(string)
+			trimmed := strings.TrimSuffix(u, "/")
+			if trimmed == "file:///Applications/Safari.app" ||
+				trimmed == "file:///System/Cryptexes/App/System/Applications/Safari.app" {
+				fd["_CFURLString"] = macSafariAppURL
+				td["file-type"] = 41
+				delete(td, "book")
+				delete(td, "file-mod-date")
+				delete(td, "parent-mod-date")
+				changed = true
+			}
+		}
 		if _, serr := os.Stat(safariStamp); os.IsNotExist(serr) {
-			if !hasURL("file:///Applications/Safari.app") && !hasURL("file:///System/Cryptexes/App/System/Applications/Safari.app") {
+			if !hasURL(macSafariAppURL) {
 				insertAt := 0
 				if len(tiles) > 0 && hasURL("file:///System/Applications/Apps.app") {
 					insertAt = 1
 				}
-				safariTile := makeTile(1902, "Safari", "file:///Applications/Safari.app")
+				safariTile := makeTile(1902, "Safari", macSafariAppURL)
 				next := make([]any, 0, len(tiles)+1)
 				next = append(next, tiles[:insertAt]...)
 				next = append(next, safariTile)
@@ -3069,7 +3094,7 @@ func prepareMacOSData(root string) error {
 	}
 	dockApps := [][2]string{
 		{"Apps", "file:///System/Applications/Apps.app"},
-		{"Safari", "file:///Applications/Safari.app"},
+		{"Safari", macSafariAppURL},
 		{"Preview", "file:///System/Applications/Preview.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
