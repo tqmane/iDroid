@@ -4302,7 +4302,17 @@ func TestMacOverhaulSafariSuhelperAndPasswordReset(t *testing.T) {
 	if _, err := plist.Unmarshal(rawDock, &updatedDock); err != nil {
 		t.Fatal(err)
 	}
-	safariTD := updatedDock["persistent-apps"].([]any)[0].(map[string]any)["tile-data"].(map[string]any)
+	var safariTD map[string]any
+	for _, item := range updatedDock["persistent-apps"].([]any) {
+		td := item.(map[string]any)["tile-data"].(map[string]any)
+		if td["file-label"] == "Safari" {
+			safariTD = td
+			break
+		}
+	}
+	if safariTD == nil {
+		t.Fatalf("Safari tile missing from persistent-apps: %#v", updatedDock["persistent-apps"])
+	}
 	safariURL := safariTD["file-data"].(map[string]any)["_CFURLString"].(string)
 	wantSafariURL := "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"
 	if safariURL != wantSafariURL {

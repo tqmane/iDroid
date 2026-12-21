@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/acm.h"
 #include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
 #include "../../kernel/commpage.h"
