@@ -127,6 +127,42 @@ public final class MacKeyMapCharTest {
         check(MacKeyMap.textKeys(0x1b) == null && MacKeyMap.textKeys(0x7f) == null,
                 "an IME commit cannot inject Escape or Delete");
 
+        // Physical scan-code priority and packed (page << 16) | usage mapping.
+        check(MacKeyMap.hidUsage(29, 16) == ((MacKeyMap.PAGE_KEYBOARD << 16) | 0x14),
+                "scan code 16 (Q position) takes priority over Android keyCode A");
+        check(MacKeyMap.hidUsage(29, 0) == ((MacKeyMap.PAGE_KEYBOARD << 16) | 0x04),
+                "falls back to Android keyCode A when scan code is 0");
+        check(MacKeyMap.hidUsage(0, 86) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_NON_US_BACKSLASH),
+                "ISO 102nd scan code");
+        check(MacKeyMap.hidUsage(4, 1) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_ESCAPE),
+                "physical Escape scan code maps even when Android sends KEYCODE_BACK");
+        check(MacKeyMap.hidUsage(204, 368) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
+                "Globe / language switch maps to consumer 0x29D");
+        check(MacKeyMap.hidUsage(0, 584) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
+                "KEY_KBD_LAYOUT_NEXT maps to consumer 0x29D");
+        check(MacKeyMap.hidUsage(119, 464) == MacKeyMap.HID_APPLE_FN,
+                "Apple Fn maps to vendor page 0xFF usage 0x0003");
+        check(MacKeyMap.hidUsage(84, 217) == MacKeyMap.HID_CONSUMER_SEARCH,
+                "Search maps to consumer 0x221");
+        check(MacKeyMap.hidUsage(219, 583) == MacKeyMap.HID_CONSUMER_VOICE,
+                "Assist maps to consumer 0x1CB");
+        check(MacKeyMap.hidUsage(217, 89) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_JIS_RO),
+                "JIS RO maps by scan code");
+        check(MacKeyMap.hidUsage(326, 183) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_F13),
+                "F13 maps by scan code");
+        check(MacKeyMap.hidUsage(337, 194) == ((MacKeyMap.PAGE_KEYBOARD << 16) | (MacKeyMap.HID_F13 + 11)),
+                "F24 maps by scan code");
+        check(MacKeyMap.hidUsage(144, 82) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_KP_0),
+                "numpad 0 maps by scan code");
+        check(MacKeyMap.swapAltCmdFullUsage((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_LALT)
+                == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_LGUI),
+                "swapAltCmdFullUsage swaps keyboard Alt/GUI");
+        check(MacKeyMap.swapAltCmdFullUsage(MacKeyMap.HID_APPLE_FN) == MacKeyMap.HID_APPLE_FN,
+                "swapAltCmdFullUsage leaves non-keyboard pages untouched");
+        check(MacKeyMap.usagePage(MacKeyMap.HID_APPLE_FN) == MacKeyMap.PAGE_APPLE_VENDOR
+                && MacKeyMap.usageCode(MacKeyMap.HID_APPLE_FN) == 3,
+                "usagePage/usageCode split packed usage");
+
         System.out.println("MacKeyMapCharTest: passed");
     }
 }

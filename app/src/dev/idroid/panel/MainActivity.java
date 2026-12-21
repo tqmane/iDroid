@@ -270,7 +270,17 @@ public final class MainActivity extends Activity {
         MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
         if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
+        controls.setOnKeyboardOpenChange(this::syncMacImeFlag);
         return controls;
+    }
+
+    private void syncMacImeFlag(boolean open) {
+        if (open) {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            if (panel != null) panel.requestFocus();
+        }
     }
 
     private void syncMacDisplay() {
@@ -399,6 +409,7 @@ public final class MainActivity extends Activity {
         android.view.View content;
         if (watch) content = withWatchCase(panel);
         else if (mac) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
             content = withMacControls(panel);
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
@@ -623,6 +634,7 @@ public final class MainActivity extends Activity {
     public boolean dispatchKeyShortcutEvent(KeyEvent e) {
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
+        if (mac && macControls != null && macControls.handleKeyEvent(e)) return true;
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
         return super.dispatchKeyShortcutEvent(e);
     }
@@ -650,13 +662,13 @@ public final class MainActivity extends Activity {
         // A physical keyboard's Back and volume keys belong to that keyboard, not
         // the host navigation bar or the phone's volume rocker.
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (mac && macControls != null && macControls.handleKeyEvent(e)) return true;
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backUnseen();
             return true;
         }
-        if (macControls != null && macControls.handleKeyEvent(e)) return true;
         int usage;
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_ENTER:

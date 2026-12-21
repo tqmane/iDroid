@@ -236,6 +236,45 @@ public final class TouchpadGesturesTest {
         g.onRawTwoFingerEnd(980_000_000L, false, rawSink);
         check(secondaryTaps[0] == 1 && sink.events.isEmpty(), "quick raw 2-finger tap emits secondary click");
 
+        // 7. Single-tap left click state machine on external touchpads.
+        g.onPendingTapDown(1_000_000_000L, 500f, 500f);
+        check(g.isPendingTap(), "pending tap active after DOWN");
+        g.onPendingTapMove(510f, 508f, 2.0f);  // within 12dp * 2 = 24px slop
+        check(g.isPendingTap(), "small jitter keeps pending tap");
+        check(g.consumePendingTapUp(1_120_000_000L, 510f, 508f, 2.0f),
+                "quick tap within slop triggers single click");
+        check(!g.isPendingTap(), "pending tap cleared after consume");
+
+        // Too slow (> 300 ms) cancels single tap.
+        g.onPendingTapDown(2_000_000_000L, 500f, 500f);
+        check(!g.consumePendingTapUp(2_350_000_000L, 500f, 500f, 2.0f),
+                "long hold does not trigger single tap");
+
+        // Exceeding slop cancels single tap.
+        g.onPendingTapDown(3_000_000_000L, 500f, 500f);
+        g.onPendingTapMove(540f, 500f, 2.0f);
+        check(!g.isPendingTap(), "movement past slop cancels pending tap");
+        check(!g.consumePendingTapUp(3_100_000_000L, 540f, 500f, 2.0f),
+                "drag does not trigger single tap on UP");
+
+        // Promoting to 2-finger swipe, pinch, ambiguous, or raw 2-finger clears pending tap.
+        g.onPendingTapDown(4_000_000_000L, 500f, 500f);
+        g.onSwipeDown(4_010_000_000L, 500f, 500f, sink);
+        check(!g.isPendingTap() && !g.consumePendingTapUp(4_050_000_000L, 500f, 500f, 2.0f),
+                "TWO_FINGER_SWIPE clears pending tap");
+
+        g.onPendingTapDown(5_000_000_000L, 500f, 500f);
+        g.onPinchDown(5_010_000_000L, sink);
+        check(!g.isPendingTap(), "PINCH clears pending tap");
+
+        g.onPendingTapDown(6_000_000_000L, 500f, 500f);
+        g.onAmbiguous(TouchpadGestures.ACTION_CANCEL, 500f, 500f, 6_010_000_000L, sink);
+        check(!g.isPendingTap(), "AMBIGUOUS cancel clears pending tap");
+
+        g.onPendingTapDown(7_000_000_000L, 500f, 500f);
+        g.onRawTwoFingerDown(7_010_000_000L, 480f, 500f, 520f, 500f, rawSink);
+        check(!g.isPendingTap(), "raw 2-finger gesture clears pending tap");
+
         System.out.println("TouchpadGesturesTest: ok");
     }
 }

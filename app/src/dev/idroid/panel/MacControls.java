@@ -13,6 +13,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -96,9 +97,11 @@ final class MacControls extends FrameLayout {
     private boolean barOpen, keyboardOpen, imeVisible;
     private int topInset;
     private final java.util.BitSet pressedKeys = new java.util.BitSet();
+    private final SparseIntArray heldPhysical = new SparseIntArray();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
+    private java.util.function.Consumer<Boolean> onKeyboardOpenChange;
     private final Runnable autoCloseBar = () -> {
         if (barOpen && !keyboardOpen) setBarOpen(false);
     };
@@ -350,6 +353,10 @@ final class MacControls extends FrameLayout {
         onBarChange = listener;
     }
 
+    void setOnKeyboardOpenChange(java.util.function.Consumer<Boolean> listener) {
+        onKeyboardOpenChange = listener;
+    }
+
     void setBarOpen(boolean open) {
         removeCallbacks(autoCloseBar);
         if (!open) {
@@ -388,12 +395,18 @@ final class MacControls extends FrameLayout {
         updateOverlayVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
+            inputSink.setFocusable(true);
+            inputSink.setFocusableInTouchMode(true);
+            if (onKeyboardOpenChange != null) onKeyboardOpenChange.accept(true);
             inputSink.requestFocus();
             if (imm != null) imm.showSoftInput(inputSink, InputMethodManager.SHOW_IMPLICIT);
         } else {
             releaseLatchedModifiers();
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
+            inputSink.setFocusable(false);
+            inputSink.setFocusableInTouchMode(false);
+            if (onKeyboardOpenChange != null) onKeyboardOpenChange.accept(false);
         }
         if (onBarChange != null) onBarChange.run();
     }
@@ -463,6 +476,14 @@ final class MacControls extends FrameLayout {
     void releaseAllKeys() {
         stopUnicode();
         releaseLatchedModifiers();
+        for (int i = 0; i < heldPhysical.size(); i++) {
+            int full = heldPhysical.valueAt(i);
+            if (MacKeyMap.usagePage(full) == MacKeyMap.PAGE_KEYBOARD) {
+                pressedKeys.clear(MacKeyMap.usageCode(full));
+            }
+            sendHidFull(full, false);
+        }
+        heldPhysical.clear();
         for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1))
             sendHid(key, false);
         pressedKeys.clear();
@@ -585,8 +606,14 @@ final class MacControls extends FrameLayout {
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
     boolean handleKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
+        int scan = e.getScanCode();
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
-                || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_HOME) {
+                || code == KeyEvent.KEYCODE_HOME) {
+            return false;
+        }
+        // Only treat KEYCODE_BACK as Escape when it originates from the physical Escape scan code;
+        // navigation bar / gesture Back keeps its Android behavior.
+        if (code == KeyEvent.KEYCODE_BACK && scan != 1) {
             return false;
         }
         int action = e.getAction();
@@ -600,24 +627,54 @@ final class MacControls extends FrameLayout {
         }
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         boolean down = action == KeyEvent.ACTION_DOWN;
-        int usage = MacKeyMap.androidKeyCodeToHid(code);
-        if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
-        if (usage != 0) {
-            if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
-            boolean mod = MacKeyMap.isModifier(usage);
-            if (mod && pressedKeys.get(usage) == down) return true;
-            pressedKeys.set(usage, down);
-            if (latched.get(usage) == null) sendHid(usage, down);
-            if (mod) updateShortcuts();
-            if (!down && !mod) releaseLatchedModifiers();
-            return true;
-        }
+        int physical = scan != 0 ? scan : ~code;
         if (down) {
+            if (e.getRepeatCount() > 0 && heldPhysical.indexOfKey(physical) >= 0) {
+                return true;  // macOS performs key repeat natively
+            }
+            int full = MacKeyMap.hidUsage(code, scan);
+            if (full != 0) {
+                if (swapAltCmd) full = MacKeyMap.swapAltCmdFullUsage(full);
+                int page = MacKeyMap.usagePage(full);
+                int usage = MacKeyMap.usageCode(full);
+                boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
+                boolean mod = isKbd && MacKeyMap.isModifier(usage);
+                if (mod && pressedKeys.get(usage)) return true;
+                heldPhysical.put(physical, full);
+                if (isKbd) {
+                    pressedKeys.set(usage, true);
+                    if (latched.get(usage) == null) sendHidFull(full, true);
+                    if (mod) updateShortcuts();
+                } else {
+                    sendHidFull(full, true);
+                }
+                return true;
+            }
             int ch = e.getUnicodeChar();
             if (ch >= 0x20 && ch <= 0x7E) {
                 typeChar((char) ch);
                 return true;
             }
+            return false;
+        }
+        int held = heldPhysical.get(physical, 0);
+        heldPhysical.delete(physical);
+        int full = held != 0 ? held : MacKeyMap.hidUsage(code, scan);
+        if (held == 0 && swapAltCmd && full != 0) full = MacKeyMap.swapAltCmdFullUsage(full);
+        if (full != 0) {
+            int page = MacKeyMap.usagePage(full);
+            int usage = MacKeyMap.usageCode(full);
+            boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
+            boolean mod = isKbd && MacKeyMap.isModifier(usage);
+            if (isKbd) {
+                pressedKeys.set(usage, false);
+                if (latched.get(usage) == null) sendHidFull(full, false);
+                if (mod) updateShortcuts();
+                else releaseLatchedModifiers();
+            } else {
+                sendHidFull(full, false);
+            }
+            return true;
         }
         return false;
     }
@@ -665,6 +722,15 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
+        for (int i = heldPhysical.size() - 1; i >= 0; i--) {
+            int full = heldPhysical.valueAt(i);
+            if (MacKeyMap.usagePage(full) == MacKeyMap.PAGE_KEYBOARD) {
+                int u = MacKeyMap.usageCode(full);
+                if (u == HID_LALT || u == HID_LGUI || u == HID_RALT || u == HID_RGUI) {
+                    heldPhysical.removeAt(i);
+                }
+            }
+        }
         for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
             pressedKeys.clear(key);
             sendHid(key, false);
@@ -682,6 +748,13 @@ final class MacControls extends FrameLayout {
     private void sendHid(int usage, boolean down) {
         PanelLink link = linkSupplier.get();
         if (link != null && usage != 0) link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
+    }
+
+    private void sendHidFull(int fullUsage, boolean down) {
+        PanelLink link = linkSupplier.get();
+        if (link != null && fullUsage != 0) {
+            link.hidKey(MacKeyMap.usagePage(fullUsage), MacKeyMap.usageCode(fullUsage), down);
+        }
     }
 
     private void tapHid(int usage, boolean shift) {
@@ -758,13 +831,13 @@ final class MacControls extends FrameLayout {
 
         InputSink(Context context) {
             super(context);
-            setFocusable(true);
-            setFocusableInTouchMode(true);
+            setFocusable(false);
+            setFocusableInTouchMode(false);
         }
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return keyboardOpen;
         }
 
         @Override

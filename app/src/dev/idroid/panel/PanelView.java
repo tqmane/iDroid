@@ -395,6 +395,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         padZoomPrefs = device.ipad() ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
+            setFocusable(true);
+            setFocusableInTouchMode(true);
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
@@ -2707,6 +2709,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // 2-finger streams with CLASSIFICATION_NONE or CLASSIFICATION_AMBIGUOUS_GESTURE instead of
         // Android's TWO_FINGER_SWIPE / PINCH classifications.
         if (isTouchpadDevice
+                && mouseButtons == 0 && mouseButtonMask(e) == 0
                 && (classification == TouchpadGestures.CLASSIFICATION_NONE
                     || classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE)
                 && (e.getPointerCount() >= 2 || touchpadGestures.isRawTwoFingerActive())) {
@@ -2786,19 +2789,56 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (isTouchpadDevice && buttons == 0 && mouseButtons == 0
                 && classification == TouchpadGestures.CLASSIFICATION_NONE) {
+            float density = Math.max(1f, getResources().getDisplayMetrics().density);
             if (action == MotionEvent.ACTION_DOWN) {
-                // Record potential 2-finger swipe anchor without moving the guest cursor or
-                // synthesizing a click if TouchpadInputMapper promotes the next MOVE to a swipe.
-                touchpadGestures.onPendingSwipeOrigin(x, y);
+                // Record potential 2-finger swipe anchor and single-tap click without moving
+                // the guest cursor or synthesizing a down before knowing if it becomes a swipe.
+                touchpadGestures.onPendingTapDown(timeOf(e), x, y);
                 return true;
             }
+            if (action == MotionEvent.ACTION_MOVE) {
+                touchpadGestures.onPendingTapMove(x, y, density);
+                if (touchpadGestures.isPendingTap()) {
+                    return true;
+                }
+            }
             if (action == MotionEvent.ACTION_UP) {
-                touchpadGestures.clearPendingSwipeOrigin();
+                long t = timeOf(e);
+                if (touchpadGestures.consumePendingTapUp(t, x, y, density)) {
+                    if (mac) {
+                        float nx, ny;
+                        boolean ok;
+                        synchronized (lock) {
+                            ok = ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
+                                    externalHolder != null, fromExternal,
+                                    screen.left, screen.top, screen.width(), screen.height(), mousePosition);
+                            nx = mousePosition[0];
+                            ny = mousePosition[1];
+                        }
+                        if (ok) {
+                            mouseLastX = nx;
+                            mouseLastY = ny;
+                            mouseHasLast = true;
+                            mouseCursorAwake = true;
+                            mouseButtons = 0;
+                            link.pointer(t, 1, PanelLink.POINTER_ABSOLUTE, nx, ny);
+                            link.pointer(t + 1_000_000L, 0, PanelLink.POINTER_ABSOLUTE, nx, ny);
+                        }
+                    } else {
+                        mouseCursorAwake = true;
+                        mouseButtons = 0;
+                        link.pointer(t, 1, 0, 0f, 0f);
+                        link.pointer(t + 1_000_000L, 0, 0, 0f, 0f);
+                    }
+                }
                 return true;
             }
         }
         touchpadGestures.clearPendingSwipeOrigin();
         if (mac) {
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) {
+                ptrLogBudget = Math.max(ptrLogBudget, 8);
+            }
             updateMousePointer(e, viewW, viewH, fromExternal, buttons);
             return true;
         }
@@ -2847,23 +2887,51 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, int buttons) {
-        float x = e.getX(), y = e.getY();
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE) {
+            for (int h = 0; h < e.getHistorySize(); ++h) {
+                emitAbsoluteMacPointer(timeOf(e, h), action, e.getHistoricalX(h), e.getHistoricalY(h),
+                        viewW, viewH, fromExternal, buttons, false);
+            }
+        }
+        boolean logSample = action == MotionEvent.ACTION_DOWN
+                || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_BUTTON_RELEASE
+                || (action == MotionEvent.ACTION_MOVE && buttons != 0);
+        emitAbsoluteMacPointer(timeOf(e), action, e.getX(), e.getY(),
+                viewW, viewH, fromExternal, buttons, logSample);
+    }
+
+    private void emitAbsoluteMacPointer(long nanos, int action, float x, float y,
+                                        int viewW, int viewH, boolean fromExternal, int buttons,
+                                        boolean logSample) {
         if (!Float.isFinite(x) || !Float.isFinite(y)) return;
-        float nx, ny;
+        float nx, ny, sl, st, sw, sh;
         synchronized (lock) {
             if (!ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
                     externalHolder != null, fromExternal,
                     screen.left, screen.top, screen.width(), screen.height(), mousePosition)) return;
             nx = mousePosition[0];
             ny = mousePosition[1];
+            sl = screen.left;
+            st = screen.top;
+            sw = screen.width();
+            sh = screen.height();
         }
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
+            if (logSample && ptrLogBudget > 0) {
+                ptrLogBudget--;
+                android.util.Log.i("iDroidPtr", "mac act=" + action + " btn=" + buttons
+                        + " raw=(" + x + "," + y + ") norm=(" + nx + "," + ny + ")"
+                        + " scr=(" + sl + "," + st + "," + sw + "," + sh + ")");
+            }
             mouseLastX = nx;
             mouseLastY = ny;
             mouseHasLast = true;
             mouseButtons = buttons;
             mouseCursorAwake = true;
-            link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
+            link.pointer(nanos, buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
         }
     }
 

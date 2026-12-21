@@ -5762,7 +5762,7 @@ void deliver_trackpad_input(HidService& p, const hostlink::Input& in) {
 
 void panel_key(uint32_t key, bool down) {
   const uint32_t page = key >> 16, usage = key & 0xffff;
-  HidService* d = (page == kUsagePageKeyboard)
+  HidService* d = (page == kUsagePageKeyboard || page == 0xff)
                       ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
                       : nullptr;
   if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
@@ -6100,10 +6100,11 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
-    // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
-    // downs, but don't release a key still held on another connection.
+    // Track the keyboard, consumer, and Apple vendor Fn ranges sent by panel clients.
+    // Keep repeated downs, but don't release a key still held on another connection.
     if ((page == kUsagePageKeyboard && usage <= 0xff) ||
-        (page == kUsagePageConsumer && usage <= 0x3ff)) {
+        (page == kUsagePageConsumer && usage <= 0x3ff) ||
+        (page == 0xff && usage <= 0xff)) {
       if (in.b) {
         g_key_sources[in.a].insert(in.source);
       } else if (auto it = g_key_sources.find(in.a); it != g_key_sources.end()) {
