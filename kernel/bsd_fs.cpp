@@ -196,8 +196,10 @@ const VolumeCopy* attached_volume(const Mount& m) {
 
 // macOS roots prepared without a raw APFS container image (disks/disk0s1) cannot
 // run boot-time fsck_apfs on /dev/rdisk0s1. Hide MNT_RDONLY/MNT_SNAPSHOT on "/"
-// from /sbin/launchd so it skips the fsck boot task, while every other process
-// (including PackageKit/system_installd) sees the sealed SSV root.
+// itself (and the "/" entry of getfsstat64) from /sbin/launchd so it skips the
+// fsck boot task, while keeping sealed flags on /System/Library/LaunchDaemons
+// and every other sealed system path, and showing the full sealed SSV root to
+// every other process (including PackageKit/system_installd).
 bool macos_launchd_without_disk_image() {
   if (!d::g_macos_ssv || strcmp(g_exe_path, "/sbin/launchd") != 0) return false;
   char img[path::kMax];
@@ -778,7 +780,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
-  const bool hide_ro = strcmp(mnt.on, "/") == 0 && macos_launchd_without_disk_image();
+  const bool hide_ro = strcmp(mnt.on, "/") == 0 && !d::is_macos_sealed_guest_path(guest_path) &&
+                       macos_launchd_without_disk_image();
   bool sealed_sys = !hide_ro && d::g_macos_ssv && strcmp(mnt.on, "/") == 0 &&
                     (strcmp(guest_path, "/") == 0 || d::is_macos_sealed_guest_path(guest_path));
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
@@ -2479,7 +2482,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-      if (strcmp(m.on, "/") == 0 && macos_launchd_without_disk_image())
+      if (strcmp(m.on, "/") == 0 && !d::is_macos_sealed_guest_path(gpath) &&
+          macos_launchd_without_disk_image())
         m.flags &= ~(0x1u | 0x40000000u);
       fill_statfs(m, hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
