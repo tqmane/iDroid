@@ -202,7 +202,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	}
 	volGroupUUID := macVolumeUUID("disk0s1s2")
 	volume := func(bsd, role, name string, writable, sealed bool, snapshot string) *regNode {
-		parts := strings.Split(bsd, "s")
+		parts := strings.Split(strings.TrimPrefix(bsd, "disk"), "s")
 		contIdx := 0
 		if len(parts) >= 3 {
 			contIdx, _ = strconv.Atoi(parts[1])
