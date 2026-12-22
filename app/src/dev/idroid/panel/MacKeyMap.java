@@ -66,6 +66,12 @@ final class MacKeyMap {
     static final int HID_RALT = 0xE6;
     static final int HID_RGUI = 0xE7;
 
+    static final int CMD_MAP_STANDARD = 0;
+    static final int CMD_MAP_LEFT_ALT = 1;
+    static final int CMD_MAP_SWAP_ALT_CMD = 2;
+    static final int CMD_MAP_CAPS_LOCK = 3;
+    static final int CMD_MAP_SWAP_CTRL_CMD = 4;
+
     private MacKeyMap() { }
 
     static boolean isModifier(int usage) {
@@ -130,6 +136,53 @@ final class MacKeyMap {
     static int swapAltCmdFullUsage(int fullUsage) {
         if (usagePage(fullUsage) != PAGE_KEYBOARD) return fullUsage;
         return KBD | swapAltCmdUsage(usageCode(fullUsage));
+    }
+
+    static String cmdKeyMapKey(int mode) {
+        switch (mode) {
+            case CMD_MAP_STANDARD: return "standard";
+            case CMD_MAP_SWAP_ALT_CMD: return "swap_alt";
+            case CMD_MAP_CAPS_LOCK: return "caps_lock";
+            case CMD_MAP_SWAP_CTRL_CMD: return "swap_ctrl";
+            case CMD_MAP_LEFT_ALT:
+            default: return "left_alt";
+        }
+    }
+
+    static int parseCmdKeyMap(String key) {
+        if (key == null) return CMD_MAP_LEFT_ALT;
+        switch (key) {
+            case "standard": return CMD_MAP_STANDARD;
+            case "swap_alt": return CMD_MAP_SWAP_ALT_CMD;
+            case "caps_lock": return CMD_MAP_CAPS_LOCK;
+            case "swap_ctrl": return CMD_MAP_SWAP_CTRL_CMD;
+            case "left_alt":
+            default: return CMD_MAP_LEFT_ALT;
+        }
+    }
+
+    /** Remaps a packed (page << 16) | usage code according to the configured macOS Command key mode. */
+    static int applyCmdKeyMapping(int fullUsage, int mode) {
+        if (usagePage(fullUsage) != PAGE_KEYBOARD || mode == CMD_MAP_STANDARD) return fullUsage;
+        int code = usageCode(fullUsage);
+        switch (mode) {
+            case CMD_MAP_LEFT_ALT:
+                if (code == HID_LALT) return KBD | HID_LGUI;
+                return fullUsage;
+            case CMD_MAP_SWAP_ALT_CMD:
+                return KBD | swapAltCmdUsage(code);
+            case CMD_MAP_CAPS_LOCK:
+                if (code == HID_CAPS_LOCK) return KBD | HID_LGUI;
+                return fullUsage;
+            case CMD_MAP_SWAP_CTRL_CMD:
+                if (code == HID_LCTRL) return KBD | HID_LGUI;
+                if (code == HID_LGUI) return KBD | HID_LCTRL;
+                if (code == HID_RCTRL) return KBD | HID_RGUI;
+                if (code == HID_RGUI) return KBD | HID_RCTRL;
+                return fullUsage;
+            default:
+                return fullUsage;
+        }
     }
 
     // Linux evdev scan codes -> full (page << 16) | usage table, matching Keyboard.java so

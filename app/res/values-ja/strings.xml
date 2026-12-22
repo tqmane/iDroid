@@ -307,6 +307,13 @@
     <string name="settings_mac_keyboard_button_detail">右下に ⌨ ボタンを表示します。オフにしても上部バーからキーボードを開けます。</string>
     <string name="settings_mac_top_handle">ショートカットバーを引き下ろすハンドル</string>
     <string name="settings_mac_top_handle_detail">メニューバーの上部中央に、ショートカットバーを引き下ろすためのハンドルを表示します。ハンドルとフローティングキーボードボタンを両方非表示にすると、画面キーボードを開くには設定でどちらかを再表示する必要があります。</string>
+    <string name="settings_mac_cmd_key">Command (⌘) キーの割り当て</string>
+    <string name="settings_mac_cmd_key_detail">Cmd / Meta キーがない物理キーボード向けに、macOS の Command (⌘) として使うキーを割り当てます。</string>
+    <string name="mac_cmd_key_left_alt">左 Alt → Command (⌘)、右 Alt → Option (⌥)</string>
+    <string name="mac_cmd_key_swap_alt">Alt ↔ Command (⌘) を入れ替え</string>
+    <string name="mac_cmd_key_caps_lock">Caps Lock → Command (⌘)</string>
+    <string name="mac_cmd_key_swap_ctrl">Ctrl ↔ Command (⌘) を入れ替え</string>
+    <string name="mac_cmd_key_standard">標準（Meta/Win → ⌘、Alt → ⌥）</string>
     <string name="mac_bar_handle_desc">Mac コントロールバーを開く</string>
     <string name="settings_refresh">リフレッシュレート</string>
     <string name="settings_refresh_auto">自動</string>

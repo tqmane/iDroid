@@ -733,6 +733,8 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_mac_keyboard_button_detail;
         else if (titleRes == R.string.settings_mac_top_handle)
             summaryRes = R.string.settings_mac_top_handle_detail;
+        else if (titleRes == R.string.settings_mac_cmd_key)
+            summaryRes = R.string.settings_mac_cmd_key_detail;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
@@ -1052,6 +1054,12 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_top_handle,
                         "top handle dock keyboard 顶部 下拉条 快捷栏 键盘", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_mac_cmd_key,
+                        "command cmd meta alt caps lock ctrl remap shortcut コマンド キー 割り当て 快捷键 映射", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_key_intercept,
+                        "accessibility intercept special hardware keys cmd alt tab space 特殊キー 横取り 无障碍 快捷键", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
             }
         }
@@ -1653,6 +1661,14 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
+            int cmdMode = MacDesktopPrefs.cmdKeyMap(this);
+            row(input, getString(R.string.settings_mac_cmd_key),
+                    getString(MacControls.cmdKeyLabelRes(cmdMode)),
+                    v -> MacControls.chooseCmdKeyMap(ui, this, this::render));
+            boolean interceptOn = KeyInterceptService.isEnabled(this);
+            row(input, getString(R.string.settings_key_intercept),
+                    getString(interceptOn ? R.string.settings_key_intercept_on : R.string.settings_key_intercept_off),
+                    v -> openAccessibilitySettings());
             ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
                     getString(R.string.settings_mac_touch_external));
         }

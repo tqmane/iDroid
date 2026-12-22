@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -1557,8 +1558,13 @@ static void runGetPhoto401Probe(NSURLRequest *origReq) {
         } else if ([v isEqualToString:@"noADSID"]) {
           [r setValue:nil forHTTPHeaderField:@"X-Apple-ADSID"];
         } else if ([v isEqualToString:@"iosCI"]) {
+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
+          [r setValue:@"<MacBookAir10,1> <macOS;27.2.1;26B131> <com.apple.AppleAccount/1.0 (com.apple.systempreferences/15.0)>"
+              forHTTPHeaderField:@"X-MMe-Client-Info"];
+#else
           [r setValue:@"<iPad14,5> <iPhone OS;27.2.1;24B156> <com.apple.AppleAccount/1.0 (com.apple.Preferences/2027.1.9.100)>"
               forHTTPHeaderField:@"X-MMe-Client-Info"];
+#endif
         }
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block NSInteger psc = 0;

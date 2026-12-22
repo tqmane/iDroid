@@ -163,6 +163,45 @@ public final class MacKeyMapCharTest {
                 && MacKeyMap.usageCode(MacKeyMap.HID_APPLE_FN) == 3,
                 "usagePage/usageCode split packed usage");
 
+        // Command key remapping modes for keyboards without a physical Meta/Cmd key.
+        int kbd = MacKeyMap.PAGE_KEYBOARD << 16;
+        check(MacKeyMap.parseCmdKeyMap(null) == MacKeyMap.CMD_MAP_LEFT_ALT,
+                "default Command key mapping is Left Alt");
+        check(MacKeyMap.parseCmdKeyMap("standard") == MacKeyMap.CMD_MAP_STANDARD, "parse standard");
+        check(MacKeyMap.parseCmdKeyMap("swap_alt") == MacKeyMap.CMD_MAP_SWAP_ALT_CMD, "parse swap_alt");
+        check(MacKeyMap.parseCmdKeyMap("caps_lock") == MacKeyMap.CMD_MAP_CAPS_LOCK, "parse caps_lock");
+        check(MacKeyMap.parseCmdKeyMap("swap_ctrl") == MacKeyMap.CMD_MAP_SWAP_CTRL_CMD, "parse swap_ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_LGUI), "LEFT_ALT maps Left Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RALT, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_RALT), "LEFT_ALT preserves Right Alt as Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_LGUI), "LEFT_ALT keeps physical Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_LGUI), "SWAP_ALT_CMD maps Left Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_LALT), "SWAP_ALT_CMD maps Left GUI to Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RALT, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_RGUI), "SWAP_ALT_CMD maps Right Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_CAPS_LOCK, MacKeyMap.CMD_MAP_CAPS_LOCK)
+                == (kbd | MacKeyMap.HID_LGUI), "CAPS_LOCK maps Caps Lock to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_CAPS_LOCK)
+                == (kbd | MacKeyMap.HID_LALT), "CAPS_LOCK keeps Left Alt as Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LCTRL, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_LGUI), "SWAP_CTRL_CMD maps Left Ctrl to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_LCTRL), "SWAP_CTRL_CMD maps Left GUI to Ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RCTRL, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_RGUI), "SWAP_CTRL_CMD maps Right Ctrl to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RGUI, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_RCTRL), "SWAP_CTRL_CMD maps Right GUI to Ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_STANDARD)
+                == (kbd | MacKeyMap.HID_LALT), "STANDARD leaves Left Alt unchanged");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | 0x04, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | 0x04), "non-modifier keys remain unchanged");
+        check(MacKeyMap.applyCmdKeyMapping(MacKeyMap.HID_APPLE_FN, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == MacKeyMap.HID_APPLE_FN, "non-keyboard page remains unchanged");
+
         System.out.println("MacKeyMapCharTest: passed");
     }
 }

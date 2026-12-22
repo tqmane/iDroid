@@ -1244,6 +1244,22 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
           "/usr/libexec/appleidsetupd",
           "/usr/libexec/findmydeviced",
           "/System/Library/PrivateFrameworks/FamilyCircle.framework/familycircled",
+          // macOS 27.2.1 AuthKit, iCloud, Apple Account, and App Store paths.
+          "/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd",
+          "/System/Library/Frameworks/Accounts.framework/Versions/A/Support/accountsd",
+          "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+          "/System/Library/PrivateFrameworks/CoreCDP.framework/Versions/A/Resources/cdpd",
+          "/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/Support/appleaccountd",
+          "/System/Library/PrivateFrameworks/AppleMediaServices.framework/Versions/A/Resources/amsaccountsd",
+          "/System/Library/PrivateFrameworks/AppleMediaServices.framework/Versions/A/Resources/amsengagementd",
+          "/System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/Resources/storeaccountd",
+          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/Versions/A/Support/followupd",
+          "/System/Library/PrivateFrameworks/FamilyCircle.framework/Versions/A/Resources/familycircled",
+          "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd",
+          "/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/XPCServices/com.apple.iCloudHelper.xpc/Contents/MacOS/com.apple.iCloudHelper",
+          "/System/Library/ExtensionKit/Extensions/AppleIDSettings.appex/Contents/MacOS/AppleIDSettings",
+          "/System/Library/CoreServices/Applications/System Settings.app/Contents/MacOS/System Settings",
+          "/System/Applications/App Store.app/Contents/MacOS/App Store",
       };
       for (const char* t : kTargets) {
         if (strcmp(p, t) == 0) return true;
@@ -3073,7 +3089,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       case 2: {  // DUP2
         int nfd;
         memcpy(&nfd, act + 8, 4);
-        if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
+        if (fd == nfd) {
+          int fl = fcntl(nfd, F_GETFD);
+          if (fl >= 0) fcntl(nfd, F_SETFD, fl & ~FD_CLOEXEC);
+        } else if (trap::replace_guest_slot(fd, nfd, 0) >= 0) {
           if (setexec) kevent::fd_duplicated(fd, nfd);
           trap::net_fd_closed(nfd);
           trap::necp_duplicated(fd, nfd);
@@ -3098,12 +3117,30 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
-        trap::close_guest_slot(fd);
+    auto close_unkept = [&](int fd) {
+      if ((fd < 1024 && keep[fd]) || fd == kLogFd || fileport::is_endpoint(fd) ||
+          is_image_fd(fd) || gpu::is_host_pidfd(fd) || trap::is_open_receiver(fd) ||
+          fileport::is_internal_fd(fd) || kevent::is_internal_fd(fd) ||
+          trap::net_is_internal_fd(fd) || wifi::is_internal_fd(fd)) {
+        return;
       }
+      if (setexec) kevent::fd_gone(fd);
+      trap::net_fd_closed(fd);
+      trap::close_guest_slot(fd);
+    };
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      const int skip = dirfd(dir);
+      std::vector<int> fds;
+      while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        int fd = atoi(ent->d_name);
+        if (fd != skip && fd < fileport::kPrivate) fds.push_back(fd);
+      }
+      closedir(dir);
+      for (int fd : fds) close_unkept(fd);
+    } else {
+      for (int fd = 0; fd < 1024; ++fd) close_unkept(fd);
+    }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -3116,6 +3153,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (setexec) kevent::reset_after_exec();  // retire old queues after file actions
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
+  trap::close_cloexec_fds();
   exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
 
@@ -3224,6 +3262,7 @@ static void prepare_exec_replace() {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   trap::necp_reset(trap::NecpReset::Exec);
+  trap::close_cloexec_fds();
 }
 
 // execve(path, argv, envp)
@@ -4291,8 +4330,10 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         // still posts its note), whether or not it is delivered below.
         gpids[nposts++] = p.pid;
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_is_caught(dsig))
+            !guest_signal_is_caught(dsig)) {
+          (void)guest_signal_deliver_uncaught(dsig);
           continue;
+        }
         targets[ntargets] = p.host_pid;
         target_gpids[ntargets] = p.pid;
         ++ntargets;
@@ -4341,6 +4382,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   post_signal(gpid, dsig);
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
+    if (guest_signal_deliver_uncaught(dsig)) return trap::Sys::ok();
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }

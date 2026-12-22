@@ -17,7 +17,7 @@ TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
 if [ -z "$*" ]; then TESTS="$TESTS micaccess"; fi
-if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
+if [ -z "$*" ]; then TESTS="$TESTS taskdyld cloexec_sigwait"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   # The isolated HID tests stage themselves. Only prepare the shared system
   # (which stops a running shell guest) if a test actually needs it.

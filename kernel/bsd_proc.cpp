@@ -752,4 +752,28 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   }
 }
 
+void close_cloexec_fds() {
+  const int self = proc::self_pid();
+  std::vector<int> to_close;
+  auto collect = [&](int fd, int skip) {
+    if (is_hidden_fd(self, self, fd, skip) || fd >= fileport::kPrivate) return;
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0 && (fl & FD_CLOEXEC)) to_close.push_back(fd);
+  };
+  if (DIR* dir = opendir("/proc/self/fd")) {
+    const int skip = dirfd(dir);
+    while (dirent* ent = readdir(dir)) {
+      if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+      collect(atoi(ent->d_name), skip);
+    }
+    closedir(dir);
+  } else {
+    for (int fd = 0; fd < fileport::kPrivate; ++fd) collect(fd, -1);
+  }
+  for (int fd : to_close) {
+    net_fd_closed(fd);
+    close_guest_slot(fd);
+  }
+}
+
 }  // namespace idroid::trap

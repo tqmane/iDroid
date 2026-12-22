@@ -94,6 +94,7 @@ void open_after_fork(bool child);
 void reset_fd_slots_after_fork();
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
+void close_cloexec_fds();
 
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.

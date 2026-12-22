@@ -70,6 +70,7 @@ final class IosKeyboard {
         int meta = e.getMetaState();
         if ((meta & KeyEvent.META_META_ON) != 0) return true;
         if ((meta & KeyEvent.META_ALT_ON) != 0 && code == KeyEvent.KEYCODE_TAB) return true;
+        if ((meta & KeyEvent.META_ALT_ON) != 0 && code == KeyEvent.KEYCODE_SPACE) return true;
         if ((meta & KeyEvent.META_CTRL_ON) != 0 && code == KeyEvent.KEYCODE_SPACE) return true;
         return false;
     }

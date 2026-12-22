@@ -88,6 +88,8 @@ struct ThreadHost {
   uint32_t qos_policy_state;
   int32_t nice_delta;
   int32_t nice_lock;
+  // Darwin signal mask currently waited on by guest_sigwait() (checked atomically).
+  uint32_t sigwait_mask;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -147,6 +149,9 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // blocked in inside a system call ends (the waits that would take a message or an event look
 // at thread_ending() before they do).
 inline constexpr int kTerminateSignal = 62;
+// Wakes a thread blocked inside sigwaitinfo() when a signal is queued to pending_sigs /
+// g_pending_guest_sigs (always kept blocked on host threads).
+inline constexpr int kSigwaitWakeSignal = 61;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is
@@ -182,6 +187,9 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr);
+int guest_pthread_kill(uint32_t thread_port, int dsig);
+bool guest_signal_deliver_uncaught(int dsig);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);

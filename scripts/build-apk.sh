@@ -220,6 +220,11 @@ if [ -f build/guest-installer/idroid-mac-input ]; then
 else
   echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
 fi
+if [ -f build/guest-anisette/libidroid-anisette-mac.dylib ]; then
+  cp build/guest-anisette/libidroid-anisette-mac.dylib "$O/assets/daemons-mac/libidroid-anisette.dylib"
+else
+  echo "build-apk.sh: no build/guest-anisette/libidroid-anisette-mac.dylib"
+fi
 (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"

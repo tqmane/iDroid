@@ -63,6 +63,8 @@ final class MacControls extends FrameLayout {
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    static final String PREF_CMD_KEY_MAP = "cmd-key-map";
+    static final String PREF_LAST_CMD_KEY_MAP = "last-cmd-key-map";
     static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
     static final String PREF_TOP_HANDLE = "mac_top_handle";
     private static final long AUTO_CLOSE_MS = 180;
@@ -92,7 +94,7 @@ final class MacControls extends FrameLayout {
     private MacInputSource inputSource;
     private boolean unicode;
     private final SparseArray<TextView> latched = new SparseArray<>(4);
-    private boolean swapAltCmd;
+    private int cmdKeyMap;
     private boolean showKeyboardButton, showTopHandle, externalDisplayActive;
     private boolean barOpen, keyboardOpen, imeVisible;
     private int topInset;
@@ -112,8 +114,7 @@ final class MacControls extends FrameLayout {
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
         this.showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         this.showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
-        this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        this.cmdKeyMap = MacDesktopPrefs.cmdKeyMap(context);
         this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
@@ -246,8 +247,17 @@ final class MacControls extends FrameLayout {
             tapHid(HID_SPACE, false);
             if (press) sendHid(HID_LGUI, false);
         }));
-        swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
-        styleChip(swapAltCmdBtn, swapAltCmd);
+        swapAltCmdBtn = keyChip("⌘", v -> toggleSwapAltCmd());
+        styleChip(swapAltCmdBtn, cmdKeyMap != MacKeyMap.CMD_MAP_STANDARD);
+        updateCmdMapChip();
+        if (context instanceof Activity) swapAltCmdBtn.setOnLongClickListener(v -> {
+            chooseCmdKeyMap(new Ui((Activity) context), context, () -> {
+                releaseRemappableModifiers();
+                cmdKeyMap = MacDesktopPrefs.cmdKeyMap(getContext());
+                updateCmdMapChip();
+            });
+            return true;
+        });
         bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
@@ -551,12 +561,11 @@ final class MacControls extends FrameLayout {
     }
 
     void reloadPrefs() {
-        swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        cmdKeyMap = MacDesktopPrefs.cmdKeyMap(getContext());
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
-        styleChip(swapAltCmdBtn, swapAltCmd);
+        updateCmdMapChip();
         updateTrackpadChip();
         updateOverlayVisibility();
     }
@@ -634,7 +643,7 @@ final class MacControls extends FrameLayout {
             }
             int full = MacKeyMap.hidUsage(code, scan);
             if (full != 0) {
-                if (swapAltCmd) full = MacKeyMap.swapAltCmdFullUsage(full);
+                full = MacKeyMap.applyCmdKeyMapping(full, cmdKeyMap);
                 int page = MacKeyMap.usagePage(full);
                 int usage = MacKeyMap.usageCode(full);
                 boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
@@ -660,7 +669,7 @@ final class MacControls extends FrameLayout {
         int held = heldPhysical.get(physical, 0);
         heldPhysical.delete(physical);
         int full = held != 0 ? held : MacKeyMap.hidUsage(code, scan);
-        if (held == 0 && swapAltCmd && full != 0) full = MacKeyMap.swapAltCmdFullUsage(full);
+        if (held == 0 && full != 0) full = MacKeyMap.applyCmdKeyMapping(full, cmdKeyMap);
         if (full != 0) {
             int page = MacKeyMap.usagePage(full);
             int usage = MacKeyMap.usageCode(full);
@@ -721,24 +730,84 @@ final class MacControls extends FrameLayout {
     }
 
     private void toggleSwapAltCmd() {
+        releaseRemappableModifiers();
+        int next = cmdKeyMap == MacKeyMap.CMD_MAP_STANDARD
+                ? MacDesktopPrefs.lastNonStandardCmdKeyMap(getContext())
+                : MacKeyMap.CMD_MAP_STANDARD;
+        cmdKeyMap = next;
+        MacDesktopPrefs.setCmdKeyMap(getContext(), next);
+        updateCmdMapChip();
+    }
+
+    private void releaseRemappableModifiers() {
         releaseLatchedModifiers();
         for (int i = heldPhysical.size() - 1; i >= 0; i--) {
             int full = heldPhysical.valueAt(i);
             if (MacKeyMap.usagePage(full) == MacKeyMap.PAGE_KEYBOARD) {
                 int u = MacKeyMap.usageCode(full);
-                if (u == HID_LALT || u == HID_LGUI || u == HID_RALT || u == HID_RGUI) {
+                if (u == HID_LCTRL || u == MacKeyMap.HID_RCTRL || u == HID_LALT
+                        || u == HID_LGUI || u == HID_RALT || u == HID_RGUI
+                        || u == MacKeyMap.HID_CAPS_LOCK) {
                     heldPhysical.removeAt(i);
                 }
             }
         }
-        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
+        for (int key : new int[]{HID_LCTRL, MacKeyMap.HID_RCTRL, HID_LALT, HID_LGUI,
+                HID_RALT, HID_RGUI, MacKeyMap.HID_CAPS_LOCK}) {
             pressedKeys.clear(key);
             sendHid(key, false);
         }
-        swapAltCmd = !swapAltCmd;
-        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
-        styleChip(swapAltCmdBtn, swapAltCmd);
+    }
+
+    private void updateCmdMapChip() {
+        if (swapAltCmdBtn == null) return;
+        String label;
+        switch (cmdKeyMap) {
+            case MacKeyMap.CMD_MAP_LEFT_ALT: label = "⌥L→⌘"; break;
+            case MacKeyMap.CMD_MAP_SWAP_ALT_CMD: label = "⌥↔⌘"; break;
+            case MacKeyMap.CMD_MAP_CAPS_LOCK: label = "⇪→⌘"; break;
+            case MacKeyMap.CMD_MAP_SWAP_CTRL_CMD: label = "⌃↔⌘"; break;
+            default: label = "⌘=Win"; break;
+        }
+        swapAltCmdBtn.setText(label);
+        styleChip(swapAltCmdBtn, cmdKeyMap != MacKeyMap.CMD_MAP_STANDARD);
+        String desc = getContext().getString(R.string.settings_mac_cmd_key);
+        swapAltCmdBtn.setContentDescription(desc);
+        swapAltCmdBtn.setTooltipText(desc);
+    }
+
+    static int cmdKeyLabelRes(int mode) {
+        switch (mode) {
+            case MacKeyMap.CMD_MAP_STANDARD: return R.string.mac_cmd_key_standard;
+            case MacKeyMap.CMD_MAP_SWAP_ALT_CMD: return R.string.mac_cmd_key_swap_alt;
+            case MacKeyMap.CMD_MAP_CAPS_LOCK: return R.string.mac_cmd_key_caps_lock;
+            case MacKeyMap.CMD_MAP_SWAP_CTRL_CMD: return R.string.mac_cmd_key_swap_ctrl;
+            case MacKeyMap.CMD_MAP_LEFT_ALT:
+            default: return R.string.mac_cmd_key_left_alt;
+        }
+    }
+
+    static void chooseCmdKeyMap(Ui ui, Context context, Runnable onChanged) {
+        int[] modes = {
+                MacKeyMap.CMD_MAP_LEFT_ALT,
+                MacKeyMap.CMD_MAP_SWAP_ALT_CMD,
+                MacKeyMap.CMD_MAP_CAPS_LOCK,
+                MacKeyMap.CMD_MAP_SWAP_CTRL_CMD,
+                MacKeyMap.CMD_MAP_STANDARD
+        };
+        String[] labels = new String[modes.length];
+        int current = MacDesktopPrefs.cmdKeyMap(context);
+        int checked = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = context.getString(cmdKeyLabelRes(modes[i]));
+            if (modes[i] == current) checked = i;
+        }
+        ui.choose(context.getString(R.string.settings_mac_cmd_key), labels, checked, idx -> {
+            if (idx >= 0 && idx < modes.length) {
+                MacDesktopPrefs.setCmdKeyMap(context, modes[idx]);
+                if (onChanged != null) onChanged.run();
+            }
+        });
     }
 
     private void releaseLatchedModifiers() {

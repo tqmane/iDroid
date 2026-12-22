@@ -615,8 +615,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.cloudd":                           true,
-	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
 	"com.apple.spotlightknowledged":              true,
@@ -747,8 +745,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
-	"com.apple.cloudd":                                       true,
-	"com.apple.bird":                                         true,
 	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
@@ -766,9 +762,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.knowledge-agent":                              true,
@@ -798,9 +791,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
 	"com.apple.replayd":                                      true,
-	"com.apple.syncdefaultsd":                                true,
 	"com.apple.sociallayerd":                                 true,
-	"com.apple.SecureBackupDaemon":                           true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
 	"com.apple.ManagedSettingsAgent":                         true,
@@ -825,7 +816,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-17\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -834,7 +825,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-16+app\n"
+		return "mac-17+app\n"
 	}
 	return macLaunchdPruneVersion
 }

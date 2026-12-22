@@ -3671,12 +3671,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int err = guest_sigaltstack(c.th, a[0], a[1]);
       return err ? Sys::fail(err) : Sys::ok();
     }
-    case B___sigwait:
-      return Sys::ok();
+    case B___sigwait: case B___sigwait_nocancel: {
+      int err = guest_sigwait(c.th, a[0], a[1]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
     case B_kill: return proc::kill(c, a);
-    case B___pthread_kill:
-      ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
-      return Sys::ok();
+    case B___pthread_kill: {
+      int err = guest_pthread_kill(static_cast<uint32_t>(a[0]),
+                                   static_cast<int>(static_cast<uint32_t>(a[1])));
+      return err ? Sys::fail(err) : Sys::ok();
+    }
 
     case B_shared_region_check_np:
       // -1 (DYLD_VM_END_MWL): dyld is done with map_with_linking_np.

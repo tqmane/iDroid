@@ -307,6 +307,13 @@
     <string name="settings_mac_keyboard_button_detail">Show the ⌨ button in the bottom-right corner. You can still open the keyboard from the top bar when its handle is enabled; hiding both requires re-enabling one in Settings.</string>
     <string name="settings_mac_top_handle">Top shortcut pull-down handle</string>
     <string name="settings_mac_top_handle_detail">Show the pull-down shortcut bar handle at the top center of the menu bar. Hiding both this handle and the floating keyboard button requires re-enabling one in Settings to open the on-screen keyboard.</string>
+    <string name="settings_mac_cmd_key">Command (⌘) key mapping</string>
+    <string name="settings_mac_cmd_key_detail">Assign a physical key as macOS Command (⌘) on keyboards without a Meta/Cmd key.</string>
+    <string name="mac_cmd_key_left_alt">Left Alt → Command (⌘), Right Alt → Option (⌥)</string>
+    <string name="mac_cmd_key_swap_alt">Swap Alt ↔ Command (⌘)</string>
+    <string name="mac_cmd_key_caps_lock">Caps Lock → Command (⌘)</string>
+    <string name="mac_cmd_key_swap_ctrl">Swap Ctrl ↔ Command (⌘)</string>
+    <string name="mac_cmd_key_standard">Standard (Meta/Win → ⌘, Alt → ⌥)</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>

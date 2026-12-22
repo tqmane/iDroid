@@ -84,7 +84,7 @@ static bool is_deliverable_darwin_sig(int dsig) {
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
-      lsig == kTerminateSignal)
+      lsig == kTerminateSignal || lsig == kSigwaitWakeSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -103,6 +103,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kSigwaitWakeSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -123,6 +124,7 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kSigwaitWakeSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -1142,6 +1144,7 @@ ThreadHost* thread_prepare() {
   th->qos_policy_state = 0;
   th->nice_delta = INT32_MIN;
   th->nice_lock = 0;
+  th->sigwait_mask = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1737,6 +1740,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     dump_guest_threads(si, uc);
     return;
   }
+  if (sig == kSigwaitWakeSignal) return;
   if (sig == kSuspendSignal || sig == kTerminateSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
@@ -2010,6 +2014,13 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  if (sigaction(kSigwaitWakeSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSigwaitWakeSignal);
+  {
+    sigset_t wake{};
+    sigemptyset(&wake);
+    sigaddset(&wake, kSigwaitWakeSignal);
+    pthread_sigmask(SIG_BLOCK, &wake, nullptr);
+  }
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -2161,6 +2172,194 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   }
 }
 
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
+  if (!vm::range_in_guest(set_addr, 4) || !vm::range_in_guest(sig_addr, 4)) return d::EFAULT_;
+  uint32_t want = 0;
+  memcpy(&want, reinterpret_cast<const void*>(set_addr), 4);
+  want &= ~kUncatchableDarwinMask;
+  if (!want) return d::EINVAL_;
+
+  sigset_t lwant{}, wake_only{}, saved_lmask{};
+  sigemptyset(&lwant);
+  sigemptyset(&wake_only);
+  sigaddset(&lwant, kSigwaitWakeSignal);
+  sigaddset(&wake_only, kSigwaitWakeSignal);
+  for (int dsig : kDeliverableDarwinSigs) {
+    if (!(want & (1u << (dsig - 1)))) continue;
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&lwant, lsig);
+  }
+  pthread_sigmask(SIG_BLOCK, &lwant, &saved_lmask);
+
+  struct Cleanup {
+    ThreadHost* th;
+    const sigset_t* wake_only;
+    const sigset_t* saved_lmask;
+    ~Cleanup() {
+      if (th) __atomic_store_n(&th->sigwait_mask, 0, __ATOMIC_SEQ_CST);
+      timespec zero{};
+      for (;;) {
+        errno = 0;
+        int r = sigtimedwait(wake_only, nullptr, &zero);
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        break;
+      }
+      pthread_sigmask(SIG_SETMASK, saved_lmask, nullptr);
+    }
+  } cleanup{th, &wake_only, &saved_lmask};
+
+  if (th) __atomic_store_n(&th->sigwait_mask, want, __ATOMIC_SEQ_CST);
+
+  auto take_pending = [&](uint32_t mask) -> int {
+    for (int dsig = 1; dsig <= 31; ++dsig) {
+      uint32_t bit = 1u << (dsig - 1);
+      if (!(mask & bit)) continue;
+      if (th && (__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) & bit)) {
+        if (__atomic_fetch_and(&th->pending_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) return dsig;
+      }
+      if (__atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE) & bit) {
+        if (__atomic_fetch_and(&g_pending_guest_sigs, ~bit, __ATOMIC_ACQ_REL) & bit) return dsig;
+      }
+    }
+    return 0;
+  };
+
+  for (;;) {
+    if (th && load(&th->terminating)) return d::EINTR_;
+    if (int dsig = take_pending(want)) {
+      memcpy(reinterpret_cast<void*>(sig_addr), &dsig, 4);
+      return 0;
+    }
+    siginfo_t si{};
+    int lsig;
+    {
+      threads::BlockingGuard bg;
+      lsig = sigwaitinfo(&lwant, &si);
+    }
+    if (lsig < 0) {
+      if (errno == EINTR) continue;
+      return d::err(errno);
+    }
+    if (lsig == kSigwaitWakeSignal) continue;
+    int dsig = deliverable_linux_to_darwin(lsig);
+    if (dsig && (want & (1u << (dsig - 1)))) {
+      memcpy(reinterpret_cast<void*>(sig_addr), &dsig, 4);
+      return 0;
+    }
+  }
+}
+
+bool guest_signal_deliver_uncaught(int dsig) {
+  if (dsig < 1 || dsig > 31 || !is_deliverable_darwin_sig(dsig)) return false;
+  const uint32_t bit = 1u << (dsig - 1);
+  if (bit & kUncatchableDarwinMask) return false;
+
+  RetiredHold h;
+  int32_t waiter_tid = 0;
+  bool any_live = false;
+  bool all_blocked = true;
+  for (auto& slot : g_live) {
+    ThreadHost* w = slot.load(std::memory_order_acquire);
+    if (!w) continue;
+    any_live = true;
+    if ((__atomic_load_n(&w->sigwait_mask, __ATOMIC_SEQ_CST) & bit) && !waiter_tid) {
+      waiter_tid = w->host_tid;
+    }
+    if (!(__atomic_load_n(&w->guest_sigmask, __ATOMIC_ACQUIRE) & bit)) {
+      all_blocked = false;
+    }
+  }
+  if (!any_live) return false;
+  if (!waiter_tid && !all_blocked) return false;
+
+  __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_SEQ_CST);
+  if (waiter_tid) {
+    syscall(SYS_tgkill, getpid(), waiter_tid, kSigwaitWakeSignal);
+    return true;
+  }
+  // Re-check in case a thread entered sigwait just as we set g_pending_guest_sigs.
+  for (auto& slot : g_live) {
+    ThreadHost* w = slot.load(std::memory_order_acquire);
+    if (!w) continue;
+    if (__atomic_load_n(&w->sigwait_mask, __ATOMIC_SEQ_CST) & bit) {
+      syscall(SYS_tgkill, getpid(), w->host_tid, kSigwaitWakeSignal);
+      break;
+    }
+  }
+  return true;
+}
+
+int guest_pthread_kill(uint32_t thread_port, int dsig) {
+  if (dsig < 0 || dsig >= 32) return d::EINVAL_;
+  struct TargetInfo {
+    int32_t tid = 0;
+    uint32_t bit = 0;
+    bool in_sigwait = false;
+    bool blocked = false;
+    bool deliverable = false;
+  } info;
+  info.bit = dsig > 0 ? (1u << (dsig - 1)) : 0;
+  info.deliverable = dsig > 0 && is_deliverable_darwin_sig(dsig);
+  const bool found = thread_with_port(
+      thread_port,
+      [](ThreadHost* th, void* ctx) {
+        auto& ti = *static_cast<TargetInfo*>(ctx);
+        ti.tid = th->host_tid;
+        if (!ti.deliverable) return;
+        ti.blocked = (__atomic_load_n(&th->guest_sigmask, __ATOMIC_ACQUIRE) & ti.bit) != 0;
+        if (__atomic_load_n(&th->sigwait_mask, __ATOMIC_SEQ_CST) & ti.bit) {
+          __atomic_fetch_or(&th->pending_sigs, ti.bit, __ATOMIC_SEQ_CST);
+          ti.in_sigwait = true;
+        }
+      },
+      &info);
+  if (!found || info.tid <= 0) return d::ESRCH_;
+  if (dsig == 0) return 0;
+  if (dsig == 9) {
+    ::kill(getpid(), SIGKILL);
+    return 0;
+  }
+  proc::post_signal(proc::self_pid(), dsig);
+  if (!info.deliverable) {
+    ILOG(kMissing, "__pthread_kill(0x%x, %d): non-deliverable", thread_port, dsig);
+    return 0;
+  }
+  if (info.in_sigwait) {
+    syscall(SYS_tgkill, getpid(), info.tid, kSigwaitWakeSignal);
+    return 0;
+  }
+  if (guest_signal_is_caught(dsig)) {
+    const int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0 && syscall(SYS_tgkill, getpid(), info.tid, lsig) != 0) {
+      return errno == ESRCH ? d::ESRCH_ : d::err(errno);
+    }
+    return 0;
+  }
+  if (info.blocked) {
+    // Store into target's pending_sigs while holding retired-thread teardown lock.
+    thread_with_port(
+        thread_port,
+        [](ThreadHost* th, void* ctx) {
+          auto& ti = *static_cast<TargetInfo*>(ctx);
+          __atomic_fetch_or(&th->pending_sigs, ti.bit, __ATOMIC_SEQ_CST);
+          if (__atomic_load_n(&th->sigwait_mask, __ATOMIC_SEQ_CST) & ti.bit) {
+            ti.in_sigwait = true;
+          }
+        },
+        &info);
+    if (info.in_sigwait) {
+      syscall(SYS_tgkill, getpid(), info.tid, kSigwaitWakeSignal);
+    }
+    return 0;
+  }
+  // Default-ignored signals on XNU.
+  if (dsig == 16 /*SIGURG*/ || dsig == 19 /*SIGCONT*/ || dsig == 20 /*SIGCHLD*/ || dsig == 28 /*SIGWINCH*/) {
+    return 0;
+  }
+  ILOG(kMissing, "__pthread_kill(0x%x, %d)", thread_port, dsig);
+  return 0;
+}
+
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
   if (oss_addr && !vm::range_in_guest(oss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
   if (nss_addr && !vm::range_in_guest(nss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
@@ -2290,6 +2489,7 @@ void guest_signals_on_fork(ThreadHost* th) {
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
+    th->sigwait_mask = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
     th->thread_port_key = 0;
@@ -2326,6 +2526,7 @@ void guest_signals_on_exec(ThreadHost* th) {
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
+    th->sigwait_mask = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
     th->on_altstack = 0;
