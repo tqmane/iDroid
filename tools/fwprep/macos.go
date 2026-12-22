@@ -199,6 +199,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		"System": 0x1, "User": 0x2, "Recovery": 0x4, "VM": 0x8, "Preboot": 0x10,
 		"Installer": 0x20, "Data": 0x40, "Update": 0xC0, "xART": 0x100, "Hardware": 0x140,
 	}
+	volGroupUUID := macVolumeUUID("disk0s1s2")
 	volume := func(bsd, role, name string, writable, sealed bool, snapshot string) *regNode {
 		parts := strings.Split(bsd, "s")
 		minor, _ := strconv.Atoi(parts[len(parts)-1])
@@ -214,6 +215,9 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
+		}
+		if role == "System" || role == "Data" {
+			props = append(props, kv{"VolGroupUUID", vStr(volGroupUUID)})
 		}
 		var kids []*regNode
 		if snapshot != "" {

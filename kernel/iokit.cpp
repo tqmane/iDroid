@@ -1863,6 +1863,44 @@ void size_disk() {
         if (c == whole_disk) { c = blk_idx; break; }
     }
   }
+  if (identity::mac()) {
+    auto has_role = [](const Node& n, const char* target) {
+      const Value* role = n.props.get("Role");
+      if (!role || role->t != Value::kArray) return false;
+      for (const auto& e : role->arr)
+        if (e.t == Value::kString && e.s == target) return true;
+      return false;
+    };
+    std::string vg_uuid;
+    for (const auto& n : g_nodes) {
+      if (n.cls != "AppleAPFSVolume") continue;
+      if (!has_role(n, "System") && !has_role(n, "Data")) continue;
+      if (const Value* vg = n.props.get("VolGroupUUID"); vg && vg->t == Value::kString && !vg->s.empty()) {
+        vg_uuid = vg->s;
+        break;
+      }
+    }
+    if (vg_uuid.empty()) {
+      for (const auto& n : g_nodes) {
+        if (n.cls != "AppleAPFSVolume" || !has_role(n, "Data")) continue;
+        if (const Value* u = n.props.get("UUID"); u && u->t == Value::kString && !u->s.empty()) {
+          vg_uuid = u->s;
+          break;
+        }
+      }
+    }
+    if (vg_uuid.empty()) vg_uuid = "DAC00000-0000-4000-8000-000000000002";
+    for (auto& n : g_nodes) {
+      if (n.cls != "AppleAPFSVolume") continue;
+      if (!has_role(n, "System") && !has_role(n, "Data")) continue;
+      if (!n.props.get("VolGroupUUID")) {
+        Value vg;
+        vg.t = Value::kString;
+        vg.s = vg_uuid;
+        set_prop(n.props, "VolGroupUUID", std::move(vg));
+      }
+    }
+  }
 }
 
 // Disable HDR/EDR headroom on OLED & mini-LED / XDR panels at load time so already-prepared

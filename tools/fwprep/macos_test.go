@@ -89,6 +89,44 @@ func TestMacVolumeUUID(t *testing.T) {
 	}
 }
 
+func TestMacVolumeGroupUUID(t *testing.T) {
+	reg := buildMacRegistry(identityTestTree("MacBookAir10,1"))
+	var sysVG, dataVG value
+	var seenVols int
+	var visit func(n *regNode)
+	visit = func(n *regNode) {
+		if n.class == "AppleAPFSVolume" {
+			seenVols++
+			bsd, _ := n.props.get("BSD Name")
+			vg, _ := n.props.get("VolGroupUUID")
+			switch bsd {
+			case vStr("disk0s1s1"):
+				sysVG = vg
+			case vStr("disk0s1s2"):
+				dataVG = vg
+			default:
+				if vg != nil {
+					t.Errorf("volume %v unexpectedly has VolGroupUUID %v", bsd, vg)
+				}
+			}
+		}
+		for _, child := range n.children {
+			visit(child)
+		}
+	}
+	visit(reg)
+	if seenVols < 9 {
+		t.Fatalf("saw only %d AppleAPFSVolume nodes, want at least 9", seenVols)
+	}
+	if sysVG == nil || dataVG == nil {
+		t.Fatalf("missing VolGroupUUID: system=%v data=%v", sysVG, dataVG)
+	}
+	s, ok := sysVG.(vStr)
+	if !ok || s == "" || sysVG != dataVG {
+		t.Fatalf("system/data VolGroupUUID mismatch or empty: system=%#v data=%#v", sysVG, dataVG)
+	}
+}
+
 func TestIsMacTree(t *testing.T) {
 	for model, want := range map[string]bool{
 		"MacBookAir10,1": true,
