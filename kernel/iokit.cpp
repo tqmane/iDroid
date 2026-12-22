@@ -7988,11 +7988,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
           inband_out = 21;
           obytes.assign(21, 0);
-          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          uint8_t nonce[acm::kNonceSize];
+          if (getrandom(obytes.data(), 16, 0) != 16 ||
+              getrandom(nonce, sizeof nonce, 0) != static_cast<ssize_t>(sizeof nonce)) {
+            out.ret = kIOReturnNoResources;
+            return true;
+          }
+          uint32_t tracking = 1;
           if (auto* st = acm_state()) {
             shm::Hold h(st->lock);
-            st->table.create(obytes.data());
+            tracking = st->table.create(obytes.data(), nonce);
           }
+          obytes[16] = 0;
+          memcpy(obytes.data() + 17, &tracking, 4);
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads).
@@ -8058,6 +8066,27 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               inband_out = 0;
               break;
+            case 0x12:
+            case 0x25: {
+              const uint32_t want = static_cast<uint8_t>(inband[4]) == 0x25 ? 9u : 5u;
+              if (!has_ctx) { out.ret = kIOReturnBadArgument; return true; }
+              if (inband_out < want) { out.ret = kIOReturnNoSpace; return true; }
+              bool found = false;
+              uint32_t tracking = 0;
+              if (auto* st = acm_state()) {
+                shm::Hold h(st->lock);
+                found = st->table.lookup(ctx_id, tracking);
+              }
+              inband_out = want;
+              obytes.assign(want, 0);
+              if (found) {
+                uint32_t valid = 1;
+                memcpy(obytes.data(), &valid, 4);
+                obytes[4] = 0;
+                if (want == 9) memcpy(obytes.data() + 5, &tracking, 4);
+              }
+              break;
+            }
             case 0x13:
               inband_out = 0;
               break;
@@ -8068,7 +8097,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               break;
             case 0x19: {
               uint32_t var_id = 0;
-              if (acm::parse_env_id(inband.data(), inband.size(), var_id)) {
+              const bool has_var = acm::parse_env_id(inband.data(), inband.size(), var_id);
+              if (has_var) {
                 if (auto* st = acm_state()) {
                   uint8_t buf[acm::ContextTable::kMaxEnvLen];
                   uint32_t len = 0;
@@ -8084,6 +8114,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                     break;
                   }
                   if (found == acm::LookupResult::kNoSpace) { out.ret = kIOReturnNoSpace; return true; }
+                }
+                if (var_id == acm::kEnvVarPoolInfo) {
+                  if (inband_out < acm::kPoolInfoSize) { out.ret = kIOReturnNoSpace; return true; }
+                  uint16_t used = 0;
+                  if (auto* st = acm_state()) {
+                    shm::Hold h(st->lock);
+                    used = st->table.active_count();
+                  }
+                  inband_out = acm::kPoolInfoSize;
+                  obytes.assign(inband_out, 0);
+                  acm::fill_pool_info(obytes.data(), used);
+                  break;
                 }
               }
               if (acm::absent_env_variable(inband.data(), inband.size())) {
@@ -8111,23 +8153,36 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             case 0x29: {
               uint32_t type = 0;
-              if (acm::parse_context_type(inband.data(), inband.size(), ctx_id, type)) {
-                if (auto* st = acm_state()) {
-                  uint8_t buf[acm::ContextTable::kMaxDataLen];
+              bool size_only = false;
+              if (acm::parse_get_data(inband.data(), inband.size(), ctx_id, type, size_only)) {
+                if (size_only) {
                   uint32_t len = 0;
-                  acm::LookupResult found;
-                  {
+                  if (auto* st = acm_state()) {
                     shm::Hold h(st->lock);
-                    found = st->table.get_data(ctx_id, type, buf, sizeof buf, len);
+                    st->table.get_data(ctx_id, type, nullptr, 0, len);
                   }
-                  if (found == acm::LookupResult::kFound) {
-                    if (inband_out < len) { out.ret = kIOReturnNoSpace; return true; }
-                    inband_out = len;
-                    obytes.assign(buf, buf + len);
-                    break;
-                  }
-                  if (found == acm::LookupResult::kNoSpace) { out.ret = kIOReturnNoSpace; return true; }
+                  if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+                  inband_out = 4;
+                  obytes.assign(4, 0);
+                  memcpy(obytes.data(), &len, 4);
+                  break;
                 }
+                uint8_t buf[acm::ContextTable::kMaxDataLen];
+                uint32_t len = 0;
+                acm::LookupResult found = acm::LookupResult::kNotFound;
+                if (auto* st = acm_state()) {
+                  shm::Hold h(st->lock);
+                  found = st->table.get_data(ctx_id, type, buf, sizeof buf, len);
+                }
+                if (found == acm::LookupResult::kFound) {
+                  if (inband_out < len) { out.ret = kIOReturnNoSpace; return true; }
+                  inband_out = len;
+                  obytes.assign(buf, buf + len);
+                  break;
+                }
+                if (found == acm::LookupResult::kNoSpace) { out.ret = kIOReturnNoSpace; return true; }
+                out.ret = kIOReturnNotFound;
+                return true;
               }
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;

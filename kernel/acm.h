@@ -17,6 +17,13 @@ constexpr uint32_t kRatchetStateSize = 0x200;
 // Protocol version reported to getServerVersion (command 0x16).
 constexpr uint8_t kServerVersion = 2;
 
+// Well-known ACM context data and environment variable identifiers.
+constexpr uint32_t kDataTypeNonce = 13;
+constexpr size_t kNonceSize = 32;
+constexpr uint32_t kEnvVarPoolInfo = 69;
+constexpr size_t kPoolInfoSize = 28;
+constexpr uint16_t kReportedPoolSize = 128;
+
 // The answer to "verify policy" (command 0x03) for a device owner's policy on a device
 // with no passcode: not satisfied (the word the library reads as the verdict), then the one
 // requirement that would satisfy it, a validated passcode, as the library deserializes it:
@@ -41,7 +48,7 @@ inline bool extract_context_id(const void* request, size_t size, const uint8_t*&
   return true;
 }
 
-// Parses (ctx_id[16], type u32) at offset 8 (used by commands 0x04 and 0x29).
+// Parses (ctx_id[16], type u32) at offset 8 (used by command 0x04).
 inline bool parse_context_type(const void* request, size_t size, const uint8_t*& ctx_id,
                                uint32_t& type) {
   if (!request || size < 28) return false;
@@ -49,6 +56,31 @@ inline bool parse_context_type(const void* request, size_t size, const uint8_t*&
   ctx_id = in + 8;
   memcpy(&type, in + 24, 4);
   return true;
+}
+
+// Parses ACMContextGetData (command 0x29): header (8), ctx_id (16), type (u32),
+// optional size_only flag byte at offset 28.
+inline bool parse_get_data(const void* request, size_t size, const uint8_t*& ctx_id,
+                           uint32_t& type, bool& size_only) {
+  if (!request || size < 28) return false;
+  const auto* in = static_cast<const uint8_t*>(request);
+  ctx_id = in + 8;
+  memcpy(&type, in + 24, 4);
+  size_only = (size >= 29 && in[28] != 0);
+  return true;
+}
+
+// Encodes the 28-byte (14 x uint16_t LE) pool info returned for environment variable 69
+// (read by LocalAuthentication's LACACMPoolsInfo): word[0] = total pool capacity,
+// word[1] = non-disposable capacity, word[3] = disposable used, word[4] = non-disposable used.
+inline void fill_pool_info(uint8_t out[kPoolInfoSize], uint16_t used_count) {
+  memset(out, 0, kPoolInfoSize);
+  const uint16_t total = kReportedPoolSize;
+  const uint16_t zero = 0;
+  memcpy(out + 0 * 2, &total, 2);
+  memcpy(out + 1 * 2, &total, 2);
+  memcpy(out + 3 * 2, &used_count, 2);
+  memcpy(out + 4 * 2, &zero, 2);
 }
 
 // Parses ACMContextSetData (command 0x28): header (8), ctx_id (16), type (u32), len (u32),
@@ -102,7 +134,7 @@ inline bool parse_set_env(const void* request, size_t size, uint32_t& var_id,
 struct ContextTable {
   static constexpr size_t kCapacity = 64;
   static constexpr size_t kMaxDataItems = 8;
-  static constexpr size_t kMaxDataLen = 128;
+  static constexpr size_t kMaxDataLen = 256;
   static constexpr size_t kMaxEnvVars = 16;
   static constexpr size_t kMaxEnvLen = 128;
 
@@ -124,17 +156,20 @@ struct ContextTable {
   struct Entry {
     bool used;
     bool authenticated;
+    uint32_t tracking_number;
     uint64_t seq;
     uint8_t id[16];
+    uint8_t nonce[kNonceSize];
     DataItem data[kMaxDataItems];
   };
 
   uint64_t next_seq;
+  uint32_t next_tracking;
   Entry entries[kCapacity];
   EnvItem env[kMaxEnvVars];
 
-  void create(const uint8_t id[16]) {
-    if (!id) return;
+  uint32_t create(const uint8_t id[16], const uint8_t nonce_bytes[kNonceSize] = nullptr) {
+    if (!id) return 0;
     Entry* slot = find(id);
     if (!slot) {
       slot = &entries[0];
@@ -146,19 +181,51 @@ struct ContextTable {
         if (e.seq < slot->seq) slot = &e;
       }
     }
+    if (++next_tracking == 0) next_tracking = 1;
     slot->used = true;
     slot->authenticated = false;
+    slot->tracking_number = next_tracking;
     slot->seq = ++next_seq;
     memcpy(slot->id, id, 16);
+    if (nonce_bytes) {
+      memcpy(slot->nonce, nonce_bytes, kNonceSize);
+    } else {
+      for (size_t i = 0; i < kNonceSize; ++i) {
+        slot->nonce[i] = static_cast<uint8_t>(
+            id[i & 15u] ^ static_cast<uint8_t>(slot->tracking_number + i * 17u) ^ 0x5au);
+      }
+    }
     memset(slot->data, 0, sizeof slot->data);
+    return slot->tracking_number;
+  }
+
+  bool lookup(const uint8_t id[16], uint32_t& tracking_out) const {
+    tracking_out = 0;
+    if (!id) return false;
+    for (const auto& e : entries) {
+      if (e.used && !memcmp(e.id, id, 16)) {
+        tracking_out = e.tracking_number;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  uint16_t active_count() const {
+    uint16_t count = 0;
+    for (const auto& e : entries)
+      if (e.used) ++count;
+    return count;
   }
 
   void remove(const uint8_t id[16]) {
     if (Entry* e = find(id)) {
       e->used = false;
       e->authenticated = false;
+      e->tracking_number = 0;
       e->seq = 0;
       memset(e->id, 0, sizeof e->id);
+      memset(e->nonce, 0, sizeof e->nonce);
       memset(e->data, 0, sizeof e->data);
     }
   }
@@ -229,6 +296,12 @@ struct ContextTable {
         out_len = item.len;
         if (out_cap < item.len) return LookupResult::kNoSpace;
         if (item.len > 0 && out_buf) memcpy(out_buf, item.bytes, item.len);
+        return LookupResult::kFound;
+      }
+      if (type == kDataTypeNonce) {
+        out_len = kNonceSize;
+        if (out_cap < kNonceSize) return LookupResult::kNoSpace;
+        if (out_buf) memcpy(out_buf, e.nonce, kNonceSize);
         return LookupResult::kFound;
       }
       return LookupResult::kNotFound;

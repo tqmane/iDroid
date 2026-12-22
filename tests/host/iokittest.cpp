@@ -1717,12 +1717,31 @@ static void test_credential_manager() {
     expect("absent macOS preboot env var", acm_call(conn, env_req(var), 128, reply, logged),
            static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
   }
-  expect("other env var returns zero", acm_call(conn, env_req(69), 128, reply, logged), 0);
+  expect("pool info env var 69", acm_call(conn, env_req(69), 128, reply, logged), 0);
+  expect("pool info size is 28", static_cast<int32_t>(reply.size()), 28);
+  if (reply.size() == 28) {
+    uint16_t w0 = 0, w1 = 0;
+    memcpy(&w0, reply.data() + 0, 2);
+    memcpy(&w1, reply.data() + 2, 2);
+    expect("pool info disposable size 128", static_cast<int32_t>(w0), 128);
+    expect("pool info non-disposable size 128", static_cast<int32_t>(w1), 128);
+  }
   std::string ctx;
   expect("create context", acm_call(conn, command(0x24), 21, ctx, logged), 0);
   expect("context reply size", static_cast<int32_t>(ctx.size()), 21);
   if (ctx.size() == 21) {
     const std::string id = ctx.substr(0, 16);
+    uint32_t tracking = 0;
+    memcpy(&tracking, ctx.data() + 17, 4);
+    expect("create context returns non-zero tracking number", tracking != 0, 1);
+    expect("reopen context with external form (0x25)", acm_call(conn, command(0x25) + id, 9, reply, logged), 0);
+    if (reply.size() == 9) {
+      uint32_t valid = 0, tn2 = 0;
+      memcpy(&valid, reply.data(), 4);
+      memcpy(&tn2, reply.data() + 5, 4);
+      expect("0x25 valid flag is 1", static_cast<int32_t>(valid), 1);
+      expect("0x25 tracking number matches", static_cast<int32_t>(tn2), static_cast<int32_t>(tracking));
+    }
     const std::string verify = command(0x03) + id + std::string("DeviceOwnerAuthentication\0", 26);
     uint32_t verdict = ~0u;
     expect("new context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
@@ -1748,6 +1767,12 @@ static void test_credential_manager() {
 
     expect("re-authenticate context", acm_call(conn, command(0x05) + id + "OK", 0, reply, logged), 0);
     expect("delete context", acm_call(conn, command(0x02) + id, 0, reply, logged), 0);
+    expect("0x25 deleted context", acm_call(conn, command(0x25) + id, 9, reply, logged), 0);
+    if (reply.size() == 9) {
+      uint32_t valid = 99;
+      memcpy(&valid, reply.data(), 4);
+      expect("0x25 deleted context valid flag is 0", static_cast<int32_t>(valid), 0);
+    }
     verdict = ~0u;
     expect("deleted context unsatisfied", acm_call(conn, verify, 64, reply, logged), 0);
     if (reply.size() >= 4) memcpy(&verdict, reply.data(), 4);
@@ -1784,6 +1809,26 @@ static void test_credential_manager() {
     put32(get_data, 55);
     expect("context get data", acm_call(conn, get_data, 64, reply, logged), 0);
     expect("context get data matches", reply == data_val, 1);
+    std::string get_data_sz = get_data + std::string(1, '\x01');
+    expect("context get data size_only", acm_call(conn, get_data_sz, 4, reply, logged), 0);
+    if (reply.size() == 4) {
+      uint32_t sz = 0;
+      memcpy(&sz, reply.data(), 4);
+      expect("context get data size_only length", static_cast<int32_t>(sz), static_cast<int32_t>(data_val.size()));
+    }
+    std::string get_nonce_sz = command(0x29) + id2;
+    put32(get_nonce_sz, acm::kDataTypeNonce);
+    get_nonce_sz.push_back(1);
+    expect("context get nonce size_only", acm_call(conn, get_nonce_sz, 4, reply, logged), 0);
+    if (reply.size() == 4) {
+      uint32_t sz = 0;
+      memcpy(&sz, reply.data(), 4);
+      expect("context get nonce size_only is 32", static_cast<int32_t>(sz), 32);
+    }
+    std::string get_nonce = get_nonce_sz;
+    get_nonce.back() = 0;
+    expect("context get nonce", acm_call(conn, get_nonce, 32, reply, logged), 0);
+    expect("context get nonce length is 32", static_cast<int32_t>(reply.size()), 32);
     std::string copy_data = command(0x35);
     put32(copy_data, 1);
     copy_data += id + id2;

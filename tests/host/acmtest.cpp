@@ -120,7 +120,12 @@ int main() {
         "extract_context_id reads the 16-byte id at offset 8");
   check(!idroid::acm::extract_context_id(ctx_req.data(), 23, parsed),
         "truncated request has no context id");
-  table.create(id_a);
+  uint32_t tn_a = table.create(id_a);
+  uint32_t tn_check = 0;
+  check(tn_a != 0, "create returns non-zero tracking number");
+  check(table.lookup(id_a, tn_check) && tn_check == tn_a, "lookup finds created context and tracking number");
+  check(!table.lookup(id_b, tn_check), "lookup misses absent context");
+  check(table.active_count() == 1, "active_count tracks live contexts");
   check(!table.is_authenticated(id_a), "fresh context is not authenticated");
   table.set_authenticated(id_a, true);
   check(table.is_authenticated(id_a), "context becomes authenticated after credential add");
@@ -131,11 +136,14 @@ int main() {
   check(!table.is_authenticated(id_a), "removing credentials clears authentication");
   table.set_authenticated(id_a, true);
   table.remove(id_a);
+  check(!table.lookup(id_a, tn_check), "deleted context is not found by lookup");
+  check(table.active_count() == 0, "active_count drops on remove");
   check(!table.is_authenticated(id_a), "deleting context clears authentication");
   for (size_t i = 0; i < idroid::acm::ContextTable::kCapacity + 4; ++i) {
     uint8_t id[16] = {};
     id[0] = static_cast<uint8_t>(i);
-    table.create(id);
+    uint32_t tn = table.create(id);
+    check(tn != 0, "created tracking numbers stay non-zero");
     table.set_authenticated(id, true);
   }
   uint8_t newest[16] = {};
@@ -180,9 +188,41 @@ int main() {
   std::vector<uint8_t> get_req = {'D', 'R', 'C', 'S', 0x29, 0, 0, 2};
   get_req.insert(get_req.end(), id_src, id_src + 16);
   add(get_req, 77);
-  check(idroid::acm::parse_context_type(get_req.data(), get_req.size(), p_ctx, p_type) &&
+  bool size_only = true;
+  check(idroid::acm::parse_get_data(get_req.data(), get_req.size(), p_ctx, p_type, size_only) &&
+            !memcmp(p_ctx, id_src, 16) && p_type == 77 && !size_only,
+        "parse_get_data defaults size_only=false for 28B request");
+  get_req.push_back(0);
+  check(idroid::acm::parse_get_data(get_req.data(), get_req.size(), p_ctx, p_type, size_only) &&
+            !size_only,
+        "parse_get_data reads size_only=false when byte 28 is 0");
+  get_req.back() = 1;
+  check(idroid::acm::parse_get_data(get_req.data(), get_req.size(), p_ctx, p_type, size_only) &&
+            size_only,
+        "parse_get_data reads size_only=true when byte 28 is 1");
+  check(!idroid::acm::parse_get_data(get_req.data(), 27, p_ctx, p_type, size_only),
+        "parse_get_data rejects truncated request");
+
+  // Built-in 32-byte nonce (type 13) and 28-byte pool info (env var 69).
+  uint8_t nonce_buf[idroid::acm::kNonceSize] = {};
+  uint32_t nonce_len = 0;
+  check(table.get_data(id_src, idroid::acm::kDataTypeNonce, nonce_buf, sizeof nonce_buf,
+                       nonce_len) == idroid::acm::LookupResult::kFound &&
+            nonce_len == idroid::acm::kNonceSize,
+        "context provides 32-byte nonce for data type 13");
+  uint8_t pool_buf[idroid::acm::kPoolInfoSize] = {};
+  idroid::acm::fill_pool_info(pool_buf, 7);
+  uint16_t w0 = 0, w1 = 0, w3 = 0, w4 = 99;
+  memcpy(&w0, pool_buf + 0, 2);
+  memcpy(&w1, pool_buf + 2, 2);
+  memcpy(&w3, pool_buf + 6, 2);
+  memcpy(&w4, pool_buf + 8, 2);
+  check(w0 == 128 && w1 == 128 && w3 == 7 && w4 == 0,
+        "fill_pool_info encodes capacities and used counts in 28-byte layout");
+
+  check(idroid::acm::parse_context_type(get_req.data(), 28, p_ctx, p_type) &&
             !memcmp(p_ctx, id_src, 16) && p_type == 77,
-        "parse_context_type parses 0x29/0x04 requests");
+        "parse_context_type parses 0x04 requests");
   check(!idroid::acm::parse_context_type(get_req.data(), 27, p_ctx, p_type),
         "parse_context_type rejects truncated request");
 
