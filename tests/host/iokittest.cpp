@@ -1984,6 +1984,14 @@ static void test_keystore() {
   expect("AppleKeyStore extended device state", call(35, 4096, &p35), 0);
   expect("AppleKeyStore extended device state is sls=3", inbandFrom(p35) == sls, 1);
   expect("AppleKeyStore selectors 17 and 35 reply alike", inbandFrom(p17) == inbandFrom(p35), 1);
+
+  const std::string mac_sls("\x31\x15\x30\x08\x0c\x03sls\x02\x01\x00\x30\x09\x0c\x02ss\x02\x03\x00\xc0\x04", 23);
+  g_test_mac = true;
+  expect("AppleKeyStore mac device state", call(17, 64, &p17), 0);
+  expect("AppleKeyStore mac device state is sls=0", inbandFrom(p17) == mac_sls, 1);
+  expect("AppleKeyStore mac extended device state", call(35, 4096, &p35), 0);
+  expect("AppleKeyStore mac extended device state is sls=0", inbandFrom(p35) == mac_sls, 1);
+  g_test_mac = false;
 }
 
 static void test_surface_copyout() {

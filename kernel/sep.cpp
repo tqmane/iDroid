@@ -39,6 +39,11 @@ constexpr uint32_t kLegacyWrappedKeyMagic = 0x574b4449u;  // 'IDKW': pre-vSEP Ap
 //   LockState.disabled => 3
 constexpr uint32_t kAksUnlockedDeviceState = 0xc006u;
 constexpr uint32_t kAksLockStateDisabled = 3u;
+// macOS has a local login password (unlike passcode-less iOS):
+//   beenUnlocked=0x4 | seHealthy=0x4000 | seBeenUnlocked=0x8000 => 0xc004 (noPin cleared)
+//   LockState.unlocked => 0 (required by lastatus/pam_aks and LocalAuthentication MechPasscode)
+constexpr uint32_t kAksMacUnlockedDeviceState = 0xc004u;
+constexpr uint32_t kAksLockStateUnlocked = 0u;
 
 // Shared virtual SEP hardware state (initialized once in PID 1, shared across forks).
 struct SepShm {
@@ -2296,8 +2301,9 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
       *ool_written = 0;
       return true;
 
-    case 7:  // aks_get_lock_state(handle) -> AKSIdentity.State (0xc006: noPin|beenUnlocked|seHealthy|seBeenUnlocked)
-      if (scalar_out >= 1) oscal[0] = kAksUnlockedDeviceState;
+    case 7:  // aks_get_lock_state(handle) -> AKSIdentity.State
+      if (scalar_out >= 1)
+        oscal[0] = identity::mac() ? kAksMacUnlockedDeviceState : kAksUnlockedDeviceState;
       *inband_out = 0;
       *ool_written = 0;
       return true;
@@ -2388,11 +2394,18 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
           0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, kAksLockStateDisabled,
           0x30, 9, 0x0c, 2, 's', 's', 0x02, 3, 0x00, 0xc0, 0x06,
       };
+      static constexpr uint8_t kMacUnlockedState[] = {
+          0x31, 21,
+          0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, kAksLockStateUnlocked,
+          0x30, 9, 0x0c, 2, 's', 's', 0x02, 3, 0x00, 0xc0, 0x04,
+      };
+      static_assert(sizeof kMacUnlockedState == sizeof kUnlockedState);
       if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
         *ret_out = kIOReturnBadArgument;
         return true;
       }
-      return write_output(kUnlockedState, sizeof kUnlockedState, inband_out, ool_addr, ool_out,
+      return write_output(identity::mac() ? kMacUnlockedState : kUnlockedState,
+                          sizeof kUnlockedState, inband_out, ool_addr, ool_out,
                           ool_written, obytes, ret_out);
     }
 

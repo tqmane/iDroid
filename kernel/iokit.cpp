@@ -7730,7 +7730,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const int32_t r = aks::wrap_key(handle, cls_id,
                                         reinterpret_cast<const uint8_t*>(inband.data()),
                                         inband.size(), wrapped);
-        if (r) { out.ret = r; return true; }
+        if (r) {
+          ILOG(kMissing, "AppleKeyStore wrap_key cls=%u -> %#x", cls_id, r);
+          out.ret = r;
+          return true;
+        }
         if (inband_out < wrapped.size()) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = static_cast<uint32_t>(wrapped.size());
         obytes.assign(wrapped.begin(), wrapped.end());
@@ -7755,6 +7759,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                             ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
             if (sr) { out.ret = sr; return true; }
           } else {
+            ILOG(kMissing, "AppleKeyStore unwrap_key cls=%u -> %#x", cls_wanted, r);
             out.ret = r;
             return true;
           }
@@ -8166,6 +8171,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   authenticated = st->table.is_authenticated(ctx_id);
                 }
               }
+              const char* pname = acm::policy_name(inband.data(), inband.size());
+              const bool supported = acm::device_owner_policy(inband.data(), inband.size());
+              ILOG(kMissing, "ACM verify policy '%s' auth=%d supported=%d",
+                   pname ? pname : "<invalid>", authenticated ? 1 : 0, supported ? 1 : 0);
               if (authenticated) {
                 if (inband_out < sizeof acm::kSatisfiedPolicy) { out.ret = kIOReturnNoSpace; return true; }
                 inband_out = sizeof acm::kSatisfiedPolicy;
@@ -8173,7 +8182,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 memcpy(obytes.data(), acm::kSatisfiedPolicy, inband_out);
                 break;
               }
-              if (!acm::device_owner_policy(inband.data(), inband.size())) {
+              if (!supported) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }

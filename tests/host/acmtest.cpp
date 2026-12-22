@@ -82,8 +82,13 @@ int main() {
   check(policy.size() == 59, "the device owner's request is the 59 bytes seen");
   check(owner(policy), "DeviceOwnerAuthentication is answered");
   check(owner(verify("DeviceOwnerAuthenticationWithBiometrics")), "and with biometrics");
+  check(owner(verify("DeviceAdminAuthentication")), "DeviceAdminAuthentication is answered");
+  check(owner(verify("DeviceAdminAuthenticationWithBiometrics")), "admin with biometrics");
   check(!owner(verify("DeviceRegistration")), "another policy is not");
   check(!owner(policy, 24) && !owner(policy, 49), "a name cut short is refused");
+  const char* pname = idroid::acm::policy_name(policy.data(), policy.size());
+  check(pname && !strcmp(pname, "DeviceOwnerAuthentication"), "policy_name returns policy string");
+  check(!idroid::acm::policy_name(policy.data(), 24), "policy_name rejects truncated request");
   const auto* reply = idroid::acm::kUnsatisfiedPasscode;
   check(sizeof idroid::acm::kUnsatisfiedPasscode == 24, "verdict, header and data: 24 bytes");
   check(reply[0] == 0, "the policy is not satisfied");

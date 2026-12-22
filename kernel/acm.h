@@ -306,15 +306,25 @@ struct ContextTable {
 };
 
 // The request: the command header (8 bytes), the context (16), the policy's name and its
-// NUL, then flags and parameters. True where the request holds a name and it is one of the
-// device owner's policies (DeviceOwnerAuthentication, ...WithBiometrics, ...WithWatch);
-// other policies are not answered here.
-inline bool device_owner_policy(const void* request, size_t size) {
+// NUL, then flags and parameters. Returns the NUL-terminated policy name, or nullptr if
+// missing/unterminated.
+inline const char* policy_name(const void* request, size_t size) {
   constexpr size_t kName = 8 + 16;
-  constexpr char kPrefix[] = "DeviceOwnerAuthentication";
-  if (size <= kName) return false;
+  if (!request || size <= kName) return nullptr;
   const auto* name = static_cast<const char*>(request) + kName;
-  return memchr(name, 0, size - kName) && !strncmp(name, kPrefix, sizeof kPrefix - 1);
+  return memchr(name, 0, size - kName) ? name : nullptr;
+}
+
+// True where the request holds a name and it is one of the device owner's or admin's
+// policies (DeviceOwnerAuthentication*, DeviceAdminAuthentication*); other policies are
+// not answered here.
+inline bool device_owner_policy(const void* request, size_t size) {
+  const char* name = policy_name(request, size);
+  if (!name) return false;
+  constexpr char kOwnerPrefix[] = "DeviceOwnerAuthentication";
+  constexpr char kAdminPrefix[] = "DeviceAdminAuthentication";
+  return !strncmp(name, kOwnerPrefix, sizeof kOwnerPrefix - 1) ||
+         !strncmp(name, kAdminPrefix, sizeof kAdminPrefix - 1);
 }
 
 // GetEnvironmentVariable (command 0x19): header (8 bytes) followed by the variable's u32
