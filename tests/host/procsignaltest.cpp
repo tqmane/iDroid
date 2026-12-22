@@ -12,6 +12,7 @@
 
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
+bool guest_signal_deliver_uncaught(int) { return false; }
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc

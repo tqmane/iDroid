@@ -48,6 +48,7 @@ bool test_signal_pending;
 bool guest_sigchld_autoreap() { return test_autoreap; }
 bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
 bool guest_signal_is_caught(int) { return false; }
+bool guest_signal_deliver_uncaught(int) { return false; }
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}

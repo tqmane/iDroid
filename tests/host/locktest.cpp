@@ -39,6 +39,7 @@ uint32_t g_log_mask = 0;
 bool guest_sigchld_autoreap() { return false; }
 bool guest_signal_has_pending(ThreadHost*) { return false; }
 bool guest_signal_is_caught(int) { return false; }
+bool guest_signal_deliver_uncaught(int) { return false; }
 bool thread_ending() { return false; }
 void log_guest_frames(uint64_t) {}
 namespace trap {
