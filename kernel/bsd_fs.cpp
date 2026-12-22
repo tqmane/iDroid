@@ -2450,6 +2450,17 @@ Sys named_sem_unlink(const char* nm) {
   return host(unlink(hp));
 }
 
+// macOS roots prepared without a raw APFS container image (disks/disk0s1) cannot
+// open /dev/rdisk0s1 in fsck_apfs; hide MNT_RDONLY from /sbin/fsck so it treats
+// "/" as already checked, while every other process sees the sealed SSV.
+bool macos_fsck_without_disk_image() {
+  if (!d::g_macos_ssv || strcmp(g_exe_path, "/sbin/fsck") != 0) return false;
+  char img[path::kMax];
+  if (snprintf(img, sizeof img, "%s/../disks/disk0s1", path::root()) >= static_cast<int>(sizeof img))
+    return false;
+  return access(img, F_OK) != 0;
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -2465,6 +2476,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+      if (strcmp(m.on, "/") == 0 && macos_fsck_without_disk_image())
+        m.flags &= ~0x1u;
       fill_statfs(m, hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
@@ -2473,10 +2486,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int n_mounts = 0;
       const Mount* ms = active_mounts(&n_mounts);
       if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
+      const bool hide_ro = macos_fsck_without_disk_image();
       int max = static_cast<int>(a[1] / 2168), k = 0;
       for (; k < n_mounts && k < max; ++k) {
         path::resolve(ms[k].on, true, hp);
-        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+        Mount m = ms[k];
+        if (hide_ro && strcmp(m.on, "/") == 0) m.flags &= ~0x1u;
+        fill_statfs(m, hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
