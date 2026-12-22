@@ -219,6 +219,7 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   int32_t asid;                   // audit session id (default 100000, inherited)
+  int32_t responsible_pid;        // libquarantine responsible pid (0 = self, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
@@ -1740,6 +1741,7 @@ int32_t register_host_child(int32_t host_pid) {
   p.cred = self().cred;
   p.persona = self().persona;
   p.asid = self().asid ? self().asid : 100000;
+  p.responsible_pid = self().responsible_pid;
   set_start_time(p);
   p.task = -1;
   p.task_gone = true;
@@ -2888,6 +2890,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = self().responsible_pid;
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     set_start_time(p);
@@ -3187,6 +3190,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = self().responsible_pid;
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     set_start_time(p);
@@ -3487,6 +3491,33 @@ int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+int32_t responsible_pid_of(int32_t pid) {
+  if (pid <= 0) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return 0;
+  int32_t rpid = p->responsible_pid;
+  if (rpid <= 0 || rpid == pid) return pid;
+  Proc* rp = by_pid(rpid);
+  if (!rp || rp->exited) return pid;
+  return rpid;
+}
+
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid) {
+  if (target_pid <= 0) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(target_pid);
+  if (!p || p->exited) return false;
+  if (responsible_pid <= 0 || responsible_pid == target_pid) {
+    p->responsible_pid = 0;
+    return true;
+  }
+  Proc* rp = by_pid(responsible_pid);
+  if (!rp || rp->exited) return false;
+  p->responsible_pid = responsible_pid;
+  return true;
 }
 
 bool audit_session_in_use(int32_t asid) {

@@ -1407,6 +1407,30 @@ void signal_process_basics() {
   refs(baseline_refs);
   puts("ok signal_process basics");
 }
+void responsible_pid_basics() {
+  check(p::responsible_pid_of(1) == 1, "self responsible pid defaults to 1");
+  check(p::responsible_pid_of(999999) == 0, "missing pid responsible pid is 0");
+  Child c = child(false, false);
+  check(p::responsible_pid_of(c.pid) == c.pid, "child responsible pid defaults to self");
+  check(p::set_responsible_pid(c.pid, 1), "set child responsible pid to parent");
+  check(p::responsible_pid_of(c.pid) == 1, "child reports parent as responsible pid");
+  check(!p::set_responsible_pid(c.pid, 999999), "missing responsible pid rejected");
+  check(p::responsible_pid_of(c.pid) == 1, "rejected update preserves responsible pid");
+  check(p::set_responsible_pid(c.pid, 0), "reset child responsible pid to self");
+  check(p::responsible_pid_of(c.pid) == c.pid, "reset child reports self");
+  check(p::set_responsible_pid(1, c.pid), "set parent responsible pid to child");
+  check(p::responsible_pid_of(1) == c.pid, "parent reports child as responsible pid");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process ends child");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  check(p::responsible_pid_of(1) == 1, "exited responsible pid falls back to self");
+  check(p::set_responsible_pid(1, 0), "clear parent responsible pid");
+  close(c.go);
+  refs(baseline_refs);
+  puts("ok responsible_pid basics");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1441,6 +1465,7 @@ int main(int argc, char** argv) {
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
     dyld_record();
     signal_process_basics();
+    responsible_pid_basics();
   }
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
