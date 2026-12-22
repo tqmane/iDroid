@@ -88,7 +88,7 @@ constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
 constexpr Mount kMacData = {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2",
                             0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002};
 const Mount kMacMounts[] = {
-    {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+    {"/", "apfs", "/dev/disk0s1s1", 0x1 | 0x1000 | 0x4000 | 0x8000 | 0x800000 | 0x40000000, 0x1000001},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     kMacData,
     {kMacPreboot, "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
@@ -195,7 +195,6 @@ const VolumeCopy* attached_volume(const Mount& m) {
 }
 
 const Mount& mount_of(const char* guest) {
-  if (firmlink_mount(guest)) return kMacData;
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
   const Mount* best = &ms[0];
@@ -208,6 +207,10 @@ const Mount& mount_of(const char* guest) {
       best_len = n;
     }
   }
+  if (best_len > 1) return *best;
+  if (firmlink_mount(guest)) return kMacData;
+  if (d::g_macos_ssv && strncmp(guest, "/Volumes", 8) == 0 && (guest[8] == 0 || guest[8] == '/'))
+    return kMacData;
   return *best;
 }
 
@@ -763,7 +766,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
-  bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
+  bool sealed_sys = d::g_macos_ssv && strcmp(mnt.on, "/") == 0 &&
+                    (strcmp(guest_path, "/") == 0 || d::is_macos_sealed_guest_path(guest_path));
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
   if (d::g_macos_ssv && (rc & 0x100000)) {
@@ -2239,9 +2243,30 @@ const char* mount_point(int32_t fsid) {
 
 const char* firmlink_mount(const char* guest) {
   // tools/fwprep/macos.go represents these firmlinks with links pointing
-  // from Data to the visible names. Match only a complete first component.
+  // from Data to the visible names. Match only a complete component boundary.
+  // /Volumes is intentionally omitted so attached disk images keep their own
+  // identity_mount/fsid; mount_of maps unmatched /Volumes paths to kMacData.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
-  for (const char* root : {"/Users", "/private", "/Applications", "/Library", "/opt"}) {
+  for (const char* root : {
+           "/Users",
+           "/private",
+           "/Applications",
+           "/Library",
+           "/opt",
+           "/AppleInternal",
+           "/cores",
+           "/pkg",
+           "/System/Library/Caches",
+           "/System/Library/Assets",
+           "/System/Library/PreinstalledAssets",
+           "/System/Library/AssetsV2",
+           "/System/Library/PreinstalledAssetsV2",
+           "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
+           "/System/Library/Speech",
+           "/usr/local",
+           "/usr/libexec/cups",
+           "/usr/share/snmp",
+       }) {
     if (guest[1] != root[1]) continue;
     size_t len = strlen(root);
     if (!strncmp(guest, root, len) && (!guest[len] || guest[len] == '/')) return kMacData.on;

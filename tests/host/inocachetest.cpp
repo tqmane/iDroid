@@ -730,6 +730,15 @@ int main() {
               trap::volume_dev((root3_s + "/Users2").c_str()) == kSystem &&
               trap::volume_dev((root3_s + "/System/Library").c_str()) == kSystem,
           "the Data mount stays its own volume, lookalikes and system paths stay on /");
+    check(trap::firmlink_mount("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices.bundle") != nullptr &&
+              trap::firmlink_mount("/usr/local/bin/brew") != nullptr &&
+              trap::firmlink_mount("/System/Library/Caches/x") != nullptr &&
+              trap::firmlink_mount("/") == nullptr &&
+              trap::firmlink_mount("/System/Library/Extensions/AppleMobileDevice.kext") == nullptr &&
+              trap::firmlink_mount("/System/Library/CoreServices/CoreTypes.bundle/Contents/LibraryOther") == nullptr &&
+              trap::firmlink_mount("/usr/local2") == nullptr &&
+              trap::firmlink_mount("/Volumes/MyDMG/App.app") == nullptr,
+          "firmlink_mount matches writable firmlinks on component boundaries without capturing /Volumes");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
     check(!recover(kData, std::string(editor) + "/Contents/MacOS/Editor"),

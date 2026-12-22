@@ -2725,6 +2725,8 @@ static void installAbsintheHooksIfPresent(void) {
 static BOOL gHookedAMSAnisette = NO;
 static IMP gOrigAMSAnisetteHeaders = NULL;
 static IMP gOrigAMSAnisetteHeadersInternal = NULL;
+static IMP gOrigAMSAnisetteHandleAction = NULL;
+static IMP gOrigAMSAnisetteHandleResp = NULL;
 static BOOL gHookedAMSProvisionTask = NO;
 static BOOL gHookedAMSMescal = NO;
 static IMP gOrigAMSMescalSignData = NULL;
@@ -2983,9 +2985,7 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
   NSString *devID = meta[@"device_id"] ?: deviceUUIDFromSmbios();
   NSString *clientInfo = meta[@"client_info"] ?: @"<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
   NSString *userAgent = sanitizeGSAUserAgent(meta[@"user_agent"]);
-  NSString *idSeed = (type == 2 && hasDSID)
-                         ? [NSString stringWithFormat:@"%@:amd:%@", devID, dsidStr]
-                         : devID;
+  NSString *idSeed = [NSString stringWithFormat:@"%@:amd:%@", devID, hasDSID ? dsidStr : @"store"];
   NSString *identifier = deterministicIdentifierBase64(idSeed);
 
   NSString *wsStr = [wsURLStringFromHTTP(gServerURL) stringByAppendingString:@"/v3/provisioning_session"];
@@ -3025,9 +3025,13 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
       }
       break;
     } else {
+      NSString *msgText = [msg[@"message"] isKindOfClass:[NSString class]] ? msg[@"message"] : nil;
+      NSString *errDesc = msgText.length
+                              ? [NSString stringWithFormat:@"SP WS result=%@ msg=%@", result, msgText]
+                              : [NSString stringWithFormat:@"SP WS result=%@", result];
       wsErr = [NSError errorWithDomain:@"AMSErrorDomain"
                                   code:307
-                              userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"SP WS result=%@", result]}];
+                              userInfo:@{NSLocalizedDescriptionKey : errDesc}];
       break;
     }
   }
@@ -3160,9 +3164,13 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
         ((NSString *)msg[@"adi_pb"]).length > 0) {
       adiPB = msg[@"adi_pb"];
     } else if (!wsErr) {
+      NSString *msgText = [msg[@"message"] isKindOfClass:[NSString class]] ? msg[@"message"] : nil;
+      NSString *errDesc = msgText.length
+                              ? [NSString stringWithFormat:@"SP finish result=%@ msg=%@", result, msgText]
+                              : [NSString stringWithFormat:@"SP finish result=%@", result];
       wsErr = [NSError errorWithDomain:@"AMSErrorDomain"
                                   code:307
-                              userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"SP finish result=%@", result]}];
+                              userInfo:@{NSLocalizedDescriptionKey : errDesc}];
     }
   }
   [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
@@ -3198,19 +3206,11 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
     @"user_agent" : sess[@"user_agent"] ?: kModernGSAUserAgent,
     @"server_url" : sess[@"server_url"] ?: gServerURL ?: kDefaultServerURL,
   };
-  if (type == 2) {
-    savePersistedAmdState(state);
-    [gLock lock];
-    gCachedAmdHeaders = nil;
-    gCachedAmdAt = 0;
-    [gLock unlock];
-  } else {
-    savePersistedV3State(state);
-    [gLock lock];
-    gCachedHeaders = nil;
-    gCachedAt = 0;
-    [gLock unlock];
-  }
+  savePersistedAmdState(state);
+  [gLock lock];
+  gCachedAmdHeaders = nil;
+  gCachedAmdAt = 0;
+  [gLock unlock];
   if (error) *error = nil;
   alog(@"SP finish(ws) OK sid=%u type=%ld hasDSID=%d respKeys=[%@]",
        sessionID, (long)type, (int)hasDSID, respKeys);
@@ -3218,21 +3218,21 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
 }
 
 static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLRequest *req, id account, NSInteger type) {
+  (void)req;
   NSString *dsidStr = extractAccountDSIDString(account);
   BOOL hasDSID = dsidStr.length > 0;
-  BOOL isBuyProduct = req && req.URL.path && [req.URL.path containsString:@"buyProduct"];
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
   NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
   NSDictionary<NSString *, NSString *> *amd = nil;
-  if (type == 2 || hasDSID) {
-    amd = fetchAmdHeadersV3() ?: live;
+  if (type == 2 || type == 0 || hasDSID) {
+    amd = fetchAmdHeadersV3();
   }
-  NSString *md = live[@"X-Apple-I-MD"] ?: amd[@"X-Apple-I-MD"];
-  NSString *mdm = live[@"X-Apple-I-MD-M"] ?: amd[@"X-Apple-I-MD-M"];
+  NSString *md = live[@"X-Apple-I-MD"];
+  NSString *mdm = live[@"X-Apple-I-MD-M"];
   if (!md.length || !mdm.length) return nil;
-  NSString *rinfo = live[@"X-Apple-I-MD-RINFO"] ?: amd[@"X-Apple-I-MD-RINFO"] ?: meta[@"rinfo"] ?: @"17106176";
-  NSString *devID = live[@"X-Mme-Device-Id"] ?: amd[@"X-Mme-Device-Id"] ?: meta[@"device_id"] ?: deviceUUIDFromSmbios();
-  NSString *lu = live[@"X-Apple-I-MD-LU"] ?: amd[@"X-Apple-I-MD-LU"] ?: localUserUUIDHeader(devID);
+  NSString *rinfo = live[@"X-Apple-I-MD-RINFO"] ?: meta[@"rinfo"] ?: @"17106176";
+  NSString *devID = live[@"X-Mme-Device-Id"] ?: meta[@"device_id"] ?: deviceUUIDFromSmbios();
+  NSString *lu = live[@"X-Apple-I-MD-LU"] ?: localUserUUIDHeader(devID);
   NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
   out[@"X-Apple-I-MD"] = md;
   out[@"X-Apple-I-MD-M"] = mdm;
@@ -3240,25 +3240,25 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLReques
   if (lu.length) out[@"X-Apple-I-MD-LU"] = lu;
   out[@"X-Apple-I-Client-Time"] = iso8601NowUTC();
   if (devID.length) out[@"X-Mme-Device-Id"] = devID;
-  if (amd[@"X-Apple-I-MD"].length && amd[@"X-Apple-I-MD-M"].length) {
+  if ((type == 2 || type == 0 || hasDSID) &&
+      amd[@"X-Apple-I-MD"].length && amd[@"X-Apple-I-MD-M"].length) {
     out[@"X-Apple-AMD"] = amd[@"X-Apple-I-MD"];
     out[@"X-Apple-AMD-M"] = amd[@"X-Apple-I-MD-M"];
-  }
-  if (type == 2 && !isBuyProduct) {
-    out[@"X-Apple-MD"] = md;
-    out[@"X-Apple-MD-M"] = mdm;
   }
   return out;
 }
 
 static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInteger type, id bag) {
-  NSDictionary<NSString *, NSString *> *hdrs =
-      buildAMSAnisetteHeaders([req isKindOfClass:[NSURLRequest class]] ? req : nil, account, type);
+  NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
+  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
   SEL pSel = @selector(promiseWithResult:);
   if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
-    alog(@"AMSAnisette headersForRequest(type=%ld) -> supplied %lu headers",
-         (long)type, (unsigned long)hdrs.count);
+    alog(@"AMSAnisette headersForRequest(type=%ld) -> supplied %lu headers hasAmd=%d hasDSID=%d url=%@",
+         (long)type, (unsigned long)hdrs.count,
+         (int)(hdrs[@"X-Apple-AMD"] != nil),
+         (int)(extractAccountDSIDString(account).length > 0),
+         safeURLString(urlReq.URL));
     return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
   }
   if (gOrigAMSAnisetteHeaders) {
@@ -3269,18 +3269,72 @@ static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInt
 }
 
 static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id account, NSInteger type) {
-  NSDictionary<NSString *, NSString *> *hdrs =
-      buildAMSAnisetteHeaders([req isKindOfClass:[NSURLRequest class]] ? req : nil, account, type);
+  NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
+  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
   SEL pSel = @selector(promiseWithResult:);
   if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
-    alog(@"AMSAnisette _headersForRequest(type=%ld) -> supplied %lu headers",
-         (long)type, (unsigned long)hdrs.count);
+    alog(@"AMSAnisette _headersForRequest(type=%ld) -> supplied %lu headers hasAmd=%d hasDSID=%d url=%@",
+         (long)type, (unsigned long)hdrs.count,
+         (int)(hdrs[@"X-Apple-AMD"] != nil),
+         (int)(extractAccountDSIDString(account).length > 0),
+         safeURLString(urlReq.URL));
     return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
   }
   if (gOrigAMSAnisetteHeadersInternal) {
     return ((id (*)(id, SEL, id, id, NSInteger))gOrigAMSAnisetteHeadersInternal)(
         self, _cmd, req, account, type);
+  }
+  return nil;
+}
+
+static NSUInteger amsActionDataLength(id data) {
+  if ([data isKindOfClass:[NSData class]]) return [(NSData *)data length];
+  if ([data isKindOfClass:[NSString class]]) return [(NSString *)data length];
+  return 0;
+}
+
+static id hooked_amsAnisetteHandleAction(id self, SEL _cmd, id name, id data, id account, NSInteger type, id bag) {
+  alog(@"AMSAnisette _handleActionName=%@ type=%ld dataLen=%lu hasDSID=%d",
+       name, (long)type, (unsigned long)amsActionDataLength(data),
+       (int)(extractAccountDSIDString(account).length > 0));
+  if (gOrigAMSAnisetteHandleAction) {
+    return ((id (*)(id, SEL, id, id, id, NSInteger, id))gOrigAMSAnisetteHandleAction)(
+        self, _cmd, name, data, account, type, bag);
+  }
+  return nil;
+}
+
+static BOOL hooked_amsAnisetteHandleRespBool(id self, SEL _cmd, id resp, id account, NSInteger type, id bag) {
+  NSHTTPURLResponse *hr = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+  NSString *amdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Action") : nil;
+  NSString *mdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-MD-Action") : nil;
+  NSString *amdData = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Data") : nil;
+  if (amdAction.length || mdAction.length || amdData.length) {
+    alog(@"AMSAnisette handleResponse(BOOL) type=%ld url=%@ amdAction=%@ mdAction=%@ amdDataLen=%lu hasDSID=%d",
+         (long)type, safeURLString(hr.URL), amdAction, mdAction,
+         (unsigned long)amdData.length, (int)(extractAccountDSIDString(account).length > 0));
+  }
+  if (gOrigAMSAnisetteHandleResp) {
+    return ((BOOL (*)(id, SEL, id, id, NSInteger, id))gOrigAMSAnisetteHandleResp)(
+        self, _cmd, resp, account, type, bag);
+  }
+  return NO;
+}
+
+static id hooked_amsAnisetteHandleRespObj(id self, SEL _cmd, id resp, id account, NSInteger type, id bag) {
+  NSHTTPURLResponse *hr = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+  NSString *amdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Action") : nil;
+  NSString *mdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-MD-Action") : nil;
+  NSString *amdData = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Data") : nil;
+  if (amdAction.length || mdAction.length || amdData.length) {
+    alog(@"AMSAnisette handleResponse(obj) type=%ld url=%@ amdAction=%@ mdAction=%@ amdDataLen=%lu hasDSID=%d",
+         (long)type, safeURLString(hr.URL), amdAction, mdAction,
+         (unsigned long)amdData.length, (int)(extractAccountDSIDString(account).length > 0));
+  }
+  if (gOrigAMSAnisetteHandleResp) {
+    return ((id (*)(id, SEL, id, id, NSInteger, id))gOrigAMSAnisetteHandleResp)(
+        self, _cmd, resp, account, type, bag);
   }
   return nil;
 }
@@ -3681,6 +3735,16 @@ static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
       if ([result respondsToSelector:@selector(responseStatusCode)]) {
         sc = [[result valueForKey:@"responseStatusCode"] integerValue];
       }
+      id rawResp = [result respondsToSelector:@selector(response)] ? [result valueForKey:@"response"] : nil;
+      NSHTTPURLResponse *hr = [rawResp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)rawResp : nil;
+      NSString *amdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Action") : nil;
+      NSString *mdAction = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-MD-Action") : nil;
+      NSString *amdData = hr ? headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-Data") : nil;
+      if (amdAction.length || mdAction.length || amdData.length) {
+        alog(@"AMS hdrs sc=%ld url=%@ amdAction=%@ mdAction=%@ amdDataLen=%lu",
+             (long)sc, safeURLString(u), amdAction, mdAction, (unsigned long)amdData.length);
+      }
+      BOOL needClearAmd = (amdAction && [amdAction caseInsensitiveCompare:@"RP"] == NSOrderedSame);
       logRedactedGSAResponse(us, sc, [d isKindOfClass:[NSData class]] ? d : nil, decErr);
       id obj = [out respondsToSelector:@selector(object)] ? [out valueForKey:@"object"] : nil;
       if ([obj isKindOfClass:[NSDictionary class]]) {
@@ -3688,6 +3752,9 @@ static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
         NSArray *ok = [[od allKeys] sortedArrayUsingSelector:@selector(compare:)];
         id ft = od[@"failureType"];
         id cm = od[@"customerMessage"];
+        if (cm && [[NSString stringWithFormat:@"%@", cm] containsString:@"AMD-Action::RP"]) {
+          needClearAmd = YES;
+        }
         id dlg = od[@"dialog"];
         NSString *dlgInfo = @"";
         if ([dlg isKindOfClass:[NSDictionary class]]) {
@@ -3702,6 +3769,14 @@ static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
         alog(@"AMS decode sc=%ld url=%@ dataLen=%lu outObj=%@ err=%@",
              (long)sc, safeURLString(u), (unsigned long)([d isKindOfClass:[NSData class]] ? d.length : 0),
              NSStringFromClass([obj class]), formatErrChain(decErr));
+      }
+      if (needClearAmd) {
+        [[NSFileManager defaultManager] removeItemAtPath:kAmdStatePath error:nil];
+        [gLock lock];
+        gCachedAmdHeaders = nil;
+        gCachedAmdAt = 0;
+        [gLock unlock];
+        alog(@"AMS RP detected -> cleared cached AMD state");
       }
     }
   } @catch (NSException *ignored) {
@@ -3737,6 +3812,23 @@ static void installAMSHooksIfPresent(void) {
       if (m2) {
         gOrigAMSAnisetteHeadersInternal = method_setImplementation(m2, (IMP)hooked_amsAnisetteHeadersInternal);
         alog(@"hooked +[AMSAnisette _headersForRequest:account:type:]");
+      }
+      Method mAct = class_getClassMethod(amsAni, NSSelectorFromString(@"_handleActionName:actionData:account:type:bag:"));
+      if (mAct) {
+        gOrigAMSAnisetteHandleAction = method_setImplementation(mAct, (IMP)hooked_amsAnisetteHandleAction);
+        alog(@"hooked +[AMSAnisette _handleActionName:actionData:account:type:bag:]");
+      }
+      Method mResp = class_getClassMethod(amsAni, NSSelectorFromString(@"handleResponse:account:type:bag:"));
+      if (mResp) {
+        char *rt = method_copyReturnType(mResp);
+        if (rt && (rt[0] == 'B' || rt[0] == 'c')) {
+          gOrigAMSAnisetteHandleResp = method_setImplementation(mResp, (IMP)hooked_amsAnisetteHandleRespBool);
+          alog(@"hooked +[AMSAnisette handleResponse:account:type:bag:] (BOOL)");
+        } else if (rt && rt[0] == '@') {
+          gOrigAMSAnisetteHandleResp = method_setImplementation(mResp, (IMP)hooked_amsAnisetteHandleRespObj);
+          alog(@"hooked +[AMSAnisette handleResponse:account:type:bag:] (obj)");
+        }
+        free(rt);
       }
     }
   }
