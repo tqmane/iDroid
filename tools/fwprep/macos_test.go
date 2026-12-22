@@ -105,12 +105,12 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 				disk0Parent = parent
 			}
 			for _, key := range []string{"BSD Unit", "Ejectable", "Leaf", "Removable", "Writable"} {
-				if v, ok := n.props.get(key); !ok || v == nil {
+				if v, idx := n.props.get(key); idx < 0 || v == nil {
 					t.Errorf("node %s (%s) missing %s", bsdStr, n.class, key)
 				}
 			}
-			minorVal, ok := n.props.get("BSD Minor")
-			if !ok {
+			minorVal, idx := n.props.get("BSD Minor")
+			if idx < 0 {
 				t.Errorf("node %s (%s) missing BSD Minor", bsdStr, n.class)
 			} else if minor, ok := minorVal.(vNum); ok {
 				if prev, dup := seenMinors[uint64(minor)]; dup {
@@ -146,7 +146,7 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 	if disk0Parent == nil || disk0Parent.class != "IOBlockStorageDevice" {
 		t.Fatalf("disk0 parent = %#v, want IOBlockStorageDevice", disk0Parent)
 	}
-	if icon, ok := disk0Parent.props.get("IOMediaIcon"); !ok || icon == nil {
+	if icon, idx := disk0Parent.props.get("IOMediaIcon"); idx < 0 || icon == nil {
 		t.Fatalf("IOBlockStorageDevice missing IOMediaIcon")
 	}
 	if seenVols < 9 {

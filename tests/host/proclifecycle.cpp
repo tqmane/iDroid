@@ -1401,7 +1401,7 @@ void signal_process_basics() {
   check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process sends SIGTERM");
   int st = 0;
   Sys wr = wait_guest(c.pid, 0, &st);
-  check(!wr.err && wr.val == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
         "child ended on SIGTERM and reaped");
   close(c.go);
   refs(baseline_refs);
