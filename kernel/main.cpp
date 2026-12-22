@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -447,6 +448,10 @@ int main(int argc, char** argv) {
     if (wait_wifi && !wifi::wait_for_report_until(deadline))
       logf("ikernel: wifi link: no initial reading");
   }
+  // Match XNU's proc0/launchd initial cmask (0022) instead of inheriting Android
+  // Zygote's 0077 umask, which leaves root-created MobileAsset directories 0700 and
+  // blocks uid 501 clients (e.g. Xcode / simdiskimaged) from reading them.
+  umask(0022);
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

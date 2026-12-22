@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -858,7 +859,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-19\n"
+const macLaunchdPruneVersion = "mac-20\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -867,7 +868,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-19+app\n"
+		return "mac-20+app\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -885,6 +886,113 @@ func enableMacMenuBarHost(root string) error {
 	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
 		"MenuBarQFA": map[string]any{"Enabled": true},
 	})
+}
+
+// repairMacAssetsV2PermissionsAndUAF fixes 0700/0600 modes left behind when launchd
+// inherited Android Zygote's 0077 umask, and resets UAFAssetSubscriptions.db (plus
+// modelcatalog's tokenStore) when no UnifiedAssetFramework entry was ever configured
+// in AutoSetConfigurations (leaving CHECK_ATOMIC stuck on AutoAsset error 6551).
+func repairMacAssetsV2PermissionsAndUAF(root string) error {
+	assetsDir := filepath.Join(root, "System/Library/AssetsV2")
+	entries, err := os.ReadDir(assetsDir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "com_apple_MobileAsset_") && name != "locks" {
+			continue
+		}
+		target := filepath.Join(assetsDir, name)
+		err := filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if os.IsNotExist(walkErr) {
+					return nil
+				}
+				return walkErr
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			mode := info.Mode().Perm()
+			if d.IsDir() {
+				if (mode & 0o055) != 0o055 {
+					if err := os.Chmod(p, mode|0o755); err != nil && !os.IsNotExist(err) {
+						return err
+					}
+				}
+			} else if d.Type().IsRegular() {
+				if (mode & 0o044) != 0o044 {
+					if err := os.Chmod(p, mode|0o644); err != nil && !os.IsNotExist(err) {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, rel := range []string{
+		"private/var/db/assetsubscriptiond",
+		"private/var/db/com.apple.modelcatalog",
+	} {
+		dir := filepath.Join(root, rel)
+		info, err := os.Stat(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if info.IsDir() {
+			mode := info.Mode().Perm()
+			if (mode & 0o055) != 0o055 {
+				if err := os.Chmod(dir, mode|0o755); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	uafDB := filepath.Join(root, "private/var/db/assetsubscriptiond/UAFAssetSubscriptions.db")
+	if _, err := os.Stat(uafDB); err == nil {
+		cfgDir := filepath.Join(root, "System/Library/AssetsV2/persisted/AutoSetConfigurations")
+		hasUAF := false
+		cfgEntries, err := os.ReadDir(cfgDir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, e := range cfgEntries {
+			if strings.Contains(e.Name(), "UnifiedAssetFramework") {
+				hasUAF = true
+				break
+			}
+		}
+		if !hasUAF {
+			for _, p := range []string{uafDB, uafDB + "-wal", uafDB + "-shm"} {
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+			tokenStore := filepath.Join(root, "private/var/db/com.apple.modelcatalog/tokenStore")
+			if err := os.RemoveAll(tokenStore); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
@@ -911,6 +1019,9 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
+		return err
+	}
+	if err := repairMacAssetsV2PermissionsAndUAF(root); err != nil {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")

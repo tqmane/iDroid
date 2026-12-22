@@ -4419,3 +4419,104 @@ func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
 		t.Fatalf("unrelated daemon lost _LimitLoadToDeviceTree: %#v", other)
 	}
 }
+
+func TestRepairMacAssetsV2PermissionsAndUAF(t *testing.T) {
+	t.Run("repairs modes and resets unconfigured UAF DB", func(t *testing.T) {
+		root := t.TempDir()
+		simRestore := filepath.Join(root, "System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime/047d.asset/AssetData/Restore")
+		if err := os.MkdirAll(simRestore, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Force restrictive modes regardless of test umask.
+		for _, d := range []string{
+			filepath.Join(root, "System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime"),
+			filepath.Join(root, "System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime/047d.asset"),
+			filepath.Join(root, "System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime/047d.asset/AssetData"),
+			simRestore,
+		} {
+			if err := os.Chmod(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dmg := filepath.Join(simRestore, "runtime.dmg")
+		if err := os.WriteFile(dmg, []byte("dmg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dmg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		subDir := filepath.Join(root, "private/var/db/assetsubscriptiond")
+		catDir := filepath.Join(root, "private/var/db/com.apple.modelcatalog")
+		tokDir := filepath.Join(catDir, "tokenStore")
+		for _, d := range []string{subDir, catDir, tokDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uafDB := filepath.Join(subDir, "UAFAssetSubscriptions.db")
+		for _, f := range []string{uafDB, uafDB + "-wal", uafDB + "-shm", filepath.Join(tokDir, "tok")} {
+			if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgDir := filepath.Join(root, "System/Library/AssetsV2/persisted/AutoSetConfigurations")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "AutoSetConfigurations_Entry_com.apple.eligibilityd_com.apple.MobileAsset.OSEligibility.state"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := repairMacAssetsV2PermissionsAndUAF(root); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := os.Stat(simRestore); err != nil || st.Mode().Perm() != 0o755 {
+			t.Fatalf("simRestore mode = %v, err = %v; want 0755", st.Mode().Perm(), err)
+		}
+		if st, err := os.Stat(dmg); err != nil || st.Mode().Perm() != 0o644 {
+			t.Fatalf("dmg mode = %v, err = %v; want 0644", st.Mode().Perm(), err)
+		}
+		for _, d := range []string{subDir, catDir} {
+			if st, err := os.Stat(d); err != nil || st.Mode().Perm() != 0o755 {
+				t.Fatalf("%s mode = %v, err = %v; want 0755", d, st.Mode().Perm(), err)
+			}
+		}
+		for _, p := range []string{uafDB, uafDB + "-wal", uafDB + "-shm", tokDir} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("%s still exists (err=%v); want removed", p, err)
+			}
+		}
+	})
+
+	t.Run("preserves UAF DB when AutoSetConfigurations has UAF entry", func(t *testing.T) {
+		root := t.TempDir()
+		subDir := filepath.Join(root, "private/var/db/assetsubscriptiond")
+		tokDir := filepath.Join(root, "private/var/db/com.apple.modelcatalog/tokenStore")
+		cfgDir := filepath.Join(root, "System/Library/AssetsV2/persisted/AutoSetConfigurations")
+		for _, d := range []string{subDir, tokDir, cfgDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uafDB := filepath.Join(subDir, "UAFAssetSubscriptions.db")
+		tokFile := filepath.Join(tokDir, "tok")
+		uafCfg := filepath.Join(cfgDir, "AutoSetConfigurations_Entry_com.apple.UnifiedAssetFramework_com.apple.MobileAsset.UAF.FM.CodeLM.state")
+		for _, f := range []string{uafDB, tokFile, uafCfg} {
+			if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := repairMacAssetsV2PermissionsAndUAF(root); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{uafDB, tokFile} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("%s missing (err=%v); want preserved", p, err)
+			}
+		}
+	})
+}
