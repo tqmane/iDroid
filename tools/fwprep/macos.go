@@ -638,6 +638,8 @@ var macCoreDaemons = map[string]bool{
 // a context, so the password it is given is never verified and the sheet only shakes
 // (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
+// com.apple.mobileassetd is also kept on demand: Xcode Simulator and Predictive Code
+// Completion downloads look up com.apple.mobileassetd.v2 and com.apple.mobileasset.autoasset.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -648,7 +650,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
@@ -854,7 +855,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-17\n"
+const macLaunchdPruneVersion = "mac-18\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -863,7 +864,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-17+app\n"
+		return "mac-18+app\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -2847,6 +2848,34 @@ func ensureMacDisplayOverride(root string) error {
 	return os.Chmod(dst, 0o644)
 }
 
+// ensureMacDiskArbitrationPrefs sets DADisableUnreadableNotification in DiskArbitration's
+// SystemConfiguration plist so synthetic disks without raw backing images (disk0/disk0s1/disk0s2)
+// do not trigger the "The disk you attached was not readable by this computer" modal dialog.
+func ensureMacDiskArbitrationPrefs(root string) error {
+	path := filepath.Join(root, "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist")
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil {
+		var existing map[string]any
+		if _, uerr := plist.Unmarshal(raw, &existing); uerr == nil && existing != nil {
+			doc = existing
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if cur, ok := doc["DADisableUnreadableNotification"].(bool); ok && cur {
+		return nil
+	}
+	doc["DADisableUnreadableNotification"] = true
+	out, err := plist.Marshal(doc, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomicMode(path, out, 0o644)
+}
+
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
 // (/System outside /System/Volumes/Data, /usr, /bin, /sbin) so the host OS itself enforces
 // read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
@@ -3336,6 +3365,9 @@ func repairMacOSData(root string) error {
 		return err
 	}
 	if err := ensureMacApplicationsLinks(root); err != nil {
+		return err
+	}
+	if err := ensureMacDiskArbitrationPrefs(root); err != nil {
 		return err
 	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
