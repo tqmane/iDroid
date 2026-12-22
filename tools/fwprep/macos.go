@@ -641,6 +641,9 @@ var macCoreDaemons = map[string]bool{
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
 // com.apple.mobileassetd is also kept on demand: Xcode Simulator and Predictive Code
 // Completion downloads look up com.apple.mobileassetd.v2 and com.apple.mobileasset.autoasset.
+// com.apple.dasd is also kept on demand: nsurlsessiond, mobileassetd, modelcatalogd, and
+// appstored look up com.apple.duetactivityscheduler, and background transfers time out
+// after 900 s without a scheduler start callback.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -708,7 +711,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
 	"com.apple.ospredictiond":                    true,
@@ -856,7 +858,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-18\n"
+const macLaunchdPruneVersion = "mac-19\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -865,7 +867,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-18+app\n"
+		return "mac-19+app\n"
 	}
 	return macLaunchdPruneVersion
 }

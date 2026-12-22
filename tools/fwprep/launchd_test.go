@@ -3879,6 +3879,9 @@ func TestMacMobileAssetKeptOnDemand(t *testing.T) {
 	if macDisabledDaemons["com.apple.mobileassetd"] {
 		t.Fatal("com.apple.mobileassetd must not be disabled: Xcode downloads require it on demand")
 	}
+	if macDisabledDaemons["com.apple.dasd"] {
+		t.Fatal("com.apple.dasd must not be disabled: nsurlsessiond and mobileassetd require com.apple.duetactivityscheduler on demand")
+	}
 }
 
 // TestRefreshMacLaunchdKeepsBiometrickitd verifies the upgrade path for roots pruned before
