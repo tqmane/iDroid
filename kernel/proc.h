@@ -139,6 +139,10 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // memorystatus clean-process path) and wake its parent's child-event waiters.
 // Returns 0 or a Darwin errno.
 int terminate_process(int32_t pid);
+// Send a Darwin signal (0..31) to a single guest process (used by proc_info
+// PROC_INFO_CALL_SIGNAL_AUDITTOKEN / PROC_INFO_CALL_SIGNAL_DELEGATE and kill()).
+// Returns 0 or a Darwin errno.
+int signal_process(int32_t gpid, int dsig);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);

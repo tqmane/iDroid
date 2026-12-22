@@ -1391,6 +1391,22 @@ void q1_stray_waitid_errors() {
   finish_rejected(y, "collected on a later pass");
   puts("ok stray collect errors: EINTR retried, other errors keep the record");
 }
+void signal_process_basics() {
+  check(p::signal_process(0, SIGTERM) == d::EINVAL_, "signal_process(0) EINVAL");
+  check(p::signal_process(-1, SIGTERM) == d::EINVAL_, "signal_process(-1) EINVAL");
+  check(p::signal_process(1, 32) == d::EINVAL_, "signal_process bad sig EINVAL");
+  check(p::signal_process(999999, SIGTERM) == d::ESRCH_, "signal_process missing ESRCH");
+  Child c = child(false, false);
+  check(p::signal_process(c.pid, 0) == 0, "signal_process(0 sig) probes live child");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process sends SIGTERM");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && wr.val == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  close(c.go);
+  refs(baseline_refs);
+  puts("ok signal_process basics");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1422,7 +1438,10 @@ int main(int argc, char** argv) {
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
-  if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
+  if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
+    dyld_record();
+    signal_process_basics();
+  }
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {

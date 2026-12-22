@@ -4298,6 +4298,46 @@ int terminate_process(int32_t gpid) {
   return 0;
 }
 
+int signal_process(int32_t gpid, int dsig) {
+  if (gpid <= 0 || static_cast<uint32_t>(dsig) >= 32) return d::EINVAL_;
+  int sig = darwin_signal_to_linux(dsig);
+  pid_t hpid;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (!p || p->exited) return d::ESRCH_;
+    if (sig == 0) return 0;
+    // A fork/spawn reservation has a guest PID before it has a host PID.
+    // Passing zero to Linux kill would signal the caller's entire process group.
+    hpid = p->host_pid;
+    if (hpid <= 0) return d::ESRCH_;
+    if (sig == SIGCONT && p->suspend_count > 0) {
+      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
+      __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
+      shm::wake_all(&p->suspend_seq);
+    }
+  }
+  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
+  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
+  post_signal(gpid, dsig);
+  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+      !guest_signal_is_caught(dsig)) {
+    if (guest_signal_deliver_uncaught(dsig)) return 0;
+    ILOG(kMissing, "kill(self, %d): guest signal has no handler", dsig);
+    return 0;
+  }
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+    return d::err(errno);
+  if (sig == SIGKILL) {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    g->recent_kill_ns.store(now_ns, std::memory_order_release);
+    wake_after_kill(gpid, hpid);
+  }
+  return 0;
+}
+
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -4361,41 +4401,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     if (sent == 0 && last_err) return trap::Sys::fail(d::err(last_err));
     return trap::Sys::ok();
   }
-  pid_t hpid;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = by_pid(gpid);
-    if (!p) return trap::Sys::fail(d::ESRCH_);
-    if (sig == 0) return trap::Sys::ok();
-    // A fork/spawn reservation has a guest PID before it has a host PID.
-    // Passing zero to Linux kill would signal the caller's entire process group.
-    hpid = p->host_pid;
-    if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
-    if (sig == SIGCONT && p->suspend_count > 0) {
-      // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-      __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
-      shm::wake_all(&p->suspend_seq);
-    }
-  }
-  // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
-  // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
-  post_signal(gpid, dsig);
-  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-      !guest_signal_is_caught(static_cast<int>(a[1]))) {
-    if (guest_signal_deliver_uncaught(dsig)) return trap::Sys::ok();
-    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
-    return trap::Sys::ok();
-  }
-  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
-    return trap::Sys::fail(d::err(errno));
-  if (sig == SIGKILL) {
-    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
-    g->recent_kill_ns.store(now_ns, std::memory_order_release);
-    wake_after_kill(gpid, hpid);
-  }
-  return trap::Sys::ok();
+  int error = signal_process(gpid, dsig);
+  return error ? trap::Sys::fail(error) : trap::Sys::ok();
 }
 
 bool has_recent_kill() {

@@ -34,7 +34,8 @@ func isMacTree(dt *dtNode) bool {
 func macVolumeUUID(bsd string) string {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte("macos-" + bsd))
-	return fmt.Sprintf("DAC0%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+	sum := h.Sum32() % 0xFFFFFFFF
+	return fmt.Sprintf("DAC0%04X-%04X-4000-8000-000000000001", sum>>16, sum&0xFFFF)
 }
 
 // buildMacRegistry builds the IOKit registry for an Apple Silicon Mac firmware.
@@ -202,14 +203,22 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	volGroupUUID := macVolumeUUID("disk0s1s2")
 	volume := func(bsd, role, name string, writable, sealed bool, snapshot string) *regNode {
 		parts := strings.Split(bsd, "s")
-		minor, _ := strconv.Atoi(parts[len(parts)-1])
+		contIdx := 0
+		if len(parts) >= 3 {
+			contIdx, _ = strconv.Atoi(parts[1])
+		}
+		sliceIdx, _ := strconv.Atoi(parts[len(parts)-1])
+		minor := sliceIdx + 3
+		if contIdx > 1 {
+			minor = (contIdx-1)*6 + sliceIdx + 3
+		}
 		sealedStr := "No"
 		if sealed {
 			sealedStr = "Yes"
 		}
 		props := vDict{
 			{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + 3))},
+			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor))}, {"BSD Unit", vNum(0)},
 			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(bsd))},
 			{"Content", vStr(apfsContent)}, {"Writable", vBool(writable)}, {"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
@@ -272,8 +281,11 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
-			{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
+			{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Leaf", vBool(false)},
+			{"Ejectable", vBool(false)}, {"Removable", vBool(false)}, {"Writable", vBool(true)},
+			{"Size", vNum(128 << 30)},
+			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"BSD Unit", vNum(0)},
+			{"Preferred Block Size", vNum(4096)},
 			{"Content", vStr("GUID_partition_scheme")},
 		},
 		children: []*regNode{
@@ -283,8 +295,11 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"BSD Name", vStr("disk0s1")},
 					{"Content", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"Content Hint", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
-					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"BSD Unit", vNum(0)},
+					{"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Leaf", vBool(false)},
+					{"Ejectable", vBool(false)}, {"Removable", vBool(false)}, {"Writable", vBool(true)},
+					{"Size", vNum(128 << 30)},
 				},
 				children: []*regNode{container},
 			},
@@ -294,14 +309,33 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"BSD Name", vStr("disk0s2")},
 					{"Content", vStr(iscGUID)},
 					{"Content Hint", vStr(iscGUID)},
-					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"BSD Unit", vNum(0)},
+					{"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Leaf", vBool(false)},
+					{"Ejectable", vBool(false)}, {"Removable", vBool(false)}, {"Writable", vBool(true)},
+					{"Size", vNum(512 << 20)},
 				},
 				children: []*regNode{iscContainer},
 			},
 		},
 	}
-	services = append(services, physical)
+	blkDev := &regNode{
+		name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(),
+		props: vDict{
+			{"IOMediaIcon", vDict{
+				{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},
+				{"IOBundleResourceFile", vStr("Internal.icns")},
+			}},
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("Apple Fabric")},
+				{"Physical Interconnect Location", vStr("Internal")},
+			}},
+		},
+		children: []*regNode{physical},
+	}
+	services = append(services, blkDev)
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,

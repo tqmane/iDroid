@@ -1864,6 +1864,10 @@ void size_disk() {
     }
   }
   if (identity::mac()) {
+    auto normalize_mac_uuid = [](std::string& s) {
+      if (s.size() == 40 && s.compare(0, 4, "DAC0") == 0 && s.compare(12, 6, "-0000-") == 0)
+        s = "DAC0" + s.substr(4, 4) + "-" + s.substr(8, 4) + s.substr(17);
+    };
     auto has_role = [](const Node& n, const char* target) {
       const Value* role = n.props.get("Role");
       if (!role || role->t != Value::kArray) return false;
@@ -1871,6 +1875,25 @@ void size_disk() {
         if (e.t == Value::kString && e.s == target) return true;
       return false;
     };
+    auto make_str = [](const char* s) {
+      Value v;
+      v.t = Value::kString;
+      v.s = s;
+      return v;
+    };
+    auto make_bool = [](bool b) {
+      Value v;
+      v.t = Value::kBool;
+      v.b = b;
+      return v;
+    };
+    for (auto& n : g_nodes) {
+      if (n.cls != "AppleAPFSVolume") continue;
+      for (auto& kv : n.props.dict) {
+        if ((kv.first == "UUID" || kv.first == "VolGroupUUID") && kv.second.t == Value::kString)
+          normalize_mac_uuid(kv.second.s);
+      }
+    }
     std::string vg_uuid;
     for (const auto& n : g_nodes) {
       if (n.cls != "AppleAPFSVolume") continue;
@@ -1898,6 +1921,41 @@ void size_disk() {
         vg.t = Value::kString;
         vg.s = vg_uuid;
         set_prop(n.props, "VolGroupUUID", std::move(vg));
+      }
+    }
+    if (whole_disk >= 0) {
+      for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
+        if (!conforms(g_nodes[p], "IOBlockStorageDevice")) continue;
+        if (!g_nodes[p].props.get("IOMediaIcon")) {
+          Value icon;
+          icon.t = Value::kDict;
+          set_prop(icon, "CFBundleIdentifier", make_str("com.apple.iokit.IOStorageFamily"));
+          set_prop(icon, "IOBundleResourceFile", make_str("Internal.icns"));
+          set_prop(g_nodes[p].props, "IOMediaIcon", std::move(icon));
+        }
+        if (!g_nodes[p].props.get("Protocol Characteristics")) {
+          Value proto;
+          proto.t = Value::kDict;
+          set_prop(proto, "Physical Interconnect", make_str("Apple Fabric"));
+          set_prop(proto, "Physical Interconnect Location", make_str("Internal"));
+          set_prop(g_nodes[p].props, "Protocol Characteristics", std::move(proto));
+        }
+        break;
+      }
+    }
+    for (auto& n : g_nodes) {
+      if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
+      if (!n.props.get("BSD Unit")) set_prop(n.props, "BSD Unit", make_num(0, 32));
+      if (!n.props.get("Leaf")) set_prop(n.props, "Leaf", make_bool(n.cls == "AppleAPFSVolume"));
+      if (!n.props.get("Ejectable")) set_prop(n.props, "Ejectable", make_bool(false));
+      if (!n.props.get("Removable")) set_prop(n.props, "Removable", make_bool(false));
+      if (!n.props.get("Writable")) set_prop(n.props, "Writable", make_bool(true));
+      const Value* bsd = n.props.get("BSD Name");
+      const Value* minor = n.props.get("BSD Minor");
+      if (bsd && bsd->t == Value::kString && bsd->s.compare(0, 8, "disk0s2s") == 0 &&
+          minor && minor->t == Value::kNumber && minor->num < 10) {
+        int slice = atoi(bsd->s.c_str() + 8);
+        if (slice > 0) set_prop(n.props, "BSD Minor", make_num(static_cast<uint64_t>(slice + 9), 32));
       }
     }
   }
@@ -7403,9 +7461,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
-        static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
-        if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
-        memcpy(obytes.data(), &kRoles[idx], 2);
+        const Node& cont = g_nodes[cn.node];
+        uint16_t role = 0;
+        bool have_role = false;
+        if (idx < cont.children.size()) {
+          const int child = cont.children[idx];
+          if (child >= 0 && static_cast<size_t>(child) < g_nodes.size()) {
+            if (const Value* rv = g_nodes[child].props.get("RoleValue"); rv && rv->t == Value::kNumber) {
+              role = static_cast<uint16_t>(rv->num);
+              have_role = true;
+            }
+          }
+        }
+        if (!have_role) {
+          static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
+          if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
+          role = kRoles[idx];
+        }
+        memcpy(obytes.data(), &role, 2);
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's motion sensor is not reporting within its active window.

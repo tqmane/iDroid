@@ -737,6 +737,34 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
+    case 17:    // PROC_INFO_CALL_SIGNAL_AUDITTOKEN
+    case 19: {  // PROC_INFO_CALL_SIGNAL_DELEGATE
+      const uint64_t expected = (call == 17) ? 32 : 64;
+      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
+      uint32_t tok[8] = {};
+      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
+      const int32_t target = static_cast<int32_t>(tok[5]);
+      if (target <= 0 || static_cast<uint32_t>(flavor) >= 32) return Sys::fail(d::EINVAL_);
+      if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
+      if (!can_signal(target, caller)) return Sys::fail(d::EPERM_);
+      int error = proc::signal_process(target, flavor);
+      return error ? Sys::fail(error) : Sys::ok();
+    }
+    case 18:    // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+    case 20: {  // PROC_INFO_CALL_TERMINATE_DELEGATE
+      const uint64_t expected = (call == 18) ? 32 : 64;
+      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
+      uint32_t tok[8] = {};
+      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
+      const int32_t target = static_cast<int32_t>(tok[5]);
+      if (target <= 0) return Sys::fail(d::EINVAL_);
+      if (target == caller) return Sys::fail(d::EPERM_);
+      if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
+      if (!can_signal(target, caller)) return Sys::fail(d::EPERM_);
+      int error = proc::terminate_process(target);
+      if (error) return Sys::fail(error);
+      return Sys::ok(SIGKILL);
+    }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO

@@ -72,12 +72,12 @@ func TestPBKDF2SHA512Shape(t *testing.T) {
 }
 
 func TestMacVolumeUUID(t *testing.T) {
-	format := regexp.MustCompile(`^DAC0[0-9A-F]{8}-0000-4000-8000-000000000001$`)
+	format := regexp.MustCompile(`^DAC0[0-9A-F]{4}-[0-9A-F]{4}-4000-8000-000000000001$`)
 	seen := map[string]string{}
 	for _, bsd := range []string{"disk0s1", "disk0s2", "disk1s1", ""} {
 		uuid := macVolumeUUID(bsd)
-		if !format.MatchString(uuid) {
-			t.Errorf("macVolumeUUID(%q) = %q, not the expected shape", bsd, uuid)
+		if len(uuid) != 36 || !format.MatchString(uuid) {
+			t.Errorf("macVolumeUUID(%q) = %q (len %d), not a 36-char UUID", bsd, uuid, len(uuid))
 		}
 		if again := macVolumeUUID(bsd); again != uuid {
 			t.Errorf("macVolumeUUID(%q) not stable: %q then %q", bsd, uuid, again)
@@ -90,14 +90,42 @@ func TestMacVolumeUUID(t *testing.T) {
 }
 
 func TestMacVolumeGroupUUID(t *testing.T) {
+	uuidFormat := regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$`)
 	reg := buildMacRegistry(identityTestTree("MacBookAir10,1"))
 	var sysVG, dataVG value
 	var seenVols int
-	var visit func(n *regNode)
-	visit = func(n *regNode) {
+	var disk0Parent *regNode
+	seenMinors := map[uint64]string{}
+	var visit func(n, parent *regNode)
+	visit = func(n, parent *regNode) {
+		if n.class == "IOMedia" || n.class == "AppleAPFSVolume" {
+			bsd, _ := n.props.get("BSD Name")
+			bsdStr, _ := bsd.(vStr)
+			if bsdStr == "disk0" {
+				disk0Parent = parent
+			}
+			for _, key := range []string{"BSD Unit", "Ejectable", "Leaf", "Removable", "Writable"} {
+				if v, ok := n.props.get(key); !ok || v == nil {
+					t.Errorf("node %s (%s) missing %s", bsdStr, n.class, key)
+				}
+			}
+			minorVal, ok := n.props.get("BSD Minor")
+			if !ok {
+				t.Errorf("node %s (%s) missing BSD Minor", bsdStr, n.class)
+			} else if minor, ok := minorVal.(vNum); ok {
+				if prev, dup := seenMinors[uint64(minor)]; dup {
+					t.Errorf("duplicate BSD Minor %d on %s and %s", minor, prev, bsdStr)
+				}
+				seenMinors[uint64(minor)] = string(bsdStr)
+			}
+		}
 		if n.class == "AppleAPFSVolume" {
 			seenVols++
 			bsd, _ := n.props.get("BSD Name")
+			u, _ := n.props.get("UUID")
+			if us, ok := u.(vStr); !ok || len(us) != 36 || !uuidFormat.MatchString(string(us)) {
+				t.Errorf("volume %v has invalid UUID %#v", bsd, u)
+			}
 			vg, _ := n.props.get("VolGroupUUID")
 			switch bsd {
 			case vStr("disk0s1s1"):
@@ -111,10 +139,16 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 			}
 		}
 		for _, child := range n.children {
-			visit(child)
+			visit(child, n)
 		}
 	}
-	visit(reg)
+	visit(reg, nil)
+	if disk0Parent == nil || disk0Parent.class != "IOBlockStorageDevice" {
+		t.Fatalf("disk0 parent = %#v, want IOBlockStorageDevice", disk0Parent)
+	}
+	if icon, ok := disk0Parent.props.get("IOMediaIcon"); !ok || icon == nil {
+		t.Fatalf("IOBlockStorageDevice missing IOMediaIcon")
+	}
 	if seenVols < 9 {
 		t.Fatalf("saw only %d AppleAPFSVolume nodes, want at least 9", seenVols)
 	}
@@ -122,8 +156,8 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 		t.Fatalf("missing VolGroupUUID: system=%v data=%v", sysVG, dataVG)
 	}
 	s, ok := sysVG.(vStr)
-	if !ok || s == "" || sysVG != dataVG {
-		t.Fatalf("system/data VolGroupUUID mismatch or empty: system=%#v data=%#v", sysVG, dataVG)
+	if !ok || len(s) != 36 || !uuidFormat.MatchString(string(s)) || sysVG != dataVG {
+		t.Fatalf("system/data VolGroupUUID mismatch or invalid: system=%#v data=%#v", sysVG, dataVG)
 	}
 }
 
