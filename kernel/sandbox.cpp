@@ -10,6 +10,8 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
+#include <vector>
 
 #include "darwin.h"
 #include "log.h"
@@ -39,6 +41,8 @@ bool g_fs_bypass_entitlement = false;
 bool g_read_bypass_entitlement = false;
 bool g_container_manager_entitlement = false;
 char g_exe_path[path::kMax] = {};
+WriteSandbox g_write_sandbox{};
+WriteSandbox g_pending_write_sandbox{};
 
 bool fill_random_key(uint8_t out[kKeyLen]) {
   size_t got = 0;
@@ -93,6 +97,9 @@ bool current_self_container(char* out, size_t cap) {
 
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
+  if (need_write && g_write_sandbox.active && !g_write_sandbox.allows_write(guest_path)) {
+    return true;
+  }
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement || g_fs_bypass_entitlement) return false;
   if (!need_write && g_read_bypass_entitlement) return false;
@@ -124,10 +131,15 @@ void after_fork(bool is_child) {
   else g_ext_mu.unlock();
 }
 
-void on_exec(const char* canonical_exe_path) {
+void on_exec(const char* canonical_exe_path, int argc, char* const* argv) {
   {
     std::lock_guard<std::mutex> lock(g_ext_mu);
     g_exts.clear();
+  }
+  g_pending_write_sandbox.clear();
+  if (g_write_sandbox.active && canonical_exe_path &&
+      g_write_sandbox.is_no_sandbox_exec(canonical_exe_path)) {
+    g_write_sandbox.clear();
   }
   g_bypass_entitlement = false;
   g_fs_bypass_entitlement = false;
@@ -140,6 +152,65 @@ void on_exec(const char* canonical_exe_path) {
   }
 
   snprintf(g_exe_path, sizeof g_exe_path, "%s", canonical_exe_path);
+  if (!g_write_sandbox.active && strcmp(canonical_exe_path, "/usr/bin/sandbox-exec") == 0 &&
+      argc > 1 && argv) {
+    static constexpr size_t kMaxProfileFileSize = 256 * 1024;
+    std::vector<std::string> param_keys_s, param_vals_s;
+    const char* profile_text = nullptr;
+    size_t profile_len = 0;
+    std::string file_buf;
+    for (int i = 1; i < argc; ++i) {
+      const char* a = argv[i];
+      if (!a || a[0] != '-') break;
+      if (strcmp(a, "--") == 0) break;
+      if (strcmp(a, "-p") == 0 && i + 1 < argc && argv[i + 1]) {
+        profile_text = argv[++i];
+        profile_len = strlen(profile_text);
+      } else if (strcmp(a, "-f") == 0 && i + 1 < argc && argv[i + 1]) {
+        const char* pfile = argv[++i];
+        char hp[path::kMax];
+        if (path::resolve(pfile, true, hp) == 0) {
+          int fd = open(hp, O_RDONLY | O_CLOEXEC);
+          if (fd >= 0) {
+            file_buf.clear();
+            char tmp[4096];
+            while (file_buf.size() < kMaxProfileFileSize) {
+              ssize_t n = read(fd, tmp, sizeof tmp);
+              if (n <= 0) break;
+              file_buf.append(tmp, static_cast<size_t>(n));
+            }
+            close(fd);
+            if (!file_buf.empty() && file_buf.size() < kMaxProfileFileSize) {
+              profile_text = file_buf.data();
+              profile_len = file_buf.size();
+            }
+          }
+        }
+      } else if (strncmp(a, "-D", 2) == 0) {
+        const char* kv = a[2] ? (a + 2) : (i + 1 < argc ? argv[++i] : nullptr);
+        if (kv) {
+          const char* eq = strchr(kv, '=');
+          if (eq && eq > kv) {
+            param_keys_s.emplace_back(kv, static_cast<size_t>(eq - kv));
+            param_vals_s.emplace_back(eq + 1);
+          }
+        }
+      }
+    }
+    if (profile_text && profile_len > 0) {
+      std::vector<const char*> pkeys, pvals;
+      pkeys.reserve(param_keys_s.size());
+      pvals.reserve(param_vals_s.size());
+      for (size_t i = 0; i < param_keys_s.size(); ++i) {
+        pkeys.push_back(param_keys_s[i].c_str());
+        pvals.push_back(param_vals_s[i].c_str());
+      }
+      if (!g_pending_write_sandbox.parse_seatbelt_profile(profile_text, profile_len, pkeys.data(),
+                                                          pvals.data(), pkeys.size())) {
+        g_pending_write_sandbox.clear();
+      }
+    }
+  }
   char val[16];
   if (trap::entitlement(canonical_exe_path, "com.apple.private.security.container-manager", val,
                         sizeof val) ||
@@ -170,6 +241,14 @@ void on_exec(const char* canonical_exe_path) {
     g_read_bypass_entitlement = true;
   }
   proc::set_sandbox_bypass(g_bypass_entitlement || g_fs_bypass_entitlement);
+}
+
+void activate_pending_profile() {
+  if (g_pending_write_sandbox.valid) {
+    g_write_sandbox = g_pending_write_sandbox;
+    g_write_sandbox.active = true;
+    g_pending_write_sandbox.clear();
+  }
 }
 
 bool host_path_denied(const char* host_path, bool need_write) {

@@ -328,12 +328,57 @@ static void test_container_manager_auth() {
         !sb::may_manage_containers(501, false, false, app_a, "/usr/libexec/secinitd"));
 }
 
+static void test_write_sandbox() {
+  static constexpr char kBrewProfile[] = R"(
+(version 1)
+(debug deny)
+(allow file-write*
+    (subpath "/private/tmp")
+    (literal "/dev/null")
+    (regex #"^/private/var/folders/[^/]+/[^/]+/[C,T]/")
+    (subpath (param "WORK_DIR"))
+)
+(deny file-write*)
+(allow process-exec
+    (literal "/bin/ps")
+    (with no-sandbox)
+)
+(allow default)
+)";
+  const char* pkeys[] = {"WORK_DIR"};
+  const char* pvals[] = {"/tmp/brew-work"};
+  sb::WriteSandbox ws{};
+  check("parse Homebrew seatbelt profile",
+        ws.parse_seatbelt_profile(kBrewProfile, strlen(kBrewProfile), pkeys, pvals, 1) && ws.valid);
+  ws.active = true;
+  check("write to /opt/homebrew/bin/brew denied", !ws.allows_write("/opt/homebrew/bin/brew"));
+  check("write to /private/tmp/foo allowed", ws.allows_write("/private/tmp/foo"));
+  check("write to /tmp/foo alias allowed", ws.allows_write("/tmp/foo"));
+  check("write to /private/tmp2/foo denied", !ws.allows_write("/private/tmp2/foo"));
+  check("write to /dev/null allowed", ws.allows_write("/dev/null"));
+  check("write to /private/var/folders/vb/abc/T/x allowed",
+        ws.allows_write("/private/var/folders/vb/abc/T/x"));
+  check("write to /var/folders/vb/abc/T/x alias allowed",
+        ws.allows_write("/var/folders/vb/abc/T/x"));
+  check("write to param WORK_DIR allowed", ws.allows_write("/private/tmp/brew-work/out"));
+  check("/bin/ps marked no-sandbox", ws.is_no_sandbox_exec("/bin/ps"));
+  check("/bin/sh not marked no-sandbox", !ws.is_no_sandbox_exec("/bin/sh"));
+
+  static constexpr char kImportProfile[] = R"((import "bsd.sb")(deny file-write*)(allow file-write* (literal "/dev/null")))";
+  check("profile with import rejected",
+        !ws.parse_seatbelt_profile(kImportProfile, strlen(kImportProfile)));
+  static constexpr char kNoDenyProfile[] = R"((version 1)(allow file-write* (literal "/dev/null")))";
+  check("profile without deny file-write* rejected",
+        !ws.parse_seatbelt_profile(kNoDenyProfile, strlen(kNoDenyProfile)));
+}
+
 int main() {
   test_hmac_rfc4231();
   test_tokens();
   test_paths_and_containers();
   test_extension_table_and_policy();
   test_container_manager_auth();
+  test_write_sandbox();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

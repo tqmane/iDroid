@@ -188,6 +188,19 @@ int main() {
             darwin::is_macos_sealed_guest_path("/System/Volumes/HardwareOther") &&
             darwin::is_macos_sealed_guest_path("/System/Volumes"),
         "the Hardware volume, but not its parent or a similar name, is writable");
+  check(!darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices-0001.bundle") &&
+            !darwin::is_macos_sealed_guest_path("/usr/local/bin/foo") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/Caches/test") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/AssetsV2/x") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/Speech/Voices") &&
+            !darwin::is_macos_sealed_guest_path("/usr/libexec/cups/filter") &&
+            !darwin::is_macos_sealed_guest_path("/usr/share/snmp/mibs") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Info.plist") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/LibraryOther") &&
+            darwin::is_macos_sealed_guest_path("/usr/local2") &&
+            darwin::is_macos_sealed_guest_path("/usr/bin/ls") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/Caches2"),
+        "macOS writable firmlinks are excluded from sealed paths with component boundaries");
   int hfd = open(hardware, O_RDONLY | O_DIRECTORY);
   check(hfd >= 0 && !darwin::is_macos_sealed_fd(hfd) &&
             darwin::set_guest_flags(hardware, -1, 0x20, false) == 0 &&

@@ -26,6 +26,7 @@
 
 static NSString *const kConfPath = @"/private/var/idroid/anisette.conf";
 static NSString *const kStatePath = @"/private/var/idroid/anisette-state.json";
+static NSString *const kAmdStatePath = @"/private/var/idroid/anisette-state-amd.json";
 static NSString *const kMetaPath = @"/private/var/idroid/anisette-meta.json";
 static NSString *const kLivePath = @"/private/var/idroid/anisette-live.json";
 static NSString *const kSmbiosPath = @"/private/var/idroid/smbios.conf";
@@ -36,15 +37,21 @@ static NSLock *gLock = nil;
 static NSURLSession *gInternalSession = nil;
 static NSDictionary<NSString *, NSString *> *gCachedHeaders = nil;
 static NSTimeInterval gCachedAt = 0;
+static NSDictionary<NSString *, NSString *> *gCachedAmdHeaders = nil;
+static NSTimeInterval gCachedAmdAt = 0;
 static NSDictionary<NSString *, NSString *> *gCachedMeta = nil;
 static time_t gCachedMetaMtime = 0;
 static BOOL gIsProvider = NO;
 static NSString *gProcName = nil;
 static BOOL gEnabled = YES;
 static NSString *gServerURL = nil;
+static NSString *gSpURL = nil;
 static NSString *gMescalURL = nil;
 static NSString *gAbsintheURL = nil;
 static NSString *gKbsyncURL = nil;
+static NSLock *gSpLock = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gSpSessions = nil;
+static uint32_t gNextSpSessionID = 1;
 
 static void alog(NSString *fmt, ...) {
   va_list ap;
@@ -79,6 +86,7 @@ static NSString *iso8601NowUTC(void) {
 static void loadConfig(void) {
   gEnabled = YES;
   gServerURL = kDefaultServerURL;
+  gSpURL = nil;
   gMescalURL = nil;
 
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -111,6 +119,9 @@ static void loadConfig(void) {
     } else if ([k isEqualToString:@"url"] && v.length > 0) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gServerURL = v;
+    } else if ([k isEqualToString:@"sp_url"] && v.length > 0) {
+      while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
+      gSpURL = v;
     } else if ([k isEqualToString:@"mescal_url"] && v.length > 0) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gMescalURL = v;
@@ -165,6 +176,19 @@ static NSString *localUserUUIDHeader(NSString *uuidStr) {
   return hex;
 }
 
+static NSURLSession *getInternalSession(void) {
+  [gLock lock];
+  if (!gInternalSession) {
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 15.0;
+    cfg.timeoutIntervalForResource = 30.0;
+    gInternalSession = [NSURLSession sessionWithConfiguration:cfg];
+  }
+  NSURLSession *sess = gInternalSession;
+  [gLock unlock];
+  return sess;
+}
+
 // Synchronous HTTP helper using our internal session (never swizzled).
 static NSData *syncHTTPRequest(NSURLRequest *req, NSInteger *outStatus, NSError **outError) {
   __block NSData *resultData = nil;
@@ -172,7 +196,7 @@ static NSData *syncHTTPRequest(NSURLRequest *req, NSInteger *outStatus, NSError 
   __block NSError *err = nil;
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
-  NSURLSessionDataTask *task = [gInternalSession
+  NSURLSessionDataTask *task = [getInternalSession()
       dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
           resultData = data;
@@ -290,8 +314,8 @@ static NSDictionary *fetchAppleURLBag(NSString *clientInfo, NSString *userAgent,
   return nil;
 }
 
-static NSDictionary *loadPersistedV3State(void) {
-  NSData *d = [NSData dataWithContentsOfFile:kStatePath];
+static NSDictionary *loadPersistedV3StateAt(NSString *path) {
+  NSData *d = [NSData dataWithContentsOfFile:path];
   if (!d) return nil;
   id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
   if (![obj isKindOfClass:[NSDictionary class]]) return nil;
@@ -302,6 +326,14 @@ static NSDictionary *loadPersistedV3State(void) {
     return dict;
   }
   return nil;
+}
+
+static NSDictionary *loadPersistedV3State(void) {
+  return loadPersistedV3StateAt(kStatePath);
+}
+
+static NSDictionary *loadPersistedAmdState(void) {
+  return loadPersistedV3StateAt(kAmdStatePath);
 }
 
 static void writePublicMetaFromState(NSDictionary *state) {
@@ -417,6 +449,13 @@ static void savePersistedV3State(NSDictionary *state) {
   writePublicMetaFromState(state);
 }
 
+static void savePersistedAmdState(NSDictionary *state) {
+  NSData *d = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+  if (!d) return;
+  [d writeToFile:kAmdStatePath atomically:YES];
+  chmod(kAmdStatePath.UTF8String, 0666);
+}
+
 static NSString *wsURLStringFromHTTP(NSString *httpBase) {
   if ([httpBase hasPrefix:@"https://"]) {
     return [@"wss://" stringByAppendingString:[httpBase substringFromIndex:8]];
@@ -467,7 +506,7 @@ static NSDictionary *provisionAnisetteV3(void) {
   if (!wsURL) return nil;
 
   alog(@"v3 provisioning start ws=%@ dev=%@", wsStr, deviceID);
-  NSURLSessionWebSocketTask *ws = [gInternalSession webSocketTaskWithURL:wsURL];
+  NSURLSessionWebSocketTask *ws = [getInternalSession() webSocketTaskWithURL:wsURL];
   [ws resume];
 
   NSString *routingInfo = @"17106176";
@@ -922,6 +961,7 @@ static BOOL isGSATrackedURL(NSURL *url) {
          [host containsString:@"appleid.apple.com"] ||
          [host containsString:@"auth.itunes.apple.com"] ||
          [host containsString:@"buy.itunes.apple.com"] ||
+         [host containsString:@"fpinit.itunes.apple.com"] ||
          [host containsString:@"init.ess.apple.com"];
 }
 
@@ -1174,15 +1214,19 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
   }
 
   NSString *alignHost = mreq.URL.host.lowercaseString ?: @"";
+  NSString *alignPath = mreq.URL.path ?: @"";
+  BOOL isBuyProduct = [alignPath containsString:@"buyProduct"];
   if (md) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
-    if (headerValueCI(reqHdrs, @"X-Apple-MD") != nil || [alignHost containsString:@"setup.icloud.com"]) {
+    if (!isBuyProduct &&
+        (headerValueCI(reqHdrs, @"X-Apple-MD") != nil || [alignHost containsString:@"setup.icloud.com"])) {
       [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     }
   }
   if (mdm) {
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
-    if (headerValueCI(reqHdrs, @"X-Apple-MD-M") != nil || [alignHost containsString:@"setup.icloud.com"]) {
+    if (!isBuyProduct &&
+        (headerValueCI(reqHdrs, @"X-Apple-MD-M") != nil || [alignHost containsString:@"setup.icloud.com"])) {
       [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
     }
   }
@@ -1994,7 +2038,9 @@ static NSDictionary *alignAppleIDSessionHeaders(NSDictionary *hdrs, NSURLRequest
   }
   NSString *newMD = headerValueCI(m, @"X-Apple-I-MD");
   NSString *newMDM = headerValueCI(m, @"X-Apple-I-MD-M");
-  if (isSetupICloud || headerValueCI(origReq.allHTTPHeaderFields, @"X-Apple-MD").length) {
+  BOOL isBuyProduct = [(url.path ?: @"") containsString:@"buyProduct"];
+  if (!isBuyProduct &&
+      (isSetupICloud || headerValueCI(origReq.allHTTPHeaderFields, @"X-Apple-MD").length)) {
     if (newMD.length) setHeaderCI(m, @"X-Apple-MD", newMD);
     if (newMDM.length) setHeaderCI(m, @"X-Apple-MD-M", newMDM);
   }
@@ -2679,6 +2725,7 @@ static void installAbsintheHooksIfPresent(void) {
 static BOOL gHookedAMSAnisette = NO;
 static IMP gOrigAMSAnisetteHeaders = NULL;
 static IMP gOrigAMSAnisetteHeadersInternal = NULL;
+static BOOL gHookedAMSProvisionTask = NO;
 static BOOL gHookedAMSMescal = NO;
 static IMP gOrigAMSMescalSignData = NULL;
 static IMP gOrigAMSMescalSignReq = NULL;
@@ -2691,21 +2738,501 @@ static IMP gOrigAMSMescalSessionVerify = NULL;
 static BOOL gHookedAMSKeybag = NO;
 static IMP gOrigAMSKeybagSync = NULL;
 static IMP gOrigAMSKeybagSyncLegacy = NULL;
+static IMP gOrigAMSKeybagKybSync = NULL;
 static IMP gOrigAMSKeybagImport = NULL;
 static IMP gOrigAMSKeybagImportLegacy = NULL;
+static BOOL gHookedAMSFairPlay = NO;
+static IMP gOrigAMSFairPlayContextID = NULL;
+static BOOL gHookedSSCompat = NO;
+static IMP gOrigSSDeviceType = NULL;
+static BOOL gHookedNSFMGuard = NO;
+static const char *(*gOrigFileSystemRep)(id, SEL, NSString *) = NULL;
 static BOOL gHookedAMSDebug = NO;
 static IMP gOrigAMSRespDecode = NULL;
 static IMP gOrigAMSAuthSanitizeErr = NULL;
 
-static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger type) {
+static NSString *base64StringFromValue(id v) {
+  if ([v isKindOfClass:[NSData class]]) {
+    return [(NSData *)v base64EncodedStringWithOptions:0];
+  }
+  if ([v isKindOfClass:[NSString class]]) {
+    return (NSString *)v;
+  }
+  return nil;
+}
+
+static NSString *extractAccountDSIDString(id account) {
+  if (!account) return nil;
+  @try {
+    id dsid = [account valueForKey:@"ams_DSID"];
+    if (!dsid && [account respondsToSelector:@selector(accountPropertyForKey:)]) {
+      dsid = ((id (*)(id, SEL, id))objc_msgSend)(account, @selector(accountPropertyForKey:), @"DSID");
+    }
+    if ([dsid isKindOfClass:[NSNumber class]]) {
+      long long lv = [(NSNumber *)dsid longLongValue];
+      if (lv > 0) return [NSString stringWithFormat:@"%lld", lv];
+    } else if ([dsid isKindOfClass:[NSString class]]) {
+      long long lv = [(NSString *)dsid longLongValue];
+      if (lv > 0) return [NSString stringWithFormat:@"%lld", lv];
+    }
+  } @catch (NSException *ignored) {
+  }
+  return nil;
+}
+
+static NSDictionary<NSString *, NSString *> *fetchAmdHeadersV3(void) {
+  [gLock lock];
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  if (gCachedAmdHeaders && (now - gCachedAmdAt) < 1.0) {
+    NSDictionary<NSString *, NSString *> *hit = [gCachedAmdHeaders copy];
+    [gLock unlock];
+    return hit;
+  }
+  [gLock unlock];
+
+  NSDictionary *state = loadPersistedAmdState();
+  if (!state) return nil;
+  if ([state[@"server_url"] isKindOfClass:[NSString class]] &&
+      ![state[@"server_url"] isEqualToString:gServerURL]) {
+    return nil;
+  }
+  BOOL needReprov = NO;
+  NSDictionary<NSString *, NSString *> *hdrs = fetchHeadersV3(state, &needReprov);
+  if (hdrs) {
+    [gLock lock];
+    gCachedAmdHeaders = [hdrs copy];
+    gCachedAmdAt = [NSDate timeIntervalSinceReferenceDate];
+    [gLock unlock];
+  } else if (needReprov) {
+    [[NSFileManager defaultManager] removeItemAtPath:kAmdStatePath error:nil];
+  }
+  return hdrs;
+}
+
+static NSDictionary *postJSONToSpRelay(NSString *path, NSDictionary *bodyObj) {
+  if (!gSpURL.length) return nil;
+  NSURL *endpoint = [NSURL URLWithString:[gSpURL stringByAppendingString:path]];
+  if (!endpoint) return nil;
+  NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
+  if (!jsonData) return nil;
+  NSInteger sc = 0;
+  NSData *resp = nil;
+  if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
+    NSString *host = endpoint.host;
+    if (!host.length) return nil;
+    NSInteger port = endpoint.port ? endpoint.port.integerValue : 80;
+    NSString *reqPath = endpoint.path.length ? endpoint.path : @"/";
+    struct addrinfo hints = {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    snprintf(portStr, sizeof portStr, "%ld", (long)port);
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) == 0 && res) {
+      int fd = -1;
+      for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+      }
+      freeaddrinfo(res);
+      if (fd >= 0) {
+        NSString *hdr = [NSString stringWithFormat:
+                                      @"POST %@ HTTP/1.1\r\n"
+                                       "Host: %@:%ld\r\n"
+                                       "Content-Type: application/json\r\n"
+                                       "Content-Length: %lu\r\n"
+                                       "Connection: close\r\n\r\n",
+                                      reqPath, host, (long)port, (unsigned long)jsonData.length];
+        NSData *hd = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+        (void)write(fd, hd.bytes, hd.length);
+        (void)write(fd, jsonData.bytes, jsonData.length);
+        NSMutableData *raw = [NSMutableData dataWithCapacity:1024];
+        uint8_t tmp[4096];
+        while (raw.length < 1024 * 1024) {
+          ssize_t r = read(fd, tmp, sizeof tmp);
+          if (r < 0 && errno == EINTR) continue;
+          if (r <= 0) break;
+          [raw appendBytes:tmp length:(NSUInteger)r];
+        }
+        close(fd);
+        NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+        NSRange rr = [raw rangeOfData:sep options:0 range:NSMakeRange(0, raw.length)];
+        if (rr.location != NSNotFound) {
+          NSString *head = [[NSString alloc] initWithBytes:raw.bytes length:rr.location encoding:NSUTF8StringEncoding];
+          NSArray<NSString *> *parts = [[head componentsSeparatedByString:@"\r\n"].firstObject
+              componentsSeparatedByString:@" "];
+          if (parts.count >= 2) sc = parts[1].integerValue;
+          resp = [raw subdataWithRange:NSMakeRange(rr.location + 4, raw.length - (rr.location + 4))];
+        }
+      }
+    }
+  } else {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:endpoint];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 20.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = jsonData;
+    resp = syncHTTPRequest(req, &sc, nil);
+  }
+  if (!resp.length || sc < 200 || sc >= 300) return nil;
+  id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+  return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+}
+
+static BOOL wsSendJSON(NSURLSessionWebSocketTask *ws, NSDictionary *obj, NSError **errOut) {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:errOut];
+  if (!data) return NO;
+  NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block NSError *sendErr = nil;
+  [ws sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:str]
+      completionHandler:^(NSError *error) {
+        sendErr = error;
+        dispatch_semaphore_signal(sem);
+      }];
+  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) != 0) {
+    if (errOut) {
+      *errOut = [NSError errorWithDomain:@"iDroidAnisette"
+                                    code:-1001
+                                userInfo:@{NSLocalizedDescriptionKey : @"SP WS send timeout"}];
+    }
+    return NO;
+  }
+  if (sendErr && errOut) *errOut = sendErr;
+  return sendErr == nil;
+}
+
+static NSDictionary *wsRecvJSON(NSURLSessionWebSocketTask *ws, NSError **errOut) {
+  __block NSURLSessionWebSocketMessage *msg = nil;
+  __block NSError *recvErr = nil;
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  [ws receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
+    msg = message;
+    recvErr = error;
+    dispatch_semaphore_signal(sem);
+  }];
+  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+    if (errOut) {
+      *errOut = [NSError errorWithDomain:@"iDroidAnisette"
+                                    code:-1001
+                                userInfo:@{NSLocalizedDescriptionKey : @"SP WS recv timeout"}];
+    }
+    return nil;
+  }
+  if (recvErr || !msg) {
+    if (errOut) *errOut = recvErr;
+    return nil;
+  }
+  NSData *jsonData = (msg.type == NSURLSessionWebSocketMessageTypeString)
+                         ? [msg.string dataUsingEncoding:NSUTF8StringEncoding]
+                         : msg.data;
+  if (!jsonData) return nil;
+  id obj = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:errOut];
+  return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+}
+
+static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessionID, NSError **error) {
+  (void)_cmd;
+  id rawData = nil;
+  NSInteger type = 0;
+  id account = nil;
+  @try {
+    if ([self respondsToSelector:@selector(data)]) rawData = [self valueForKey:@"data"];
+    if ([self respondsToSelector:@selector(type)]) type = [[self valueForKey:@"type"] integerValue];
+    if ([self respondsToSelector:@selector(account)]) account = [self valueForKey:@"account"];
+  } @catch (NSException *ignored) {
+  }
+  NSString *dsidStr = extractAccountDSIDString(account);
+  BOOL hasDSID = dsidStr.length > 0;
+  NSString *spimB64 = base64StringFromValue(rawData) ?: @"";
+  NSUInteger spimLen = [rawData isKindOfClass:[NSData class]] ? [(NSData *)rawData length] : spimB64.length;
+
+  if (gSpURL.length > 0) {
+    NSDictionary *j = postJSONToSpRelay(@"/sp_start", @{
+      @"data" : spimB64,
+      @"type" : @(type),
+      @"dsid" : hasDSID ? @([dsidStr longLongValue]) : @(-2),
+    });
+    NSString *cd = [j[@"clientData"] isKindOfClass:[NSString class]] ? j[@"clientData"] : nil;
+    if ([j[@"ok"] boolValue] && cd.length > 0) {
+      NSData *cpim = [[NSData alloc] initWithBase64EncodedString:cd options:0];
+      if (cpim.length > 0) {
+        if (outSessionID) *outSessionID = [j[@"sessionID"] unsignedIntValue];
+        if (error) *error = nil;
+        alog(@"SP start(relay) OK type=%ld hasDSID=%d spimLen=%lu cpimLen=%lu",
+             (long)type, (int)hasDSID, (unsigned long)spimLen, (unsigned long)cpim.length);
+        return cpim;
+      }
+    }
+    alog(@"SP start(relay) fail type=%ld hasDSID=%d err=%@", (long)type, (int)hasDSID, j[@"err"]);
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"SP relay start failed"}];
+    }
+    return nil;
+  }
+
+  NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
+  NSString *devID = meta[@"device_id"] ?: deviceUUIDFromSmbios();
+  NSString *clientInfo = meta[@"client_info"] ?: @"<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+  NSString *userAgent = sanitizeGSAUserAgent(meta[@"user_agent"]);
+  NSString *idSeed = (type == 2 && hasDSID)
+                         ? [NSString stringWithFormat:@"%@:amd:%@", devID, dsidStr]
+                         : devID;
+  NSString *identifier = deterministicIdentifierBase64(idSeed);
+
+  NSString *wsStr = [wsURLStringFromHTTP(gServerURL) stringByAppendingString:@"/v3/provisioning_session"];
+  NSURL *wsURL = [NSURL URLWithString:wsStr];
+  if (!wsURL) {
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"Invalid Anisette WS URL"}];
+    }
+    return nil;
+  }
+
+  NSURLSessionWebSocketTask *ws = [getInternalSession() webSocketTaskWithURL:wsURL];
+  [ws resume];
+  NSData *cpimData = nil;
+  NSError *wsErr = nil;
+
+  for (int step = 0; step < 6; ++step) {
+    NSDictionary *msg = wsRecvJSON(ws, &wsErr);
+    if (!msg) break;
+    NSString *result = [msg[@"result"] isKindOfClass:[NSString class]] ? msg[@"result"] : @"";
+    if ([result isEqualToString:@"GiveIdentifier"]) {
+      if (!wsSendJSON(ws, @{@"identifier" : identifier}, &wsErr)) break;
+    } else if ([result isEqualToString:@"GiveStartProvisioningData"]) {
+      if (!spimB64.length) {
+        wsErr = [NSError errorWithDomain:@"AMSErrorDomain"
+                                    code:307
+                                userInfo:@{NSLocalizedDescriptionKey : @"Empty spim"}];
+        break;
+      }
+      if (!wsSendJSON(ws, @{@"spim" : spimB64}, &wsErr)) break;
+    } else if ([result isEqualToString:@"GiveEndProvisioningData"]) {
+      NSString *cpimB64 = [msg[@"cpim"] isKindOfClass:[NSString class]] ? msg[@"cpim"] : nil;
+      if (cpimB64.length > 0) {
+        cpimData = [[NSData alloc] initWithBase64EncodedString:cpimB64 options:0];
+      }
+      break;
+    } else {
+      wsErr = [NSError errorWithDomain:@"AMSErrorDomain"
+                                  code:307
+                              userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"SP WS result=%@", result]}];
+      break;
+    }
+  }
+
+  if (!cpimData.length) {
+    [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+    alog(@"SP start(ws) fail type=%ld hasDSID=%d spimLen=%lu err=%@",
+         (long)type, (int)hasDSID, (unsigned long)spimLen, wsErr.localizedDescription);
+    if (error) {
+      *error = wsErr ?: [NSError errorWithDomain:@"AMSErrorDomain"
+                                            code:307
+                                        userInfo:@{NSLocalizedDescriptionKey : @"SP WS start failed"}];
+    }
+    return nil;
+  }
+
+  uint32_t sid = 0;
+  [gSpLock lock];
+  sid = gNextSpSessionID++;
+  if (gNextSpSessionID == 0) gNextSpSessionID = 1;
+  gSpSessions[@(sid)] = @{
+    @"ws" : ws,
+    @"type" : @(type),
+    @"hasDSID" : @(hasDSID),
+    @"identifier" : identifier,
+    @"device_id" : devID,
+    @"client_info" : clientInfo,
+    @"user_agent" : userAgent,
+    @"server_url" : gServerURL ?: kDefaultServerURL,
+  };
+  [gSpLock unlock];
+
+  if (outSessionID) *outSessionID = sid;
+  if (error) *error = nil;
+  alog(@"SP start(ws) OK type=%ld hasDSID=%d spimLen=%lu cpimLen=%lu sid=%u",
+       (long)type, (int)hasDSID, (unsigned long)spimLen, (unsigned long)cpimData.length, (unsigned)sid);
+  return cpimData;
+}
+
+static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t sessionID, NSError **error) {
+  (void)self;
+  (void)_cmd;
+  id obj = nil;
+  NSData *bodyData = nil;
+  NSHTTPURLResponse *hr = nil;
+  @try {
+    obj = [resObj valueForKey:@"object"];
+    id bd = [resObj valueForKey:@"data"];
+    if ([bd isKindOfClass:[NSData class]]) bodyData = (NSData *)bd;
+    id r = [resObj valueForKey:@"response"];
+    if ([r isKindOfClass:[NSHTTPURLResponse class]]) hr = (NSHTTPURLResponse *)r;
+  } @catch (NSException *ignored) {
+  }
+  NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+  if (!dict && bodyData.length > 0) {
+    id p = [NSPropertyListSerialization propertyListWithData:bodyData
+                                                     options:NSPropertyListImmutable
+                                                      format:NULL
+                                                       error:nil];
+    if ([p isKindOfClass:[NSDictionary class]]) dict = (NSDictionary *)p;
+  }
+  NSString *respKeys = dict ? [[[dict allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"";
+
+  if (gSpURL.length > 0) {
+    NSData *plistData = dict ? [NSPropertyListSerialization dataWithPropertyList:dict
+                                                                          format:NSPropertyListXMLFormat_v1_0
+                                                                         options:0
+                                                                           error:nil]
+                             : nil;
+    NSDictionary *j = postJSONToSpRelay(@"/sp_finish", @{
+      @"sessionID" : @(sessionID),
+      @"data" : bodyData ? [bodyData base64EncodedStringWithOptions:0] : @"",
+      @"plist" : plistData ? [plistData base64EncodedStringWithOptions:0] : @"",
+      @"url" : (hr && hr.URL) ? hr.URL.absoluteString : @"https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+      @"status" : @(hr ? hr.statusCode : 200),
+      @"hdrs" : (hr && hr.allHeaderFields) ? hr.allHeaderFields : @{},
+    });
+    BOOL ok = [j[@"ok"] boolValue];
+    alog(@"SP finish(relay) sid=%u ok=%d respKeys=[%@] err=%@", sessionID, (int)ok, respKeys, j[@"err"]);
+    if (ok && error) *error = nil;
+    else if (!ok && error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"SP relay finish failed"}];
+    }
+    return ok;
+  }
+
+  NSDictionary *sess = nil;
+  [gSpLock lock];
+  sess = gSpSessions[@(sessionID)];
+  [gSpSessions removeObjectForKey:@(sessionID)];
+  [gSpLock unlock];
+
+  NSURLSessionWebSocketTask *ws = sess[@"ws"];
+  if (!ws) {
+    alog(@"SP finish(ws) fail sid=%u missing session respKeys=[%@]", sessionID, respKeys);
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"SP WS session missing"}];
+    }
+    return NO;
+  }
+
+  NSString *ptmB64 = base64StringFromValue(dict[@"settingInfo"] ?: dict[@"ptm"]);
+  NSString *tkB64 = base64StringFromValue(dict[@"transportKey"] ?: dict[@"tk"]);
+  NSInteger type = [sess[@"type"] integerValue];
+  BOOL hasDSID = [sess[@"hasDSID"] boolValue];
+
+  if (!ptmB64.length || !tkB64.length) {
+    [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+    alog(@"SP finish(ws) fail sid=%u type=%ld hasDSID=%d missing ptm/tk respKeys=[%@]",
+         sessionID, (long)type, (int)hasDSID, respKeys);
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"SP finish missing ptm/tk"}];
+    }
+    return NO;
+  }
+
+  NSError *wsErr = nil;
+  NSString *adiPB = nil;
+  if (wsSendJSON(ws, @{@"ptm" : ptmB64, @"tk" : tkB64}, &wsErr)) {
+    NSDictionary *msg = wsRecvJSON(ws, &wsErr);
+    NSString *result = [msg[@"result"] isKindOfClass:[NSString class]] ? msg[@"result"] : @"";
+    if ([result isEqualToString:@"ProvisioningSuccess"] &&
+        [msg[@"adi_pb"] isKindOfClass:[NSString class]] &&
+        ((NSString *)msg[@"adi_pb"]).length > 0) {
+      adiPB = msg[@"adi_pb"];
+    } else if (!wsErr) {
+      wsErr = [NSError errorWithDomain:@"AMSErrorDomain"
+                                  code:307
+                              userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"SP finish result=%@", result]}];
+    }
+  }
+  [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+
+  if (!adiPB.length) {
+    alog(@"SP finish(ws) fail sid=%u type=%ld hasDSID=%d respKeys=[%@] err=%@",
+         sessionID, (long)type, (int)hasDSID, respKeys, wsErr.localizedDescription);
+    if (error) {
+      *error = wsErr ?: [NSError errorWithDomain:@"AMSErrorDomain"
+                                            code:307
+                                        userInfo:@{NSLocalizedDescriptionKey : @"SP WS finish failed"}];
+    }
+    return NO;
+  }
+
+  NSString *rinfo = nil;
+  if (hr) {
+    rinfo = headerValueCI(hr.allHeaderFields, @"X-Apple-I-MD-RINFO");
+  }
+  if (!rinfo.length && dict[@"X-Apple-I-MD-RINFO"]) {
+    rinfo = [NSString stringWithFormat:@"%@", dict[@"X-Apple-I-MD-RINFO"]];
+  }
+  if (!rinfo.length) {
+    rinfo = loadPublicMeta()[@"rinfo"] ?: @"17106176";
+  }
+
+  NSDictionary *state = @{
+    @"identifier" : sess[@"identifier"] ?: @"",
+    @"adi_pb" : adiPB,
+    @"routing_info" : rinfo,
+    @"device_id" : sess[@"device_id"] ?: deviceUUIDFromSmbios(),
+    @"client_info" : sess[@"client_info"] ?: @"",
+    @"user_agent" : sess[@"user_agent"] ?: kModernGSAUserAgent,
+    @"server_url" : sess[@"server_url"] ?: gServerURL ?: kDefaultServerURL,
+  };
+  if (type == 2) {
+    savePersistedAmdState(state);
+    [gLock lock];
+    gCachedAmdHeaders = nil;
+    gCachedAmdAt = 0;
+    [gLock unlock];
+  } else {
+    savePersistedV3State(state);
+    [gLock lock];
+    gCachedHeaders = nil;
+    gCachedAt = 0;
+    [gLock unlock];
+  }
+  if (error) *error = nil;
+  alog(@"SP finish(ws) OK sid=%u type=%ld hasDSID=%d respKeys=[%@]",
+       sessionID, (long)type, (int)hasDSID, respKeys);
+  return YES;
+}
+
+static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLRequest *req, id account, NSInteger type) {
+  NSString *dsidStr = extractAccountDSIDString(account);
+  BOOL hasDSID = dsidStr.length > 0;
+  BOOL isBuyProduct = req && req.URL.path && [req.URL.path containsString:@"buyProduct"];
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
   NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
-  NSString *md = live[@"X-Apple-I-MD"];
-  NSString *mdm = live[@"X-Apple-I-MD-M"];
+  NSDictionary<NSString *, NSString *> *amd = nil;
+  if (type == 2 || hasDSID) {
+    amd = fetchAmdHeadersV3() ?: live;
+  }
+  NSString *md = live[@"X-Apple-I-MD"] ?: amd[@"X-Apple-I-MD"];
+  NSString *mdm = live[@"X-Apple-I-MD-M"] ?: amd[@"X-Apple-I-MD-M"];
   if (!md.length || !mdm.length) return nil;
-  NSString *rinfo = live[@"X-Apple-I-MD-RINFO"] ?: meta[@"rinfo"] ?: @"17106176";
-  NSString *devID = live[@"X-Mme-Device-Id"] ?: meta[@"device_id"] ?: deviceUUIDFromSmbios();
-  NSString *lu = live[@"X-Apple-I-MD-LU"] ?: localUserUUIDHeader(devID);
+  NSString *rinfo = live[@"X-Apple-I-MD-RINFO"] ?: amd[@"X-Apple-I-MD-RINFO"] ?: meta[@"rinfo"] ?: @"17106176";
+  NSString *devID = live[@"X-Mme-Device-Id"] ?: amd[@"X-Mme-Device-Id"] ?: meta[@"device_id"] ?: deviceUUIDFromSmbios();
+  NSString *lu = live[@"X-Apple-I-MD-LU"] ?: amd[@"X-Apple-I-MD-LU"] ?: localUserUUIDHeader(devID);
   NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
   out[@"X-Apple-I-MD"] = md;
   out[@"X-Apple-I-MD-M"] = mdm;
@@ -2713,8 +3240,11 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger t
   if (lu.length) out[@"X-Apple-I-MD-LU"] = lu;
   out[@"X-Apple-I-Client-Time"] = iso8601NowUTC();
   if (devID.length) out[@"X-Mme-Device-Id"] = devID;
-  // Type 2 (AMSAnisetteTypeProvisioned / legacy store) also expects X-Apple-MD / X-Apple-MD-M.
-  if (type == 2) {
+  if (amd[@"X-Apple-I-MD"].length && amd[@"X-Apple-I-MD-M"].length) {
+    out[@"X-Apple-AMD"] = amd[@"X-Apple-I-MD"];
+    out[@"X-Apple-AMD-M"] = amd[@"X-Apple-I-MD-M"];
+  }
+  if (type == 2 && !isBuyProduct) {
     out[@"X-Apple-MD"] = md;
     out[@"X-Apple-MD-M"] = mdm;
   }
@@ -2722,7 +3252,8 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSInteger t
 }
 
 static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInteger type, id bag) {
-  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(type);
+  NSDictionary<NSString *, NSString *> *hdrs =
+      buildAMSAnisetteHeaders([req isKindOfClass:[NSURLRequest class]] ? req : nil, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
   SEL pSel = @selector(promiseWithResult:);
   if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
@@ -2738,7 +3269,8 @@ static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInt
 }
 
 static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id account, NSInteger type) {
-  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(type);
+  NSDictionary<NSString *, NSString *> *hdrs =
+      buildAMSAnisetteHeaders([req isKindOfClass:[NSURLRequest class]] ? req : nil, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
   SEL pSel = @selector(promiseWithResult:);
   if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
@@ -3002,10 +3534,14 @@ static NSData *hooked_amsKeybagSync(id self, SEL _cmd, id accountID, NSUInteger 
                      ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSync)(
                            self, _cmd, accountID, txType, &localErr)
                      : nil;
-  alog(@"AMSKeybag local sync tx=%lu len=%lu err=%@",
-       (unsigned long)txType, (unsigned long)orig.length, formatErrChain(localErr));
-  if (error) *error = localErr;
-  return orig;
+  if (orig.length > 0) {
+    if (error) *error = localErr;
+    return orig;
+  }
+  alog(@"AMSKeybag local sync tx=%lu err=%@ -> empty fallback",
+       (unsigned long)txType, formatErrChain(localErr));
+  if (error) *error = nil;
+  return [NSData data];
 }
 
 static NSData *hooked_amsKeybagSyncLegacy(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
@@ -3019,10 +3555,35 @@ static NSData *hooked_amsKeybagSyncLegacy(id self, SEL _cmd, id accountID, NSUIn
                      ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSyncLegacy)(
                            self, _cmd, accountID, txType, &localErr)
                      : nil;
-  alog(@"AMSKeybag local syncLegacy tx=%lu len=%lu err=%@",
-       (unsigned long)txType, (unsigned long)orig.length, formatErrChain(localErr));
-  if (error) *error = localErr;
-  return orig;
+  if (orig.length > 0) {
+    if (error) *error = localErr;
+    return orig;
+  }
+  alog(@"AMSKeybag local syncLegacy tx=%lu err=%@ -> empty fallback",
+       (unsigned long)txType, formatErrChain(localErr));
+  if (error) *error = nil;
+  return [NSData data];
+}
+
+static NSData *hooked_amsKeybagKybSync(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
+  NSData *kb = requestRemoteKbsync(accountID, txType);
+  if (kb.length > 0) {
+    if (error) *error = nil;
+    return kb;
+  }
+  NSError *localErr = nil;
+  NSData *orig = gOrigAMSKeybagKybSync
+                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagKybSync)(
+                           self, _cmd, accountID, txType, &localErr)
+                     : nil;
+  if (orig.length > 0) {
+    if (error) *error = localErr;
+    return orig;
+  }
+  alog(@"AMSKeybag local kybsync tx=%lu err=%@ -> empty fallback",
+       (unsigned long)txType, formatErrChain(localErr));
+  if (error) *error = nil;
+  return [NSData data];
 }
 
 static BOOL hooked_amsKeybagImport(id self, SEL _cmd, NSData *data, NSError **error) {
@@ -3031,9 +3592,14 @@ static BOOL hooked_amsKeybagImport(id self, SEL _cmd, NSData *data, NSError **er
     return YES;
   }
   if (gOrigAMSKeybagImport) {
-    return ((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImport)(self, _cmd, data, error);
+    NSError *localErr = nil;
+    if (((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImport)(self, _cmd, data, &localErr)) {
+      if (error) *error = nil;
+      return YES;
+    }
   }
-  return NO;
+  if (error) *error = nil;
+  return YES;
 }
 
 static BOOL hooked_amsKeybagImportLegacy(id self, SEL _cmd, NSData *data, NSError **error) {
@@ -3042,9 +3608,60 @@ static BOOL hooked_amsKeybagImportLegacy(id self, SEL _cmd, NSData *data, NSErro
     return YES;
   }
   if (gOrigAMSKeybagImportLegacy) {
-    return ((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImportLegacy)(self, _cmd, data, error);
+    NSError *localErr = nil;
+    if (((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImportLegacy)(self, _cmd, data, &localErr)) {
+      if (error) *error = nil;
+      return YES;
+    }
   }
-  return NO;
+  if (error) *error = nil;
+  return YES;
+}
+
+static uint32_t hooked_amsFairPlayContextID(id self, SEL _cmd, NSError **error) {
+  NSError *localErr = nil;
+  uint32_t cid = gOrigAMSFairPlayContextID
+                     ? ((uint32_t (*)(id, SEL, NSError **))gOrigAMSFairPlayContextID)(self, _cmd, &localErr)
+                     : 0;
+  if (cid != 0) {
+    if (error) *error = localErr;
+    return cid;
+  }
+  alog(@"AMSFairPlayContext fairplayContextIDWithError: local=0 err=%@ -> fallback 1",
+       formatErrChain(localErr));
+  if (error) *error = nil;
+  return 1;
+}
+
+static int hooked_ssDeviceType(id self, SEL _cmd, int *outType, NSError **error) {
+  NSError *localErr = nil;
+  int rc = gOrigSSDeviceType
+               ? ((int (*)(id, SEL, int *, NSError **))gOrigSSDeviceType)(self, _cmd, outType, &localErr)
+               : -1;
+  if (rc == 0) {
+    if (error) *error = localErr;
+    return 0;
+  }
+  if (outType) *outType = 1;
+  if (error) *error = nil;
+  return 0;
+}
+
+static void hooked_ssMachStart(id self, SEL _cmd, void (^cb)(NSError *)) {
+  (void)self;
+  (void)_cmd;
+  if (cb) cb(nil);
+}
+
+static void hooked_ssMachDetail(id self, SEL _cmd, void (^cb)(BOOL, NSError *)) {
+  (void)self;
+  (void)_cmd;
+  if (cb) cb(YES, nil);
+}
+
+static const char *hooked_fsRepGuard(id self, SEL _cmd, NSString *path) {
+  if (!path || path.length == 0) return "";
+  return gOrigFileSystemRep(self, _cmd, path);
 }
 
 static id hooked_amsRespDecode(id self, SEL _cmd, id result, NSError **error) {
@@ -3164,6 +3781,23 @@ static void installAMSHooksIfPresent(void) {
       }
     }
   }
+  Class amsProv = NSClassFromString(@"AMSAnisetteProvisionTask");
+  if (amsProv) {
+    [gLock lock];
+    BOOL doneP = gHookedAMSProvisionTask;
+    if (!doneP) gHookedAMSProvisionTask = YES;
+    [gLock unlock];
+    if (!doneP) {
+      Method p1 = class_getInstanceMethod(
+          amsProv, NSSelectorFromString(@"_startProvisioningWithOutputSessionID:error:"));
+      if (p1) method_setImplementation(p1, (IMP)hooked_spStartProvisioning);
+      Method p2 = class_getInstanceMethod(
+          amsProv, NSSelectorFromString(@"_processFinishProvisioningResult:sessionID:error:"));
+      if (p2) method_setImplementation(p2, (IMP)hooked_spFinishProvisioning);
+      alog(@"hooked AMSAnisetteProvisionTask (start=%d finish=%d spRelay=%d)",
+           (int)(p1 != NULL), (int)(p2 != NULL), (int)(gSpURL.length > 0));
+    }
+  }
   Class amsKeybag = NSClassFromString(@"AMSKeybag");
   if (amsKeybag) {
     [gLock lock];
@@ -3177,15 +3811,66 @@ static void installAMSHooksIfPresent(void) {
       Method k2 = class_getInstanceMethod(
           amsKeybag, NSSelectorFromString(@"keybagSyncData:transactionType:outError:"));
       if (k2) gOrigAMSKeybagSyncLegacy = method_setImplementation(k2, (IMP)hooked_amsKeybagSyncLegacy);
+      Method k3 = class_getInstanceMethod(
+          amsKeybag, NSSelectorFromString(@"kybsyncData:transationType:error:"));
+      if (k3) gOrigAMSKeybagKybSync = method_setImplementation(k3, (IMP)hooked_amsKeybagKybSync);
       Method i1 = class_getInstanceMethod(
           amsKeybag, NSSelectorFromString(@"importKeybagWithData:error:"));
       if (i1) gOrigAMSKeybagImport = method_setImplementation(i1, (IMP)hooked_amsKeybagImport);
       Method i2 = class_getInstanceMethod(
           amsKeybag, NSSelectorFromString(@"importKeybagData:outError:"));
       if (i2) gOrigAMSKeybagImportLegacy = method_setImplementation(i2, (IMP)hooked_amsKeybagImportLegacy);
-      alog(@"hooked AMSKeybag (sync=%d leg=%d imp=%d impLeg=%d relay=%d)",
-           (int)(k1 != NULL), (int)(k2 != NULL), (int)(i1 != NULL), (int)(i2 != NULL),
-           (int)(resolveKbsyncURL().length > 0));
+      alog(@"hooked AMSKeybag (sync=%d leg=%d kyb=%d imp=%d impLeg=%d relay=%d)",
+           (int)(k1 != NULL), (int)(k2 != NULL), (int)(k3 != NULL), (int)(i1 != NULL),
+           (int)(i2 != NULL), (int)(resolveKbsyncURL().length > 0));
+    }
+  }
+  Class fpCtx = NSClassFromString(@"AMSFairPlayContext");
+  if (fpCtx) {
+    [gLock lock];
+    BOOL doneFP = gHookedAMSFairPlay;
+    if (!doneFP) gHookedAMSFairPlay = YES;
+    [gLock unlock];
+    if (!doneFP) {
+      Method mf = class_getInstanceMethod(fpCtx, NSSelectorFromString(@"fairplayContextIDWithError:"));
+      if (mf) {
+        gOrigAMSFairPlayContextID = method_setImplementation(mf, (IMP)hooked_amsFairPlayContextID);
+        alog(@"hooked -[AMSFairPlayContext fairplayContextIDWithError:]");
+      }
+    }
+  }
+  Class ssDev = NSClassFromString(@"SSDevice");
+  Class ssMach = NSClassFromString(@"SSMachineDataRequest");
+  if (ssDev || ssMach) {
+    [gLock lock];
+    BOOL doneSS = gHookedSSCompat;
+    if (!doneSS) gHookedSSCompat = YES;
+    [gLock unlock];
+    if (!doneSS) {
+      if (ssDev) {
+        Method md = class_getInstanceMethod(ssDev, NSSelectorFromString(@"_getDeviceType:error:"));
+        if (md) gOrigSSDeviceType = method_setImplementation(md, (IMP)hooked_ssDeviceType);
+      }
+      if (ssMach) {
+        Method ms1 = class_getInstanceMethod(ssMach, NSSelectorFromString(@"startWithCompletionBlock:"));
+        if (ms1) method_setImplementation(ms1, (IMP)hooked_ssMachStart);
+        Method ms2 = class_getInstanceMethod(ssMach, NSSelectorFromString(@"startWithDetailedCompletionBlock:"));
+        if (ms2) method_setImplementation(ms2, (IMP)hooked_ssMachDetail);
+      }
+      alog(@"hooked SSCompat (dev=%d mach=%d)", (int)(ssDev != nil), (int)(ssMach != nil));
+    }
+  }
+  if ([gProcName isEqualToString:@"appstored"]) {
+    [gLock lock];
+    BOOL doneFM = gHookedNSFMGuard;
+    if (!doneFM) gHookedNSFMGuard = YES;
+    [gLock unlock];
+    if (!doneFM) {
+      Method mfm = class_getInstanceMethod([NSFileManager class], @selector(fileSystemRepresentationWithPath:));
+      if (mfm) {
+        gOrigFileSystemRep = (const char *(*)(id, SEL, NSString *))method_setImplementation(mfm, (IMP)hooked_fsRepGuard);
+        alog(@"hooked -[NSFileManager fileSystemRepresentationWithPath:] guard");
+      }
     }
   }
   Class amsDec = NSClassFromString(@"AMSURLResponseDecoder");
@@ -3221,6 +3906,8 @@ static void idroid_anisette_init(void) {
     if (!gEnabled) return;
 
     gLock = [[NSLock alloc] init];
+    gSpLock = [[NSLock alloc] init];
+    gSpSessions = [NSMutableDictionary dictionary];
     gRespLock = [[NSLock alloc] init];
     gTaskBodies = [NSMutableDictionary dictionary];
     gTaskStatus = [NSMutableDictionary dictionary];
@@ -3234,11 +3921,8 @@ static void idroid_anisette_init(void) {
 
     Class sessCls = [NSURLSession class];
     if (gIsProvider) {
-      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-      cfg.timeoutIntervalForRequest = 15.0;
-      cfg.timeoutIntervalForResource = 30.0;
-      gInternalSession = [NSURLSession sessionWithConfiguration:cfg];
-      if (gInternalSession) sessCls = [gInternalSession class];
+      NSURLSession *internal = getInternalSession();
+      if (internal) sessCls = [internal class];
 
       // Ensure non-secret client alignment metadata is published immediately for client processes.
       NSDictionary *existing = loadPersistedV3State();

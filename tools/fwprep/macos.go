@@ -2814,7 +2814,19 @@ func ensureMacDisplayOverride(root string) error {
 // read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
 // app can cleanly reinstall or uninstall).
 func sealMacSystemFiles(root string) error {
-	dataPrefix := filepath.Join(root, "System/Volumes/Data")
+	skipDirs := map[string]bool{
+		filepath.Join(root, "System/Volumes/Data"):                                         true,
+		filepath.Join(root, "System/Library/Caches"):                                       true,
+		filepath.Join(root, "System/Library/Assets"):                                       true,
+		filepath.Join(root, "System/Library/PreinstalledAssets"):                           true,
+		filepath.Join(root, "System/Library/AssetsV2"):                                     true,
+		filepath.Join(root, "System/Library/PreinstalledAssetsV2"):                         true,
+		filepath.Join(root, "System/Library/CoreServices/CoreTypes.bundle/Contents/Library"): true,
+		filepath.Join(root, "System/Library/Speech"):                                       true,
+		filepath.Join(root, "usr/local"):                                                   true,
+		filepath.Join(root, "usr/libexec/cups"):                                            true,
+		filepath.Join(root, "usr/share/snmp"):                                              true,
+	}
 	for _, top := range []string{"System", "usr", "bin", "sbin"} {
 		base := filepath.Join(root, top)
 		if _, err := os.Lstat(base); err != nil {
@@ -2824,7 +2836,7 @@ func sealMacSystemFiles(root string) error {
 			if err != nil {
 				return nil
 			}
-			if p == dataPrefix {
+			if skipDirs[p] {
 				return filepath.SkipDir
 			}
 			if d.Type().IsRegular() {

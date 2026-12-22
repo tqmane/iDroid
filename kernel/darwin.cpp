@@ -388,8 +388,18 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
   return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20) &&
-          !pfx("/System/Volumes/Hardware", 24)) ||
-         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+          !pfx("/System/Volumes/Hardware", 24) &&
+          !pfx("/System/Library/Caches", 22) &&
+          !pfx("/System/Library/Assets", 22) &&
+          !pfx("/System/Library/PreinstalledAssets", 34) &&
+          !pfx("/System/Library/AssetsV2", 24) &&
+          !pfx("/System/Library/PreinstalledAssetsV2", 36) &&
+          !pfx("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library", 62) &&
+          !pfx("/System/Library/Speech", 22)) ||
+         (pfx("/usr", 4) && !pfx("/usr/local", 10) &&
+          !pfx("/usr/libexec/cups", 17) &&
+          !pfx("/usr/share/snmp", 15)) ||
+         pfx("/bin", 4) || pfx("/sbin", 5);
 }
 
 bool is_macos_sealed_host_path(const char* host_path) {

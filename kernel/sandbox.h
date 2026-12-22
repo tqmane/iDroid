@@ -5,9 +5,12 @@
 // tests/host/sandboxtest.cpp can unit-test them directly without arm64 trap dependencies.
 #pragma once
 
+#include <regex.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "codesign_parse.h"
@@ -530,11 +533,417 @@ inline bool may_manage_containers(uint32_t euid, bool container_manager_entitlem
   return false;
 }
 
+// Runtime write-only Seatbelt sandbox enforcement for `sandbox-exec` profiles that issue
+// `(deny file-write*)` with explicit path allowlists (such as Homebrew 7.x's extraction
+// isolation). Fixed-size POD state with no heap pointers so it is safe across fork().
+inline constexpr int kMaxWriteRules = 256;
+inline constexpr int kMaxNoSandboxExecs = 16;
+
+enum class WriteRuleKind : uint8_t {
+  kLiteral = 0,
+  kSubpath = 1,
+  kRegex = 2,
+};
+
+struct WriteRule {
+  WriteRuleKind kind = WriteRuleKind::kLiteral;
+  char pattern[kMaxSubjectLen] = {};
+};
+
+class WriteSandbox {
+ public:
+  bool valid = false;
+  bool active = false;
+  int rule_count = 0;
+  int no_sandbox_count = 0;
+  WriteRule rules[kMaxWriteRules]{};
+  char no_sandbox_execs[kMaxNoSandboxExecs][kMaxSubjectLen]{};
+
+  void clear() {
+    valid = false;
+    active = false;
+    rule_count = 0;
+    no_sandbox_count = 0;
+  }
+
+  bool parse_seatbelt_profile(const char* text, size_t len,
+                              const char* const* param_keys = nullptr,
+                              const char* const* param_vals = nullptr,
+                              size_t param_count = 0) {
+    clear();
+    if (!text || len == 0) return false;
+
+    bool saw_deny_write = false;
+    size_t pos = 0;
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) break;
+      if (text[pos] != '(') return fail_clear();
+      ++pos;
+      char head[128];
+      if (!read_token(text, len, pos, head, sizeof head, nullptr, nullptr)) return fail_clear();
+      if (strcmp(head, "import") == 0) return fail_clear();
+
+      if (strcmp(head, "deny") == 0) {
+        char op[128];
+        if (!read_token(text, len, pos, op, sizeof op, nullptr, nullptr)) return fail_clear();
+        skip_ws(text, len, pos);
+        if (strcmp(op, "file-write*") == 0 && pos < len && text[pos] == ')') {
+          saw_deny_write = true;
+        }
+        if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+      } else if (strcmp(head, "allow") == 0) {
+        char op[128];
+        if (!read_token(text, len, pos, op, sizeof op, nullptr, nullptr)) return fail_clear();
+        if (strcmp(op, "file-write*") == 0 || strcmp(op, "file-write-data") == 0 ||
+            strcmp(op, "file-write-create") == 0) {
+          if (!extract_write_rules(text, len, pos, param_keys, param_vals, param_count)) {
+            return fail_clear();
+          }
+        } else if (strcmp(op, "process-exec") == 0) {
+          if (!extract_no_sandbox_exec(text, len, pos, param_keys, param_vals, param_count)) {
+            return fail_clear();
+          }
+        } else {
+          if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+        }
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+      }
+    }
+
+    if (!saw_deny_write || rule_count <= 0) return fail_clear();
+    valid = true;
+    return true;
+  }
+
+  bool allows_write(const char* guest_path) const {
+    if (!active) return true;
+    if (!guest_path || guest_path[0] != '/') return false;
+    char norm[kMaxSubjectLen];
+    if (!normalize_guest_path(guest_path, norm, sizeof norm)) return false;
+
+    char alias[kMaxSubjectLen];
+    alias[0] = '\0';
+    auto make_short_alias = [&](const char* from, size_t flen, const char* to) {
+      if (strncmp(norm, from, flen) == 0 && (norm[flen] == '\0' || norm[flen] == '/')) {
+        snprintf(alias, sizeof alias, "%s%s", to, norm + flen);
+      }
+    };
+    make_short_alias("/private/var", 12, "/var");
+    if (!alias[0]) make_short_alias("/private/tmp", 12, "/tmp");
+    if (!alias[0]) make_short_alias("/private/etc", 12, "/etc");
+
+    auto match_one = [](const WriteRule& r, const char* p) -> bool {
+      if (!p || !p[0]) return false;
+      switch (r.kind) {
+        case WriteRuleKind::kLiteral:
+          return strcmp(p, r.pattern) == 0;
+        case WriteRuleKind::kSubpath:
+          return path_within(p, r.pattern);
+        case WriteRuleKind::kRegex: {
+          regex_t re;
+          if (regcomp(&re, r.pattern, REG_EXTENDED | REG_NOSUB) != 0) return false;
+          bool ok = regexec(&re, p, 0, nullptr, 0) == 0;
+          regfree(&re);
+          return ok;
+        }
+      }
+      return false;
+    };
+
+    for (int i = 0; i < rule_count; ++i) {
+      const WriteRule& r = rules[i];
+      if (match_one(r, norm)) return true;
+      if (alias[0] && match_one(r, alias)) return true;
+      if (strcmp(guest_path, norm) != 0 && match_one(r, guest_path)) return true;
+    }
+    return false;
+  }
+
+  bool is_no_sandbox_exec(const char* guest_path) const {
+    if (!active || !guest_path || guest_path[0] != '/') return false;
+    char norm[kMaxSubjectLen];
+    if (!normalize_guest_path(guest_path, norm, sizeof norm)) return false;
+    for (int i = 0; i < no_sandbox_count; ++i) {
+      if (strcmp(no_sandbox_execs[i], norm) == 0 ||
+          strcmp(no_sandbox_execs[i], guest_path) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  bool fail_clear() {
+    clear();
+    return false;
+  }
+
+  static bool is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+  }
+
+  static void skip_ws(const char* text, size_t len, size_t& pos) {
+    while (pos < len) {
+      if (is_ws(text[pos])) {
+        ++pos;
+      } else if (text[pos] == ';') {
+        while (pos < len && text[pos] != '\n') ++pos;
+      } else {
+        break;
+      }
+    }
+  }
+
+  static bool read_quoted(const char* text, size_t len, size_t& pos, bool is_regex,
+                          char* out, size_t cap) {
+    if (pos >= len || text[pos] != '"') return false;
+    ++pos;
+    size_t n = 0;
+    while (pos < len) {
+      char c = text[pos++];
+      if (c == '"') {
+        if (out && cap > 0) out[n] = '\0';
+        return true;
+      }
+      if (c == '\\' && pos < len) {
+        char esc = text[pos++];
+        char ch = esc;
+        if (is_regex) {
+          if (esc == '"' || esc == '\\') {
+            ch = esc;
+          } else {
+            if (out && n + 2 >= cap) return false;
+            if (out) {
+              out[n++] = '\\';
+              out[n++] = esc;
+            }
+            continue;
+          }
+        } else {
+          if (esc == 'n') ch = '\n';
+          else if (esc == 'r') ch = '\r';
+          else if (esc == 't') ch = '\t';
+        }
+        if (out && n + 1 >= cap) return false;
+        if (out) out[n++] = ch;
+      } else {
+        if (out && n + 1 >= cap) return false;
+        if (out) out[n++] = c;
+      }
+    }
+    return false;
+  }
+
+  static bool read_token(const char* text, size_t len, size_t& pos,
+                         char* out, size_t cap, bool* is_regex, bool* is_quoted) {
+    skip_ws(text, len, pos);
+    if (is_regex) *is_regex = false;
+    if (is_quoted) *is_quoted = false;
+    if (pos >= len) return false;
+    if (text[pos] == '#' && pos + 1 < len && text[pos + 1] == '"') {
+      ++pos;
+      if (is_regex) *is_regex = true;
+      if (is_quoted) *is_quoted = true;
+      return read_quoted(text, len, pos, true, out, cap);
+    }
+    if (text[pos] == '"') {
+      if (is_quoted) *is_quoted = true;
+      return read_quoted(text, len, pos, false, out, cap);
+    }
+    if (text[pos] == '(' || text[pos] == ')') return false;
+    size_t n = 0;
+    while (pos < len && !is_ws(text[pos]) && text[pos] != '(' && text[pos] != ')' &&
+           text[pos] != ';') {
+      if (out && n + 1 >= cap) return false;
+      if (out) out[n++] = text[pos];
+      ++pos;
+    }
+    if (out && cap > 0) out[n] = '\0';
+    return n > 0;
+  }
+
+  static bool skip_rest_of_list(const char* text, size_t len, size_t& pos) {
+    int depth = 1;
+    while (pos < len && depth > 0) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      char c = text[pos];
+      if (c == '(') {
+        ++depth;
+        ++pos;
+      } else if (c == ')') {
+        --depth;
+        ++pos;
+      } else if (c == '#' && pos + 1 < len && text[pos + 1] == '"') {
+        ++pos;
+        if (!read_quoted(text, len, pos, true, nullptr, 0)) return false;
+      } else if (c == '"') {
+        if (!read_quoted(text, len, pos, false, nullptr, 0)) return false;
+      } else {
+        ++pos;
+      }
+    }
+    return depth == 0;
+  }
+
+  static const char* lookup_param(const char* key, const char* const* keys,
+                                  const char* const* vals, size_t count) {
+    if (!key || !keys || !vals) return nullptr;
+    for (size_t i = 0; i < count; ++i) {
+      if (keys[i] && strcmp(keys[i], key) == 0) return vals[i];
+    }
+    return nullptr;
+  }
+
+  static bool read_arg_string(const char* text, size_t len, size_t& pos,
+                              const char* const* param_keys,
+                              const char* const* param_vals,
+                              size_t param_count,
+                              char* out, size_t cap, bool* is_regex_out) {
+    skip_ws(text, len, pos);
+    if (is_regex_out) *is_regex_out = false;
+    if (pos >= len) return false;
+    if (text[pos] == '(') {
+      ++pos;
+      char fn[64];
+      if (!read_token(text, len, pos, fn, sizeof fn, nullptr, nullptr)) return false;
+      if (strcmp(fn, "param") != 0) {
+        return skip_rest_of_list(text, len, pos) && false;
+      }
+      char key[128];
+      if (!read_token(text, len, pos, key, sizeof key, nullptr, nullptr)) return false;
+      if (!skip_rest_of_list(text, len, pos)) return false;
+      const char* val = lookup_param(key, param_keys, param_vals, param_count);
+      if (!val || strlen(val) >= cap) return false;
+      snprintf(out, cap, "%s", val);
+      return true;
+    }
+    bool is_regex = false;
+    if (!read_token(text, len, pos, out, cap, &is_regex, nullptr)) return false;
+    if (is_regex_out) *is_regex_out = is_regex;
+    return true;
+  }
+
+  bool add_write_rule(WriteRuleKind kind, const char* pattern) {
+    if (!pattern || !pattern[0]) return true;
+    if (rule_count >= kMaxWriteRules) return false;
+    WriteRule& r = rules[rule_count++];
+    r.kind = kind;
+    if (kind == WriteRuleKind::kLiteral || kind == WriteRuleKind::kSubpath) {
+      char norm[kMaxSubjectLen];
+      if (normalize_guest_path(pattern, norm, sizeof norm)) {
+        snprintf(r.pattern, sizeof r.pattern, "%s", norm);
+        return true;
+      }
+    }
+    snprintf(r.pattern, sizeof r.pattern, "%s", pattern);
+    return true;
+  }
+
+  bool extract_write_rules(const char* text, size_t len, size_t& pos,
+                           const char* const* param_keys,
+                           const char* const* param_vals,
+                           size_t param_count) {
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      if (text[pos] == ')') {
+        ++pos;
+        return true;
+      }
+      if (text[pos] != '(') {
+        char dummy[128];
+        if (!read_token(text, len, pos, dummy, sizeof dummy, nullptr, nullptr)) return false;
+        continue;
+      }
+      ++pos;
+      char kind[128];
+      if (!read_token(text, len, pos, kind, sizeof kind, nullptr, nullptr)) return false;
+      if (strcmp(kind, "require-any") == 0) {
+        if (!extract_write_rules(text, len, pos, param_keys, param_vals, param_count)) return false;
+      } else if (strcmp(kind, "literal") == 0 || strcmp(kind, "subpath") == 0 ||
+                 strcmp(kind, "regex") == 0) {
+        char pat[kMaxSubjectLen];
+        if (!read_arg_string(text, len, pos, param_keys, param_vals, param_count,
+                             pat, sizeof pat, nullptr)) {
+          if (!skip_rest_of_list(text, len, pos)) return false;
+          continue;
+        }
+        if (!skip_rest_of_list(text, len, pos)) return false;
+        WriteRuleKind rk = WriteRuleKind::kLiteral;
+        if (strcmp(kind, "subpath") == 0) rk = WriteRuleKind::kSubpath;
+        else if (strcmp(kind, "regex") == 0) rk = WriteRuleKind::kRegex;
+        if (!add_write_rule(rk, pat)) return false;
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      }
+    }
+  }
+
+  bool extract_no_sandbox_exec(const char* text, size_t len, size_t& pos,
+                               const char* const* param_keys,
+                               const char* const* param_vals,
+                               size_t param_count) {
+    char literal_path[kMaxSubjectLen] = {};
+    bool has_no_sandbox = false;
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      if (text[pos] == ')') {
+        ++pos;
+        break;
+      }
+      if (text[pos] != '(') {
+        char dummy[128];
+        if (!read_token(text, len, pos, dummy, sizeof dummy, nullptr, nullptr)) return false;
+        continue;
+      }
+      ++pos;
+      char kind[128];
+      if (!read_token(text, len, pos, kind, sizeof kind, nullptr, nullptr)) return false;
+      if (strcmp(kind, "literal") == 0) {
+        char pat[kMaxSubjectLen];
+        if (read_arg_string(text, len, pos, param_keys, param_vals, param_count,
+                            pat, sizeof pat, nullptr)) {
+          snprintf(literal_path, sizeof literal_path, "%s", pat);
+        }
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      } else if (strcmp(kind, "with") == 0) {
+        char mod[128];
+        while (true) {
+          skip_ws(text, len, pos);
+          if (pos >= len) return false;
+          if (text[pos] == ')') {
+            ++pos;
+            break;
+          }
+          if (!read_token(text, len, pos, mod, sizeof mod, nullptr, nullptr)) return false;
+          if (strcmp(mod, "no-sandbox") == 0) has_no_sandbox = true;
+        }
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      }
+    }
+    if (has_no_sandbox && literal_path[0] && no_sandbox_count < kMaxNoSandboxExecs) {
+      char norm[kMaxSubjectLen];
+      if (normalize_guest_path(literal_path, norm, sizeof norm)) {
+        snprintf(no_sandbox_execs[no_sandbox_count++], kMaxSubjectLen, "%s", norm);
+      } else {
+        snprintf(no_sandbox_execs[no_sandbox_count++], kMaxSubjectLen, "%s", literal_path);
+      }
+    }
+    return true;
+  }
+};
+
 // Kernel runtime entry points (implemented in kernel/sandbox.cpp).
 void init();
 void before_fork();
 void after_fork(bool is_child);
-void on_exec(const char* canonical_exe_path);
+void on_exec(const char* canonical_exe_path, int argc = 0, char* const* argv = nullptr);
+void activate_pending_profile();
 
 enum class CheckResult {
   kAllow,
