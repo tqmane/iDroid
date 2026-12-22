@@ -95,6 +95,7 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 	var sysVG, dataVG value
 	var seenVols int
 	var disk0Parent *regNode
+	var disk0Node *regNode
 	seenMinors := map[uint64]string{}
 	var visit func(n, parent *regNode)
 	visit = func(n, parent *regNode) {
@@ -103,6 +104,7 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 			bsdStr, _ := bsd.(vStr)
 			if bsdStr == "disk0" {
 				disk0Parent = parent
+				disk0Node = n
 			}
 			for _, key := range []string{"BSD Unit", "Ejectable", "Leaf", "Removable", "Writable"} {
 				if v, idx := n.props.get(key); idx < 0 || v == nil {
@@ -145,6 +147,12 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 	visit(reg, nil)
 	if disk0Parent == nil || disk0Parent.class != "IOBlockStorageDevice" {
 		t.Fatalf("disk0 parent = %#v, want IOBlockStorageDevice", disk0Parent)
+	}
+	if disk0Node == nil {
+		t.Fatal("missing disk0 IOMedia node")
+	}
+	if auto, idx := disk0Node.props.get("autodiskmount"); idx < 0 || auto != vBool(false) {
+		t.Fatalf("disk0 autodiskmount = %#v (idx %d), want false", auto, idx)
 	}
 	if icon, idx := disk0Parent.props.get("IOMediaIcon"); idx < 0 || icon == nil {
 		t.Fatalf("IOBlockStorageDevice missing IOMediaIcon")

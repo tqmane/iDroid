@@ -3875,58 +3875,15 @@ func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
 	}
 }
 
-// TestRefreshMacLaunchdKeepsBiometrickitd verifies the upgrade path for roots pruned before
-// the authorization sheet's LocalAuthentication daemon was kept: com.apple.biometrickitd
-// lives only in .orig and must regain its MachServices, still started on demand.
-func TestMacMobileAssetAndDiskArbitrationPrefs(t *testing.T) {
+func TestMacMobileAssetKeptOnDemand(t *testing.T) {
 	if macDisabledDaemons["com.apple.mobileassetd"] {
 		t.Fatal("com.apple.mobileassetd must not be disabled: Xcode downloads require it on demand")
 	}
-	root := t.TempDir()
-	path := filepath.Join(root, "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	seed, err := plist.Marshal(map[string]any{"DAAutoMountDisable": true}, plist.XMLFormat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, seed, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureMacDiskArbitrationPrefs(root); err != nil {
-		t.Fatalf("ensureMacDiskArbitrationPrefs: %v", err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal updated plist: %v", err)
-	}
-	if got, _ := doc["DADisableUnreadableNotification"].(bool); !got {
-		t.Fatalf("DADisableUnreadableNotification = %#v, want true", doc["DADisableUnreadableNotification"])
-	}
-	if got, _ := doc["DAAutoMountDisable"].(bool); !got {
-		t.Fatalf("DAAutoMountDisable = %#v, want true preserved", doc["DAAutoMountDisable"])
-	}
-	info1, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureMacDiskArbitrationPrefs(root); err != nil {
-		t.Fatalf("second ensureMacDiskArbitrationPrefs: %v", err)
-	}
-	info2, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info1.ModTime().Equal(info2.ModTime()) {
-		t.Fatalf("second ensureMacDiskArbitrationPrefs rewrote file unnecessarily")
-	}
 }
 
+// TestRefreshMacLaunchdKeepsBiometrickitd verifies the upgrade path for roots pruned before
+// the authorization sheet's LocalAuthentication daemon was kept: com.apple.biometrickitd
+// lives only in .orig and must regain its MachServices, still started on demand.
 func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
 	if macDisabledDaemons["com.apple.biometrickitd"] {
 		t.Fatal("com.apple.biometrickitd must not be disabled: the authorization sheet needs coreauthd's lookup of it")

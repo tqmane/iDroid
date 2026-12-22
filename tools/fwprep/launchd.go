@@ -1017,9 +1017,6 @@ func jobCmd(args []string) (result error) {
 		if err := refreshMacSetuidModes(*root); err != nil {
 			return err
 		}
-		if err := ensureMacDiskArbitrationPrefs(*root); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot update DiskArbitration preferences: %v\n", err)
-		}
 		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware

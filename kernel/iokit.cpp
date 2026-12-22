@@ -1924,6 +1924,8 @@ void size_disk() {
       }
     }
     if (whole_disk >= 0) {
+      if (!g_nodes[whole_disk].props.get("autodiskmount"))
+        set_prop(g_nodes[whole_disk].props, "autodiskmount", make_bool(false));
       for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
         if (!conforms(g_nodes[p], "IOBlockStorageDevice")) continue;
         if (!g_nodes[p].props.get("IOMediaIcon")) {

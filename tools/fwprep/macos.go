@@ -287,6 +287,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"BSD Unit", vNum(0)},
 			{"Preferred Block Size", vNum(4096)},
 			{"Content", vStr("GUID_partition_scheme")},
+			{"autodiskmount", vBool(false)},
 		},
 		children: []*regNode{
 			{
@@ -2848,34 +2849,6 @@ func ensureMacDisplayOverride(root string) error {
 	return os.Chmod(dst, 0o644)
 }
 
-// ensureMacDiskArbitrationPrefs sets DADisableUnreadableNotification in DiskArbitration's
-// SystemConfiguration plist so synthetic disks without raw backing images (disk0/disk0s1/disk0s2)
-// do not trigger the "The disk you attached was not readable by this computer" modal dialog.
-func ensureMacDiskArbitrationPrefs(root string) error {
-	path := filepath.Join(root, "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist")
-	doc := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil {
-		var existing map[string]any
-		if _, uerr := plist.Unmarshal(raw, &existing); uerr == nil && existing != nil {
-			doc = existing
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if cur, ok := doc["DADisableUnreadableNotification"].(bool); ok && cur {
-		return nil
-	}
-	doc["DADisableUnreadableNotification"] = true
-	out, err := plist.Marshal(doc, plist.XMLFormat)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomicMode(path, out, 0o644)
-}
-
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
 // (/System outside /System/Volumes/Data, /usr, /bin, /sbin) so the host OS itself enforces
 // read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
@@ -3365,9 +3338,6 @@ func repairMacOSData(root string) error {
 		return err
 	}
 	if err := ensureMacApplicationsLinks(root); err != nil {
-		return err
-	}
-	if err := ensureMacDiskArbitrationPrefs(root); err != nil {
 		return err
 	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
