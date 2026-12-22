@@ -194,6 +194,18 @@ const VolumeCopy* attached_volume(const Mount& m) {
   return nullptr;
 }
 
+// macOS roots prepared without a raw APFS container image (disks/disk0s1) cannot
+// run boot-time fsck_apfs on /dev/rdisk0s1. Hide MNT_RDONLY/MNT_SNAPSHOT on "/"
+// from /sbin/launchd so it skips the fsck boot task, while every other process
+// (including PackageKit/system_installd) sees the sealed SSV root.
+bool macos_launchd_without_disk_image() {
+  if (!d::g_macos_ssv || strcmp(g_exe_path, "/sbin/launchd") != 0) return false;
+  char img[path::kMax];
+  if (snprintf(img, sizeof img, "%s/../disks/disk0s1", path::root()) >= static_cast<int>(sizeof img))
+    return false;
+  return access(img, F_OK) != 0;
+}
+
 const Mount& mount_of(const char* guest) {
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
@@ -766,9 +778,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
-  bool sealed_sys = d::g_macos_ssv && strcmp(mnt.on, "/") == 0 &&
+  const bool hide_ro = strcmp(mnt.on, "/") == 0 && macos_launchd_without_disk_image();
+  bool sealed_sys = !hide_ro && d::g_macos_ssv && strcmp(mnt.on, "/") == 0 &&
                     (strcmp(guest_path, "/") == 0 || d::is_macos_sealed_guest_path(guest_path));
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+  if (hide_ro) mnt.flags &= ~(0x1u | 0x40000000u);
   uint32_t flags = 0, document = 0;
   if (d::g_macos_ssv && (rc & 0x100000)) {
     AttrHold hold(st);
@@ -2450,17 +2464,6 @@ Sys named_sem_unlink(const char* nm) {
   return host(unlink(hp));
 }
 
-// macOS roots prepared without a raw APFS container image (disks/disk0s1) cannot
-// open /dev/rdisk0s1 in fsck_apfs; hide MNT_RDONLY from /sbin/fsck so it treats
-// "/" as already checked, while every other process sees the sealed SSV.
-bool macos_fsck_without_disk_image() {
-  if (!d::g_macos_ssv || strcmp(g_exe_path, "/sbin/fsck") != 0) return false;
-  char img[path::kMax];
-  if (snprintf(img, sizeof img, "%s/../disks/disk0s1", path::root()) >= static_cast<int>(sizeof img))
-    return false;
-  return access(img, F_OK) != 0;
-}
-
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -2476,8 +2479,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-      if (strcmp(m.on, "/") == 0 && macos_fsck_without_disk_image())
-        m.flags &= ~0x1u;
+      if (strcmp(m.on, "/") == 0 && macos_launchd_without_disk_image())
+        m.flags &= ~(0x1u | 0x40000000u);
       fill_statfs(m, hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
@@ -2486,12 +2489,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int n_mounts = 0;
       const Mount* ms = active_mounts(&n_mounts);
       if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
-      const bool hide_ro = macos_fsck_without_disk_image();
+      const bool hide_ro = macos_launchd_without_disk_image();
       int max = static_cast<int>(a[1] / 2168), k = 0;
       for (; k < n_mounts && k < max; ++k) {
         path::resolve(ms[k].on, true, hp);
         Mount m = ms[k];
-        if (hide_ro && strcmp(m.on, "/") == 0) m.flags &= ~0x1u;
+        if (hide_ro && strcmp(m.on, "/") == 0) m.flags &= ~(0x1u | 0x40000000u);
         fill_statfs(m, hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
