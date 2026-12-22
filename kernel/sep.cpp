@@ -2490,6 +2490,11 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
 
   if (is_fp) {
     if (selector <= 5) {
+      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
+      if (log_on(Log::kMissing) || cnt < 32) {
+        logf("ikernel: vSEP %s(%s pid %d) sel=%u in=%zu out=%u -> ok(0)",
+             cls.c_str(), prog_base(g_exe_path), proc::self_pid(), selector, inband.size(), cap);
+      }
       if (inband_out) *inband_out = 0;
       obytes.clear();
       return true;
@@ -2510,6 +2515,11 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
         memcpy(obytes.data(), &dev_type, 4);
         *inband_out = 4;
       }
+      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
+      if (log_on(Log::kMissing) || cnt < 32) {
+        logf("ikernel: vSEP %s(%s pid %d) sel=26 in=%zu out=%u -> ok(%u)",
+             cls.c_str(), prog_base(g_exe_path), proc::self_pid(), inband.size(), cap, *inband_out);
+      }
       return true;
     }
     if (selector == 7 && cap >= 32) {
@@ -2521,6 +2531,11 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
       obytes.assign(32, 0);
       hmac_sha256(key, 32, lbl, llen, obytes.data());
       *inband_out = 32;
+      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
+      if (log_on(Log::kMissing) || cnt < 32) {
+        logf("ikernel: vSEP %s(%s pid %d) sel=7 in=%zu out=%u -> ok(32)",
+             cls.c_str(), prog_base(g_exe_path), proc::self_pid(), inband.size(), cap);
+      }
       return true;
     }
     if (selector == 40) {

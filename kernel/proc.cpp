@@ -1253,6 +1253,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
           "/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/Support/appleaccountd",
           "/System/Library/PrivateFrameworks/AppleMediaServices.framework/Versions/A/Resources/amsaccountsd",
           "/System/Library/PrivateFrameworks/AppleMediaServices.framework/Versions/A/Resources/amsengagementd",
+          "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstoreagent",
           "/System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/Resources/storeaccountd",
           "/System/Library/PrivateFrameworks/CoreFollowUp.framework/Versions/A/Support/followupd",
           "/System/Library/PrivateFrameworks/FamilyCircle.framework/Versions/A/Resources/familycircled",

@@ -51,7 +51,7 @@ static NSString *gAbsintheURL = nil;
 static NSString *gKbsyncURL = nil;
 static NSLock *gSpLock = nil;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gSpSessions = nil;
-static uint32_t gNextSpSessionID = 1;
+static uint32_t gNextSpSessionID = 0x40000001u;
 
 static void alog(NSString *fmt, ...) {
   va_list ap;
@@ -2728,6 +2728,13 @@ static IMP gOrigAMSAnisetteHeadersInternal = NULL;
 static IMP gOrigAMSAnisetteHandleAction = NULL;
 static IMP gOrigAMSAnisetteHandleResp = NULL;
 static BOOL gHookedAMSProvisionTask = NO;
+#if TARGET_OS_OSX
+static IMP gOrigAMSProvisionStart = NULL;
+static IMP gOrigAMSProvisionFinish = NULL;
+static __thread BOOL tInOrigAMSHeaders = NO;
+static NSString *gLastLocalAmdErr = nil;
+static NSString *gLastLocalAmdKeys = nil;
+#endif
 static BOOL gHookedAMSMescal = NO;
 static IMP gOrigAMSMescalSignData = NULL;
 static IMP gOrigAMSMescalSignReq = NULL;
@@ -2940,7 +2947,9 @@ static NSDictionary *wsRecvJSON(NSURLSessionWebSocketTask *ws, NSError **errOut)
 }
 
 static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessionID, NSError **error) {
+#if !TARGET_OS_OSX
   (void)_cmd;
+#endif
   id rawData = nil;
   NSInteger type = 0;
   id account = nil;
@@ -2980,6 +2989,31 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
     }
     return nil;
   }
+
+#if TARGET_OS_OSX
+  if (gOrigAMSProvisionStart) {
+    uint32_t localSid = 0;
+    NSError *localErr = nil;
+    NSData *localCpim = ((NSData *(*)(id, SEL, uint32_t *, NSError **))gOrigAMSProvisionStart)(
+        self, _cmd, &localSid, &localErr);
+    if (localCpim.length > 0) {
+      [gSpLock lock];
+      gSpSessions[@(localSid)] = @{
+        @"local" : @YES,
+        @"type" : @(type),
+        @"hasDSID" : @(hasDSID),
+      };
+      [gSpLock unlock];
+      if (outSessionID) *outSessionID = localSid;
+      if (error) *error = nil;
+      alog(@"SP start(local CoreADI) OK type=%ld hasDSID=%d spimLen=%lu cpimLen=%lu sid=%u",
+           (long)type, (int)hasDSID, (unsigned long)spimLen, (unsigned long)localCpim.length, (unsigned)localSid);
+      return localCpim;
+    }
+    alog(@"SP start(local CoreADI) fail type=%ld hasDSID=%d spimLen=%lu err=%@",
+         (long)type, (int)hasDSID, (unsigned long)spimLen, formatErrChain(localErr));
+  }
+#endif
 
   NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
   NSString *devID = meta[@"device_id"] ?: deviceUUIDFromSmbios();
@@ -3051,7 +3085,7 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
   uint32_t sid = 0;
   [gSpLock lock];
   sid = gNextSpSessionID++;
-  if (gNextSpSessionID == 0) gNextSpSessionID = 1;
+  if (gNextSpSessionID < 0x40000001u) gNextSpSessionID = 0x40000001u;
   gSpSessions[@(sid)] = @{
     @"ws" : ws,
     @"type" : @(type),
@@ -3072,8 +3106,10 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
 }
 
 static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t sessionID, NSError **error) {
+#if !TARGET_OS_OSX
   (void)self;
   (void)_cmd;
+#endif
   id obj = nil;
   NSData *bodyData = nil;
   NSHTTPURLResponse *hr = nil;
@@ -3125,6 +3161,34 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
   sess = gSpSessions[@(sessionID)];
   [gSpSessions removeObjectForKey:@(sessionID)];
   [gSpLock unlock];
+
+#if TARGET_OS_OSX
+  if ([sess[@"local"] boolValue] && gOrigAMSProvisionFinish) {
+    NSError *localErr = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, id, uint32_t, NSError **))gOrigAMSProvisionFinish)(
+        self, _cmd, resObj, sessionID, &localErr);
+    alog(@"SP finish(local CoreADI) sid=%u type=%ld hasDSID=%d ok=%d respKeys=[%@] err=%@",
+         sessionID, (long)[sess[@"type"] integerValue], (int)[sess[@"hasDSID"] boolValue],
+         (int)ok, respKeys, formatErrChain(localErr));
+    if (ok) {
+      [[NSFileManager defaultManager] removeItemAtPath:kAmdStatePath error:nil];
+      [gLock lock];
+      gCachedAmdHeaders = nil;
+      gCachedAmdAt = 0;
+      gLastLocalAmdErr = nil;
+      gLastLocalAmdKeys = nil;
+      [gLock unlock];
+      if (error) *error = nil;
+      return YES;
+    }
+    if (error) {
+      *error = localErr ?: [NSError errorWithDomain:@"AMSErrorDomain"
+                                               code:307
+                                           userInfo:@{NSLocalizedDescriptionKey : @"Local CoreADI SP finish failed"}];
+    }
+    return NO;
+  }
+#endif
 
   NSURLSessionWebSocketTask *ws = sess[@"ws"];
   if (!ws) {
@@ -3217,15 +3281,107 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
   return YES;
 }
 
+#if TARGET_OS_OSX
+static NSDictionary<NSString *, NSString *> *fetchLocalCoreADIAmdHeaders(NSURLRequest *req, id account) {
+  if (!gOrigAMSAnisetteHeadersInternal || tInOrigAMSHeaders) return nil;
+  Class amsAni = NSClassFromString(@"AMSAnisette");
+  if (!amsAni) return nil;
+  NSURLRequest *callReq = req ?: [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://auth.itunes.apple.com/auth/v1/native"]];
+  SEL sel = NSSelectorFromString(@"_headersForRequest:account:type:");
+  id res = nil;
+  NSError *promErr = nil;
+  tInOrigAMSHeaders = YES;
+  @try {
+    res = ((id (*)(id, SEL, id, id, NSInteger))gOrigAMSAnisetteHeadersInternal)(
+        amsAni, sel, callReq, account, 2);
+  } @catch (NSException *ex) {
+    promErr = [NSError errorWithDomain:@"iDroidAnisette"
+                                  code:-1
+                              userInfo:@{NSLocalizedDescriptionKey : ex.reason ?: ex.name ?: @"exception"}];
+  } @finally {
+    tInOrigAMSHeaders = NO;
+  }
+  NSDictionary *raw = nil;
+  if ([res isKindOfClass:[NSDictionary class]]) {
+    raw = (NSDictionary *)res;
+  } else if (res && [res respondsToSelector:@selector(resultWithError:)]) {
+    @try {
+      id unwrapped = ((id (*)(id, SEL, NSError **))objc_msgSend)(res, @selector(resultWithError:), &promErr);
+      if ([unwrapped isKindOfClass:[NSDictionary class]]) raw = (NSDictionary *)unwrapped;
+    } @catch (NSException *ex) {
+      if (!promErr) {
+        promErr = [NSError errorWithDomain:@"iDroidAnisette"
+                                      code:-1
+                                  userInfo:@{NSLocalizedDescriptionKey : ex.reason ?: ex.name ?: @"exception"}];
+      }
+    }
+  }
+  NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+  for (id k in raw) {
+    if (![k isKindOfClass:[NSString class]]) continue;
+    id v = raw[k];
+    if (![v isKindOfClass:[NSString class]] || [(NSString *)v length] == 0) continue;
+    if ([[(NSString *)k uppercaseString] hasPrefix:@"X-APPLE-AMD"]) {
+      out[(NSString *)k] = (NSString *)v;
+    }
+  }
+  if (out[@"X-Apple-AMD"].length == 0) {
+    NSString *md = [raw[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] ? raw[@"X-Apple-I-MD"] : nil;
+    NSString *mdm = [raw[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] ? raw[@"X-Apple-I-MD-M"] : nil;
+    if (md.length > 0 && mdm.length > 0) {
+      out[@"X-Apple-AMD"] = md;
+      out[@"X-Apple-AMD-M"] = mdm;
+      NSString *rinfo = [raw[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSString class]] ? raw[@"X-Apple-I-MD-RINFO"] : nil;
+      NSString *lu = [raw[@"X-Apple-I-MD-LU"] isKindOfClass:[NSString class]] ? raw[@"X-Apple-I-MD-LU"] : nil;
+      if (rinfo.length > 0) out[@"X-Apple-AMD-RINFO"] = rinfo;
+      if (lu.length > 0) out[@"X-Apple-AMD-LU"] = lu;
+    }
+  }
+  if (out[@"X-Apple-AMD"].length > 0 && out[@"X-Apple-AMD-M"].length > 0) {
+    NSString *keyList = [[[out allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","];
+    BOOL changed = NO;
+    [gLock lock];
+    if (![gLastLocalAmdKeys isEqualToString:keyList]) {
+      gLastLocalAmdKeys = [keyList copy];
+      gLastLocalAmdErr = nil;
+      changed = YES;
+    }
+    [gLock unlock];
+    if (changed) alog(@"local CoreADI AMD headers OK keys=[%@]", keyList);
+    return out;
+  }
+  NSString *errStr = promErr ? formatErrChain(promErr) : @"missing X-Apple-AMD headers";
+  BOOL changed = NO;
+  [gLock lock];
+  if (![gLastLocalAmdErr isEqualToString:errStr]) {
+    gLastLocalAmdErr = [errStr copy];
+    changed = YES;
+  }
+  [gLock unlock];
+  if (changed) alog(@"local CoreADI AMD headers unavailable err=%@", errStr);
+  return nil;
+}
+#endif
+
 static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLRequest *req, id account, NSInteger type) {
+#if !TARGET_OS_OSX
   (void)req;
+#endif
   NSString *dsidStr = extractAccountDSIDString(account);
   BOOL hasDSID = dsidStr.length > 0;
   NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES, NO);
   NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
   NSDictionary<NSString *, NSString *> *amd = nil;
+#if TARGET_OS_OSX
+  NSDictionary<NSString *, NSString *> *localAmd = nil;
+#endif
   if (type == 2 || type == 0 || hasDSID) {
     amd = fetchAmdHeadersV3();
+#if TARGET_OS_OSX
+    if (!amd[@"X-Apple-I-MD"].length || !amd[@"X-Apple-I-MD-M"].length) {
+      localAmd = fetchLocalCoreADIAmdHeaders(req, account);
+    }
+#endif
   }
   NSString *md = live[@"X-Apple-I-MD"];
   NSString *mdm = live[@"X-Apple-I-MD-M"];
@@ -3240,15 +3396,29 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLReques
   if (lu.length) out[@"X-Apple-I-MD-LU"] = lu;
   out[@"X-Apple-I-Client-Time"] = iso8601NowUTC();
   if (devID.length) out[@"X-Mme-Device-Id"] = devID;
-  if ((type == 2 || type == 0 || hasDSID) &&
-      amd[@"X-Apple-I-MD"].length && amd[@"X-Apple-I-MD-M"].length) {
-    out[@"X-Apple-AMD"] = amd[@"X-Apple-I-MD"];
-    out[@"X-Apple-AMD-M"] = amd[@"X-Apple-I-MD-M"];
+  if (type == 2 || type == 0 || hasDSID) {
+    if (amd[@"X-Apple-I-MD"].length && amd[@"X-Apple-I-MD-M"].length) {
+      out[@"X-Apple-AMD"] = amd[@"X-Apple-I-MD"];
+      out[@"X-Apple-AMD-M"] = amd[@"X-Apple-I-MD-M"];
+    }
+#if TARGET_OS_OSX
+    else if (localAmd.count > 0) {
+      [out addEntriesFromDictionary:localAmd];
+    }
+#endif
   }
   return out;
 }
 
 static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInteger type, id bag) {
+#if TARGET_OS_OSX
+  if (tInOrigAMSHeaders) {
+    return gOrigAMSAnisetteHeaders
+               ? ((id (*)(id, SEL, id, id, NSInteger, id))gOrigAMSAnisetteHeaders)(
+                     self, _cmd, req, account, type, bag)
+               : nil;
+  }
+#endif
   NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
   NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
@@ -3269,6 +3439,14 @@ static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInt
 }
 
 static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id account, NSInteger type) {
+#if TARGET_OS_OSX
+  if (tInOrigAMSHeaders) {
+    return gOrigAMSAnisetteHeadersInternal
+               ? ((id (*)(id, SEL, id, id, NSInteger))gOrigAMSAnisetteHeadersInternal)(
+                     self, _cmd, req, account, type)
+               : nil;
+  }
+#endif
   NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
   NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
@@ -3882,10 +4060,24 @@ static void installAMSHooksIfPresent(void) {
     if (!doneP) {
       Method p1 = class_getInstanceMethod(
           amsProv, NSSelectorFromString(@"_startProvisioningWithOutputSessionID:error:"));
-      if (p1) method_setImplementation(p1, (IMP)hooked_spStartProvisioning);
+      if (p1) {
+        IMP orig = method_setImplementation(p1, (IMP)hooked_spStartProvisioning);
+#if TARGET_OS_OSX
+        gOrigAMSProvisionStart = orig;
+#else
+        (void)orig;
+#endif
+      }
       Method p2 = class_getInstanceMethod(
           amsProv, NSSelectorFromString(@"_processFinishProvisioningResult:sessionID:error:"));
-      if (p2) method_setImplementation(p2, (IMP)hooked_spFinishProvisioning);
+      if (p2) {
+        IMP orig = method_setImplementation(p2, (IMP)hooked_spFinishProvisioning);
+#if TARGET_OS_OSX
+        gOrigAMSProvisionFinish = orig;
+#else
+        (void)orig;
+#endif
+      }
       alog(@"hooked AMSAnisetteProvisionTask (start=%d finish=%d spRelay=%d)",
            (int)(p1 != NULL), (int)(p2 != NULL), (int)(gSpURL.length > 0));
     }
