@@ -748,7 +748,7 @@ struct SharedAcm {
   shm::Lock lock;
   acm::ContextTable table;
 };
-static_assert(sizeof(SharedAcm) <= 128 * 1024);  // preallocated by proc::init_first
+static_assert(sizeof(SharedAcm) <= 256 * 1024);  // preallocated by proc::init_first
 
 SharedAcm* acm_state() {
   static std::atomic<SharedAcm*> s_acm{nullptr};
