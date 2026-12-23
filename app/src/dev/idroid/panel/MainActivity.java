@@ -36,6 +36,13 @@ public final class MainActivity extends Activity {
         return panelFocused && a != null && !a.isFinishing() && !a.isDestroyed();
     }
 
+    static boolean isMacFocused() {
+        java.lang.ref.WeakReference<MainActivity> ref = active;
+        MainActivity a = ref == null ? null : ref.get();
+        return panelFocused && a != null && !a.isFinishing() && !a.isDestroyed()
+                && a.mac && a.macControls != null;
+    }
+
     static boolean deliverInterceptedKey(KeyEvent e) {
         java.lang.ref.WeakReference<MainActivity> ref = active;
         MainActivity a = ref == null ? null : ref.get();

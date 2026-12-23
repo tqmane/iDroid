@@ -18,6 +18,7 @@ final class MacKeyMap {
     static final int HID_CONSUMER_SEARCH = CONS | 0x0221;
     static final int HID_CONSUMER_VOICE = CONS | 0x01CB;
 
+    static final int HID_5 = 0x22;
     static final int HID_RETURN = 0x28;
     static final int HID_ESCAPE = 0x29;
     static final int HID_BACKSPACE = 0x2A;
@@ -76,6 +77,10 @@ final class MacKeyMap {
 
     static boolean isModifier(int usage) {
         return usage >= HID_LCTRL && usage <= HID_RGUI;
+    }
+
+    static boolean isMacScreenshotShortcutKey(int keyCode, int scanCode) {
+        return keyCode == 120 || scanCode == 99;  // KEYCODE_SYSRQ / Linux KEY_SYSRQ
     }
 
     // Terminal can consume the UTF-16 halves of a supplementary character

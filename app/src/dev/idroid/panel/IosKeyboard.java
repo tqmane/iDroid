@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 
 import java.util.HashSet;
@@ -52,6 +53,16 @@ final class IosKeyboard {
             default:
                 return true;
         }
+    }
+
+    /** True for physical SysRq/PrintScreen (scanCode=99 / KEYCODE_SYSRQ=120), intercepted only in macOS mode. */
+    static boolean isMacScreenshotInterceptKey(KeyEvent e) {
+        if (!isHardwareKeyboardEvent(e)) return false;
+        if ((e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            return false;
+        }
+        return MacKeyMap.isMacScreenshotShortcutKey(e.getKeyCode(), e.getScanCode());
     }
 
     /** True for special keys / OS shortcuts that KeyInterceptService should capture while focused. */

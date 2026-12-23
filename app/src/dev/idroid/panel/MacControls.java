@@ -747,6 +747,12 @@ final class MacControls extends FrameLayout {
         boolean down = action == KeyEvent.ACTION_DOWN;
         boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
                 || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
+        if (!soft && MacKeyMap.isMacScreenshotShortcutKey(code, scan)) {
+            if (down && e.getRepeatCount() == 0) {
+                sendScreenshotShortcut();
+            }
+            return true;
+        }
         int physical = scan != 0 ? scan : ~code;
         if (down) {
             if (e.getRepeatCount() > 0 && heldPhysical.indexOfKey(physical) >= 0) {
@@ -942,6 +948,17 @@ final class MacControls extends FrameLayout {
         if (link != null && fullUsage != 0) {
             link.hidKey(MacKeyMap.usagePage(fullUsage), MacKeyMap.usageCode(fullUsage), down);
         }
+    }
+
+    private void sendScreenshotShortcut() {
+        boolean pressGui = !pressedKeys.get(HID_LGUI) && latched.get(HID_LGUI) == null;
+        boolean pressShift = !pressedKeys.get(HID_LSHIFT) && latched.get(HID_LSHIFT) == null;
+        if (pressGui) sendHid(HID_LGUI, true);
+        if (pressShift) sendHid(HID_LSHIFT, true);
+        sendHid(MacKeyMap.HID_5, true);
+        sendHid(MacKeyMap.HID_5, false);
+        if (pressShift) sendHid(HID_LSHIFT, false);
+        if (pressGui) sendHid(HID_LGUI, false);
     }
 
     private void tapHid(int usage, boolean shift) {

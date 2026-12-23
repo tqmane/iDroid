@@ -47,6 +47,12 @@ public final class MacKeyMapTest {
         // System / extended keys
         checkEq(MacKeyMap.androidKeyCodeToHid(124), MacKeyMap.HID_INSERT, "Insert");
         checkEq(MacKeyMap.androidKeyCodeToHid(120), MacKeyMap.HID_SYSRQ, "SysRq");
+        checkEq(MacKeyMap.HID_5, 0x22, "HID_5");
+        check(MacKeyMap.isMacScreenshotShortcutKey(120, 0), "screenshot key by keyCode");
+        check(MacKeyMap.isMacScreenshotShortcutKey(0, 99), "screenshot key by scanCode");
+        check(MacKeyMap.isMacScreenshotShortcutKey(120, 99), "screenshot key by keyCode and scanCode");
+        check(!MacKeyMap.isMacScreenshotShortcutKey(117, 125), "Meta is not screenshot key");
+        check(!MacKeyMap.isMacScreenshotShortcutKey(0, 0), "unmapped is not screenshot key");
         checkEq(MacKeyMap.androidKeyCodeToHid(116), MacKeyMap.HID_SCROLL_LOCK, "ScrollLock");
         checkEq(MacKeyMap.androidKeyCodeToHid(121), MacKeyMap.HID_PAUSE, "Pause/Break");
         checkEq(MacKeyMap.androidKeyCodeToHid(82), MacKeyMap.HID_MENU, "Menu");
