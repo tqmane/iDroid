@@ -3600,13 +3600,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
         constexpr uint32_t kBlock = 4096;
+        char proc_fd[64], host_fd[path::kMax];
+        const char* bsd_name = nullptr;
+        path::format_proc_self_fd(proc_fd, sizeof proc_fd, static_cast<int>(a[0]));
+        ssize_t hlen = readlink(proc_fd, host_fd, sizeof host_fd - 1);
+        if (hlen > 0) {
+          host_fd[hlen] = 0;
+          if (const char* p = strstr(host_fd, "/disks/")) bsd_name = p + 7;
+        }
         switch (static_cast<uint32_t>(a[1])) {
           case 0x40046418u:  // DKIOCGETBLOCKSIZE
           case 0x4004644du:  // DKIOCGETPHYSICALBLOCKSIZE
             return copy_out(a[2], &kBlock, sizeof kBlock) ? Sys::ok() : Sys::fail(d::EFAULT_);
           case 0x40086419u: {  // DKIOCGETBLOCKCOUNT
-            uint64_t count = static_cast<uint64_t>(img.st_size) / kBlock;
+            uint64_t bytes = static_cast<uint64_t>(img.st_size);
+            if (bsd_name) iokit::disk_image_size(bsd_name, &bytes);
+            uint64_t count = bytes / kBlock;
             return copy_out(a[2], &count, sizeof count) ? Sys::ok() : Sys::fail(d::EFAULT_);
+          }
+          case 0x20006415u: {  // DKIOCEJECT
+            if (bsd_name && iokit::eject_disk_image_bsd(bsd_name)) return Sys::ok();
+            return Sys::fail(d::ENOTSUP_);
           }
           case 0x20006416u:  // DKIOCSYNCHRONIZECACHE
             return host(fsync(static_cast<int>(a[0])));

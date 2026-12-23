@@ -87,7 +87,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 }  // namespace idroid::trap
 
-// The registry's one APFS volume here.
+// The registry's APFS volumes here.
 namespace idroid::iokit {
 bool apfs_volume(const char* bsd, std::string* name, std::string* uuid) {
   if (strcmp(bsd, "disk0s1s1") != 0) return false;
@@ -95,6 +95,18 @@ bool apfs_volume(const char* bsd, std::string* name, std::string* uuid) {
   if (uuid) *uuid = "DAC00000-0000-4000-8000-000000000001";
   return true;
 }
+static std::string g_test_disk_img;
+bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out) {
+  if (!bsd || strcmp(bsd, "disk16s1s1") != 0 || g_test_disk_img.empty()) return false;
+  if (image_guest) *image_guest = g_test_disk_img;
+  if (slot_out) *slot_out = 0;
+  return true;
+}
+static std::string g_test_disk_vol_name;
+void set_disk_image_volume_name(int, const char* name) {
+  if (name) g_test_disk_vol_name = name;
+}
+void boot_disk_images() {}
 }  // namespace idroid::iokit
 
 using namespace idroid;
@@ -1267,6 +1279,94 @@ static void test_volumes_mount_and_ownership(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+namespace idroid::trap {
+bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
+}
+
+static void test_coresim_mount_and_cache(const std::string& top) {
+  std::string root = top + "/coresim";
+  std::string vols = root + "/Volumes";
+  std::string lib = root + "/Library";
+  std::string dev = lib + "/Developer";
+  std::string cs = dev + "/CoreSimulator";
+  std::string csvols = cs + "/Volumes";
+  std::string mp = csvols + "/iOS_24C64";
+  mkdir(root.c_str(), 0755);
+  mkdir(vols.c_str(), 0755);
+  mkdir(lib.c_str(), 0755);
+  mkdir(dev.c_str(), 0755);
+  mkdir(cs.c_str(), 0755);
+  mkdir(csvols.c_str(), 0755);
+  mkdir(mp.c_str(), 0755);
+  path::set_root(root.c_str());
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+
+  std::string img = root + "/sim.dmg";
+  put_file(img, 1024);
+  std::string fake = top + "/fake-fwprep-cache";
+  std::string count_file = top + "/unpack-count";
+  unlink(count_file.c_str());
+  {
+    FILE* f = fopen(fake.c_str(), "w");
+    fprintf(f, "#!/bin/sh\necho x >> '%s'\nmkdir -p \"$4\"\necho ok > \"$4/runtime.txt\"\n"
+               "echo capacity 8192 1024\necho volume SimVol\n",
+            count_file.c_str());
+    fclose(f);
+    chmod(fake.c_str(), 0755);
+  }
+  diskimage::g_fwprep = fake.c_str();
+  iokit::g_test_disk_img = "/sim.dmg";
+  iokit::g_test_disk_vol_name.clear();
+
+  // plan_exec hooks /sbin/mount_apfs only for virtual disk images.
+  const char* argv_virt[] = {"/sbin/mount_apfs", "-o", "nobrowse,rdonly",
+                             "/dev/disk16s1s1", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64", nullptr};
+  diskimage::ExecRequest req;
+  check(diskimage::plan_exec("/sbin/mount_apfs", argv_virt, req) && req.mount_apfs &&
+            !req.browse && strcmp(req.mount_point, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0,
+        "plan_exec intercepts /sbin/mount_apfs for disk16s1s1 with nobrowse");
+  const char* argv_sys[] = {"/sbin/mount_apfs", "/dev/disk0s1s2", "/System/Volumes/Data", nullptr};
+  diskimage::ExecRequest req_sys;
+  check(!diskimage::plan_exec("/sbin/mount_apfs", argv_sys, req_sys),
+        "plan_exec ignores /sbin/mount_apfs for non-virtual disk0s1s2");
+
+  char on[path::kMax] = {}, err[256] = {};
+  std::string vname;
+  int rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                             false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
+  check(rc == 0 && strcmp(on, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0 &&
+            vname == "SimVol" && exists(mp + "/runtime.txt"),
+        "attach into /Library/Developer/CoreSimulator/Volumes succeeds");
+
+  uint8_t sfs[2168] = {};
+  uint64_t sfs_args[2] = {reinterpret_cast<uint64_t>("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
+                          reinterpret_cast<uint64_t>(sfs)};
+  trap::Ctx ctx{};
+  trap::Sys sr{};
+  uint32_t sfs_flags = 0;
+  bool handled = trap::fs_call(ctx, 345 /* B_statfs64 */, sfs_args, &sr);
+  memcpy(&sfs_flags, sfs + 64, 4);
+  check(handled && !sr.err && strcmp(reinterpret_cast<const char*>(sfs + 1112), "/dev/disk16s1s1") == 0 &&
+            (sfs_flags & 0x100000u) != 0,
+        "statfs64 reports /dev/disk16s1s1 and MNT_DONTBROWSE for CoreSimulator mount");
+
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
+        "detach CoreSimulator mount succeeds and stashes cache");
+  mkdir(mp.c_str(), 0755);
+  vname.clear();
+  rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                         false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
+  struct stat cst{};
+  check(rc == 0 && vname == "SimVol" && exists(mp + "/runtime.txt") &&
+            stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
+        "second CoreSimulator attach hits cache without re-running fwprep");
+  diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true);
+  diskimage::g_fwprep = nullptr;
+  iokit::g_test_disk_img.clear();
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1298,6 +1398,7 @@ int main() {
   test_eject_open_directory(top);
   test_quarantine_container(top);
   test_volumes_mount_and_ownership(top);
+  test_coresim_mount_and_cache(top);
   check(diskimage::is_image_path("/Users/darwin/Downloads/googlechrome.dmg"),
         "recognizes .dmg image path");
   check(diskimage::is_image_path("/Users/darwin/Downloads/App.DMG"),

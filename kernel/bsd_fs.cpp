@@ -113,7 +113,7 @@ const Mount kMacMounts[] = {
 
 // Volumes attached at run time (disk images, kernel/diskimage.cpp): shared by every
 // process, after the fixed ones in the mount table.
-constexpr int kMaxVolumes = 8;
+constexpr int kMaxVolumes = 16;
 struct Volume {
   // Slot zero is the ejector. The others cover opens, including a blocked
   // O_SHLOCK and the interval before a new executable is mapped.
@@ -1930,8 +1930,10 @@ bool under_volumes(const char* host_path) {
   if (!host_path) return false;
   size_t rl = path::root_len();
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
-  return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
-         host_path[rl + 9] != 0;
+  if (strncmp(host_path, path::root(), rl) != 0) return false;
+  const char* guest = host_path + rl;
+  return (strncmp(guest, "/Volumes/", 9) == 0 && guest[9] != 0) ||
+         (strncmp(guest, "/Library/Developer/CoreSimulator/", 33) == 0 && guest[33] != 0);
 }
 
 // Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's
