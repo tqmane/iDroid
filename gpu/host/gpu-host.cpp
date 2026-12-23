@@ -1844,7 +1844,8 @@ class Host {
   // Expand each such block into the free spans on either side, then merge
   // the at most eight intervals. No page is actually handed out here.
   std::optional<uint64_t> pending_fit(const Client& caller, uint64_t through,
-                                      uint64_t bytes, uint64_t align, bool privileged) const {
+                                      uint64_t bytes, uint64_t align,
+                                      bool privileged = false) const {
     const uint64_t limit = privileged ? block_pool_.end() : block_pool_.general_limit();
     const auto& free_map = block_pool_.free_map();
     std::array<std::pair<uint64_t, uint64_t>, kReturnSlots> spans;
@@ -1896,8 +1897,9 @@ class Host {
     return true;
   }
 
-  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset, bool privileged = false,
-                  const Client* caller = nullptr, uint64_t through = UINT64_MAX) {
+  bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset,
+                  const Client* caller = nullptr, uint64_t through = UINT64_MAX,
+                  bool privileged = false) {
     // Taking a later fit now can permanently split the span a subsequent
     // larger allocation needs. Retry after the earlier release completes,
     // before changing free_. An earlier or equally good free fit can proceed.
@@ -2144,7 +2146,7 @@ class Host {
             {
               std::lock_guard<std::mutex> hold(lock_);
               if (!c.has_context) return kIOReturnBadArgument;
-              if (take_block(bytes, align, &offset, c.compositor, &c, deadline.through)) {
+              if (take_block(bytes, align, &offset, &c, deadline.through, c.compositor)) {
                 c.blocks[offset] = bytes;
                 break;
               }
@@ -3384,8 +3386,8 @@ class Host {
         }
         // Keep small surface metadata blocks out of the compositor tail reserve unless
         // the general pool is completely exhausted.
-        if (take_block(kSurfaceTaken, kPage, &offset, false, &c, deadline.through) ||
-            take_block(kSurfaceTaken, kPage, &offset, true, &c, deadline.through))
+        if (take_block(kSurfaceTaken, kPage, &offset, &c, deadline.through, false) ||
+            take_block(kSurfaceTaken, kPage, &offset, &c, deadline.through, true))
           break;
         hold.unlock();
         if (!wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, kPage, true)) return kIOReturnNoResources;
@@ -3816,7 +3818,7 @@ class Host {
     BlockDeadline deadline{};
     {
       std::unique_lock<std::mutex> blocks(blocks_lock_);
-      while (!take_block(kDisplayBlock, kPage, &offset, true)) {
+      while (!take_block(kDisplayBlock, kPage, &offset, nullptr, UINT64_MAX, true)) {
         if (!wait_for_blocks(blocks, deadline, nullptr, kDisplayBlock, kPage, true)) {
           say("the display: no room for its queue's rings");
           return false;

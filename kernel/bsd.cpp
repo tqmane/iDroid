@@ -3549,6 +3549,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           uint32_t zero = 0;
           if (a[2] && !copy_out(a[2], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
           return Sys::ok();
+        }
         case 0xc0206911u:  // SIOCGIFFLAGS
         case 0xc0206921u:  // SIOCGIFADDR
         case 0xc0206925u:  // SIOCGIFNETMASK

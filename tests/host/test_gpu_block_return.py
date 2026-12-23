@@ -27,6 +27,9 @@ HARNESS = r'''
 #include <optional>
 #include <thread>
 #include <vector>
+#include "gpu/host/block_pool.hpp"
+
+constexpr uint64_t block = 4 << 20;
 
 struct Client {
   unsigned calls = 0;
@@ -39,7 +42,12 @@ constexpr int RGFX_EVT_COMPLETE = 1, RGFX_STATUS_OK = 0;
 struct Host {
   struct Waiter { bool done = false; };
   std::map<uint64_t, Waiter> waiters_;
-  std::map<uint64_t, uint64_t> free_;
+  idroid::BlockPool block_pool_;
+  Host() {
+    block_pool_.init(0, 256 * block, 4096);
+    uint64_t dummy = 0;
+    assert(block_pool_.take(256 * block, 4096, &dummy, true));
+  }
   std::mutex lock_, blocks_lock_, post_lock_;
   std::condition_variable blocks_changed_, returns_changed_;
   size_t returns_count_ = 0;
@@ -69,12 +77,10 @@ struct Host {
     '  void reclaim_block(', '  static bool in_blocks(') + r'''
 };
 
-constexpr uint64_t block = 4 << 20;
-
 void delayed_coalescing() {
   Host h;
   Client c, other;
-  h.free_[26 * block] = 15 * block;  // 100 MiB + [4 MiB pending | 60 MiB free]
+  h.block_pool_.give(26 * block, 15 * block);  // 100 MiB + [4 MiB pending | 60 MiB free]
   h.return_block(c, {25 * block, block}, false);
   assert(c.calls == 1 && !h.answered);
   assert(h.pending_fit(c, 1, 16 * block, 16384));
@@ -102,14 +108,14 @@ void delayed_coalescing() {
 void first_fit_order() {
   Host h;
   Client c, other;
-  h.free_[26 * block] = 16 * block;
+  h.block_pool_.give(26 * block, 16 * block);
   h.return_block(c, {25 * block, block}, false);
   assert(c.calls == 1);
   uint64_t offset = 0;
   // A free span at 104 MiB fits either request, but taking its first 4 MiB
   // would leave two holes too small for the next 64 MiB request.
   assert(!h.take_block(block, 16384, &offset, &c));
-  assert(h.free_.at(26 * block) == 16 * block);
+  assert(h.block_pool_.free_map().at(26 * block) == 16 * block);
   std::unique_lock<std::mutex> lock(h.blocks_lock_);
   std::thread device([&] {
     h.finish_return(h.returns_[0]);
@@ -129,8 +135,8 @@ void first_fit_order() {
   device.join();
 
   // No wait for a better immediate fit, an aligned tie, or another owner.
-  h.free_[block] = block;
-  h.free_[26 * block] = 16 * block;
+  h.block_pool_.give(block, block);
+  h.block_pool_.give(26 * block, 16 * block);
   h.return_block(c, {25 * block, block}, false);
   assert(h.take_block(block, 16384, &offset, &c) && offset == block);
   assert(h.take_block(block, 2 * block, &offset, &c) && offset == 26 * block);
@@ -140,7 +146,7 @@ void first_fit_order() {
 void closing_client() {
   Host h;
   Client stream, closing;
-  h.free_[64 * block] = 32 * block;
+  h.block_pool_.give(64 * block, 32 * block);
   auto enqueue = [&](Client& c, unsigned n) {
     h.return_block(c, {n * block, block}, false);
     h.waiters_.at(h.posted).done = true;
@@ -162,9 +168,9 @@ int main() {
   closing_client();
   Host h;
   Client c;
-  h.free_[block] = block;
+  h.block_pool_.give(block, block);
   uint64_t offset = 0;
-  assert(h.take_block(block, block, &offset) && offset == block && h.free_.empty());
+  assert(h.take_block(block, block, &offset) && offset == block && h.block_pool_.free_map().empty());
 
   // Full region. The only reusable range takes longer than the 200 ms
   // allowance for unrelated replies. An immediate same-size Alloc must work.
@@ -174,7 +180,7 @@ int main() {
 
   // With ample spare space Free may return without a reply. An answer to
   // the second release makes that one reclaimable before the first.
-  h.free_[16 * block] = 32 * block;
+  h.block_pool_.give(16 * block, 32 * block);
   uint64_t second = 0;
   assert(h.take_block(block, block, &second));
   h.return_block(c, {offset, block}, false);
@@ -191,6 +197,7 @@ class BlockReturnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'block-return'
             subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-pthread',
+                            '-I' + str(Path(__file__).resolve().parents[2]),
                             '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', output],
                            input=HARNESS, text=True, check=True)
             subprocess.run([output], timeout=5, check=True)

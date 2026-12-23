@@ -745,7 +745,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       const int32_t target = static_cast<int32_t>(tok[5]);
       if (target <= 0 || static_cast<uint32_t>(flavor) >= 32) return Sys::fail(d::EINVAL_);
       if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
-      if (!can_signal(target, caller)) return Sys::fail(d::EPERM_);
+      if (!proc::may_signal(target, flavor)) return Sys::fail(d::EPERM_);
       int error = proc::signal_process(target, flavor);
       return error ? Sys::fail(error) : Sys::ok();
     }
@@ -759,7 +759,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (target <= 0) return Sys::fail(d::EINVAL_);
       if (target == caller) return Sys::fail(d::EPERM_);
       if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
-      if (!can_signal(target, caller)) return Sys::fail(d::EPERM_);
+      if (!proc::may_signal(target, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
       int error = proc::terminate_process(target);
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);

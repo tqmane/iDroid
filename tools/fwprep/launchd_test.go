@@ -4776,6 +4776,8 @@ func TestRepairMacAssetsV2PermissionsAndUAF(t *testing.T) {
 			}
 		}
 	})
+}
+
 func TestMacKeepsSuhelperd(t *testing.T) {
 	if macDisabledDaemons["com.apple.suhelperd"] {
 		t.Fatal("com.apple.suhelperd must not be disabled: softwareupdated downloads through it")

@@ -5443,7 +5443,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
     case B_necp_match_policy:
-      if (a[2] && vm::range_in_guest(a[2], 48)) memset(gp<void>(a[2]), 0, 48);
+      if (a[2]) {
+        uint8_t zero[48] = {};
+        (void)copy_out(a[2], zero, sizeof zero);
+      }
       *out = Sys::ok();
       return true;
     case B_necp_open: *out = necp_open(); return true;
