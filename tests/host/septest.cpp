@@ -432,6 +432,14 @@ int main() {
     check(idroid::sep::aks_method(0, 26, {0, 1, 30}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "sel=26");
     check(ret == 0 && inband_out == 0, "sel=26 zeros inband_out");
     inband_out = 256;
+    ool_written = 123;
+    obytes = {1, 2, 3};
+    check(idroid::sep::aks_method(0, 0x96, {0}, "", 0, &inband_out, 0, 0x4000, &ool_written,
+                                  oscal, obytes, &ret), "sel=0x96 handled");
+    check(ret == static_cast<int32_t>(0xe00002c7u) && inband_out == 0 && ool_written == 0 &&
+              obytes.empty(),
+          "sel=0x96 returns kIOReturnUnsupported with empty output");
+    inband_out = 256;
     check(idroid::sep::aks_method(0, 999, {0}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "default sel");
     check(ret == 0 && inband_out == 0 && ool_written == 0, "default zeros inband_out");
   }

@@ -32,6 +32,7 @@ namespace {
 constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2u);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002e8u);
+constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7u);
 constexpr uint32_t kLegacyWrappedKeyMagic = 0x574b4449u;  // 'IDKW': pre-vSEP AppleKeyStore envelope
 
 // Verified iPadOS 27.2.1 (24B156) AKSIdentity.State & LockState constants:
@@ -2451,6 +2452,15 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
                           obytes, ret_out);
     }
 
+    case 0x96:  // aks_get_dsme_key: no physical SEP DSME key exists in iDroid. Returning 0 bytes
+                // with kIOReturnSuccess causes MobileAssetDaemon's DecryptFileAtURL to pass a NULL
+                // AAByteStream into AAByteStreamProcess and SIGSEGV in libAppleArchive.dylib.
+      *inband_out = 0;
+      *ool_written = 0;
+      obytes.clear();
+      *ret_out = kIOReturnUnsupported;
+      return true;
+
     default: {
       if (log_on(Log::kMissing)) {
         char hex[193] = {};
@@ -2478,7 +2488,6 @@ bool fairplay_or_sep_method(const std::string& cls, uint32_t conn_type, uint32_t
                             uint64_t ool_out, uint64_t* ool_written,
                             std::vector<uint64_t>& oscal, std::vector<uint8_t>& obytes,
                             int32_t* ret_out) {
-  static constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7u);
   *ret_out = kIOReturnSuccess;
   (void)oscal;
   (void)ool_addr;
