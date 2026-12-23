@@ -92,15 +92,21 @@ struct Knote {
   uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  bool fs_listed;    // on this process's EVFILT_FS list
   proc::ExitWatch* exit_watch;
-  uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
-  int32_t p_status;           // its exit status
-  uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
-  uint32_t fs_mounts, fs_unmounts, fs_updates;  // EVFILT_FS: last observed counts
-  uint32_t fs_pending;                          // EVFILT_FS: VQ_* bits not yet delivered
-  bool fs_listed;                               // on this process's EVFILT_FS list
-  uint16_t fs_prev, fs_next;                    // 1-based links (0 = none)
+  union {
+    struct {
+      uint32_t execs, forks;  // EVFILT_PROC: the target's counters when last seen
+      uint32_t pending;       // EVFILT_PROC: NOTE_* bits not yet delivered
+      int32_t status;         // its exit status
+      uint32_t sig_total;     // EVFILT_SIGNAL: its last delivered count of posted signals
+    } pw;
+    struct {
+      uint32_t mounts, unmounts, updates;  // EVFILT_FS: last observed counts
+      uint32_t pending;                    // EVFILT_FS: VQ_* bits not yet delivered
+      uint16_t prev, next;                 // 1-based links on EVFILT_FS list (0 = none)
+    } fs;
+  };
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -814,9 +820,9 @@ void fs_add(int i) {
   Knote& k = g_knotes[i];
   if (k.fs_listed) return;
   k.fs_listed = true;
-  k.fs_next = 0;
-  k.fs_prev = g_fs_tail;
-  if (g_fs_tail) g_knotes[g_fs_tail - 1].fs_next = static_cast<uint16_t>(i + 1);
+  k.fs.next = 0;
+  k.fs.prev = g_fs_tail;
+  if (g_fs_tail) g_knotes[g_fs_tail - 1].fs.next = static_cast<uint16_t>(i + 1);
   else g_fs_head = static_cast<uint16_t>(i + 1);
   g_fs_tail = static_cast<uint16_t>(i + 1);
 }
@@ -824,20 +830,20 @@ void fs_add(int i) {
 void fs_remove(int i) {
   Knote& k = g_knotes[i];
   if (!k.fs_listed) return;
-  uint16_t prev = k.fs_prev, next = k.fs_next;
-  if (prev) g_knotes[prev - 1].fs_next = next;
+  uint16_t prev = k.fs.prev, next = k.fs.next;
+  if (prev) g_knotes[prev - 1].fs.next = next;
   else g_fs_head = next;
-  if (next) g_knotes[next - 1].fs_prev = prev;
+  if (next) g_knotes[next - 1].fs.prev = prev;
   else g_fs_tail = prev;
-  k.fs_prev = k.fs_next = 0;
+  k.fs.prev = k.fs.next = 0;
   k.fs_listed = false;
 }
 
 void detach_knote(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
-  pw_remove(i);
-  fs_remove(i);
+  if (k.kev.filter == EVFILT_FS) fs_remove(i);
+  else pw_remove(i);
   if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
   active_list_remove(i);
   timer_list_remove(i);
@@ -1011,15 +1017,15 @@ void proc_apply(int i, const proc::EventState& st) {
   bool exited = st.exited;
   uint32_t notes = 0;
   if (st.found) {
-    if (st.execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = st.execs; }
-    if (st.forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = st.forks; }
+    if (st.execs != k.pw.execs) { notes |= NOTE_EXEC; k.pw.execs = st.execs; }
+    if (st.forks != k.pw.forks) { notes |= NOTE_FORK; k.pw.forks = st.forks; }
   } else {
     exited = true;  // reaped meanwhile
   }
-  if (exited && !(k.p_pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.p_status = st.status; }
+  if (exited && !(k.pw.pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.pw.status = st.status; }
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
   if (!notes) return;
-  k.p_pending |= notes;
+  k.pw.pending |= notes;
   activate(i);
 }
 
@@ -1029,7 +1035,7 @@ void sig_apply(int i, const uint32_t (&posts)[32]) {
   Knote& k = g_knotes[i];
   int32_t sig = static_cast<int32_t>(k.kev.ident);
   uint32_t total = sig >= 1 && sig < 32 ? posts[sig] : 0;
-  if (total == k.sig_total) return;
+  if (total == k.pw.sig_total) return;
   activate(i);
 }
 
@@ -1059,7 +1065,7 @@ void proc_scan() {
       st[n] = {};
       st[n].pid = static_cast<int32_t>(k.kev.ident);
       st[n].watch = k.exit_watch;
-      st[n].status = k.p_status;
+      st[n].status = k.pw.status;
       if (++n == kBatch) flush();
     } else if (k.kev.filter == EVFILT_SIGNAL) {
       if (!have_posts) {
@@ -1081,17 +1087,17 @@ void fs_scan() {
   const uint32_t mounts = fe->mounts.load(std::memory_order_acquire);
   const uint32_t unmounts = fe->unmounts.load(std::memory_order_acquire);
   const uint32_t updates = fe->updates.load(std::memory_order_acquire);
-  for (uint16_t cur = g_fs_head; cur; cur = g_knotes[cur - 1].fs_next) {
+  for (uint16_t cur = g_fs_head; cur; cur = g_knotes[cur - 1].fs.next) {
     const int i = cur - 1;
     Knote& k = g_knotes[i];
     if (!k.used) continue;
     uint32_t notes = 0;
-    if (mounts != k.fs_mounts) { notes |= VQ_MOUNT; k.fs_mounts = mounts; }
-    if (unmounts != k.fs_unmounts) { notes |= VQ_UNMOUNT; k.fs_unmounts = unmounts; }
-    if (updates != k.fs_updates) { notes |= VQ_UPDATE; k.fs_updates = updates; }
+    if (mounts != k.fs.mounts) { notes |= VQ_MOUNT; k.fs.mounts = mounts; }
+    if (unmounts != k.fs.unmounts) { notes |= VQ_UNMOUNT; k.fs.unmounts = unmounts; }
+    if (updates != k.fs.updates) { notes |= VQ_UPDATE; k.fs.updates = updates; }
     if (k.kev.fflags) notes &= k.kev.fflags;
     if (!notes) continue;
-    k.fs_pending |= notes;
+    k.fs.pending |= notes;
     activate(i);
   }
 }
@@ -1429,7 +1435,7 @@ int apply(int kq, const Kev& c) {
         // A watch starts from the posts that already happened, so it does not replay them. The
         // count and the watch are taken under one lock, so a child's exit cannot slip between
         // the two steps with its SIGCHLD dropped.
-        k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
+        k.pw.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
         pw_add(i);
         watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
@@ -1438,9 +1444,9 @@ int apply(int kq, const Kev& c) {
         k.kev.data = 0;
         FsEvents* fe = g_fs_events.load(std::memory_order_acquire);
         if (fe) {
-          k.fs_mounts = fe->mounts.load(std::memory_order_acquire);
-          k.fs_unmounts = fe->unmounts.load(std::memory_order_acquire);
-          k.fs_updates = fe->updates.load(std::memory_order_acquire);
+          k.fs.mounts = fe->mounts.load(std::memory_order_acquire);
+          k.fs.unmounts = fe->unmounts.load(std::memory_order_acquire);
+          k.fs.updates = fe->updates.load(std::memory_order_acquire);
         }
         fs_add(i);
         if (fe && !g_fs_thread_started) {
@@ -1461,13 +1467,13 @@ int apply(int kq, const Kev& c) {
           detach_knote(i);
           return d::ESRCH_;
         }
-        k.p_execs = execs;
-        k.p_forks = forks;
-        k.p_status = status;
+        k.pw.execs = execs;
+        k.pw.forks = forks;
+        k.pw.status = status;
         pw_add(i);
         watch_processes();
         if (exited) {
-          k.p_pending = NOTE_EXIT;
+          k.pw.pending = NOTE_EXIT;
           activate(i);
         }
         break;
@@ -1654,14 +1660,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         const uint32_t unmounts = fe->unmounts.load(std::memory_order_acquire);
         const uint32_t updates = fe->updates.load(std::memory_order_acquire);
         uint32_t notes = 0;
-        if (mounts != k.fs_mounts) { notes |= VQ_MOUNT; k.fs_mounts = mounts; }
-        if (unmounts != k.fs_unmounts) { notes |= VQ_UNMOUNT; k.fs_unmounts = unmounts; }
-        if (updates != k.fs_updates) { notes |= VQ_UPDATE; k.fs_updates = updates; }
+        if (mounts != k.fs.mounts) { notes |= VQ_MOUNT; k.fs.mounts = mounts; }
+        if (unmounts != k.fs.unmounts) { notes |= VQ_UNMOUNT; k.fs.unmounts = unmounts; }
+        if (updates != k.fs.updates) { notes |= VQ_UPDATE; k.fs.updates = updates; }
         if (k.kev.fflags) notes &= k.kev.fflags;
-        k.fs_pending |= notes;
+        k.fs.pending |= notes;
       }
-      uint32_t notes = k.fs_pending;
-      k.fs_pending = 0;
+      uint32_t notes = k.fs.pending;
+      k.fs.pending = 0;
       k.active = false;
       if (!notes) {
         active_list_remove(i);
@@ -1782,8 +1788,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // XNU: the number of signals posted since the last delivery, then reset (EV_CLEAR). Read
       // here, not only from the note's pending count, so a signal posted meanwhile is not lost.
       uint32_t total = proc::signal_posts(proc::self_pid(), static_cast<int32_t>(k.kev.ident));
-      uint32_t pending = total - k.sig_total;
-      k.sig_total = total;
+      uint32_t pending = total - k.pw.sig_total;
+      k.pw.sig_total = total;
       k.active = false;
       if (!pending) {
         active_list_remove(i);
@@ -1793,8 +1799,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       break;
     }
     case EVFILT_PROC: {
-      uint32_t notes = k.p_pending;
-      k.p_pending = 0;
+      uint32_t notes = k.pw.pending;
+      k.pw.pending = 0;
       k.active = false;
       if (!notes) {
         active_list_remove(i);
@@ -1802,7 +1808,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       }
       out->fflags = notes;
       if (notes & NOTE_EXIT) {
-        if (k.kev.fflags & NOTE_EXITSTATUS) out->data = k.p_status;
+        if (k.kev.fflags & NOTE_EXITSTATUS) out->data = k.pw.status;
         out->flags |= EV_EOF | EV_ONESHOT;
         k.kev.flags |= EV_EOF | EV_ONESHOT;  // gone after this event (XNU)
       }
