@@ -13,6 +13,12 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  return pthread_create(t, attr, main, arg);
+}
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
+}  // namespace shm
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
 namespace trap {
