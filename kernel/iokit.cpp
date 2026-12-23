@@ -8338,7 +8338,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleDiskImagesController") {
         if (!g_disk_images) { out.ret = kIOReturnNoResources; return true; }
         if (selector == 0) {
-          if (inband.size() < 0x840 || inband_out < 16) {
+          if (inband.size() < 0x840 || inband_out < 12) {
+            logf("ikernel: DiskImages2 create bad arg in=%zu out=%u", inband.size(), inband_out);
             out.ret = kIOReturnBadArgument;
             return true;
           }
@@ -8422,15 +8423,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           if (chosen < 0) { out.ret = kIOReturnNoResources; return true; }
           uint64_t reg_id = g_nodes[g_disk_image_nodes[chosen][0]].id;
-          memset(obytes.data(), 0, inband_out);
+          memset(obytes.data(), 0, 12);
           memcpy(obytes.data(), &reg_id, sizeof reg_id);
           obytes[8] = is_new;
-          inband_out = 16;
+          inband_out = 12;
           logf("ikernel: DiskImages2 create slot=%d reg=%#llx new=%u %s", chosen,
                (unsigned long long)reg_id, is_new, guest_path.c_str());
         } else if (selector == 1) {
           inband_out = 0;
         } else {
+          logf("ikernel: DiskImages2 unsupported %s sel=%u in=%zu/%zu out=%u/%u",
+               cls.c_str(), selector, inputs.size(), inband.size(), scalar_out, inband_out);
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -8477,10 +8480,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             std::fill(obytes.begin(), obytes.end(), 0);
             break;
           case 7:  // requestGracefulShutdown
+            logf("ikernel: DiskImages2 eject slot=%d", slot);
             eject_disk_image_slot(slot);
             inband_out = 0;
             break;
           default:
+            logf("ikernel: DiskImages2 unsupported %s sel=%u in=%zu/%zu out=%u/%u",
+                 cls.c_str(), selector, inputs.size(), inband.size(), scalar_out, inband_out);
             out.ret = kIOReturnUnsupported;
             return true;
         }
