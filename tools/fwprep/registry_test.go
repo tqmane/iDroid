@@ -1468,6 +1468,9 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 	}
 	if !hasHighResScroll {
 		t.Fatal("pointer service missing HIDScrollResolution / HIDPointerResolution")
+	}
+}
+
 func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 	writeFile := func(path string, data []byte) {
 		t.Helper()

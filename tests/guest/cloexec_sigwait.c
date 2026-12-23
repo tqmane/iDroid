@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Verifies two behaviors required by git, Go os/exec, and BIND dig:
-// 1. FD_CLOEXEC descriptors are closed across execve() and posix_spawn(),
-//    while posix_spawn dup2(fd, fd) clears FD_CLOEXEC as POSIX/XNU require.
+// 1. FD_CLOEXEC descriptors are closed across execve(), posix_spawn(), and
+//    posix_spawn dup2(fd, fd) (matching XNU), while posix_spawn
+//    addinherit_np(fd) clears FD_CLOEXEC.
 // 2. sigwait() blocks until a matching signal arrives from pthread_kill()
 //    or kill(getpid(), sig), writes the signal number, and returns 0.
 #include <errno.h>
@@ -93,7 +94,7 @@ static int test_spawn_cloexec(const char* self_path) {
   return n == 0 ? 0 : 5;
 }
 
-static int test_spawn_dup2_self_clears_cloexec(const char* self_path) {
+static int test_spawn_dup2_self_preserves_cloexec(const char* self_path) {
   int p[2];
   if (pipe(p) != 0) return 1;
   if (fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
@@ -109,6 +110,47 @@ static int test_spawn_dup2_self_clears_cloexec(const char* self_path) {
   }
   int bad = 0;
   if (posix_spawn_file_actions_adddup2(&fa, p[1], p[1]) != 0) {
+    bad = 4;
+  } else {
+    char fd_str[32];
+    snprintf(fd_str, sizeof fd_str, "%d", p[1]);
+    pid_t pid = -1;
+    char* argv[] = {(char*)self_path, (char*)"expect-closed", fd_str, NULL};
+    int rc = posix_spawn(&pid, self_path, &fa, NULL, argv, environ);
+    close(p[1]);
+    p[1] = -1;
+    if (rc != 0) {
+      bad = 5;
+    } else {
+      char buf[8] = {};
+      ssize_t n = read(p[0], buf, sizeof buf);
+      int st = 0;
+      if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad = 6;
+      else if (n != 0) bad = 7;
+    }
+  }
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[0]);
+  if (p[1] >= 0) close(p[1]);
+  return bad;
+}
+
+static int test_spawn_inherit_clears_cloexec(const char* self_path) {
+  int p[2];
+  if (pipe(p) != 0) return 1;
+  if (fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
+    close(p[0]);
+    close(p[1]);
+    return 2;
+  }
+  posix_spawn_file_actions_t fa;
+  if (posix_spawn_file_actions_init(&fa) != 0) {
+    close(p[0]);
+    close(p[1]);
+    return 3;
+  }
+  int bad = 0;
+  if (posix_spawn_file_actions_addinherit_np(&fa, p[1]) != 0) {
     bad = 4;
   } else {
     char fd_str[32];
@@ -206,8 +248,12 @@ int main(int argc, char** argv) {
     fprintf(stderr, "cloexec_sigwait: test_spawn_cloexec failed (%d)\n", r);
     return 1;
   }
-  if ((r = test_spawn_dup2_self_clears_cloexec(self_path)) != 0) {
-    fprintf(stderr, "cloexec_sigwait: test_spawn_dup2_self_clears_cloexec failed (%d)\n", r);
+  if ((r = test_spawn_dup2_self_preserves_cloexec(self_path)) != 0) {
+    fprintf(stderr, "cloexec_sigwait: test_spawn_dup2_self_preserves_cloexec failed (%d)\n", r);
+    return 1;
+  }
+  if ((r = test_spawn_inherit_clears_cloexec(self_path)) != 0) {
+    fprintf(stderr, "cloexec_sigwait: test_spawn_inherit_clears_cloexec failed (%d)\n", r);
     return 1;
   }
   if ((r = run_sigwait_case(SIGUSR1, 1)) != 0) {

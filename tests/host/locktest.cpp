@@ -50,9 +50,13 @@ namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
 namespace identity {
+bool mac() { return false; }
 bool duo() { return false; }
 bool watch() { return false; }
 }  // namespace identity
+namespace iokit {
+void release_process(int32_t) {}
+}  // namespace iokit
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
