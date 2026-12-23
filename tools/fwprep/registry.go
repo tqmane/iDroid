@@ -467,9 +467,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	} else if ipad {
 		switch modelStr {
 		case "iPad14,3", "iPad14,4", "iPad14,5", "iPad14,6":
-			deviceFills, deviceAdded = ipadProM2Fills, padAdded()
+			deviceFills, deviceAdded = ipadProM2Fills, doubleScaleAdded()
 		default:
-			deviceFills, deviceAdded = padFills, padAdded()
+			deviceFills, deviceAdded = padFills, doubleScaleAdded()
 		}
 	}
 	homeView := cstr(m) == "HomeAccessory17,1"

@@ -1743,9 +1743,10 @@ class Host {
   // as a cheap sufficient test, leaving room for a full batch and alignment.
   // The offset's low bit is at least as large as the original alignment.
   bool room_to_defer(uint64_t offset) const {
-    if (free_.empty() || !offset) return false;
+    const auto& free_map = block_pool_.free_map();
+    if (free_map.empty() || !offset) return false;
     const uint64_t align = offset & -offset;
-    const uint64_t spare = free_.rbegin()->second;
+    const uint64_t spare = free_map.rbegin()->second;
     return spare >= align - 1 && spare - (align - 1) >= returns_.size() * kDeferredBlock;
   }
 

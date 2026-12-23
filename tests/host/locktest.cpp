@@ -43,13 +43,6 @@ bool guest_signal_is_caught(int) { return false; }
 bool guest_signal_deliver_uncaught(int) { return false; }
 bool thread_ending() { return false; }
 void log_guest_frames(uint64_t) {}
-namespace trap {
-bool copy_out(uint64_t dst, const void* src, size_t n) {
-  if (!dst) return false;
-  memcpy(reinterpret_cast<void*>(dst), src, n);
-  return true;
-}
-}  // namespace trap
 namespace sysv_sem {
 void release(int32_t) {}
 }  // namespace sysv_sem

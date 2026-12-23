@@ -288,6 +288,9 @@ func TestApplyLocaleRepairsRomajiAndPredictionOnce(t *testing.T) {
 	}
 	if readDict(t, filepath.Join(prefs, "com.apple.keyboard.preferences.plist"))["UIKeyboardPredictionEnabled"] != false {
 		t.Fatal("user-disabled predictive text was overwritten on subsequent boot")
+	}
+}
+
 func TestUKLocale(t *testing.T) {
 	for _, locale := range []string{"en_GB", "cy-GB", "gd_Latn_GB", "en_gb@calendar=gregorian"} {
 		if !ukLocale(locale) {
