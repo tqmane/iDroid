@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -208,6 +209,29 @@ int main() {
         "Hardware flags survive a round trip and agree with descriptor policy");
   if (hfd >= 0) close(hfd);
   rmdir(hardware);
+  // A file of the sealed System volume reports whole-second times, as a Mac's does; one of
+  // the writable Data volume keeps its nanoseconds.
+  {
+    const struct timespec t[2] = {{1600000002, 123456789}, {1600000003, 987654321}};
+    struct stat ss{}, ds{};
+    check(utimensat(AT_FDCWD, sealed, t, 0) == 0 && utimensat(AT_FDCWD, datafile, t, 0) == 0 &&
+              stat(sealed, &ss) == 0 && stat(datafile, &ds) == 0,
+          "host times with nanoseconds set");
+    const long ctime_sec = ss.st_ctim.tv_sec;
+    darwin::sealed_volume_times(sealed, ss);
+    check(ss.st_atim.tv_sec == 1600000002 && ss.st_atim.tv_nsec == 0 && ss.st_mtim.tv_sec == 1600000003 &&
+              ss.st_mtim.tv_nsec == 0 && ss.st_ctim.tv_sec == ctime_sec && ss.st_ctim.tv_nsec == 0,
+          "sealed System volume times are whole seconds");
+    darwin::sealed_volume_times(datafile, ds);
+    check(ds.st_atim.tv_nsec == 123456789 && ds.st_mtim.tv_nsec == 987654321,
+          "Data volume times keep their nanoseconds");
+    darwin::g_macos_ssv = false;
+    struct stat is{};
+    stat(sealed, &is);
+    darwin::sealed_volume_times(sealed, is);
+    check(is.st_mtim.tv_nsec == 987654321, "an iOS guest's /System times keep their nanoseconds");
+    darwin::g_macos_ssv = true;
+  }
   check(darwin::set_guest_flags(datafile, -1, 0x20, false) == 0 &&
             darwin::get_guest_flags(datafile, -1, false) == 0x20,
         "writable Mac Data files keep guest flags");
@@ -286,6 +310,36 @@ int main() {
   check(darwin::set_owner(home, -1, 501, 20, false) == 0 && recorded(home) && owner_of(home, -1).gid == 20,
         "chown darwin:staff of a home is recorded");
   if (hffd >= 0) close(hffd);
+
+  // A link keeps no owner (Linux keeps user.* off links): it reads as its directory's owner's,
+  // whoever that is. darwin's temporary directory is outside the home (Squirrel's ShipIt
+  // stages updates there and takes ownership of every item, links included).
+  char folders[512], tmpdir[512], tlink[512], rootdir[512], rlink[512];
+  snprintf(folders, sizeof folders, "%s/private/var/folders", dir);
+  snprintf(tmpdir, sizeof tmpdir, "%s/private/var/folders/T", dir);
+  snprintf(tlink, sizeof tlink, "%s/private/var/folders/T/link", dir);
+  snprintf(rootdir, sizeof rootdir, "%s/private/var/rootdir", dir);
+  snprintf(rlink, sizeof rlink, "%s/private/var/rootdir/link", dir);
+  char pvar[512];
+  snprintf(pvar, sizeof pvar, "%s/private", dir);
+  mkdir(pvar, 0755);
+  snprintf(pvar, sizeof pvar, "%s/private/var", dir);
+  mkdir(pvar, 0755);
+  mkdir(folders, 0755);
+  mkdir(tmpdir, 0700);
+  mkdir(rootdir, 0755);
+  check(darwin::set_owner(tmpdir, -1, 501, 20, false) == 0 && recorded(tmpdir) && symlink("target", tlink) == 0 &&
+            symlink("target", rlink) == 0,
+        "a link in darwin's directory outside the home");
+  o = owner_of(tlink, -1);
+  check(o.uid == 501 && o.gid == 20, "a link reads as its directory's owner (darwin:staff) by path");
+  int lfd = open(tlink, O_PATH | O_NOFOLLOW);
+  o = owner_of(nullptr, lfd);
+  check(lfd >= 0 && o.uid == 501 && o.gid == 20, "a link reads as its directory's owner by O_PATH descriptor");
+  if (lfd >= 0) close(lfd);
+  check(darwin::set_owner(tlink, -1, 501, 20, false) == 0, "chown of a link to its owner is no error");
+  o = owner_of(rlink, -1);
+  check(o.uid == 0 && o.gid == 0, "a link in root's directory stays root:wheel");
 
   // A rename is no owner change (XNU), and it writes nothing: what darwin made keeps its record
   // wherever it goes; root's default (root:wheel outside a home) is still left unrecorded.
@@ -404,6 +458,29 @@ int main() {
   snprintf(ptmp, sizeof ptmp, "%s/private", dir);
   rmdir(ptmp);
 
+  // /Applications on macOS: root:admin while nothing is recorded, as on a Mac, and its
+  // contents root:wheel; an explicit root:wheel is kept, by path and by descriptor, and
+  // root:admin again is the default, so nothing is recorded.
+  o = owner_of(apps, -1);
+  check(o.uid == 0 && o.gid == 80 && !recorded(apps), "/Applications defaults to root:admin on macOS");
+  char fresh[512];
+  snprintf(fresh, sizeof fresh, "%s/Applications/fresh", dir);
+  close(open(fresh, O_CREAT | O_RDWR, 0644));
+  o = owner_of(fresh, -1);
+  check(o.uid == 0 && o.gid == 0, "a file in /Applications keeps the root:wheel default");
+  unlink(fresh);
+  check(darwin::set_owner(apps, -1, 0, 0) == 0 && owner_of(apps, -1).gid == 0 && recorded(apps),
+        "an explicit root:wheel on /Applications is kept");
+  check(darwin::set_owner(apps, -1, 0, 80) == 0 && owner_of(apps, -1).gid == 80 && !recorded(apps),
+        "root:admin on /Applications is its default, not recorded");
+  int adfd = open(apps, O_RDONLY | O_DIRECTORY);
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 0) == 0 && owner_of(nullptr, adfd).gid == 0,
+        "an explicit root:wheel on /Applications is kept by descriptor");
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 80) == 0 && owner_of(nullptr, adfd).gid == 80 &&
+            !recorded(apps),
+        "root:admin by descriptor goes back to the default");
+  if (adfd >= 0) close(adfd);
+
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
 
@@ -463,17 +540,20 @@ int main() {
   if (cfd >= 0) close(cfd);
   if (pfd >= 0) close(pfd);
 
-  // A directory opened with O_SYMLINK is an O_PATH descriptor; read without following
-  // (getattrlist's FSOPT_NOFOLLOW), it is still no link and keeps its creation time.
+  // A directory opened with O_SYMLINK is the directory, as on XNU: listable (mkbom lists the
+  // folder it records through it); read without following (getattrlist's FSOPT_NOFOLLOW), it
+  // is still no link and keeps its creation time.
   char bdir[512];
   snprintf(bdir, sizeof bdir, "%s/born", dir);
   mkdir(bdir, 0755);
   int dfd = open(bdir, darwin::open_flags_to_linux(darwin::O_SYMLINK_, bdir));
   sec = nsec = 0;
-  check(dfd >= 0 && fcntl(dfd, F_GETFL) & O_PATH, "O_SYMLINK opens a directory as O_PATH");
+  char dents[512];
+  check(dfd >= 0 && !(fcntl(dfd, F_GETFL) & O_PATH) && syscall(SYS_getdents64, dfd, dents, sizeof dents) > 0,
+        "O_SYMLINK opens a directory to be listed");
   check(darwin::set_guest_crtime(bdir, -1, 1500000001, 8) == 0 &&
             darwin::get_guest_crtime(nullptr, dfd, false, &sec, &nsec) && sec == 1500000001 && nsec == 8,
-        "creation time through a directory's O_PATH descriptor, not followed");
+        "creation time through a directory's O_SYMLINK descriptor, not followed");
   if (dfd >= 0) close(dfd);
   rmdir(bdir);
 

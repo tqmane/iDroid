@@ -308,13 +308,14 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // PhoneDisplay rounds to even points from the stock aspect through 21:9. Its WIDTHS are
-  // these (PhoneDisplayTest and tests/host/identitytest.cpp check both sides).
+  // PhoneDisplay rounds to even points from the stock aspect through 21:9, or 22.5:9
+  // when the app's Immersive setting is on. Its WIDTHS are these
+  // (PhoneDisplayTest and tests/host/identitytest.cpp check both sides).
   unsigned w, h, scale;
   if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
   for (unsigned points : {320u, 346u, 360u, 390u, 406u, 460u, 520u}) {
     if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
-        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
+        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 5 + 2) / 4) * scale) {
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;
@@ -330,6 +331,10 @@ bool configure_display(const char* spec) {
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
 bool duo() { return strcmp(get().machine, "iPhone19,4") == 0; }
+bool homeview() { return strcmp(get().machine, "HomeAccessory17,1") == 0; }
+bool tv() {
+  return strncmp(get().machine, "AppleTV", 7) == 0 || homeview();
+}
 bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
 bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
 

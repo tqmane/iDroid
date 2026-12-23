@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "identity.h"
@@ -39,6 +41,7 @@ namespace {
 
 constexpr int32_t KERN_SUCCESS = 0;
 constexpr int32_t KERN_INVALID_ARGUMENT = 4;
+constexpr int32_t KERN_FAILURE = 5;
 constexpr int32_t KERN_NOT_SUPPORTED = 46;
 constexpr int32_t MIG_BAD_ID = -303;
 
@@ -201,6 +204,21 @@ int ncpu() {
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.
+struct CpuIdleTrack {
+  bool init = false;
+  bool was_offline = false;
+  uint64_t prev_elapsed = 0;
+  uint64_t prev_raw_idle = 0;
+  uint64_t prev_raw_usage = 0;
+  uint64_t virtual_idle = 0;  // idle credited ahead of deferred cpuidle residency
+  uint64_t excess_idle = 0;   // confirmed cpuidle residency carried over past one dt window
+  uint64_t credited_busy = 0;  // busy time observed since baseline that excess_idle may reclaim
+  uint64_t acc_busy = 0;
+  uint64_t acc_idle = 0;
+};
+std::mutex g_cpuidle_mu;
+std::vector<CpuIdleTrack> g_cpuidle_track;
+
 void processor_load(uint32_t* ticks, int count) {
   if (FILE* stat = fopen("/proc/stat", "re")) {
     char line[512];
@@ -219,28 +237,196 @@ void processor_load(uint32_t* ticks, int count) {
     return;
   }
   // Android apps often cannot read /proc/stat. cpuidle exposes aggregate
-  // idle residency in microseconds, but cannot split busy time by privilege.
-  timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  uint64_t elapsed = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
-  for (int cpu = 0; cpu < count; ++cpu) {
-    uint64_t idle = 0;
+  // idle residency in microseconds, but only commits a core's current sleep
+  // duration when that core exits idle (NO_HZ_IDLE). While a core stays
+  // continuously asleep, raw idle time stays frozen and (elapsed - idle)
+  // falsely grows at 100% of wall-clock time.
+  auto read_u64 = [](const char* path, uint64_t* out) -> bool {
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[64] = {};
+    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return false;
+    unsigned long long v = 0;
+    if (sscanf(buf, "%llu", &v) != 1) return false;
+    *out = static_cast<uint64_t>(v);
+    return true;
+  };
+  auto read_cpuidle = [&](int cpu, uint64_t* idle_out, uint64_t* usage_out) -> bool {
+    uint64_t idle = 0, usage = 0;
     int state = 0;
     for (;; ++state) {
       char path[128];
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
-      FILE* f = fopen(path, "re");
-      if (!f) break;
-      unsigned long long us;
-      int got = fscanf(f, "%llu", &us);
-      fclose(f);
-      if (got != 1) break;
+      uint64_t us = 0;
+      if (!read_u64(path, &us)) break;
       idle += us;
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/usage", cpu, state);
+      uint64_t cnt = 0;
+      if (read_u64(path, &cnt)) usage += cnt;
     }
-    if (state && idle <= elapsed) {
-      ticks[cpu * 4] = (elapsed - idle) / 10000;
-      ticks[cpu * 4 + 2] = idle / 10000;
+    *idle_out = idle;
+    *usage_out = usage;
+    return state > 0;
+  };
+  auto cpu_is_offline = [&](int cpu) -> bool {
+    char path[96];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/online", cpu);
+    uint64_t online = 1;
+    return read_u64(path, &online) && online == 0;
+  };
+  auto cpu_at_min_freq = [&](int cpu) -> bool {
+    char path[128];
+    uint64_t cur = 0, min_f = 0, max_f = 0;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+    if (!read_u64(path, &cur)) return false;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_min_freq", cpu);
+    if (!read_u64(path, &min_f)) return false;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+    if (!read_u64(path, &max_f) || max_f <= min_f) return false;
+    return cur <= min_f + (max_f - min_f) / 10;
+  };
+  auto nudge_cpu = [](int cpu, int total_cpus) -> bool {
+    if (cpu < 0 || total_cpus <= 0) return false;
+    int set_cpus = std::max(total_cpus, cpu + 1);
+    size_t sz = CPU_ALLOC_SIZE(set_cpus);
+    cpu_set_t* orig = CPU_ALLOC(set_cpus);
+    cpu_set_t* one = CPU_ALLOC(set_cpus);
+    if (!orig || !one) {
+      if (orig) CPU_FREE(orig);
+      if (one) CPU_FREE(one);
+      return false;
     }
+    bool nudged = false;
+    CPU_ZERO_S(sz, orig);
+    if (sched_getaffinity(0, sz, orig) == 0 && CPU_ISSET_S(cpu, sz, orig)) {
+      CPU_ZERO_S(sz, one);
+      CPU_SET_S(cpu, sz, one);
+      if (sched_setaffinity(0, sz, one) == 0) {
+        sched_yield();
+        sched_setaffinity(0, sz, orig);
+        nudged = true;
+      }
+    }
+    CPU_FREE(orig);
+    CPU_FREE(one);
+    return nudged;
+  };
+
+  std::lock_guard<std::mutex> lk(g_cpuidle_mu);
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t elapsed =
+      static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000;
+
+  if (static_cast<int>(g_cpuidle_track.size()) != count) {
+    g_cpuidle_track.assign(static_cast<size_t>(count), CpuIdleTrack{});
+  }
+  auto apply_confirmed_idle = [](CpuIdleTrack& tr, uint64_t dt, uint64_t d_raw) -> uint64_t {
+    uint64_t avail_idle = tr.excess_idle + d_raw;
+    if (avail_idle >= tr.virtual_idle) {
+      avail_idle -= tr.virtual_idle;
+      tr.virtual_idle = 0;
+    } else {
+      tr.virtual_idle -= avail_idle;
+      avail_idle = 0;
+    }
+    if (avail_idle > dt) {
+      // Carry over only confirmed residency bounded by busy time observed since the baseline
+      // (so residency predating monitoring cannot hide subsequent CPU load).
+      tr.excess_idle = std::min<uint64_t>({avail_idle - dt, tr.credited_busy, 10'000'000ull});
+      tr.credited_busy -= tr.excess_idle;
+      return dt;
+    }
+    tr.excess_idle = 0;
+    return avail_idle;
+  };
+  for (int cpu = 0; cpu < count; ++cpu) {
+    auto& tr = g_cpuidle_track[static_cast<size_t>(cpu)];
+    if (cpu_is_offline(cpu)) {
+      if (!tr.init) {
+        tr.init = true;
+        tr.was_offline = true;
+        tr.prev_elapsed = elapsed;
+        tr.acc_busy = 0;
+        tr.acc_idle = elapsed;
+      } else {
+        uint64_t dt = elapsed >= tr.prev_elapsed ? (elapsed - tr.prev_elapsed) : 0;
+        tr.acc_idle += dt;
+        tr.was_offline = true;
+        tr.prev_elapsed = elapsed;
+      }
+      ticks[cpu * 4] = static_cast<uint32_t>(tr.acc_busy / 10000);
+      ticks[cpu * 4 + 2] = static_cast<uint32_t>(tr.acc_idle / 10000);
+      continue;
+    }
+    uint64_t raw_idle = 0, raw_usage = 0;
+    if (!read_cpuidle(cpu, &raw_idle, &raw_usage)) {
+      if (tr.init) {
+        ticks[cpu * 4] = static_cast<uint32_t>(tr.acc_busy / 10000);
+        ticks[cpu * 4 + 2] = static_cast<uint32_t>(tr.acc_idle / 10000);
+      }
+      continue;
+    }
+    if (!tr.init) {
+      tr.init = true;
+      tr.was_offline = false;
+      tr.prev_elapsed = elapsed;
+      tr.prev_raw_idle = raw_idle;
+      tr.prev_raw_usage = raw_usage;
+      tr.virtual_idle = 0;
+      tr.excess_idle = 0;
+      tr.credited_busy = 0;
+      tr.acc_busy = elapsed > raw_idle ? (elapsed - raw_idle) : 0;
+      tr.acc_idle = raw_idle;
+    } else if (tr.was_offline) {
+      // Establish a fresh raw baseline after hotplug reactivation without creating virtual_idle debt.
+      uint64_t dt = elapsed >= tr.prev_elapsed ? (elapsed - tr.prev_elapsed) : 0;
+      tr.acc_idle += dt;
+      tr.was_offline = false;
+      tr.prev_elapsed = elapsed;
+      tr.prev_raw_idle = raw_idle;
+      tr.prev_raw_usage = raw_usage;
+      tr.virtual_idle = 0;
+      tr.excess_idle = 0;
+      tr.credited_busy = 0;
+    } else {
+      uint64_t dt = elapsed >= tr.prev_elapsed ? (elapsed - tr.prev_elapsed) : 0;
+      uint64_t net_idle = 0;
+      if (dt > 0) {
+        if (raw_idle == tr.prev_raw_idle && raw_usage == tr.prev_raw_usage) {
+          if (cpu_at_min_freq(cpu)) {
+            // Core's cluster is at minimum frequency: assume deep idle without waking it.
+            net_idle = dt;
+            if (tr.excess_idle >= dt) {
+              tr.excess_idle -= dt;
+            } else {
+              tr.virtual_idle += (dt - tr.excess_idle);
+              tr.excess_idle = 0;
+            }
+          } else {
+            // Cluster frequency is elevated: briefly nudge this core to flush deferred cpuidle.
+            if (nudge_cpu(cpu, count)) {
+              read_cpuidle(cpu, &raw_idle, &raw_usage);
+            }
+            uint64_t d_raw = raw_idle >= tr.prev_raw_idle ? (raw_idle - tr.prev_raw_idle) : 0;
+            net_idle = apply_confirmed_idle(tr, dt, d_raw);
+          }
+        } else {
+          uint64_t d_raw = raw_idle >= tr.prev_raw_idle ? (raw_idle - tr.prev_raw_idle) : 0;
+          net_idle = apply_confirmed_idle(tr, dt, d_raw);
+        }
+        tr.acc_idle += net_idle;
+        tr.acc_busy += (dt - net_idle);
+        tr.credited_busy += (dt - net_idle);
+      }
+      tr.prev_elapsed = elapsed;
+      tr.prev_raw_idle = raw_idle;
+      tr.prev_raw_usage = raw_usage;
+    }
+    ticks[cpu * 4] = static_cast<uint32_t>(tr.acc_busy / 10000);
+    ticks[cpu * 4 + 2] = static_cast<uint32_t>(tr.acc_idle / 10000);
   }
 }
 uint64_t memsize() {
@@ -365,8 +551,9 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
 }
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
-uint32_t vm_stats(int32_t* out, uint32_t cap) {
+uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
   uint32_t v[40] = {};
+  unsigned occupancy = 0;
   FILE* f = fopen("/proc/meminfo", "re");
   if (f) {
     char line[128], key[32];
@@ -374,9 +561,9 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     while (fgets(line, sizeof line, f)) {
       if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
       uint32_t pages = static_cast<uint32_t>(kb / 16);
-      if (!strcmp(key, "MemFree:")) v[0] = pages;
-      else if (!strcmp(key, "Active:")) v[1] = pages;
-      else if (!strcmp(key, "Inactive:")) v[2] = pages;
+      if (!strcmp(key, "MemFree:")) { v[0] = pages; occupancy |= 1; }
+      else if (!strcmp(key, "Active:")) { v[1] = pages; occupancy |= 2; }
+      else if (!strcmp(key, "Inactive:")) { v[2] = pages; occupancy |= 4; }
       else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
                !strcmp(key, "KernelStack:") || !strcmp(key, "PageTables:")) v[3] += pages;
       else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):")) v[34] += pages;
@@ -384,8 +571,40 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     }
     fclose(f);
   }
+  if (have_occupancy) *have_occupancy = occupancy == 7;
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
+  return n;
+}
+
+// HOST_VM_INFO is the legacy ABI of host_statistics, not a host_info flavor.
+// Its four occupancy counters agree with HOST_VM_INFO64 and use guest pages.
+// Unlike that struct, its event counters use one natural_t word each. Linux
+// has no equivalent for several Darwin-specific counters; report none rather
+// than mislabeling Linux VM events or double-counting reclaimable memory.
+uint32_t vm_stats_legacy(int32_t* out, uint32_t cap) {
+  constexpr uint32_t kRev0 = 12, kRev1 = 14, kRev2 = 15;
+  if (cap < kRev0) return 0;
+  int32_t native[40];
+  bool have_occupancy = false;
+  vm_stats(native, 40, &have_occupancy);
+  if (!have_occupancy) return 0;  // Do not advertise a successful all-zero snapshot.
+  const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
+  memcpy(out, native, 4 * sizeof *out);
+  memset(out + 4, 0, (n - 4) * sizeof *out);
+  return n;
+}
+
+// HOST_VM_INFO64 has the same revision convention, but wider counters.
+uint32_t vm_stats_revised64(int32_t* out, uint32_t cap) {
+  constexpr uint32_t kRev0 = 24, kRev1 = 38, kRev2 = 40;
+  if (cap < kRev0) return 0;
+  int32_t snapshot[kRev2];
+  bool have_occupancy = false;
+  vm_stats(snapshot, kRev2, &have_occupancy);
+  if (!have_occupancy) return 0;
+  const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
+  memcpy(out, snapshot, n * sizeof *out);
   return n;
 }
 
@@ -402,6 +621,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 3: {  // HOST_SCHED_INFO: min_timeout, min_quantum (ms)
+      if (cap < 2) return 0;
       int32_t v[2] = {1, 1};
       memcpy(out, v, 8);
       return 2;
@@ -413,10 +633,12 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 11: {  // HOST_CAN_HAS_DEBUGGER
+      if (cap < 1) return 0;
       out[0] = 0;
       return 1;
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
+      if (cap < 2) return 0;
       out[0] = 0x0100000C;
       out[1] = identity::duo() ? 12 : 2;
       return 2;
@@ -656,6 +878,33 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
 }
 
 
+// Count 16 KiB guest pages, even on a host using 4 KiB pages. A single
+// resident subpage is enough. Recurse keeps its existing scan limit.
+uint32_t resident_pages(uint64_t lo, uint64_t hi, uint64_t scan_limit) {
+  long host_page = sysconf(_SC_PAGESIZE);
+  if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
+    uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
+    uint64_t scan_lo = vm::round_down(lo);
+    uint64_t scan_hi = vm::round_up(hi);
+    if (scan_hi > scan_lo && scan_hi - scan_lo > scan_limit) scan_hi = scan_lo + scan_limit;
+    uint32_t resident = 0;
+    unsigned char vec[1024];
+    uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
+    for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
+      size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
+      if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
+      size_t hpages = len / static_cast<size_t>(host_page);
+      for (size_t i = 0; i + per <= hpages; i += per) {
+        bool in = false;
+        for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
+        if (in) ++resident;
+      }
+    }
+    return resident;
+  }
+  return 0;
+}
+
 }  // namespace
 
 uint64_t self_limit_bytes_remaining() {
@@ -800,11 +1049,34 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = rq.id == gen::MIG_host_statistics64_from_user && flavor == 4
-                         ? vm_stats(buf, cnt) : host_info(flavor, buf, cnt);
+      uint32_t got;
+      if (rq.id != gen::MIG_host_info && flavor == 2 /* HOST_VM_INFO */) {
+        // XNU's host_statistics64 also supports the legacy flavors.
+        got = vm_stats_legacy(buf, cnt);
+      } else if (rq.id == gen::MIG_host_statistics64_from_user && flavor == 4 /* HOST_VM_INFO64 */) {
+        got = vm_stats_revised64(buf, cnt);
+      } else if ((rq.id == gen::MIG_host_info && flavor == 2) ||
+                 (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      } else {
+        got = host_info(flavor, buf, cnt);
+      }
+      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
+        n = r.simple(KERN_FAILURE);
+        return 0;
+      }
+      if (!got && rq.id == gen::MIG_host_info && (flavor == 3 || flavor == 11 || flavor == 12)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       // reply: NDR, RetCode, count, data
       uint8_t payload[4 + 128 * 4];
       memcpy(payload, &got, 4);
@@ -827,7 +1099,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
       int which = arg<int32_t>(rq, 4);
       int kr = 0;
-      if (which == 3) name = ipc::kobject_port(Kobj::kIoMain, 0);  // HOST_IO_MAIN_PORT
+      if (which == 3) name = ipc::io_main_port();  // HOST_IO_MAIN_PORT
       else kr = ipc::host_special_get(which, &name);
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
@@ -1069,8 +1341,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_io_main: {
-      // A new send right each time (names cached across fork would be stale).
-      uint32_t name = ipc::kobject_port(Kobj::kIoMain, 0), disp = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t name = ipc::io_main_port(), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -1485,7 +1756,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int target_task = resolve_task();
       bool self_task = (target_task == ipc::current_task() && target_task >= 0);
-      if ((!recurse && (kind != Kobj::kTask || !self_task || (flavor != 9 && flavor != 10))) || target_task < 0) {
+      const bool top = !recurse && flavor == 12;  // VM_REGION_TOP_INFO
+      if (top && (rq.data_size < 16 || cnt < 5)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if ((!recurse && (kind != Kobj::kTask || !self_task || (!top && flavor != 9 && flavor != 10))) ||
+          target_task < 0) {
         ILOG(kMissing, "mach_vm_region task %llu flavor %d", (unsigned long long)rq.kobj_data, flavor);
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -1541,30 +1818,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         memcpy(info + 3, &off, 8);
         // Short info omits the four per-page counts.
         uint32_t words = cnt < 16 ? 12 : 16;
-        if (words == 16 && self_task) {
-          long host_page = sysconf(_SC_PAGESIZE);
-          if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
-            uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
-            uint64_t scan_lo = vm::round_down(lo);
-            uint64_t scan_hi = vm::round_up(hi);
-            uint64_t max_bytes = 64ull << 20;
-            if (scan_hi > scan_lo && scan_hi - scan_lo > max_bytes) scan_hi = scan_lo + max_bytes;
-            uint32_t resident = 0;
-            unsigned char vec[1024];
-            uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
-            for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
-              size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
-              if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
-              size_t hpages = len / static_cast<size_t>(host_page);
-              for (size_t i = 0; i + per <= hpages; i += per) {
-                bool in = false;
-                for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
-                if (in) ++resident;
-              }
-            }
-            info[6] = resident;  // pages_resident
-          }
-        }
+        if (words == 16 && self_task) info[6] = resident_pages(lo, hi, 64ull << 20);
         info[words - 5] = (shared ? 4u : 2u) << 24;  // SM_SHARED / SM_PRIVATE
         sp.u64(lo);
         sp.u64(hi - lo);
@@ -1577,6 +1831,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       sp.ports.push_back(0);  // object_name: always null
       sp.u64(lo);
       sp.u64(hi - lo);
+      if (top) {
+        // osfmk/mach/vm_region.h: vm_region_top_info. Attribute pages by
+        // mapping mode, as for recurse. Linux exposes no Mach object or
+        // reference count here, so leave those fields unspecified.
+        uint32_t info[5] = {};
+        info[shared ? 3 : 2] = resident_pages(lo, hi, UINT64_MAX);
+        info[4] = shared ? 4 : 2;  // SM_SHARED / SM_PRIVATE
+        sp.u32(5);
+        sp.append(info, sizeof info);
+        n = r.spec(sp);
+        return 0;
+      }
       // vm_region_basic_info_64 (packed, 36 bytes): protection, max_protection, inheritance,
       // shared, reserved, offset, behavior, user_wired_count. Flavor 10 is the 32-bit form.
       uint32_t words = flavor == 9 ? 9 : 8;
@@ -1829,6 +2095,58 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_policy: {
+      // (policy, baseCnt, base[baseCnt], set_limit) -> RetCode (used by pthread_setschedparam).
+      if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int32_t policy = arg<int32_t>(rq, 0);
+      const uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > qos_nice::kPolicyBaseMax || rq.data_size < 12 + 4 * count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t base[qos_nice::kPolicyBaseMax] = {};
+      if (count) memcpy(base, rq.data + 8, 4 * count);
+      const auto act = qos_nice::decode_thread_policy(policy, count, base);
+      if (act.kr == KERN_SUCCESS && act.op != qos_nice::PolicyOp::kNoop)
+        threads::qos_nice_apply_policy(rq.remote, act);
+      n = r.simple(act.kr);
+      return 0;
+    }
+    case gen::MIG_thread_set_policy: {
+      // (pset[port], policy, baseCnt, base[baseCnt], limitCnt, limit[limitCnt]) -> RetCode.
+      uint32_t dcnt = 0;
+      if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+      if (kind != Kobj::kThread || !(rq.bits & MACH_MSGH_BITS_COMPLEX) || dcnt != 1 ||
+          rq.nports != 1 || !rq.ports[0] || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int32_t policy = arg<int32_t>(rq, 0);
+      const uint32_t base_count = arg<uint32_t>(rq, 4);
+      if (base_count > qos_nice::kPolicyBaseMax || rq.data_size < 12 + 4 * base_count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t limit_off = 8 + 4 * base_count;
+      const uint32_t limit_count = arg<uint32_t>(rq, limit_off);
+      if (limit_count > qos_nice::kPolicyLimitMax ||
+          rq.data_size < limit_off + 4 + 4 * limit_count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t base[qos_nice::kPolicyBaseMax] = {};
+      int32_t limit[qos_nice::kPolicyLimitMax] = {};
+      if (base_count) memcpy(base, rq.data + 8, 4 * base_count);
+      if (limit_count) memcpy(limit, rq.data + limit_off + 4, 4 * limit_count);
+      const auto act = qos_nice::decode_thread_set_policy(policy, base_count, base, limit_count, limit);
+      if (act.kr == KERN_SUCCESS && act.op != qos_nice::PolicyOp::kNoop)
+        threads::qos_nice_apply_policy(rq.remote, act);
+      n = r.simple(act.kr);
+      return 0;
+    }
     case gen::MIG_thread_policy_set: {
       // (flavor, policy_infoCnt, policy_info[policy_infoCnt]) -> RetCode.
       if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8) {
@@ -1992,7 +2310,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
@@ -2007,6 +2324,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   (void)c;
   (void)KERN_NOT_SUPPORTED;
   return 0;
+}
+
+void before_fork() { g_cpuidle_mu.lock(); }
+
+void after_fork(bool child) {
+  if (child) g_cpuidle_track.clear();
+  g_cpuidle_mu.unlock();
 }
 
 }  // namespace idroid::mig

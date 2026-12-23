@@ -43,6 +43,8 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
+#include "sigpending.h"
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
@@ -648,7 +650,12 @@ int thread_suspend_port(uint32_t port) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
+  if (th == g_tls_th) {
+    // Match XNU: a thread may suspend itself (e.g. HIServices HIExceptions.m);
+    // call_leave() parks it on syscall return until resumed or terminated.
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    return 0;
+  }
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
   for (int tries = 0; tries < 500; ++tries) {
     if (load(&th->stopped)) return 0;
@@ -770,22 +777,57 @@ int thread_resume_port(uint32_t port) {
   }
 }
 
+// Suppress repeated unsupported/short-buffer thread_get_state diagnostics for the
+// same (flavor, count) pair so polling callers cannot flood ikernel.log (#3870).
+// Lock-free so a fork never catches a lock held; cleared in guest_signals_on_fork()
+// so each child process logs its own first occurrence. Returns true if already
+// logged or if the table is full.
+static std::atomic<bool> g_get_state_zero_seen{false};
+static std::atomic<uint64_t> g_get_state_seen[64];
+
+static bool thread_get_state_logged(uint32_t flavor, uint32_t count) {
+  if (flavor == 0 && count == 0)
+    return g_get_state_zero_seen.exchange(true, std::memory_order_relaxed);
+  const uint64_t key = (uint64_t{flavor} << 32) | count;
+  const size_t start = (key ^ (key >> 32)) % 64;
+  for (size_t k = 0; k < 64; ++k) {
+    std::atomic<uint64_t>& slot = g_get_state_seen[(start + k) % 64];
+    uint64_t have = slot.load(std::memory_order_relaxed);
+    if (have == key) return true;
+    if (!have && slot.compare_exchange_strong(have, key, std::memory_order_relaxed)) return false;
+    if (have == key) return true;
+  }
+  return true;
+}
+
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
+  // ARM_DEBUG_STATE64_COUNT (bvr, bcr, wvr, wcr: 16 u64 each, then mdscr_el1: u64)
+  constexpr uint32_t kDebugWords = 130;
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
       : flavor == 7 ? *count < kExcWords
-                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
-    logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+      : flavor == 15 ? *count < kDebugWords
+                     : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+    if (!thread_get_state_logged(flavor, *count))
+      logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
   if (flavor == 7) {
     memset(out, 0, kExcWords * sizeof(uint32_t));
     *count = kExcWords;
+    return 0;
+  }
+  if (flavor == 15) {
+    // ARM_DEBUG_STATE64: XNU answers zeros for a thread that never had debug state set, and
+    // no thread here has: nothing sets breakpoints, watchpoints or single step
+    // (thread_set_state and task_set_state are not answered).
+    memset(out, 0, kDebugWords * sizeof(uint32_t));
+    *count = kDebugWords;
     return 0;
   }
   ucontext_t* uc = nullptr;
@@ -1635,10 +1677,13 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char buf[4096];
     for (long n; fd >= 0 && (n = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0;) {
-      for (long at = 0; at < n;) {
+      for (long at = 0; at + 20 <= n;) {
         // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
         uint16_t len;
         memcpy(&len, buf + at + 16, 2);
+        if (len < 20 || len > n - at) break;
+        const size_t name_cap = static_cast<size_t>(len - 19);
+        if (memchr(buf + at + 19, '\0', name_cap) == nullptr) break;
         int tid = atoi(buf + at + 19);
         at += len;
         if (tid <= 0 || tid == self) continue;
@@ -1747,16 +1792,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
     // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
-    if (th) {
-      if (vm::in_guest(pc)) {
-        stop_if_suspended(th, uc);
-      } else if (sig == kTerminateSignal) {
-        if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
-          const int saved = errno;
-          word->fetch_add(1, std::memory_order_release);
-          syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
-          errno = saved;
-        }
+    if (th && vm::in_guest(pc)) {
+      stop_if_suspended(th, uc);
+    } else if (sig == kTerminateSignal) {
+      shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // ends a watch as it does a futex wait
+      if (auto* word = th ? __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE) : nullptr) {
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
       }
     }
     return;
@@ -1787,6 +1831,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
+    shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // in the kernel: ends a watch (shm::spin_for_change) as it would a futex wait
     if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
         !g_sigchld_caught.load(std::memory_order_acquire)) {
       return;
@@ -2128,11 +2173,14 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
   return 0;
 }
 
-int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
+// Both sigsuspend and masked pselect must check already queued guest signals
+// and atomically switch the host mask when sleeping. A null array denotes
+// sigsuspend (pselect supplies its stack buffer even for zero descriptors).
+static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
   // Block all deliverable host signals before checking pending bits so a signal arriving
-  // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+  // right before the wait cannot be queued without waking the wait (lost wakeup).
   sigset_t all_deliv{}, saved_lmask{}, lmask{};
   sigemptyset(&all_deliv);
   for (int dsig : kDeliverableDarwinSigs) {
@@ -2147,7 +2195,8 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
     // thread_terminate: the thread ends as this returns.
     if (th && load(&th->terminating)) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
-      return d::EINTR_;
+      errno = EINTR;
+      return -1;
     }
     if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -2156,19 +2205,27 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
     }
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
     uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
-    if (((th_pend | gl_pend) & ~dmask) != 0) {
-      if (th) {
-        th->sigsuspend_restore_mask = old_dmask;
-        th->sigsuspend_temp_mask = dmask;
-        th->has_sigsuspend_restore = 1;
+    int result = -1, error = EINTR;
+    if (!((th_pend | gl_pend) & ~dmask)) {
+      threads::BlockingGuard bg(timeout != 0);
+      if (!fds) {
+        ::sigsuspend(&lmask);
+        continue;
       }
-      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
-      return d::EINTR_;
+      timespec ts{timeout / 1000, (timeout % 1000) * 1000000L};
+      result = ppoll(fds, count, timeout < 0 ? nullptr : &ts, &lmask);
+      error = errno;
     }
-    {
-      threads::BlockingGuard bg;
-      ::sigsuspend(&lmask);
+    // The host handler queues the signal while in ikernel. Let call_leave
+    // select it under the temporary mask and sigreturn restore the old one.
+    if (result < 0 && error == EINTR && th) {
+      th->sigsuspend_restore_mask = old_dmask;
+      th->sigsuspend_temp_mask = dmask;
+      th->has_sigsuspend_restore = 1;
     }
+    pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+    if (result < 0) errno = error;
+    return result;
   }
 }
 
@@ -2360,6 +2417,15 @@ int guest_pthread_kill(uint32_t thread_port, int dsig) {
   return 0;
 }
 
+int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
+  masked_wait(th, dmask, nullptr, 0, -1);
+  return d::EINTR_;
+}
+
+int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout) {
+  return masked_wait(th, dmask, fds, count, timeout);
+}
+
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
   if (oss_addr && !vm::range_in_guest(oss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
   if (nss_addr && !vm::range_in_guest(nss_addr, sizeof(DarwinSigAltStack))) return d::EFAULT_;
@@ -2458,6 +2524,18 @@ bool guest_signal_has_pending(ThreadHost* th) {
   return ((th_pend | gl_pend) & ~mask) != 0;
 }
 
+uint32_t guest_sigpending(ThreadHost* th) {
+  sigset_t host;
+  sigemptyset(&host);
+  sigpending(&host);
+  const uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  const uint32_t gl_pend = __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_ACQUIRE);
+  const uint32_t mask = th ? th->guest_sigmask : read_host_sigmask_darwin();
+  return sigpending_set(th_pend, gl_pend, host, mask, [](int dsig) {
+    return is_deliverable_darwin_sig(dsig) ? proc::darwin_signal_to_linux(dsig) : 0;
+  });
+}
+
 bool guest_sigchld_autoreap() {
   return g_sigchld_autoreap.load(std::memory_order_acquire);
 }
@@ -2487,6 +2565,8 @@ void guest_signals_on_fork(ThreadHost* th) {
   __atomic_store_n(&g_pending_guest_sigs, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
+  g_get_state_zero_seen.store(false, std::memory_order_relaxed);
+  for (auto& slot : g_get_state_seen) slot.store(0, std::memory_order_relaxed);
   if (th) {
     th->pending_sigs = 0;
     th->sigwait_mask = 0;

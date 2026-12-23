@@ -3,6 +3,17 @@ package dev.idroid.panel;
 
 public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
+        navigationBar();
+        // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
+        // With a portrait surface those edges must both fit inside its 1080 pixels.
+        float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
+        float longAxis = PhoneDisplay.surfaceScale(1080, 2400);
+        if (Math.round(378 * shortAxis) != 170 || Math.round(2022 * shortAxis) != 910
+                || Math.round(1080 * longAxis) != 2400 || Math.round(-200 * shortAxis) != -90)
+            throw new AssertionError("rotated or zoomed surface");
+        if (PhoneDisplay.surfaceScale(2400, 2400) != 1f || PhoneDisplay.surfaceScale(0, 1080) != 1f
+                || PhoneDisplay.surfaceScale(1080, 0) != 1f)
+            throw new AssertionError("settled or detached surface");
         java.nio.file.Path root = java.nio.file.Files.createTempDirectory("phone-scale");
         java.nio.file.Path cache = root.resolve("private/var/containers/Shared/SystemGroup/"
                 + "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
@@ -21,6 +32,19 @@ public final class PhoneDisplayTest {
         if (!new PhoneDisplay(-1, 0).standard()) throw new AssertionError();
         if (!new PhoneDisplay(390, 3).mode().equals("1170x2532")) throw new AssertionError();
         if (!new PhoneDisplay(390, 2).mode().equals("780x1688")) throw new AssertionError();
+        // On a 20:9 panel, the fixed preset must use the firmware layout at either scale.
+        PhoneDisplay fixed = new PhoneDisplay(PhoneDisplay.IPHONE_14, 3, false, 1080, 2400);
+        if (fixed.requestedWidth != PhoneDisplay.IPHONE_14 || fixed.points != 390
+                || fixed.effective(java.util.Collections.emptyList()) != null || !fixed.standard())
+            throw new AssertionError(fixed.spec());
+        PhoneDisplay saver = new PhoneDisplay(PhoneDisplay.IPHONE_14, PhoneDisplay.AUTO, true, 1080, 2400);
+        if (!saver.spec().equals("780x1688@2")) throw new AssertionError(saver.spec());
+        if (!fixed.effective(java.util.Arrays.asList("--phone-display", "1170x2598@3"))
+                .spec().equals("1170x2598@3")) throw new AssertionError("tall override of fixed preset");
+        PhoneDisplay fixedImmersive = new PhoneDisplay(PhoneDisplay.IPHONE_14, 3, false, 1224, 2992, 0, true);
+        if (fixedImmersive.requestedWidth != PhoneDisplay.IPHONE_14
+                || !fixedImmersive.spec().equals("1170x2532@3"))
+            throw new AssertionError("iPhone 14 preset stays stock under Immersive " + fixedImmersive.spec());
         PhoneDisplay tall = new PhoneDisplay(390, 3, false, 1200, 2670);
         if (!tall.spec().equals("1170x2604@3") || tall.standard()) throw new AssertionError(tall.spec());
         if (!new PhoneDisplay(390, 3, true, 1200, 2670).spec().equals(tall.spec()))
@@ -34,6 +58,19 @@ public final class PhoneDisplayTest {
             throw new AssertionError("value --phone-display");
         if (!tall.effective(java.util.Arrays.asList("/bin/example", "--phone-display", "780x1688@2")).spec().equals(tall.spec()))
             throw new AssertionError("program argument");
+        // The kernel command must not suppress the app's own --phone-display for those.
+        if (PhoneDisplay.overrides(java.util.Arrays.asList("--only", "--phone-display", "/bin/example"))
+                || PhoneDisplay.overrides(java.util.Arrays.asList("/bin/example", "--phone-display", "780x1688@2"))
+                || PhoneDisplay.overrides(java.util.Arrays.asList("--only", "--panel")))
+            throw new AssertionError("non-option --phone-display");
+        if (!PhoneDisplay.overrides(java.util.Arrays.asList("--phone-display", "780x1688@2"))
+                || !PhoneDisplay.overrides(java.util.Arrays.asList("--keyboard", "0", "1", "2", "3", "u", "n",
+                        "--phone-display", "780x1688@2")))
+            throw new AssertionError("real --phone-display");
+        try {
+            tall.effective(java.util.Arrays.asList("--phone-display", "780x1688@2", "--phone-display"));
+            throw new AssertionError("trailing --phone-display without value");
+        } catch (IllegalArgumentException expected) { }
         if (!new PhoneDisplay(390, 3, false, 1600, 2400).standard()) throw new AssertionError("tablet fallback");
         if (!new PhoneDisplay(406, 3).spec().equals("1218x2634@3")) throw new AssertionError();
         if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();
@@ -62,6 +99,38 @@ public final class PhoneDisplayTest {
         if (hdAuto3x.points != 320 || hdAuto3x.scale != 3 || !hdAuto3x.spec().equals("960x2136@3")
                 || hdAuto3x.nativeFit() || hdAuto3x.autoFit() != PhoneDisplay.AutoFit.MIN_WIDTH)
             throw new AssertionError(hdAuto3x.spec());
+        PhoneDisplay razrOff = new PhoneDisplay(390, 3, false, 1224, 2992);
+        if (!razrOff.spec().equals("1170x2532@3"))
+            throw new AssertionError("Razr toggle off " + razrOff.spec());
+        PhoneDisplay razrOn = new PhoneDisplay(390, 3, false, 1224, 2992, 0, true);
+        if (!razrOn.spec().equals("1170x2862@3"))
+            throw new AssertionError("Razr toggle on " + razrOn.spec());
+        if (!razrOn.effective(java.util.Arrays.asList("--phone-display", razrOn.spec()))
+                .spec().equals(razrOn.spec()))
+            throw new AssertionError("Razr override " + razrOn.spec());
+        PhoneDisplay razr2x = new PhoneDisplay(390, 2, false, 1224, 2992, 0, true);
+        if (!razr2x.spec().equals("780x1908@2"))
+            throw new AssertionError("Razr 2x " + razr2x.spec());
+        PhoneDisplay razrClamp = new PhoneDisplay(390, 3, false, 1000, 3000, 0, true);
+        if (!razrClamp.spec().equals("1170x2928@3"))
+            throw new AssertionError("Razr clamp " + razrClamp.spec());
+        // 720 x 1760 is inside 22.5:9 and above 21:9. At 3× no supported width fits.
+        PhoneDisplay narrowOn = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1760, 0, true);
+        if (narrowOn.points != 320 || !narrowOn.spec().equals("960x2346@3")
+                || narrowOn.autoFit() != PhoneDisplay.AutoFit.MIN_WIDTH)
+            throw new AssertionError("narrow immersive " + narrowOn.spec() + " " + narrowOn.autoFit());
+        PhoneDisplay narrowOff = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1760);
+        if (narrowOff.points != 390 || !narrowOff.standard()
+                || narrowOff.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError("narrow immersive off " + narrowOff.spec() + " " + narrowOff.autoFit());
+        PhoneDisplay razrAutoOn = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1224, 2992, 0, true);
+        if (razrAutoOn.points != 390 || !razrAutoOn.spec().equals("1170x2862@3")
+                || razrAutoOn.autoFit() != PhoneDisplay.AutoFit.FITS)
+            throw new AssertionError("Razr Auto on " + razrAutoOn.spec());
+        PhoneDisplay razrAutoOff = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1224, 2992);
+        if (!razrAutoOff.spec().equals("1170x2532@3")
+                || razrAutoOff.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError("Razr Auto off " + razrAutoOff.spec());
         // Auto width + Auto quality: 3x normally (360 pt on 1080p), 2x under Battery Saver (390 pt).
         PhoneDisplay autoBothNormal = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, false, 1080, 2340);
         if (autoBothNormal.quality != PhoneDisplay.AUTO || !autoBothNormal.spec().equals("1080x2340@3")
@@ -143,5 +212,45 @@ public final class PhoneDisplayTest {
             throw new AssertionError("touches at the host rim reach the frame edge");
         if (PhoneDisplay.snapToHostRim(2613, 2712, 3, 2709, band) != 2613)
             throw new AssertionError("the band starts at the host edge with thin black bars");
+    }
+
+    private static void navigationBar() {
+        // Pixel 10 Pro with the 63 px gesture bar visible. Rounding to even points
+        // should leave less than the existing one-point fit tolerance in PanelView.
+        PhoneDisplay pixel = new PhoneDisplay(390, 3, false, 1080, 2410, 63);
+        if (!pixel.spec().equals("1170x2544@3")
+                || Math.abs(1080f * pixel.height / pixel.width - 2347) > 1080f / 320)
+            throw new AssertionError(pixel.spec());
+        PhoneDisplay saving = new PhoneDisplay(390, PhoneDisplay.AUTO, true, 1080, 2410, 63);
+        if (!saving.spec().equals("780x1696@2")) throw new AssertionError(saving.spec());
+        for (String mode : new String[] {"1170x2610@3", "1170x2544@3", "1170x2532@3"}) {
+            PhoneDisplay forced = pixel.effective(java.util.Arrays.asList("--phone-display", mode));
+            if (!mode.equals(forced.spec())) throw new AssertionError(forced.spec());
+        }
+        // #2982 has 2329 usable pixels. The kernel requires at least the stock aspect.
+        PhoneDisplay cmf = new PhoneDisplay(390, 3, false, 1080, 2392, 63);
+        if (!cmf.standard()) throw new AssertionError(cmf.spec());
+        if (!PhoneDisplay.navigationSeam(1080, 2329, 2329f * cmf.width / cmf.height)
+                || PhoneDisplay.navigationSeam(1080, 2329, 1052)
+                || PhoneDisplay.navigationSeam(1080, 2410, 1079)
+                || PhoneDisplay.navigationSeam(2329, 1080, 2328))
+            throw new AssertionError("navigation bar seam bounds");
+        PhoneDisplay auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2392, 63);
+        if (auto.points != 360 || auto.autoFit() != PhoneDisplay.AutoFit.FALLBACK) throw new AssertionError(auto.spec());
+        PhoneDisplay nativeArea = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2403, 63);
+        if (!nativeArea.nativeFit()) throw new AssertionError(nativeArea.spec());
+        for (int height : new int[] {0, 1620, 2600}) {
+            if (!new PhoneDisplay(390, 3, false, 1080, height, 100).standard())
+                throw new AssertionError("non-phone aspect " + height);
+        }
+        // 1080 x 2800 is above 22.5:9. A 200 px bar leaves 1080 x 2600, under the ceiling,
+        // so Immersive must size to that usable ratio instead of the full-panel clamp.
+        PhoneDisplay above = new PhoneDisplay(390, 3, false, 1080, 2800, 200, true);
+        if (!above.spec().equals("1170x2814@3"))
+            throw new AssertionError("immersive nav before ceiling " + above.spec());
+        if (!new PhoneDisplay(390, 3, false, 1080, 2800, 0, true).spec().equals("1170x2928@3"))
+            throw new AssertionError("immersive ceiling without a bar");
+        if (!new PhoneDisplay(390, 3, false, 1080, 2800, 200).standard())
+            throw new AssertionError("nav ignored above 21:9 without Immersive");
     }
 }

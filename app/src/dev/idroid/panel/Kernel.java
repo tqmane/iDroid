@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.os.Build;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -23,6 +24,7 @@ import java.nio.file.Path;
 final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
+    private static final long PHANTOM_SETTLE_MS = 300;  // wait for PhantomProcessList trimming to finish
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
     /**
      * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (the
@@ -44,7 +46,11 @@ final class Kernel {
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
+    private static volatile int carPlayBluetoothBoot = -1;
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
+    private static final Object exitLock = new Object();  // guards unexpected-exit analysis per boot
+    private static int analyzedBoot;
+    private static int phantomKilledBoot;
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
@@ -106,6 +112,21 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
         return boot(c, false);
+    }
+
+    /**
+     * Whether no guest is running and the setup guide must run before starting one again
+     * (for example, after phantom-process recovery cleared a stale ADB confirmation).
+     * Preserves reconnects to an already-running guest and returns false while shutting down.
+     */
+    static synchronized boolean needsSetup(Context c) {
+        if (shuttingDown) return false;
+        if (process != null && process.isAlive()) return false;
+        if (!Setup.needed(c)) return false;
+        if (process == null && hasFirmware(c) && panelAnswers(c)) return false;
+        synchronized (bootLock) { ++generation; }
+        shutdown();
+        return true;
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
@@ -175,6 +196,8 @@ final class Kernel {
         File home = home(c);
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
+        boolean carPlay = BootStats.takeCarPlay(extra);
+        boolean wirelessIap = BootStats.takeCarPlayBluetooth(extra);
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
@@ -208,7 +231,10 @@ final class Kernel {
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         // Let iOS own its Bluetooth switch even before Android grants radio access.
-        if (device == Device.PHONE && !safe && BluetoothLink.supported(c)) {
+        boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
+        boolean regularPhone = bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
+        CarPlay.configure(c, regularPhone && carPlay);
+        if (bluetooth) {
             cmd.add("--bluetooth-socket");
             cmd.add(BluetoothLink.path(c).getPath());
         }
@@ -277,6 +303,10 @@ final class Kernel {
                 awaitPrep.run();
             }
         }
+        // The worker can disable the display if the APK lacks the encoder.
+        boolean displayReady = CarPlay.enabled(c);
+        boolean enableIap = regularPhone && (wirelessIap || displayReady);
+        if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
         boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
         boolean tweaks = !safe && isTweaksEnabled(panelPrefs, device, root, sileo);
         if (device.ios()) SileoBootstrap.syncRuntimeMarkers(root, sileo, tweaks);
@@ -314,7 +344,7 @@ final class Kernel {
                     prefs.edit().putInt("boot-scale", scale).commit();
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
-            if (display != null && !extra.contains("--phone-display")) {
+            if (display != null && !PhoneDisplay.overrides(extra)) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
@@ -356,6 +386,19 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
+        String repairKey = IconCache.REBUILD + device.model;
+        boolean repair = IconCache.eligible(device.ios(), program, gpu, extra)
+                && panelPrefs.getBoolean(repairKey, false);
+        if (repair) {
+            try {
+                File discarded = IconCache.prepare(home, cmd);
+                if (discarded != null && !FirmwareInstall.deleteTree(discarded))
+                    Log.w(TAG, "Cannot remove old icon cache " + discarded);
+            } catch (IOException e) {
+                Log.w(TAG, "Cannot rebuild icons", e);
+                repair = false;
+            }
+        }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -375,12 +418,15 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            if (enableIap) carPlayBluetoothBoot = thisBoot;
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
                 boot.gpu = requestsGpu;
                 boot.serviceGpu = gpu.contains("--gpu-only");
             }
+            if (repair && !panelPrefs.edit().remove(repairKey).commit())
+                Log.w(TAG, "Cannot clear icon rebuild request");
             ExitReport.watch(c, process);
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
@@ -446,6 +492,10 @@ final class Kernel {
     /** The boot this is: a watcher reports only while its own is still the latest. */
     static int generation() {
         return generation;
+    }
+
+    static boolean carPlayBluetooth() {
+        return carPlayBluetoothBoot == generation && started() && !ended();
     }
 
     /** Reports on a boot that ended, unless a later one has begun meanwhile. */
@@ -783,15 +833,82 @@ final class Kernel {
      */
     private static void watchEnd(Context c, Process p, File ended, int boot) {
         Thread t = new Thread(() -> {
+            boolean phantom = false;
             try {
-                p.waitFor();
-            } catch (InterruptedException e) {
-                return;
+                try {
+                    p.waitFor();
+                } catch (InterruptedException e) {
+                    return;
+                }
+                int unexpected = guestEnded(c, p, ended, boot);
+                if (unexpected >= 0) phantom = inspectUnexpectedExit(c, p, boot, unexpected);
+            } finally {
+                synchronized (exitLock) {
+                    if (phantom) phantomKilledBoot = boot;
+                    if (analyzedBoot < boot) analyzedBoot = boot;
+                    exitLock.notifyAll();
+                }
             }
-            guestEnded(c, p, ended, boot);
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
+    }
+
+    /**
+     * Waits briefly for {@link #watchEnd} to finish checking whether `boot` was stopped by
+     * Android's phantom process limit. Returns true if it was.
+     */
+    static boolean awaitPhantomKill(int boot, long timeoutMs) {
+        long deadline = android.os.SystemClock.uptimeMillis() + timeoutMs;
+        synchronized (exitLock) {
+            while (analyzedBoot < boot && boot == generation) {
+                long left = deadline - android.os.SystemClock.uptimeMillis();
+                if (left <= 0) break;
+                try {
+                    exitLock.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return phantomKilledBoot == boot;
+        }
+    }
+
+    private static boolean stillOwnsBoot(Process p, int boot) {
+        synchronized (Kernel.class) {
+            synchronized (bootLock) {
+                return process == p && boot == generation;
+            }
+        }
+    }
+
+    private static boolean inspectUnexpectedExit(Context c, Process p, int boot, int status) {
+        if (Build.VERSION.SDK_INT >= 31 && status == ExitSummary.SIGKILL_STATUS) {
+            // PhantomProcessList trims excess child processes one by one; let the pass finish
+            // before counting survivors so a fast wake-up does not read the pre-trim total.
+            android.os.SystemClock.sleep(PHANTOM_SETTLE_MS);
+            if (!stillOwnsBoot(p, boot)) return false;
+            int surviving = countOwnProcesses();
+            String why = why(c);
+            Setup.Phantom limit = Setup.phantom(c);
+            boolean monitorEnabled = limit == Setup.Phantom.ON || limit == Setup.Phantom.ADB;
+            boolean phantom = ExitSummary.likelyPhantomKill(
+                    Build.VERSION.SDK_INT, monitorEnabled, status, why, surviving);
+            synchronized (Kernel.class) {
+                synchronized (bootLock) {
+                    if (process != p || boot != generation) return false;
+                    if (phantom) Setup.clearPhantomAdb(c);
+                }
+            }
+            Log.w(TAG, "ikernel ended unexpectedly: status=" + status
+                    + ", surviving=" + surviving
+                    + ", phantom=" + Setup.phantomSummary(limit)
+                    + (phantom ? " (suspected Android phantom process limit)" : ""));
+            return phantom;
+        }
+        Log.w(TAG, "ikernel ended unexpectedly: status=" + status);
+        return false;
     }
 
     // A reattached guest has no Process or exit status. Only an explicit marker
@@ -809,18 +926,21 @@ final class Kernel {
         return End.UNKNOWN;
     }
 
-    private static synchronized void guestEnded(Context app, Process child, File marker, int boot) {
-        if (process != child) return;
+    /** Returns the child's exit status on an unexpected exit, or -1 if handled or stale. */
+    private static synchronized int guestEnded(Context app, Process child, File marker, int boot) {
+        if (process != child) return -1;
+        int status = child == null ? -1 : child.exitValue();
         End end;
         synchronized (bootLock) {
-            if (boot != generation) return;  // the marker may already belong to another guest
-            end = takeEnd(marker, child == null ? -1 : child.exitValue());
+            if (boot != generation) return -1;  // the marker may already belong to another guest
+            end = takeEnd(marker, status);
             if (end != End.UNKNOWN || child == null) ++generation;
         }
         if (end == End.UNKNOWN) {
             if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
+            BackgroundService.dropAudio();
             WifiLink.stop();
-            return;
+            return child != null ? status : -1;
         }
         boolean restart = end == End.RESTART;
         Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
@@ -828,6 +948,7 @@ final class Kernel {
         EndListener listener = onEnd;
         if (listener != null) listener.onEnd(restart);
         else if (restart) boot(app);
+        return -1;
     }
 
     private static long procStartTime(int pid) {
@@ -996,6 +1117,8 @@ final class Kernel {
         String persisted = readDeviceIdentitySerial(new File(home(c), "root"));
         if (persisted != null) return persisted;
         Device d = Device.current(c);
+        if (d == Device.HOMEVIEW) return "H0MEV1EWJ490";
+        if (d == Device.TV) return "F2LXJ0NNJ255";
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.IPAD_PRO_11 || d == Device.IPAD_PRO_12_9) return DEFAULT_IPAD_PRO_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;
@@ -1237,6 +1360,39 @@ final class Kernel {
             }
             if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
         }
+    }
+
+    /** Counts live managed child processes of this app (ikernel and GPU helpers) in /proc. */
+    private static int countOwnProcesses() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return -1;
+        int self = android.os.Process.myPid();
+        int uid = android.os.Process.myUid();
+        int count = 0;
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                if (Os.stat(e.getPath()).st_uid != uid) continue;
+                String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
+                if (isManagedProgram(exe)) ++count;
+            } catch (ErrnoException x) {
+                // not ours, or gone
+            }
+        }
+        return count;
+    }
+
+    private static boolean isManagedProgram(String exe) {
+        if (exe.endsWith("/libikernel.so")) return true;
+        for (String program : Gpu.PROGRAMS)
+            if (exe.endsWith("/" + program)) return true;
+        return false;
     }
 
     /** Strips Linux's unlinked-binary suffix so upgraded-APK orphans still match by basename. */

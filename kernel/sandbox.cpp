@@ -36,6 +36,9 @@ SharedKey* g_shared = nullptr;
 // Protected by g_ext_mu (locked across fork_guest() via before_fork/after_fork).
 std::mutex g_ext_mu;
 ExtensionTable g_exts;
+// What the executable's temporary-exception path entitlements give it (PolicyContext::grants):
+// kept apart from g_exts, so sandbox_extension_release cannot take them away. Cleared at exec.
+ExtensionTable g_grants;
 bool g_bypass_entitlement = false;
 bool g_fs_bypass_entitlement = false;
 bool g_read_bypass_entitlement = false;
@@ -113,7 +116,18 @@ bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!target_requires_extension(self_container, guest_path, norm, sizeof norm)) return false;
 
   std::lock_guard<std::mutex> lock(g_ext_mu);
-  return !g_exts.allows(norm, need_write);
+  if (g_exts.allows(norm, need_write)) return false;
+  return !exception_grants_allow(&g_grants, norm, need_write);
+}
+
+void load_exception_grants(const char* exe, const char* key, Access access) {
+  char paths[2048];
+  const int n = trap::entitlement_strings(exe, key, paths, sizeof paths);
+  std::lock_guard<std::mutex> lock(g_ext_mu);
+  const char* p = paths;
+  for (int i = 0; i < n; ++i, p += strlen(p) + 1) {
+    if (p[0] == '/') g_grants.add(access, p);
+  }
 }
 
 }  // namespace
@@ -135,6 +149,7 @@ void on_exec(const char* canonical_exe_path, int argc, char* const* argv) {
   {
     std::lock_guard<std::mutex> lock(g_ext_mu);
     g_exts.clear();
+    g_grants.clear();
   }
   g_pending_write_sandbox.clear();
   if (g_write_sandbox.active && canonical_exe_path &&
@@ -211,6 +226,10 @@ void on_exec(const char* canonical_exe_path, int argc, char* const* argv) {
       }
     }
   }
+  load_exception_grants(canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-only",
+                        Access::kReadOnly);
+  load_exception_grants(canonical_exe_path, "com.apple.security.temporary-exception.files.absolute-path.read-write",
+                        Access::kReadWrite);
   char val[16];
   if (trap::entitlement(canonical_exe_path, "com.apple.private.security.container-manager", val,
                         sizeof val) ||
@@ -250,6 +269,16 @@ void activate_pending_profile() {
     g_pending_write_sandbox.clear();
   }
 }
+
+bool profile_vault_denied(const char* host_path, int fd) {
+  // Profiles are not evaluated, but the vault that caches compiled ones is one no profile opens
+  // to its own process: WFSandboxEnter (siriactionsd, BackgroundShortcutRunner) fills it before
+  // applying the profile, then lists it and exits unless refused (NSFileReadNoPermissionError),
+  // even as root. Other vaults stay open to their entitled, sandboxed owners (ThumbnailsAgent's
+  // com.apple.QuickLook.thumbnailcache). The storage class test is #4020's.
+  return proc::sandboxed(proc::self_pid()) && profile_vault(host_path, fd);
+}
+
 
 bool host_path_denied(const char* host_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
@@ -345,6 +374,7 @@ int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
   if (!verify_token(g_shared->key, tok, tok_len, proc::self_pid(), &f)) return d::EINVAL_;
 
   const bool is_container = strcmp(f.ext_class, "com.apple.sandbox.container") == 0;
+  // A container's access is decided in assign_container, once the caller has its handle.
   Access mode = is_container ? Access::kNone : classify_extension(f.ext_class, f.type, f.subject);
   char canon[kMaxPathLen] = {};
   if (mode != Access::kNone) {
@@ -365,6 +395,12 @@ int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
   }
   if (handle_out) *handle_out = handle;
   return 0;
+}
+
+void assign_container(int64_t handle, const char* path) {
+  if (proc::consume_container(path)) return;
+  std::lock_guard<std::mutex> lock(g_ext_mu);
+  g_exts.grant(handle, Access::kReadWrite, path);  // not if it was released meanwhile
 }
 
 int release_extension(int64_t handle) {

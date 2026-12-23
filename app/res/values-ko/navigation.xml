@@ -26,4 +26,7 @@
     <string name="nav_keyboard_toggle">하드웨어/소프트웨어 키보드 전환</string>
     <string name="nav_keyboard_software">소프트웨어 키보드로 전환했습니다</string>
     <string name="nav_keyboard_hardware">하드웨어 키보드로 전환했습니다</string>
+    <string name="nav_pin">화면 고정(Android 제스처 차단)</string>
+    <string name="nav_unpin">화면 고정 해제</string>
+    <string name="nav_pin_unavailable">먼저 Android 보안 설정에서 앱 고정을 켜세요</string>
 </resources>

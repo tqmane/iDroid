@@ -82,6 +82,7 @@ class BlockPool {
   uint64_t general_limit() const { return general_limit_; }
   uint64_t end() const { return end_; }
   uint64_t reserve() const { return reserve_; }
+  const std::map<uint64_t, uint64_t>& free_map() const { return free_; }
   uint64_t free_bytes() const {
     uint64_t sum = 0;
     for (const auto& [offset, len] : free_) {

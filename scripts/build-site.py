@@ -13,6 +13,7 @@ language, and puts in what every page shares:
   <!--#nav-->     site/_partials/nav.html
   <!--#footer-->  site/_partials/footer.html
   <!--#crumbs-->  the way back to the home page
+  <!--#docs-->    site/_partials/docs.html, the guides' own menu, with this page marked in it
 
 and the structured data a page's content gives: its WebPage, its breadcrumbs, and an FAQPage
 of its <details> questions, in its language. {{version}} and the like are the latest
@@ -58,11 +59,12 @@ HTML_LANG = {"en": "en", "zh": "zh-Hans"}
 OG_LOCALE = {"en": "en_US", "zh": "zh_CN"}
 OG_IMAGE = {"en": "/og.jpg", "zh": "/og-zh.jpg"}
 OG_ALT = {
-    "en": "iDroid: Run iOS on Android. Open an app, you're in iOS. No flashing, no root, no emulation, open source.",
-    "zh": "iDroid：在安卓上运行 iOS。打开 App，就是 iOS。不刷机、不 root、没有模拟器、开源。",
+    "en": "iDroid: Run iOS on Android, and iPadOS, macOS, watchOS and tvOS too. No flashing, no root, no emulation, open source.",
+    "zh": "iDroid：在安卓上运行 iOS，还有 iPadOS、macOS、watchOS 和 tvOS。不刷机、不 root、没有模拟器、开源。",
 }
 HOME = {"en": "Home", "zh": "首页"}
 RELEASES = {"en": "Releases", "zh": "版本"}
+DOCS = {"en": "Guides", "zh": "使用指南"}
 MARK = ".build-site"  # in an output directory: this script made it, and may clear it
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December")
@@ -283,7 +285,8 @@ PARTIALS = {}
 
 def render(source, lang, page, context, zh_paths):
     t = (source.replace("<!--#nav-->", PARTIALS["nav"]).replace("<!--#footer-->", PARTIALS["footer"])
-         .replace("<!--#crumbs-->", crumbs_html(page, lang)))
+         .replace("<!--#crumbs-->", crumbs_html(page, lang))
+         .replace("<!--#docs-->", PARTIALS["docs"].replace(f'href="{page["path"]}"', f'href="{page["path"]}" aria-current="page"')))
     other = OTHER[lang]
     values = dict(context)
     if other in page["langs"]:
@@ -372,7 +375,7 @@ def releases(raw):
                     "published": r["published_at"], "page": r["html_url"], "apk": apk,
                     "notes": {"en": tidy(en), "zh": tidy(zh) if zh else None}})
     out.sort(key=lambda r: r["published"], reverse=True)
-    if not out or not out[0]["apk"]:
+    if not any(r["apk"] for r in out):
         fail("no release with an APK")
     return out
 
@@ -486,11 +489,21 @@ def main():
     args = ap.parse_args()
     out = output(args.out)
 
-    raw = json.loads(Path(args.releases).read_text()) if args.releases else fetch_releases()
+    if args.releases:
+        try:
+            raw = json.loads(Path(args.releases).read_text())
+        except OSError as error:
+            fail(f"--releases {args.releases}: {error.strerror or error}")
+        except ValueError as error:
+            fail(f"--releases {args.releases}: not JSON: {error}")
+    else:
+        raw = fetch_releases()
     if args.save_releases:
         Path(args.save_releases).write_text(json.dumps(raw))
     rels = releases(raw)
-    latest = rels[0]
+    # A release published before its APK is attached has no APK yet: /download/ offers the newest
+    # release that has one, and the notes index still lists every release.
+    latest = next(r for r in rels if r["apk"])
     apk = latest["apk"]
     digest = apk.get("digest") or ""
     context = {
@@ -505,7 +518,7 @@ def main():
         "apk_sha256": digest[7:] if digest.startswith("sha256:") else sha256_of(apk["browser_download_url"]),
     }
 
-    for name in ("nav", "footer"):
+    for name in ("nav", "footer", "docs"):
         PARTIALS[name] = (SRC / "_partials" / f"{name}.html").read_text(encoding="utf-8")
     shared = [SRC / "_partials", SRC / "site.css", Path(__file__)]
 
@@ -521,6 +534,8 @@ def main():
         if path != "/":
             h1 = re.search(r"<h1[^>]*>(.*?)</h1>", source, re.S).group(1)
             crumbs = [(HOME, "/"), ({lang: text_of(only(h1, lang)) for lang in LANGS}, path)]
+            if path.startswith("/docs/") and path != "/docs/":
+                crumbs.insert(1, (DOCS, "/docs/"))
         modified = git_date(f, *shared)
         if path == "/download/":
             modified = max(modified, latest["date"])
@@ -528,7 +543,7 @@ def main():
                       {lang: source for lang in LANGS}))
     index = releases_index_source(rels)
     pages.append(({"path": "/releases/", "langs": LANGS, "crumbs": [(HOME, "/"), (RELEASES, "/releases/")],
-                   "modified": max(latest["date"], git_date(Path(__file__), *shared))},
+                   "modified": max(rels[0]["date"], git_date(Path(__file__), *shared))},
                   {lang: index for lang in LANGS}))
     for r in rels:
         # The download and release index link here even when the release has no notes.

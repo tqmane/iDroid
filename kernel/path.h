@@ -14,6 +14,17 @@ namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
 
+// Set once at startup on hosts that allow openat2.
+inline bool g_direct_lookup = false;
+
+// Whether a name ends in a slash (but is not "/"): it asks for the directory its last component
+// names, so namei follows a last link whatever the call's flags say (and refuses it under
+// *_NOFOLLOW_ANY), and what it finds has to be a directory. The resolver drops the slash.
+inline bool names_directory(const char* guest) {
+  const size_t n = guest ? strlen(guest) : 0;
+  return n > 1 && guest[n - 1] == '/';
+}
+
 // Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
 inline char* append_u64(char* dst, char* end, uint64_t v) {
   char tmp[24];
@@ -132,6 +143,10 @@ const char* process_cwd();
 // Changes the process's working directory, or with thread the calling thread's own
 // (__pthread_chdir); returns 0 or a Darwin errno.
 int chdir(const char* guest, bool thread = false);
+int chdir_fd(int fd, bool thread = false);
+// As seen through /proc/self/fd. If supplied, sealed_host receives the
+// canonical host path only for a sealed system entry. Empty otherwise.
+int fd_guest_path(int fd, char* out, char* sealed_host = nullptr);
 // The calling thread goes back to the process's working directory (__pthread_fchdir(-1)).
 void thread_cwd_clear();
 // In a child just forked: the forking thread's own directory becomes the process's.
@@ -158,5 +173,8 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
 // unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
+// Whether the host path name is one of the links link_fallback made for a WebKit cache body
+// (the hash in Blobs, a record) where a hard link was denied: body gets the file it stands for.
+bool blob_alias(const char* name, char* body);
 
 }  // namespace idroid::path

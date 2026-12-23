@@ -49,6 +49,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 void reset_sync_after_fork();
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
+int guest_pipe2(int* fds, int flags);
+void close_exec_pipes();
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
@@ -77,6 +79,8 @@ void necp_reset(NecpReset how);
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
 // True when an entitlement's string value or string array contains `value` exactly.
 bool entitlement_contains(const char* guest_path, const char* key, const char* value);
+// Every string of a string or list-of-strings entitlement, each ending in NUL in out: how many.
+int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 
@@ -99,8 +103,10 @@ void close_cloexec_fds();
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.
 void init_ino_cache();
-// Generate kern.bootsessionuuid once before the first fork so every guest process shares it.
-void init_boot_session_uuid();
+// Optional Mac volume backed by an existing casefold directory. Set once at boot.
+bool set_casefold_volume(const char* guest);
+// Set kern.bootsessionuuid and kern.boottime once before any guest forks.
+void init_boot_session();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);

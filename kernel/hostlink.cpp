@@ -34,9 +34,11 @@
 #include <vector>
 
 #include "battery.h"
+#include "identity.h"
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
+#include "pointer_pacer.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
@@ -164,6 +166,7 @@ uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
 std::vector<uint8_t> g_cursor_rgba;  // under g_lock
 uint32_t g_cursor_pos_seq = 0;  // under g_lock
+std::atomic<uint64_t> g_cursor_tick{0};  // last visible cursor update, monotonic microseconds
 uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
 uint32_t g_color_seq = 0;  // under g_lock; 0 until the display is given a colour matrix
 float g_color_matrix[9] = {};  // under g_lock
@@ -191,6 +194,8 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
+uint64_t now_us();
+
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   pthread_setname_np(pthread_self(), "panel-touch");
@@ -198,7 +203,37 @@ void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;
-  auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
+  // Keep the shared pointer state and delivery to the sink ordered across
+  // readers. The sink may call back into the panel, so don't use g_lock.
+  static std::mutex input_lock;
+  static PointerPacer pointer(g_refresh_hz);
+  PointerPacer::Source source;
+  const bool mac = identity::mac();
+  auto emit = [](const Input& event) {
+    if (InputSink sink = g_sink.load()) sink(event);
+  };
+  auto receive = [&](uint8_t* p, size_t n) -> ssize_t {
+    // No extra system call for input at or below the refresh rate. When a
+    // fast mouse stops, deliver the last sample even if no more bytes arrive.
+    uint64_t deadline = 0;
+    if (mac) {
+      std::lock_guard hold(input_lock);
+      deadline = pointer.deadline(fd);
+    }
+    if (deadline) {
+      const uint64_t now = now_us();
+      if (now < deadline) {
+        timespec wait{0, static_cast<long>((deadline - now) * 1000)};
+        pollfd input{fd, POLLIN, 0};
+        int ready = ppoll(&input, 1, &wait, nullptr);
+        if (ready < 0) return -1;
+        if (ready > 0) return recv(fd, p, n, 0);
+      }
+      std::lock_guard hold(input_lock);
+      if (pointer.deadline(fd)) pointer.flush(emit);
+    }
+    return recv(fd, p, n, 0);
+  };
   uint64_t at = 0;  // when the client's touches happened, as it last said
   float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (const uint8_t* pkt = reader.next(receive)) {
@@ -343,12 +378,24 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    if (!mac) {
+      emit(in);
+      continue;
+    }
+    const bool motion = in.kind == Input::kPointer || in.kind == Input::kTrackpad;
+    std::lock_guard hold(input_lock);
+    const uint64_t tick = in.kind == Input::kPointer ? g_cursor_tick.load(std::memory_order_relaxed) : 0;
+    pointer.submit(source, in, motion ? now_us() : 0, emit, tick);
   }
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
-  if (InputSink sink = g_sink.load()) sink(ended);
+  if (mac) {
+    std::lock_guard hold(input_lock);
+    pointer.submit(source, ended, 0, emit);
+  } else {
+    emit(ended);
+  }
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);
@@ -1131,7 +1178,11 @@ int listen_unix(const char* path, const char* name, int backlog) {
   // Two ikernels starting on the same path take turns from the stale check to listen(), so
   // neither removes the socket the other has just made. The lock file stays beside it.
   char lock_path[sizeof addr.sun_path + 8];
-  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  int llen = snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  if (llen < 0 || static_cast<size_t>(llen) >= sizeof lock_path) {
+    logf("ikernel: %s link: lock path is too long", name);
+    return -1;
+  }
   const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0 || flock(lock, LOCK_EX) != 0) {
     logf("ikernel: %s link: cannot lock %s: errno %d", name, lock_path, errno);
@@ -1310,7 +1361,7 @@ void volume_after_fork(bool child) {
 void* volume_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
-  if (g_volume_socket) {
+  if (g_volume_socket && strlen(g_volume_socket) < sizeof(sockaddr_un{}.sun_path)) {
     ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (ls >= 0) {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
@@ -1602,6 +1653,7 @@ bool serve_wifi(const char* path) {
     unlink(path);
     return false;
   }
+  wifi::set_bind_socket_path(path);
   g_wifi_stop.store(false, std::memory_order_release);
   uint32_t start_seq = wifi::cmd_generation()
                            ? wifi::cmd_generation()->load(std::memory_order_acquire)
@@ -2113,6 +2165,7 @@ void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, 
     g_cursor_pos_hdr[1] = h1;
     g_cursor_pos_hdr[2] = h2;
     ++g_cursor_pos_seq;
+    g_cursor_tick.store(visible ? now_us() : 0, std::memory_order_relaxed);
     pthread_cond_broadcast(&g_cond);
   }
   pthread_mutex_unlock(&g_lock);

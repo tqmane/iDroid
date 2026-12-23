@@ -6,11 +6,16 @@
 // while omitted sizes still derive full rows * stride and short strides/sizes are refused.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -20,13 +25,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "../../kernel/gpu.h"
+#include "../../kernel/gpu_link.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -61,7 +69,14 @@ static std::condition_variable g_shm_cv;
 static std::atomic<uint64_t> g_lock_acquires{0};
 static std::atomic<int> g_locks_held{0};
 static std::atomic<int> g_quiesce_active{0};
-void* alloc(size_t n) { return calloc(1, n); }
+void* alloc(size_t n) {
+  // The IOSurface table must really be shared for the killed-poller test.
+  if (n < 4096) return calloc(1, n);
+  void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+  if (p == MAP_FAILED) abort();
+  return p;
+}
+void free(void* ptr) { ::free(ptr); }  // small registration records
 QuiesceGuard::QuiesceGuard() { g_quiesce_active.fetch_add(1, std::memory_order_relaxed); }
 QuiesceGuard::~QuiesceGuard() { g_quiesce_active.fetch_sub(1, std::memory_order_relaxed); }
 void Lock::lock() {
@@ -95,6 +110,20 @@ void release(uint64_t addr, uint64_t len) {
   munmap(reinterpret_cast<void*>(addr), len);
 }
 }  // namespace vm
+namespace trap {
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+#ifdef __linux__
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+#else
+  (void)dst;
+  (void)src;
+  (void)n;
+  return false;
+#endif
+}
+}  // namespace trap
 namespace ipc {
 uint32_t g_next_port = 0;
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
@@ -106,14 +135,46 @@ uint32_t g_rows = 64;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 uint32_t surface_row_alignment() { return g_rows; }
-bool surface_ram(int* fd, uint64_t* size) {
+bool g_polling = false;
+bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_ram_fd < 0) return false;
+  if (polling) *polling = g_polling;
   *fd = g_ram_fd;
   *size = g_ram_size;
   return true;
 }
-bool surface_gone(uint32_t) { return true; }
-void surface_lock(uint32_t, bool) {}
+uint32_t g_legacy_busy = 0;
+std::atomic<unsigned> g_legacy_timeouts{0};
+bool surface_gone(uint32_t id) {
+  if (id != g_legacy_busy) return true;
+  ++g_legacy_timeouts;
+  return false;
+}
+uint64_t g_drained = 0;
+bool surface_client_gone(uint64_t client) { return client == g_drained; }
+int g_hold_reply = -1;
+std::atomic<uint32_t> g_busy{0}, g_retired{0};
+bool g_block_all = false;
+uint32_t released_surfaces(std::span<const uint32_t> ids) {
+  if (g_hold_reply >= 0) {
+    const uint8_t n = static_cast<uint8_t>(ids.size());
+    if (write(g_hold_reply, &n, 1) != 1) _exit(2);
+    for (;;) pause();
+  }
+  uint32_t mask = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (g_block_all || ids[i] == g_busy.load()) continue;
+    ++g_retired;
+    mask |= 1u << i;
+  }
+  return mask;
+}
+std::function<void()> g_during_lock;
+void surface_lock(uint32_t, bool) {
+  if (g_during_lock) g_during_lock();
+}
+uint32_t g_published = 0;
+void surface_publish(uint32_t id) { g_published = id; }
 }  // namespace gpu
 }  // namespace idroid
 
@@ -1134,6 +1195,18 @@ int main() {
 
       // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
       check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
+      check(st_word(0x20) == 3 && st_word(0x28) == 8,
+            "bulk attachment exposes empty dict size so IOSurfaceCopyAllValues does not return NULL");
+      {
+        std::vector<uint8_t> empty_dict;
+        uint32_t emagic = 0, edef = 0;
+        if (kv_get(id, "", empty_dict) == 0 && empty_dict.size() == 20) {
+          memcpy(&emagic, empty_dict.data() + 12, 4);
+          memcpy(&edef, empty_dict.data() + 16, 4);
+        }
+        check(empty_dict.size() == 20 && emagic == 0x000000d3u && edef == 0x81000000u,
+              "bulk-only selector 10 returns valid 8-byte empty OSSerializeBinary dictionary");
+      }
       std::string set1 = kv_hdr(id);
       push_u32(set1, 0x000000d3u);
       push_u32(set1, 0x80000000u | (2u << 24) | 2u);
@@ -1669,6 +1742,45 @@ int main() {
           memcpy(&ram_alloc, ram_made.data() + 0x20, 8);
           memcpy(&kv_id, kv_made.data() + 0x18, 4);
 
+          // A port export refreshes only a GPU-backed surface whose producer
+          // still holds a write lock. A nested read or write can end first.
+          auto published = [&](uint32_t expected) {
+            gpu::g_published = 0;
+            ipc::g_next_port = 17;
+            std::vector<uint8_t> reply;
+            bool ok = iosurface::method(35, {ram_id}, "", nullptr, out, reply) == 0;
+            ipc::g_next_port = 0;
+            if (ok) iosurface::port_gone(ram_id);
+            return ok && gpu::g_published == expected;
+          };
+          const uint64_t writer[6] = {ram_id}, reader[6] = {ram_id, 1};
+          check(!iosurface::trap(2, writer) && published(0) && !iosurface::trap(3, writer),
+                "no publication before GPU registration");
+          uint64_t at, bytes;
+          if (iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &at, &bytes)) {
+            iosurface::unhold(ram_id);
+            check(!iosurface::trap(2, reader) && published(0) && !iosurface::trap(3, reader),
+                  "no publication from a read lock");
+            check(!iosurface::trap(2, writer) && published(ram_id) &&
+                      !iosurface::trap(2, reader) && !iosurface::trap(3, reader) && published(ram_id) &&
+                      !iosurface::trap(2, writer) && !iosurface::trap(3, writer) && published(ram_id) &&
+                      !iosurface::trap(3, writer) && published(0),
+                  "each export during a write refreshes the GPU until the last writer unlocks");
+            const size_t ro_pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            void* ro_seed = mmap(nullptr, ro_pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (ro_seed != MAP_FAILED) {
+              const uint64_t saved_hi = vm::g_guest_hi;
+              vm::g_guest_hi = UINT64_MAX;
+              const uint64_t bad_writer[6] = {ram_id, 0, reinterpret_cast<uint64_t>(ro_seed)};
+              check(iosurface::trap(2, bad_writer) == 0xe00002c2u && published(0),
+                    "failed write lock with read-only seed* leaves no writer counted");
+              vm::g_guest_hi = saved_hi;
+              munmap(ro_seed, ro_pg);
+            }
+          } else {
+            check(false, "register surface for port export");
+          }
+
           auto verify_unlocked_during = [&](uint32_t sel, const std::string& arg, const char* label) {
             alarm(30);
             char fifo_path[320];
@@ -1718,6 +1830,7 @@ int main() {
             if (ops_ok) {
               uint64_t gpu_at = 0, gpu_len = 0;
               if (!iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &gpu_at, &gpu_len)) ops_ok = false;
+              else iosurface::unhold(ram_id);
 
               std::vector<uint8_t> looked, created, rep;
               if (iosurface::method(4, {ram_id}, "", nullptr, out, looked) != 0) {
@@ -1760,8 +1873,219 @@ int main() {
           const uint64_t rel_kv[6] = {kv_id};
           const uint64_t rel_ram[6] = {ram_id};
           iosurface::trap(5, rel_kv);
-          iosurface::trap(5, rel_ram);
+          // Suspend the trap at its GPU call. Drop the last client from
+          // another thread and try to reuse the lowest RAM range.
+          auto allocate_range = [&]() -> uint64_t {
+            std::vector<uint8_t> made;
+            if (iosurface::method(0, {}, "", &p, out, made) || made.size() < 0x28) return 0;
+            uint64_t pixels, offset = 0;
+            uint32_t id;
+            memcpy(&pixels, made.data(), 8);
+            memcpy(&id, made.data() + 0x18, 4);
+            const uint64_t release[6] = {id};
+            bool ok = iosurface::ram_pixels(id, pixels, 1, &offset);
+            iosurface::trap(5, release);
+            return ok ? offset : 0;
+          };
+          uint64_t during = 0;
+          gpu::g_during_lock = [&] {
+            std::thread releaser([&] {
+              if (!iosurface::trap(5, rel_ram)) during = allocate_range();
+            });
+            releaser.join();
+          };
+          alarm(30);
+          bool locked = !iosurface::trap(2, writer);
+          alarm(0);
+          gpu::g_during_lock = {};
+          check(locked && during && during != at && allocate_range() == at,
+                "an in-flight lock keeps its RAM range until the trap returns");
         }
+        // A buffer deallocator can run after the final CPU release. The
+        // first range must stay reserved until the host acknowledges it.
+        gpu::g_polling = true;
+        auto make = [&](uint64_t* at, bool gpu_backed = true) -> uint32_t {
+          std::vector<uint8_t> made;
+          if (iosurface::method(0, {}, "", &p, out, made) || made.size() < 0x28) return 0;
+          uint64_t pixels, length, pages;
+          uint32_t id;
+          memcpy(&pixels, made.data(), 8);
+          memcpy(&id, made.data() + 0x18, 4);
+          memcpy(&length, made.data() + 0x20, 8);
+          if (!gpu_backed) return iosurface::ram_pixels(id, pixels, 1, at) ? id : 0;
+          if (!iosurface::pages_for_gpu(id, pixels, length, at, &pages)) return 0;
+          const uint64_t rel[6] = {id};
+          if (iosurface::trap(5, rel)) return 0;
+          return id;  // only the in-flight request still holds this surface
+        };
+        uint64_t a = 0, b = 0, c = 0;
+        uint32_t first = make(&a);
+        unsigned char marker = 0xa5, got = 0;
+        check(first && a && pwrite(ram_fd, &marker, 1, a) == 1 && !gpu::g_retired.load(),
+              "surface block request pins its pages across the last guest release");
+        gpu::g_busy = first;
+        iosurface::unhold(first);
+        std::vector<uint8_t> lookup;
+        check(iosurface::method(4, {first}, "", nullptr, out, lookup) != 0,
+              "a retired surface is invisible to lookup while the block lives");
+        uint32_t second = make(&b);
+        check(second && b != a, "a busy GPU range is not allocated to the next surface");
+        iosurface::unhold(second);
+        check(gpu::g_retired == 1 && pread(ram_fd, &got, 1, a) == 1 && got == marker,
+              "the host can release a newer surface first without clearing busy pixels");
+        gpu::g_busy = 0;
+        uint32_t third = make(&c);
+        check(third && c == a && gpu::g_retired == 2 && pread(ram_fd, &got, 1, c) == 1 && !got,
+              "a later allocation reclaims and zeroes the range after GPU release");
+        iosurface::unhold(third);
+
+        // Saturate more than a batch, then keep just one old allocation
+        // pinned. It must not starve unrelated entries during the scan.
+        constexpr uint32_t count = 2 * gpulink::kScalars;
+        constexpr uint64_t bytes = uint64_t{count + 1} * 65536;
+        const uint32_t before = gpu::g_retired;
+        bool distinct = ftruncate(ram_fd, bytes) == 0;
+        if (distinct) gpu::g_ram_size = bytes;
+        gpu::g_block_all = true;
+        uint64_t positions[count]{};
+        for (uint32_t i = 0; i < count; ++i) {
+          const uint32_t id = make(&positions[i]);
+          if (!i) gpu::g_busy = id;
+          if (!id || (i && positions[i] <= positions[i - 1])) distinct = false;
+          if (id) iosurface::unhold(id);
+        }
+        check(distinct && gpu::g_retired == before, "two batches of busy surfaces keep distinct ranges");
+        gpu::g_block_all = false;
+        for (unsigned i = 0; i < 2; ++i) {
+          uint64_t at = 0;
+          const uint32_t id = make(&at);
+          if (!id || at == positions[0]) distinct = false;
+          if (id) iosurface::unhold(id);
+        }
+        check(distinct && gpu::g_retired == before + count + 1, "one busy range cannot stall later batches");
+        gpu::g_busy = 0;
+        uint64_t freed = 0;
+        uint32_t last = make(&freed);
+        check(last && freed == positions[0] && gpu::g_retired == before + count + 2,
+              "final deferred range reclaimed exactly once");
+        if (last) iosurface::unhold(last);
+
+        // A port's last owner might have no RAM fd. The next creator must
+        // still check the GPU, then zero the range when it is finally free.
+        first = make(&a);
+        gpu::g_busy = first;
+        gpu::g_ram_fd = -1;
+        iosurface::unhold(first);
+        gpu::g_ram_fd = ram_fd;
+        second = make(&b);
+        check(first && second && a != b, "missing RAM descriptor keeps GPU confirmation pending");
+        gpu::g_busy = 0;
+        third = make(&c);
+        check(third && c == a, "another fd can complete the deferred GPU release");
+        iosurface::unhold(second);
+        iosurface::unhold(third);
+
+        first = make(&a);
+        iosurface::registration_done(first, 7);
+        second = make(&b);
+        check(first && second && a != b, "absence before registration cannot recycle the pages");
+        gpu::g_drained = 7;
+        gpu::g_busy = first;
+        third = make(&c);
+        check(third && c != a, "client teardown still requires GPU block retirement");
+        gpu::g_busy = 0;
+        last = make(&freed);
+        check(last && freed == a, "both confirmations make the interrupted range reusable");
+        iosurface::unhold(second);
+        iosurface::unhold(third);
+        iosurface::unhold(last);
+
+        // Have a second process claim two slots, then kill it while the
+        // host is holding the reply. No claim may be stolen while it lives.
+        gpu::g_block_all = true;
+        first = make(&a);
+        second = make(&b);
+        bool marked = first && second && pwrite(ram_fd, &marker, 1, a) == 1 &&
+                      pwrite(ram_fd, &marker, 1, b) == 1;
+        iosurface::unhold(first);
+        iosurface::unhold(second);
+        gpu::g_block_all = false;
+        int signal[2];
+        if (pipe(signal) == 0) {
+          pid_t poller = fork();
+          if (!poller) {
+            close(signal[0]);
+            gpu::g_hold_reply = signal[1];
+            make(&c);
+            _exit(3);
+          }
+          close(signal[1]);
+          pollfd event{signal[0], POLLIN, 0};
+          uint8_t claimed = 0;
+          bool waiting = poller > 0 && poll(&event, 1, 3000) == 1 &&
+                         read(signal[0], &claimed, 1) == 1 && claimed == 2;
+          close(signal[0]);
+          third = make(&c);
+          check(marked && waiting && third && c != a && c != b, "a live poller owns both ranges");
+          int status = 0;
+          check(poller > 0 && !kill(poller, SIGKILL) && waitpid(poller, &status, 0) == poller &&
+                    WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                "poller killed during host exchange");
+          uint64_t x = 0, y = 0;
+          first = make(&x);
+          second = make(&y);
+          check(first && second && x == a && y == b && pread(ram_fd, &got, 1, x) == 1 && !got &&
+                    pread(ram_fd, &got, 1, y) == 1 && !got,
+                "survivor reclaims and clears every slot of an abandoned batch");
+          iosurface::unhold(first);
+          iosurface::unhold(second);
+          iosurface::unhold(third);
+        } else check(false, "killed poller pipe");
+
+        // Force hole punching to fail for a CPU-only surface on a legacy
+        // host. Retrying with a writable fd must not require a GPU poll.
+        gpu::g_polling = false;
+        std::vector<uint8_t> cpu;
+        bool cpu_ok = !iosurface::method(0, {}, "", &p, out, cpu) && cpu.size() >= 0x28;
+        uint64_t pixels = 0;
+        uint32_t cpu_id = 0;
+        if (cpu_ok) {
+          memcpy(&pixels, cpu.data(), 8);
+          memcpy(&cpu_id, cpu.data() + 0x18, 4);
+          cpu_ok = iosurface::ram_pixels(cpu_id, pixels, 1, &a);
+        }
+        char proc[64];
+        snprintf(proc, sizeof proc, "/proc/self/fd/%d", ram_fd);
+        int readonly = open(proc, O_RDONLY | O_CLOEXEC);
+        const uint64_t rel_cpu[6] = {cpu_id};
+        gpu::g_ram_fd = readonly;
+        check(cpu_ok && readonly >= 0 && pwrite(ram_fd, &marker, 1, a) == 1 &&
+                  !iosurface::trap(5, rel_cpu) && pread(ram_fd, &got, 1, a) == 1 && got == marker,
+              "a failed CPU-only clear leaves the range intact");
+        if (readonly >= 0) close(readonly);
+        gpu::g_ram_fd = ram_fd;
+        last = make(&freed);
+        check(last && freed == a && pread(ram_fd, &got, 1, freed) == 1 && !got,
+              "a writable fd retries the CPU-only clear before reuse");
+        if (last) iosurface::unhold(last);
+
+        first = make(&a);
+        gpu::g_legacy_busy = first;
+        iosurface::unhold(first);
+        bool kept = first && gpu::g_legacy_timeouts == 1;
+        for (int i = 0; i < 4; ++i) {
+          second = make(&b, i % 2 != 0);
+          if (!second || b == a) kept = false;
+          if (second) iosurface::unhold(second);
+        }
+        check(kept && gpu::g_legacy_timeouts == 1,
+              "no further legacy waits on creates or unrelated CPU and GPU drops");
+        gpu::g_legacy_busy = 0;
+        gpu::g_polling = true;
+        last = make(&freed);
+        check(last && freed == a, "a capable host can later confirm the legacy timeout");
+        if (last) iosurface::unhold(last);
+        gpu::g_polling = false;
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;
         close(ram_fd);
@@ -2464,6 +2788,69 @@ int main() {
     p.plane_count = 1;
     p.planes[0] = {64, 2, 0, 100, 0, 4, 1, 1};  // stride short of a row
     check(!iosurface::layout(p), "a non-video plane with a short stride is still refused");
+  }
+
+  {
+    // Lock/unlock traps must copy the seed via trap::copy_out and return kIOReturnBadArgument
+    // instead of faulting on PROT_NONE or PROT_READ guest seed pointers.
+    const uint32_t kBadArg = 0xe00002c2u;
+    const char* base = getenv("TMPDIR");
+    if (!base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/iosurface-seed-fault-%d", base, getpid());
+    mkdir(path::g_shm_dir, 0700);
+    iosurface::init();
+    iosurface::Props p{};
+    p.width = 4;
+    p.height = 4;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    p.bytes_per_row = 16;
+    p.alloc_size = 64;
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> made;
+    check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+          "create surface for seed copy_out fault tests");
+    if (made.size() >= 0x1c) {
+      uint32_t id = 0;
+      memcpy(&id, made.data() + 0x18, 4);
+      const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+      void* none_p = mmap(nullptr, pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      void* ro_p = mmap(nullptr, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      void* rw_p = mmap(nullptr, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      check(none_p != MAP_FAILED && ro_p != MAP_FAILED && rw_p != MAP_FAILED,
+            "allocate PROT_NONE/PROT_READ/PROT_WRITE seed pages");
+      if (none_p != MAP_FAILED && ro_p != MAP_FAILED && rw_p != MAP_FAILED) {
+        const uint64_t saved_hi = vm::g_guest_hi;
+        vm::g_guest_hi = UINT64_MAX;
+        auto* seed_rw = reinterpret_cast<uint32_t*>(rw_p);
+        *seed_rw = 0xdeadbeefu;
+
+        const uint64_t lock_none[6] = {id, 0, reinterpret_cast<uint64_t>(none_p)};
+        const uint64_t lock_ro[6] = {id, 0, reinterpret_cast<uint64_t>(ro_p)};
+        const uint64_t lock_rw[6] = {id, 0, reinterpret_cast<uint64_t>(seed_rw)};
+        const uint64_t unlock_none[6] = {id, 0, reinterpret_cast<uint64_t>(none_p)};
+        const uint64_t unlock_ro[6] = {id, 0, reinterpret_cast<uint64_t>(ro_p)};
+        const uint64_t unlock_rw[6] = {id, 0, reinterpret_cast<uint64_t>(seed_rw)};
+
+        check(iosurface::trap(2, lock_none) == kBadArg, "lock trap rejects PROT_NONE seed*");
+        check(iosurface::trap(2, lock_ro) == kBadArg, "lock trap rejects PROT_READ seed*");
+        check(iosurface::trap(3, unlock_none) == kBadArg, "unlock trap rejects PROT_NONE seed*");
+        check(iosurface::trap(3, unlock_ro) == kBadArg, "unlock trap rejects PROT_READ seed*");
+        check(iosurface::trap(2, lock_rw) == 0, "lock trap accepts writable seed*");
+        const uint32_t after_lock = *seed_rw;
+        check(after_lock != 0xdeadbeefu, "lock trap writes seed");
+        check(iosurface::trap(3, unlock_rw) == 0 && *seed_rw == after_lock + 1,
+              "unlock trap writes incremented seed");
+
+        vm::g_guest_hi = saved_hi;
+      }
+      if (none_p != MAP_FAILED) munmap(none_p, pg);
+      if (ro_p != MAP_FAILED) munmap(ro_p, pg);
+      if (rw_p != MAP_FAILED) munmap(rw_p, pg);
+      const uint64_t rel[6] = {id};
+      iosurface::trap(5, rel);
+      iosurface::trap(5, rel);
+    }
+    rmdir(path::g_shm_dir);
   }
 
   if (failures) {

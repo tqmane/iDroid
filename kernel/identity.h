@@ -50,10 +50,12 @@ const Identity& get();
 void set_serial_override(const char* serial);
 // Persistent per-device SMBIOS identity (initialized before fork in PID 1).
 const Smbios& smbios();
-// Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
+// Whether the root is a phone's (the firmware iDroid was made for), a watch's, an Apple TV's, or a Mac's.
 bool phone();
 bool duo();
 bool watch();
+bool homeview();
+bool tv();  // tvOS family, including HomeView
 bool mac();
 bool ipad();
 // Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in

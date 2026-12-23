@@ -19,6 +19,8 @@ PREBUILT_TESTS="
   bluetoothtest
   credtest
   deviceidtest
+  displaygeometrytest
+  displayreleasetest
   gpuperftest
   iokittest
   keventdeletetest
@@ -27,7 +29,9 @@ PREBUILT_TESTS="
   pathtest
   proclifecycle
   procsignaltest
+  rcpc2test
   scalertest
+  scalertransfertest
   semtest
   stattest
   threadinfotest
@@ -72,6 +76,7 @@ HOST_TESTS="
   iokittest
   scalertest
   signtest
+  sigpendingtest
   semtest
   codesigntest
   vmforktest
@@ -94,8 +99,10 @@ HOST_TESTS="
   cputopotest
   iosurfacetest
   avcseektest
+  carplaytouchtest
   videosurfacetest
   plainformtest
+  rcpc2test
   panelreadtest
   displaysockettest
   regiontest
@@ -118,6 +125,9 @@ HOST_TESTS="
   displaygatetest
   displayeventstest
   blockpooltest
+  displaygeometrytest
+  displayreleasetest
+  scalertransfertest
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
@@ -127,6 +137,7 @@ HOST_TESTS="
   mmaptailtest
   workqueue_pending
   sandboxtest
+  owncontainertest
   keventactivetest
   fseventsidtest
   vmfixedclaimtest
@@ -218,7 +229,7 @@ if [ -x "$CXX" ]; then
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test socktest       -Wl,--wrap=unlink tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
@@ -242,9 +253,10 @@ if [ -x "$CXX" ]; then
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/sep.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
+  link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
-  link_test sysctltest     tests/host/sysctltest.cpp
+  link_test sysctltest     tests/host/sysctltest.cpp kernel/entry.S
   link_test pkgspawntest   tests/host/pkgspawntest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
@@ -266,8 +278,10 @@ if [ -x "$CXX" ]; then
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test avcseektest     tests/host/avcseektest.cpp
+  link_test carplaytouchtest tests/host/carplaytouchtest.cpp
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
+  link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
@@ -290,15 +304,25 @@ if [ -x "$CXX" ]; then
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test displayeventstest tests/host/displayeventstest.cpp
   link_test blockpooltest tests/host/blockpooltest.cpp
+  # The app's display code, included whole; section GC drops its JNI entry points, and the
+  # release test counts worker starts through a wrapped pthread_create.
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/displaygeometrytest.c -o build/host/displaygeometrytest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=pthread_create \
+    tests/host/displayreleasetest.c -o build/host/displayreleasetest
+  link_test scalertransfertest tests/host/scalertransfertest.cpp "$OBJ/scaler.o"
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
-  link_test dirstatstest   tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test dirstatstest   tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test methodreplytest tests/host/methodreplytest.cpp
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
+  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test keventactivetest tests/host/keventactivetest.cpp
   link_test fseventsidtest tests/host/fseventsidtest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
@@ -332,7 +356,7 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+    -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -420,6 +444,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sigpendingtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/sigpendingtest.cpp -o build/host/sigpendingtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/codesigntest.cpp -o build/host/codesigntest
@@ -432,7 +460,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/sysctltest.cpp -o build/host/sysctltest
+    tests/host/sysctltest.cpp kernel/entry.S -o build/host/sysctltest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -496,6 +524,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/carplaytouchtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/carplaytouchtest.cpp -o build/host/carplaytouchtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -639,14 +671,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/diskimagetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
+    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/diskimagetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/dirstatstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/dirstatstest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
+    tests/host/dirstatstest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/dirstatstest
 fi
@@ -668,6 +700,13 @@ if [ "$TARGET" = local ] && [ ! -x build/host/sandboxtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sandboxtest.cpp -o build/host/sandboxtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/owncontainertest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/owncontainertest.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/owncontainertest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventactivetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -688,20 +727,21 @@ if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
     tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
-if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+build_workqtest() {
   WQOBJ="$OBJ/workq"
   mkdir -p "$WQOBJ"
-  wq_objs=""
   for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
     [ "$src" = kernel/main.cpp ] && continue
     o="$WQOBJ/$(basename "$src").o"
-    wq_objs="$wq_objs $o"
+    set -- "$@" "$o"
     spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
   done
   wait_pool
-  # shellcheck disable=SC2086
-  "${CXX_HOST:-c++}" -static $wq_objs -o build/host/workqtest
+  "${CXX_HOST:-c++}" -static "$@" -o build/host/workqtest
   rm -rf "$WQOBJ"
+}
+if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+  build_workqtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/tsdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \

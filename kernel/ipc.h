@@ -108,6 +108,8 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to IOKit's main port, the same port for every task.
+uint32_t io_main_port();
 // Includes rights queued in messages, not just names in a task's space.
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
@@ -142,6 +144,7 @@ enum : uint32_t {
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -224,6 +227,10 @@ int port_receive_waiters(int task, uint32_t name);
 int port_send_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------
+// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the
+// 68-byte maximum Mach trailer on arm64 (osfmk/mach/message.h).
+inline constexpr uint32_t kMaxSendSize = 48u * 1024 * 1024 - 68;
+
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
 struct MsgArgs {
   uint64_t options;  // mach_msg_option64_t
@@ -232,6 +239,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 

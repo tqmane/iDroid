@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of sysctl.name2oid, kern.grade_cputype, KERN_PROCARGS2, and piece-by-piece
-// sysctl.name / sysctl.oidfmt reply handling (kernel/sysctl_reply.h & bsd_sysctl.cpp).
+// Host test of sysctl.name2oid, kern.grade_cputype, KERN_PROCARGS2, piece-by-piece
+// sysctl.name / sysctl.oidfmt reply handling, and copy_in / copy_out (kernel/sysctl_reply.h & bsd_sysctl.cpp).
 //   scripts/test-host.sh
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,9 +31,29 @@ bool path_of(int32_t, char* out, size_t cap) {
   snprintf(out, cap, "%s", executable);
   return true;
 }
+static char kept_args[1024];
+static size_t kept_len;
+static uint32_t kept_argc;
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len) {
+  if (!path_of(pid, path, path_cap)) return false;
+  const size_t n = kept_len <= cap ? kept_len : 0;
+  memcpy(out, kept_args, n);
+  *len = n;
+  *argc = n ? kept_argc : 0;
+  return true;
+}
+bool start_time_of(int32_t, int64_t*, int32_t*) { return false; }
 }  // namespace idroid::proc
 
-bool idroid::memobj::prepare_write(uint64_t, uint64_t) { return false; }
+// copy_in and copy_out copy in place on a guest's thread only.
+namespace idroid {
+static bool guest_thread = true;
+ThreadHost* self_thread() {
+  alignas(ThreadHost) static uint8_t block[sizeof(ThreadHost)];
+  return guest_thread ? reinterpret_cast<ThreadHost*>(block) : nullptr;
+}
+}  // namespace idroid
 
 namespace {
 
@@ -65,36 +89,44 @@ constexpr uint64_t kNewAddr = 0x30000;
 void check_procargs() {
   using namespace idroid;
   using trap::kern_procargs2;
-  // Let the real process_vm_readv/writev copy these test buffers, rather than
+  // Let the real copy_in/copy_out copy these test buffers, rather than
   // reserving a guest address range in this standalone host test.
   const uint64_t old_hi = vm::g_guest_hi;
   vm::g_guest_hi = UINT64_MAX;
-  char expected[4 + path::kMax * 2 + 1], out[sizeof expected + 16];
+  char expected[4 + path::kMax + 8 + path::kMax + 1], out[sizeof expected + 16];
   auto query = [&](int pid, uint64_t cap) {
     return kern_procargs2(pid, reinterpret_cast<uint64_t>(out), reinterpret_cast<uint64_t>(&cap), 0);
   };
-  for (size_t length : {size_t{0}, size_t{1}, size_t{63}, size_t{511}, path::kMax - 1}) {
-    memset(proc::executable, 'x', length);
-    proc::executable[length] = 0;
-    memset(expected, 0, sizeof expected);
-    const int32_t argc = 1;
-    memcpy(expected, &argc, sizeof argc);
-    const size_t len = length + 1, need = 4 + 2 * len + 1;
-    memcpy(expected + 4, proc::executable, len);
-    memcpy(expected + 4 + len, proc::executable, len);
-    uint64_t size = 0;
-    auto r = kern_procargs2(42, 0, reinterpret_cast<uint64_t>(&size), 0);
-    check(!r.err && size == need, "procargs exact size probe");
-    for (size_t cap : {size_t{5}, need - 1, need, need + 16}) {
-      memset(out, 0xa5, sizeof out);
-      size = cap;
-      r = kern_procargs2(42, reinterpret_cast<uint64_t>(out), reinterpret_cast<uint64_t>(&size), 0);
-      size_t copied = cap < need ? cap : need;
-      bool tail_unchanged = true;
-      for (size_t i = copied; i < sizeof out; ++i)
-        if (static_cast<unsigned char>(out[i]) != 0xa5) tail_unchanged = false;
-      check(!r.err && size == copied && !memcmp(out, expected, copied) && tail_unchanged,
-            "procargs exact bytes, truncation and untouched tail");
+  static const char kArgs[] = "prog\0-f\0two words";  // three arguments, each NUL-ended
+  for (int with_args = 0; with_args < 2; ++with_args) {
+    for (size_t length : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{63}, size_t{511}, path::kMax - 1}) {
+      memset(proc::executable, 'x', length);
+      proc::executable[length] = 0;
+      proc::kept_len = with_args ? sizeof kArgs : 0;
+      proc::kept_argc = with_args ? 3 : 0;
+      memcpy(proc::kept_args, kArgs, sizeof kArgs);
+      memset(expected, 0, sizeof expected);
+      const int32_t argc = with_args ? 3 : 1;
+      memcpy(expected, &argc, sizeof argc);
+      const size_t len = length + 1, at = 4 + ((len + 7) & ~size_t{7});
+      memcpy(expected + 4, proc::executable, len);
+      const size_t args = with_args ? sizeof kArgs : len;
+      memcpy(expected + at, with_args ? kArgs : proc::executable, args);
+      const size_t need = at + args + 1;
+      uint64_t size = 0;
+      auto r = kern_procargs2(42, 0, reinterpret_cast<uint64_t>(&size), 0);
+      check(!r.err && size == need, "procargs exact size probe");
+      for (size_t cap : {size_t{5}, need - 1, need, need + 16}) {
+        memset(out, 0xa5, sizeof out);
+        size = cap;
+        r = kern_procargs2(42, reinterpret_cast<uint64_t>(out), reinterpret_cast<uint64_t>(&size), 0);
+        size_t copied = cap < need ? cap : need;
+        bool tail_unchanged = true;
+        for (size_t i = copied; i < sizeof out; ++i)
+          if (static_cast<unsigned char>(out[i]) != 0xa5) tail_unchanged = false;
+        check(!r.err && size == copied && !memcmp(out, expected, copied) && tail_unchanged,
+              "procargs exact bytes, truncation and untouched tail");
+      }
     }
   }
   for (uint64_t cap : {uint64_t{0}, uint64_t{4}, uint64_t{1048581}})
@@ -179,7 +211,126 @@ void check_name_and_format() {
   }
 }
 
+// Hold the guest counter at 1.75 seconds to exercise subsecond subtraction.
+uint64_t idroid::commpage::absolute_time() { return kFrequency * 7 / 4; }
+
+static int64_t wall_us() {
+  timespec ts{};
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+static void test_boot_time() {
+  using namespace idroid::trap;
+  const int64_t before = wall_us();
+  init_boot_session();
+  const int64_t after = wall_us();
+  const auto boot = g_boottime;
+  const int64_t wall = boot.sec * 1000000 + boot.usec + 1750000;
+  check(boot.usec >= 0 && boot.usec < 1000000 && before <= wall && wall <= after,
+        "kern.boottime plus guest uptime matches wall time at boot");
+  init_boot_session();
+  check(boot.sec == g_boottime.sec && boot.usec == g_boottime.usec,
+        "boot session initialization preserves the original timestamp");
+}
+
+// As kernel/signals.cpp: what the guest's own access would have had made ready is made ready
+// (here one page, once), and any other fault in the copy ends it.
+static uint8_t* g_late_page;
+static void fault_handler(int sig, siginfo_t* si, void* ctx) {
+  auto* uc = static_cast<ucontext_t*>(ctx);
+  const uint64_t pc = uc->uc_mcontext.pc;
+  const auto addr = reinterpret_cast<uint64_t>(si->si_addr), late = reinterpret_cast<uint64_t>(g_late_page);
+  if (late && addr >= late && addr < late + static_cast<uint64_t>(getpagesize())) {
+    mprotect(g_late_page, static_cast<size_t>(getpagesize()), PROT_READ | PROT_WRITE);
+    g_late_page = nullptr;
+    return;
+  }
+  if (pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
+    return;
+  }
+  signal(sig, SIG_DFL);
+}
+
+static void check_guest_copy() {
+  using namespace idroid;
+  const uint64_t old_hi = vm::g_guest_hi;
+  vm::g_guest_hi = UINT64_MAX;
+  const auto page = static_cast<size_t>(getpagesize());
+  // One page that can be written, one that can only be read, one that is not there.
+  auto* mem = static_cast<uint8_t*>(
+      mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  uint8_t local[80], back[80];
+  for (size_t i = 0; i < sizeof local; ++i) local[i] = static_cast<uint8_t>(i * 7 + 1);
+  bool exact = true;
+  for (size_t at = 0; at < 9; ++at) {
+    for (size_t n = 0; n <= 64; ++n) {
+      memset(mem, 0xa5, 128);
+      memset(back, 0xa5, sizeof back);
+      const auto guest = reinterpret_cast<uint64_t>(mem + 8 + at);
+      exact &= trap::copy_out(guest, local, n) && !memcmp(mem + 8 + at, local, n) && mem[7 + at] == 0xa5 &&
+               mem[8 + at + n] == 0xa5;
+      exact &= trap::copy_in(back + 1, guest, n) && !memcmp(back + 1, local, n) && back[0] == 0xa5 &&
+               back[1 + n] == 0xa5;
+    }
+  }
+  check(exact, "copy_in and copy_out move exactly the bytes asked for");
+
+  memset(mem + page, 0x5a, page);
+  mprotect(mem + page, page, PROT_READ);
+  mprotect(mem + 2 * page, page, PROT_NONE);
+  bool refused = true;
+  for (size_t n = 1; n <= 40; ++n) {
+    for (size_t inside = 0; inside < n; ++inside) {
+      const auto ro = reinterpret_cast<uint64_t>(mem + page - inside);
+      const auto none = reinterpret_cast<uint64_t>(mem + 2 * page - inside);
+      refused &= !trap::copy_out(ro, local, n) && !trap::copy_in(back, none, n);
+      refused &= trap::copy_in(back, ro, n);
+    }
+  }
+  check(refused, "a copy that reaches a page it may not touch fails");
+  check(mem[page] == 0x5a && mem[2 * page - 1] == 0x5a, "a read-only page keeps its bytes");
+
+  // The page is made ready by the fault, as a cross-task mapping not touched yet is.
+  const auto edge = reinterpret_cast<uint64_t>(mem + 2 * page - 5);
+  mprotect(mem + page, page, PROT_READ | PROT_WRITE);
+  g_late_page = mem + 2 * page;
+  check(trap::copy_out(edge, local, 21) && !g_late_page && !memcmp(mem + 2 * page - 5, local, 21),
+        "copy_out goes on where the fault handler makes the page ready");
+  mprotect(mem + 2 * page, page, PROT_NONE);
+  g_late_page = mem + 2 * page;
+  check(trap::copy_in(back, edge, 21) && !g_late_page && !memcmp(back, local, 21),
+        "copy_in goes on where the fault handler makes the page ready");
+
+  // ikernel's own threads have no signal stack to take a fault on: none may be raised.
+  guest_thread = false;
+  mprotect(mem + 2 * page, page, PROT_NONE);
+  g_late_page = mem + 2 * page;
+  memset(back, 0, sizeof back);
+  check(trap::copy_out(edge, local, 5) && trap::copy_in(back, edge, 5) && !memcmp(back, local, 5) &&
+            !trap::copy_out(edge, local, 21) && !trap::copy_in(back, edge, 21) && g_late_page,
+        "a thread without a guest copies, or fails, without a fault");
+  g_late_page = nullptr;
+  guest_thread = true;
+
+  vm::g_guest_hi = reinterpret_cast<uint64_t>(mem) + 16;
+  check(!trap::copy_in(back, reinterpret_cast<uint64_t>(mem) + 9, 8) &&
+            !trap::copy_out(reinterpret_cast<uint64_t>(mem) + 9, local, 8) &&
+            !trap::copy_in(back, vm::kGuestLo - 1, 1),
+        "a range past the guest's is refused");
+  munmap(mem, 3 * page);
+  vm::g_guest_hi = old_hi;
+}
+
 int main() {
+  struct sigaction sa{};
+  sa.sa_sigaction = fault_handler;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &sa, nullptr);
+  sigaction(SIGBUS, &sa, nullptr);
+  test_boot_time();
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {
       if (m->fail_copy_in) return false;
@@ -306,6 +457,7 @@ int main() {
           "handle_grade_cputype size probe without newp writes 4");
   }
 
+  check_guest_copy();
   check_procargs();
   check_name_and_format();
   if (failures) return 1;

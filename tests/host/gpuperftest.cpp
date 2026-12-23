@@ -3,6 +3,7 @@
 // Host test of the CPU placement's reading of the CPU's clusters, and of which threads it places,
 // how often it looks, and what it does with a refusal.
 //   scripts/test-host.sh
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -544,13 +545,18 @@ void test_frame_thread_names() {
   check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link"),
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
-                           "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
-                           "rvg-helper", "rvg-helper\n", "ImageReader-117", "mali-event-hand"}) {
+                           "rvg-views-0", "rvg-views-12\n", "rvg-into-pages-", "rvg-into-pages-\n",
+                           "reims-vgpu.rt-h", "reims-vgpu.rt-h\n", "reims-vgpu.page",
+                           "reims-vgpu.page\n", "rvg-lane-0", "rvg-queue-0", "rvg-lane",
+                           "rvg-queue\n", "rvg-helper", "rvg-helper\n", "ImageReader-117",
+                           "mali-event-hand"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
-  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",
-                           "rvg-queuer", "rvg-helpers"}) {
+  for (const char* comm : {"rvg-compile-0", "rvg-views-", "rvg-views-age", "rvg-views-let-g",
+                           "rvg-views-0x", "rvg-into-pages", "rvg-shape-age", "rvg-event-waits",
+                           "rvg-queuer", "rvg-helpers", "reims-vgpu.rt-", "reims-vgpu.pag",
+                           "reims-vgpu.pres"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
@@ -1272,6 +1278,445 @@ void test_compile_thread_refusal() {
         "once background nice succeeds it is recorded and not retried again");
 }
 
+void test_process_allowed_union() {
+  // Single-thread affinity pins on the thread-group leader ({7}) or inherited launch masks ({4-7})
+  // must not hide CPUs still allowed to other threads in the process (#3672).
+  const std::vector<int> all8 = {0, 1, 2, 3, 4, 5, 6, 7};
+  check(joined(gpu_process_allowed({{7}, {4, 5, 6, 7}, all8}, all8)) == "0,1,2,3,4,5,6,7",
+        "union across process threads ignores a 1-CPU main-thread pin");
+  check(joined(gpu_process_allowed({{4, 5, 6, 7}, all8}, all8)) == "0,1,2,3,4,5,6,7",
+        "union across process threads ignores a 4-CPU pin on the thread-group leader");
+  check(joined(gpu_process_allowed({{7}, all8}, {0, 1, 2, 3, 4, 5, 6})) == "0,1,2,3,4,5,6",
+        "offline prime core is still removed by online intersection");
+  // Real Android background cpuset clamps every thread in the process to {0-3}.
+  check(joined(gpu_process_allowed({{0, 1}, {0, 1, 2, 3}, {2, 3}}, all8)) == "0,1,2,3",
+        "process-wide background cpuset narrowing is preserved");
+  check(joined(gpu_process_allowed({}, {0, 1, 2})) == "0,1,2",
+        "empty thread mask list falls back to online CPUs");
+  check(joined(gpu_process_allowed({{3, 1}, {1, 0}}, {})) == "0,1,3",
+        "empty online list returns sorted deduplicated thread union");
+
+  // MT6899-style topology (4x 2.2 GHz + 3x 3.25 GHz + 1x 3.4 GHz): toggling the thread-group
+  // leader's per-thread affinity between 0-7, 7, and 4-7 must not trigger false "1 of 1 CPUs"
+  // drops or squeeze frame threads onto a single core.
+  Fake fake;
+  g = &fake;
+  fake.policies = {{2200000, {0, 1, 2, 3}}, {3250000, {4, 5, 6}}, {3400000, {7}}};
+  fake.threads = {{100, "libgpuhost.so"}, {101, "gpu-service"}, {102, "m2v-submit"},
+                  {103, "rvg-compile-0"}};
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(50));
+
+  std::vector<int> main_mask = all8;
+  std::vector<int> worker_mask = all8;
+  fake.allowed = gpu_process_allowed({main_mask, {4, 5, 6, 7}, worker_mask}, all8);
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "MT6899 starts pinned to 4-7");
+  check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6,7",
+        "frame threads pinned to 4-7");
+  const size_t pins_after_init = fake.pins.size();
+
+  for (const std::vector<int>& leader_pin :
+       std::vector<std::vector<int>>{{7}, {4, 5, 6, 7}, {7}, all8, {7}}) {
+    main_mask = leader_pin;
+    fake.allowed = gpu_process_allowed({main_mask, fake.affinities[101], worker_mask}, all8);
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+  }
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "thread-group leader single-core pins keep MT6899 P-core placement stable");
+  check(logged("1 of 1 CPUs") == 0, "no false 1-CPU placement drop logged");
+  check(fake.pins.size() == pins_after_init,
+        "frame threads are neither squeezed onto 1 core nor repinned during leader pins");
+
+  // Moving the entire process to a background cpuset clamps all threads and disables P-core pin.
+  main_mask = {0, 1, 2, 3};
+  worker_mask = {0, 1, 2, 3};
+  fake.affinities[101] = {0, 1, 2, 3};
+  fake.affinities[102] = {0, 1, 2, 3};
+  fake.allowed = gpu_process_allowed({main_mask, fake.affinities[101], worker_mask}, all8);
+  fake.now += std::chrono::milliseconds(100);
+  perf.apply_placement();
+  check(!perf.has_p_cores(), "process-wide background cpuset still disables P-core pinning");
+}
+
+void test_self_allowed_ignores_main_thread_pin() {
+  cpu_set_t orig_mask;
+  CPU_ZERO(&orig_mask);
+  if (sched_getaffinity(0, sizeof orig_mask, &orig_mask) != 0) return;
+
+  const std::vector<int> initial = GpuPerf::self_allowed();
+  if (initial.size() < 2) return;
+
+  // Keep a sibling thread alive with the process's original affinity mask while pinning only
+  // this thread (the thread-group leader) to one CPU.
+  std::mutex m;
+  std::condition_variable cv;
+  bool ready = false, stop = false;
+  std::thread sibling([&] {
+    std::unique_lock<std::mutex> lk(m);
+    ready = true;
+    cv.notify_one();
+    cv.wait(lk, [&] { return stop; });
+  });
+  {
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [&] { return ready; });
+  }
+
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(initial[0], &one);
+  const bool pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+  std::vector<int> status_cpus;
+  std::vector<int> process_cpus;
+  if (pinned) {
+    if (FILE* f = fopen("/proc/self/status", "r")) {
+      char line[512];
+      while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "Cpus_allowed_list:", 18) != 0) continue;
+        status_cpus = gpu_parse_cpulist(line + 18);
+        break;
+      }
+      fclose(f);
+    }
+    process_cpus = GpuPerf::self_allowed();
+    sched_setaffinity(0, sizeof orig_mask, &orig_mask);
+  }
+  {
+    std::lock_guard<std::mutex> lk(m);
+    stop = true;
+  }
+  cv.notify_one();
+  sibling.join();
+
+  if (pinned) {
+    check(status_cpus.size() == 1 && status_cpus[0] == initial[0],
+          "/proc/self/status narrows to 1 CPU when only the main thread is pinned");
+    check(process_cpus == initial,
+          "GpuPerf::self_allowed() retains full process CPUs while main thread is pinned to 1 CPU");
+  }
+}
+
+void test_restricted_cpuset_burst_caches_allowed() {
+  struct ProbeFake {
+    std::vector<GpuPolicy> policies;
+    std::vector<int> online;
+    std::vector<int32_t> tids;
+    std::vector<int> status_cpus;
+    std::vector<GpuPerf::Thread> threads;
+    std::unordered_map<int32_t, std::vector<int>> affinities;
+    std::chrono::steady_clock::time_point now{};
+    int task_scans = 0;
+    int tids_visited = 0;
+    int get_cpu_calls = 0;
+    int thread_scans = 0;
+    std::vector<std::string> log;
+  };
+  static ProbeFake* pf = nullptr;
+
+  ProbeFake fake;
+  pf = &fake;
+  // MT6899 layout (4x 2.2 GHz + 3x 3.0 GHz + 1x 3.25 GHz) with all 8 CPUs online,
+  // but Android foreground cpuset excludes prime core 7 (0-6 allowed) so union != online.
+  fake.policies = {{2200000, {0, 1, 2, 3}}, {3000000, {4, 5, 6}}, {3250000, {7}}};
+  fake.online = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int> fg = {0, 1, 2, 3, 4, 5, 6};
+  fake.threads = {{100, "reims-vgpu.wind"}, {101, "gpu-service"}};
+  fake.tids.push_back(100);
+  fake.tids.push_back(101);
+  fake.affinities[100] = fg;
+  fake.affinities[101] = fg;
+  // 62 additional unpinned threads so a full scan would read 64 affinities per call.
+  for (int32_t tid = 200; tid < 262; ++tid) {
+    fake.tids.push_back(tid);
+    fake.affinities[tid] = fg;
+  }
+
+  GpuPerf::Seams seams;
+  seams.policies = []() { return pf->policies; };
+  seams.online_cpus = []() { return pf->online; };
+  seams.for_each_task_tid = [](bool (*visit)(int32_t tid, void* ctx), void* ctx) {
+    ++pf->task_scans;
+    for (int32_t tid : pf->tids) {
+      ++pf->tids_visited;
+      if (!visit(tid, ctx)) break;
+    }
+  };
+  seams.status_cpus = []() { return pf->status_cpus; };
+  seams.threads = []() {
+    ++pf->thread_scans;
+    return pf->threads;
+  };
+  seams.set_nice = [](int32_t, int) { return 0; };
+  seams.set_cpus = [](int32_t tid, const std::vector<int>& cpus) {
+    pf->affinities[tid] = cpus;
+    return 0;
+  };
+  seams.get_cpus = [](int32_t tid, std::vector<int>* cpus) {
+    ++pf->get_cpu_calls;
+    auto it = pf->affinities.find(tid);
+    if (it == pf->affinities.end()) return -1;
+    *cpus = it->second;
+    return 0;
+  };
+  seams.now = []() { return pf->now; };
+  struct LogSink {
+    static void say(const char* fmt, ...) {
+      char line[512];
+      va_list ap;
+      va_start(ap, fmt);
+      vsnprintf(line, sizeof line, fmt, ap);
+      va_end(ap);
+      pf->log.push_back(line);
+    }
+  };
+
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+  GpuPerf perf(&LogSink::say, seams);
+  perf.init();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "MT6899 restricted 0-6 cpuset plans P cores 4-6 via task_tids/get_cpus");
+  check(fake.task_scans == 1, "init() performs one full task_tids scan");
+
+  perf.apply_placement();
+  check(fake.task_scans == 2 && fake.thread_scans == 1,
+        "initial apply_placement() refreshes allowed CPUs and pins frame threads");
+  // Frame thread 100 was pinned to 4-6 during apply_placement(); trigger one cooldown call
+  // so if 100 was the initial witness, the cache self-heals onto an unpinned worker (200).
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+
+  const int scans_before_burst = fake.task_scans;
+  const int get_cpus_before_burst = fake.get_cpu_calls;
+  const int thread_scans_before_burst = fake.thread_scans;
+
+  // Simulate a burst of 20 QueueCreate apply_placement() calls and 10 new client place_thread()
+  // connections inside the 500 ms cooldown while cpuset 0-6 stays stable.
+  for (int i = 0; i < 20; ++i) {
+    fake.now += std::chrono::milliseconds(10);
+    perf.apply_placement();
+  }
+  for (int32_t i = 0; i < 10; ++i) {
+    const int32_t tid = 300 + i;
+    fake.tids.push_back(tid);
+    fake.affinities[tid] = fg;
+    fake.now += std::chrono::milliseconds(10);
+    check(perf.place_thread(tid, "gpu-client-" + std::to_string(i)),
+          "place_thread() succeeds during restricted-cpuset burst");
+  }
+  check(fake.task_scans == scans_before_burst,
+        "QueueCreate and place_thread bursts do not re-enumerate /proc/self/task on stable 0-6 cpuset");
+  check(fake.thread_scans == thread_scans_before_burst,
+        "apply_placement() cooldown still suppresses full thread scans during burst");
+  // 20 apply_placement calls (1 witness check each) + 10 place_thread calls (1 witness check each).
+  check(fake.get_cpu_calls - get_cpus_before_burst == 30,
+        "30-call restricted-cpuset burst performs only O(1) witness affinity checks");
+
+  // Single-thread PowerHAL pin on witness 200 triggers one fallback scan, picks sibling 201,
+  // and keeps 4-6 placement stable with zero false drops.
+  fake.affinities[200] = {6};
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(fake.task_scans == scans_before_burst + 1,
+        "single-thread pin on witness falls back to one full scan");
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "single-thread pin on witness keeps P-core placement intact");
+  const int scans_after_pin = fake.task_scans;
+  for (int i = 0; i < 5; ++i) {
+    fake.now += std::chrono::milliseconds(10);
+    perf.apply_placement();
+  }
+  check(fake.task_scans == scans_after_pin,
+        "subsequent burst calls stay cached on the replacement unpinned witness");
+
+  // Witness exit (ESRCH) falls back cleanly and re-stabilizes on a live witness.
+  fake.affinities.erase(201);
+  fake.tids.erase(std::remove(fake.tids.begin(), fake.tids.end(), 201), fake.tids.end());
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(fake.task_scans == scans_after_pin + 1 && perf.has_p_cores(),
+        "exited witness falls back to one full scan and keeps placement stable");
+
+  // Process-wide narrowing to background cpuset 0-3 inside cooldown is detected immediately.
+  const std::vector<int> bg = {0, 1, 2, 3};
+  for (auto& kv : fake.affinities) kv.second = bg;
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(!perf.has_p_cores(),
+        "process-wide background cpuset 0-3 is detected immediately inside cooldown");
+
+  // Foreground resume back to 0-6 inside cooldown updates unpinned witnesses and re-pins immediately.
+  for (auto& kv : fake.affinities) kv.second = fg;
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "foreground cpuset resume 0-6 is detected immediately inside cooldown");
+
+  // Online CPU change inside cooldown invalidates the cache immediately.
+  const int scans_before_online = fake.task_scans;
+  fake.online = {0, 1, 2, 3, 4, 5, 6};
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(fake.task_scans == scans_before_online + 1,
+        "online CPU mask change invalidates cached allowed CPUs inside cooldown");
+
+  // When the 500 ms cooldown expires, the eligible scan refreshes the full union even if the
+  // cached witness mask stayed at 0-6 (picking up another thread widened to 0-7).
+  fake.online = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  const int scans_before_expiry = fake.task_scans;
+  fake.affinities[260] = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.task_scans == scans_before_expiry + 1,
+        "eligible scan after 500 ms cooldown refreshes the full allowed union");
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "cooldown-expiry refresh picks up widened 0-7 cpuset");
+
+  // Fallback to status_cpus when for_each_task_tid yields no threads does not cache empty witnesses.
+  fake.tids.clear();
+  fake.affinities.clear();
+  fake.status_cpus = {0, 1, 2, 3, 4, 5, 6};
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "empty task enumeration falls back to status_cpus");
+  fake.status_cpus = {0, 1, 2, 3};
+  fake.now += std::chrono::milliseconds(10);
+  perf.apply_placement();
+  check(!perf.has_p_cores(),
+        "status_cpus fallback does not cache stale allowed CPUs without live witnesses");
+
+  // Unrestricted cpuset: when the very first enumerated thread already covers all online CPUs,
+  // incremental enumeration stops immediately without visiting the remaining 63 threads.
+  fake.tids.clear();
+  fake.affinities.clear();
+  fake.online = {0, 1, 2, 3, 4, 5, 6, 7};
+  for (int32_t tid = 400; tid < 464; ++tid) {
+    fake.tids.push_back(tid);
+    fake.affinities[tid] = fake.online;
+  }
+  const int visited_before_unrestricted = fake.tids_visited;
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.tids_visited - visited_before_unrestricted == 1,
+        "unrestricted first thread stops incremental task enumeration immediately");
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "unrestricted early exit still plans all four MT6899 P cores");
+}
+
+void test_live_default_seams_placement() {
+  cpu_set_t orig_mask;
+  CPU_ZERO(&orig_mask);
+  if (sched_getaffinity(0, sizeof orig_mask, &orig_mask) != 0) return;
+
+  const std::vector<int> initial = GpuPerf::self_allowed();
+  if (initial.size() < 2) return;
+
+  std::mutex m;
+  std::condition_variable cv;
+  bool ready = false, stop = false;
+  std::thread sibling([&] {
+    std::unique_lock<std::mutex> lk(m);
+    ready = true;
+    cv.notify_one();
+    cv.wait(lk, [&] { return stop; });
+  });
+  {
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [&] { return ready; });
+  }
+
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(initial[0], &one);
+  const bool pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+
+  struct QuietSink {
+    static void say(const char*, ...) {}
+  };
+  GpuPerf perf(&QuietSink::say);
+  perf.init();
+  const std::vector<int> after_init = perf.allowed_cpus();
+  perf.apply_placement();
+  // Calling apply_placement() repeatedly inside the 500 ms cooldown exercises the live witness
+  // cache with real /sys/devices/system/cpu/online, /proc/self/task, tgkill and sched_getaffinity.
+  for (int i = 0; i < 5; ++i) perf.apply_placement();
+  const std::vector<int> after_burst = perf.allowed_cpus();
+
+  if (pinned) sched_setaffinity(0, sizeof orig_mask, &orig_mask);
+  {
+    std::lock_guard<std::mutex> lk(m);
+    stop = true;
+  }
+  cv.notify_one();
+  sibling.join();
+
+  if (pinned) {
+    check(after_init == initial,
+          "live GpuPerf default seams retain full process CPUs while main thread is pinned to 1 CPU");
+    check(after_burst == initial,
+          "live GpuPerf witness cache keeps full process CPUs across cooldown burst under leader pin");
+  } else {
+    check(!after_burst.empty(), "live GpuPerf default seams complete init and cooldown burst cleanly");
+  }
+}
+
+void test_mt6899_no_import_worker_placement() {
+  Fake fake;
+  g = &fake;
+  // MT6899 (Dimensity 8400-Ultra): 4x 2.2 GHz E (0-3) + 3x 3.0 GHz P (4-6) + 1x 3.25 GHz P (7),
+  // starting under Android's restricted 0-6 foreground cpuset, then widening to 0-7.
+  fake.policies = {{2200000, {0, 1, 2, 3}}, {3000000, {4, 5, 6}}, {3250000, {7}}};
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+  fake.threads = {
+      {101, "reims-vgpu.rt-h"},
+      {102, "rvg-into-pages-"},
+      {103, "reims-vgpu.page"},
+      {104, "rvg-views-0"},
+      {105, "rvg-views-age"},
+      {106, "rvg-views-let-g"},
+      {107, "reims-vgpu.pres"},
+      {108, "rvg-compile-0"},
+  };
+  for (const auto& t : fake.threads) fake.affinities[t.tid] = fake.allowed;
+
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(1));
+  perf.apply_placement();
+
+  auto nice_of = [&](int32_t tid) -> int {
+    int last = 0;
+    for (const auto& [id, val] : fake.nices)
+      if (id == tid) last = val;
+    return last;
+  };
+  for (int32_t tid : {101, 102, 103, 104}) {
+    check(nice_of(tid) == -8 && joined(fake.affinities[tid]) == "4,5,6",
+          "MT6899 restricted 0-6 cpuset boosts and pins completion-handoff, staged-copy, and views workers onto 4-6");
+  }
+  for (int32_t tid : {105, 106, 107}) {
+    check(nice_of(tid) == 0 && joined(fake.affinities[tid]) == "0,1,2,3,4,5,6",
+          "background views-age, views-let-go, and reims-vgpu.pres stay unboosted and unpinned");
+  }
+  check(nice_of(108) == GpuPerf::kCompileNice && joined(fake.affinities[108]) == "0,1,2,3,4,5,6",
+        "rvg-compile-0 stays at nice +4 without P-core pin");
+
+  // Widening to 0-7 repairs affinity on all four workers onto 4-7.
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::seconds(1);
+  perf.apply_placement();
+  for (int32_t tid : {101, 102, 103, 104}) {
+    check(joined(fake.affinities[tid]) == "4,5,6,7",
+          "MT6899 full 0-7 cpuset repairs completion-handoff, staged-copy, and views workers onto 4-7");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1301,6 +1746,11 @@ int main() {
   test_managed_affinity_recycled_tids_and_client_rename();
   test_compile_thread_deprioritized();
   test_compile_thread_refusal();
+  test_process_allowed_union();
+  test_self_allowed_ignores_main_thread_pin();
+  test_restricted_cpuset_burst_caches_allowed();
+  test_live_default_seams_placement();
+  test_mt6899_no_import_worker_placement();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

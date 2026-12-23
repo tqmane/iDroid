@@ -26,7 +26,8 @@ the two Android streams and reopen the first available lens.
 
 ## Hardware AVC recording
 
-For H.264 camera recordings the ISP registers a local VideoToolbox encoder.
+For H.264 camera recordings the ISP registers a local VideoToolbox encoder (`encoder.m`, which
+[screen mirroring](../airplay/README.md) uses as well, for HEVC).
 It opens camera socket mode 8 through `/dev/idroid-camera-encoder`. Android
 selects a hardware AVC encoder on API 29 or later by its advertised format,
 dimensions and NV12 support. A black test frame must produce output without
@@ -47,6 +48,17 @@ frames and the final drain. Pausing the activity keeps the session open.
 Closing the camera link disconnects all encoder sessions.
 
 Run `python3 spikes/camera/test-encoder.py --package dev.idroid.panel` with
-the app in front to test two hardware sessions, keyframes and chroma order
-without opening either lens. The first session pauses for longer than the
+the app in front to test two hardware sessions of each codec, keyframes and chroma order
+without opening either lens, and the bit rate of the HEVC one. The first session pauses for longer than the
 socket handshake timeout before sending the final frame.
+
+## Video zoom
+
+On D27, CameraUI assumes a combined rear camera and reapplies a 2×
+conversion when rebuilding the capture graph. CameraZoom.m loads only
+in the system Camera app and uses a 1× conversion for the separate wide
+stream published by fwprep.
+
+With the phone stationary, switch Video from 720p to 4K and back at
+30 fps. Check both the framing and the zoom label at 1×, then repeat
+at a manually selected zoom. Changing frame rate should also preserve zoom.

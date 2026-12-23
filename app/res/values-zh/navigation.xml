@@ -25,4 +25,7 @@
     <string name="nav_keyboard_toggle">切换实体/屏幕键盘</string>
     <string name="nav_keyboard_software">已切换为屏幕键盘</string>
     <string name="nav_keyboard_hardware">已切换为实体键盘</string>
+    <string name="nav_pin">固定屏幕（阻止安卓手势）</string>
+    <string name="nav_unpin">取消固定屏幕</string>
+    <string name="nav_pin_unavailable">请先在安卓的安全设置中开启“固定应用”</string>
 </resources>

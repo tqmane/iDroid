@@ -6,7 +6,7 @@ How to build iDroid from source, package the Android APK, deploy from a computer
 ## Build requirements
 
 - **macOS with Xcode:** the iOS SDK builds the components that run inside iOS
-  (`guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/installer`, `guest/location`, `guest/maps`, `guest/panel`, `guest/share`, `tests/guest`, and the Metal bundle).
+  (`guest/airplay`, `guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/gamepad`, `guest/installer`, `guest/location`, `guest/maps`, `guest/panel`, `guest/share`, `tests/guest`, and the Metal bundle).
 - **Android SDK & NDK:** Android SDK (platform 37, build-tools) and NDK 29.
 - **Build tools:** CMake, Ninja, a JDK, Go (see `tools/fwprep/go.mod`), and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`).
@@ -25,6 +25,20 @@ Environment variables used by the scripts:
 | `ANDROID_NDK` | Path to Android NDK 29 |
 | `ANDROID_SERIAL` | Target `adb` device serial (default: `emulator-5554`) |
 
+## Checking out on Windows
+
+The repository carries a `.gitattributes` that keeps shell scripts, Python scripts, patches
+(`gpu/patches/`) and the ABI test records in LF, so a Windows checkout with the default
+`core.autocrlf=true` does not put a CR in a shebang line or a patch hunk.
+
+A clone made before that file existed may still have CRLF in those files, and
+`git add --renormalize .` does not fix that: it only re-applies the conversion to the index and
+leaves the working-tree files as they are. After pulling the attributes, save any local work,
+then make a fresh clone or add a new worktree (`git worktree add --detach ../idroid-lf HEAD`,
+which works even when the branch is already checked out), and check with `git ls-files --eol`
+that the covered files show `w/lf`. No configuration change or
+normalization commit is needed.
+
 ## Building the APK
 
 Build each component and pack the APK:
@@ -32,7 +46,9 @@ Build each component and pack the APK:
 ```sh
 scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
+scripts/build-airplay.sh    # AirPlay HEVC + CarPlay ftvc encoder -> build/guest-airplay
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
+scripts/build-gamepad.sh    # controller feedback      -> build/guest-gamepad
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
 scripts/build-installer.sh  # IPA installer, Maps/share/sensors and Mac input agent -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
@@ -51,6 +67,7 @@ scripts/gpu-sources.sh      # clones & patches the pinned GPU sources under work
 scripts/build-gpu.sh        # builds library, Metal bundle, and gpu-host -> build/gpu/
 scripts/build.sh
 scripts/build-audio.sh
+scripts/build-gamepad.sh
 scripts/build-dns.sh
 scripts/build-installer.sh
 scripts/build-apk.sh
@@ -120,6 +137,7 @@ macOS ([`ipsw`](https://github.com/blacktop/ipsw) works too):
 build/host/fwprep ls IMAGE.aea [PATH]
 build/host/fwprep extract IMAGE.aea DEST [PATH]
 build/host/fwprep decrypt IMAGE.aea OUT
+build/host/fwprep ota OTA.aea DEST [DEVICETREE]   # the System volume of a full OTA update
 ```
 
 For a Mac download, **Settings → Apps and files → Extract apps from a DMG**

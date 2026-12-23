@@ -142,19 +142,47 @@ int to_host_prot(uint32_t p) {
   return r;
 }
 
+static bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
+  auto* dst = static_cast<uint8_t*>(buf);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
+  struct stat cache_st;
+  if (fstat(fd, &cache_st) != 0 || cache_st.st_size < 0) {
+    int e = errno;
+    close(fd);
+    fatal("fstat %s: %s", host_path, strerror(e));
+  }
+  const uint64_t cache_size = static_cast<uint64_t>(cache_st.st_size);
   uint8_t hdr[0x200];
-  if (pread(fd, hdr, sizeof hdr, 0) != sizeof hdr || memcmp(hdr, "dyld_v1", 7) != 0) {
+  if (cache_size < sizeof hdr || !pread_all(fd, hdr, sizeof hdr, 0) ||
+      memcmp(hdr, "dyld_v1", 7) != 0) {
     close(fd);
     return;
   }
   int wr_file_idx = -1;
   uint32_t moff = rd<uint32_t>(hdr + 0x10), mcount = rd<uint32_t>(hdr + 0x14);
+  if (uint64_t{moff} > cache_size || uint64_t{mcount} > (cache_size - moff) / 32) {
+    close(fd);
+    fatal("corrupt mapping table in %s", host_path);
+  }
   for (uint32_t i = 0; i < mcount; ++i) {
     uint8_t m[32];
-    if (pread(fd, m, sizeof m, moff + i * 32) != sizeof m) fatal("short read %s", host_path);
+    const uint64_t entry_off = uint64_t{moff} + uint64_t{i} * 32;
+    if (!pread_all(fd, m, sizeof m, entry_off)) fatal("short read %s", host_path);
     CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
                     rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
@@ -975,7 +1003,8 @@ const char* shared_cache_dir() {
   for (const char* d : kDirs) {
     for (const char* name : {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"}) {
       char guest[path::kMax], host[path::kMax];
-      snprintf(guest, sizeof guest, "%s/%s", d, name);
+      int glen = snprintf(guest, sizeof guest, "%s/%s", d, name);
+      if (glen < 0 || static_cast<size_t>(glen) >= sizeof guest) continue;
       if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) {
         snprintf(g_cache_name, sizeof g_cache_name, "%s", name);
         return found = d;
@@ -1001,11 +1030,12 @@ void map_shared_cache(const char* guest_dir) {
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
   snprintf(g_cache_name, sizeof g_cache_name, "dyld_shared_cache_arm64e");
-  snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_name);
+  int mlen = snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_name);
+  if (mlen < 0 || static_cast<size_t>(mlen) >= sizeof main_path) fatal("cache dir %s too long", host);
   if (access(main_path, R_OK) != 0) {
     char alt[path::kMax];
-    snprintf(alt, sizeof alt, "%s/dyld_shared_cache_arm64e_x1", host);
-    if (access(alt, R_OK) == 0) {
+    int alen = snprintf(alt, sizeof alt, "%s/dyld_shared_cache_arm64e_x1", host);
+    if (alen > 0 && static_cast<size_t>(alen) < sizeof alt && access(alt, R_OK) == 0) {
       snprintf(g_cache_name, sizeof g_cache_name, "dyld_shared_cache_arm64e_x1");
       snprintf(main_path, sizeof main_path, "%s", alt);
     }
@@ -1015,7 +1045,8 @@ void map_shared_cache(const char* guest_dir) {
   while (dirent* e = readdir(d)) {
     if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_name) == 0) continue;
     char p[path::kMax];
-    snprintf(p, sizeof p, "%s/%s", host, e->d_name);
+    int plen = snprintf(p, sizeof p, "%s/%s", host, e->d_name);
+    if (plen < 0 || static_cast<size_t>(plen) >= sizeof p) fatal("cache path %s/%s too long", host, e->d_name);
     map_cache_file(p, false);
   }
   g_cache_metal = needs_metal();
@@ -1165,6 +1196,17 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
+static bool rewrite_thread_read(uint32_t& insn) {
+  if ((insn & kMrsTpidrMask) == 0xD53BD060u) {
+    insn = kMovFromX18 | (insn & 31);
+  } else if ((insn & kMrsTpidrMask) == kMrsTpidrEl0) {
+    insn = kMovFromXzr | (insn & 31);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
@@ -1181,27 +1223,11 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     const uint32x4_t m3 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 12), mask), target);
     const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
     if (vmaxvq_u32(any) != 0) {
-      for (uint64_t j = i; j < i + 16; ++j) {
-        if ((w[j] & 0xFFFFFFE0u) == 0xD53BD060u) {
-          w[j] = kMovFromX18 | (w[j] & 31);
-          ++hits;
-        } else if ((w[j] & kMrsTpidrMask) == kMrsTpidrEl0) {
-          w[j] = kMovFromXzr | (w[j] & 31);
-          ++hits;
-        }
-      }
+      for (uint64_t j = i; j < i + 16; ++j) hits += rewrite_thread_read(w[j]);
     }
   }
 #endif
-  for (; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = kMovFromX18 | (w[i] & 31);
-      ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
-      ++hits;
-    }
-  }
+  for (; i < n; ++i) hits += rewrite_thread_read(w[i]);
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
@@ -1232,56 +1258,80 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
 static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, uint64_t& limit,
                               uint8_t (&hdr)[macho::kHeaderSize]) {
   if (limit < sizeof hdr) return false;
-  const ssize_t got = pread(fd, hdr, sizeof hdr, 0);
-  if (got >= 8) {
-    uint32_t magic = be32(hdr);
-    if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
-      bool wide = magic == 0xCAFEBABF;
-      uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
-      std::vector<uint8_t> arch(entsize);
-      bool found = false;
-      int best_rank = -1;
-      // Universal binaries can carry multiple ARM64 slices (arm64, arm64e, arm64e.x1).
-      // Rank slices by architecture grade (12 > 3 > 2 > 1 > 0 on Duo; 2 > 1 > 0 otherwise)
-      // while keeping any valid 0x0100000C slice as a fallback.
-      const bool duo = identity::duo();
-      const bool mac = identity::mac();
-      auto slice_rank = [duo](uint32_t sub) -> int {
-        if (duo && sub == 12) return 5;
-        if (duo && sub == 3) return 4;
-        if (sub == 2) return 3;
-        if (sub == 1) return 2;
-        if (sub == 0) return 1;
-        return 0;
-      };
-      const int top_rank = duo ? 5 : 3;
-      const uint64_t file_size = limit;
-      for (uint32_t i = 0; i < n; ++i) {
-        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
-            static_cast<ssize_t>(entsize))
-          break;
-        if (be32(arch.data()) != 0x0100000C) continue;
-        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
-        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        const uint32_t sub = be32(arch.data() + 4) & 0x00ffffffu;
-        const int rank = slice_rank(sub);
-        if ((!found || rank > best_rank) && off <= file_size && size <= file_size - off) {
-          base = off;
-          limit = size;
-          found = true;
-          best_rank = rank;
-          if ((!duo && !mac) || rank == top_rank) break;
-        }
+  if (!pread_all(fd, hdr, sizeof hdr, 0)) return false;
+  uint32_t magic = be32(hdr);
+  if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
+    bool wide = magic == 0xCAFEBABF;
+    uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
+    const uint64_t file_size = limit;
+    const uint64_t max_n = file_size > 8 ? (file_size - 8) / entsize : 0;
+    if (uint64_t{n} > max_n) n = static_cast<uint32_t>(max_n);
+    std::vector<uint8_t> arch(entsize);
+    bool found = false;
+    int best_rank = -1;
+    // Universal binaries can carry multiple ARM64 slices (arm64, arm64e, arm64e.x1).
+    // Rank slices by architecture grade (12 > 3 > 2 > 1 > 0 on Duo; 2 > 1 > 0 otherwise)
+    // while keeping any valid 0x0100000C slice as a fallback.
+    const bool duo = identity::duo();
+    const bool mac = identity::mac();
+    auto slice_rank = [duo](uint32_t sub) -> int {
+      if (duo && sub == 12) return 5;
+      if (duo && sub == 3) return 4;
+      if (sub == 2) return 3;
+      if (sub == 1) return 2;
+      if (sub == 0) return 1;
+      return 0;
+    };
+    const int top_rank = duo ? 5 : 3;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t off_ent = 8 + uint64_t{i} * entsize;
+      if (!pread_all(fd, arch.data(), entsize, off_ent)) break;
+      if (be32(arch.data()) != 0x0100000C) continue;
+      uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
+      uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
+      const uint32_t sub = be32(arch.data() + 4) & 0x00ffffffu;
+      const int rank = slice_rank(sub);
+      if ((!found || rank > best_rank) && off <= file_size && size <= file_size - off) {
+        base = off;
+        limit = size;
+        found = true;
+        best_rank = rank;
+        if ((!duo && !mac) || rank == top_rank) break;
       }
-      if (!found) return false;
-      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
-           (unsigned long long)limit);
-    } else if (got == sizeof hdr) {
-      return true;
     }
+    if (!found) return false;
+    ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+         (unsigned long long)limit);
+    return limit >= sizeof hdr && pread_all(fd, hdr, sizeof hdr, base);
   }
-  // Read the selected slice, or retry a short probe as before.
-  return limit >= sizeof hdr && pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) == sizeof hdr;
+  return true;
+}
+
+// exec runs single-threaded. A child of launchd inherits the index for the
+// sealed dynamic linker. Keep only indices into this segment: a new slide
+// still gets its own branches, and the writable mappings are always fresh.
+static const std::vector<uint32_t>& dyld_candidates(const struct stat& file, uint64_t offset,
+                                                    const uint32_t* words, uint64_t size) {
+  static struct stat previous{};
+  static uint64_t start, length;
+  static std::vector<uint32_t> indices;
+  auto same_time = [](timespec a, timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; };
+  if (previous.st_dev != file.st_dev || previous.st_ino != file.st_ino || previous.st_size != file.st_size ||
+      !same_time(previous.st_mtim, file.st_mtim) || !same_time(previous.st_ctim, file.st_ctim) ||
+      offset != start || size != length) {
+    indices.clear();
+    for (uint32_t i = 0; i < size / 4; ++i) {
+      if ((words[i] & 0xFFFFFFC0u) == kMrsTpidrEl0 || words[i] == kSvcInsn) indices.push_back(i);
+    }
+    previous = file;
+    start = offset;
+    length = size;
+  }
+  return indices;
+}
+
+static void flush_word(uint32_t* word) {
+  __builtin___clear_cache(reinterpret_cast<char*>(word), reinterpret_cast<char*>(word + 1));
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
@@ -1293,7 +1343,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st)) { int e = darwin::err(errno); close(fd); return e; }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t hdr[macho::kHeaderSize];
   if (!read_macho_header(fd, guest_path, base, limit, hdr)) {
@@ -1315,8 +1365,24 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   std::vector<uint8_t> command_bytes(sizeofcmds);
   uint8_t* cmds = command_bytes.data();
-  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
-      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (!pread_all(fd, cmds, sizeofcmds, base + macho::kHeaderSize)) { close(fd); return 8; }
+  // Code the App Store encrypted is refused before anything of the file is mapped.
+  for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) { close(fd); return 8; }
+    if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
+      uint32_t at = 0, len = 0;
+      if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
+        // Say why: the errno alone reads like a broken file.
+        if (e == 80 /* EAUTH */)
+          logf("ikernel: %s is still encrypted by the App Store (%#x bytes at %#x): it cannot run",
+               guest_path, len, at);
+        close(fd);
+        return e;
+      }
+    }
+    off += size;
+  }
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
   uint8_t cdhash[20] = {};
@@ -1408,18 +1474,31 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            auto* w = reinterpret_cast<uint32_t*>(vmaddr);
+            const std::vector<uint32_t>* candidates = nullptr;
+            if (filetype == 7 && filesize <= UINT32_MAX && darwin::is_macos_sealed_guest_path(canonical)) {
+              candidates = &dyld_candidates(st, base + fileoff, w, filesize);
+              for (uint32_t i : *candidates) {
+                if (rewrite_thread_read(w[i])) flush_word(w + i);
+              }
+            } else {
+              rewrite_tpidrro(vmaddr, filesize);
+            }
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
+              const uint64_t nw = filesize / 4;
               std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
+              auto collect = [&](uint64_t k) {
+                if (w[k] == kSvcInsn && k + 1 < nw && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
+              };
+              if (candidates) {
+                for (uint32_t k : *candidates) collect(k);
+              } else {
+                for (uint64_t k = 0; k + 1 < nw; ++k) collect(k);
               }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
@@ -1427,11 +1506,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 for (size_t k = 0; k < sites.size(); ++k) {
                   uint32_t b_insn = 0;
                   if (encode_b(sites[k], dyld_tramp + 0x20 + k * 16, &b_insn)) {
-                    *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
+                    auto* word = reinterpret_cast<uint32_t*>(sites[k]);
+                    *word = b_insn;
+                    if (candidates) flush_word(word);
                   }
                 }
-                __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                        reinterpret_cast<char*>(vmaddr + filesize));
+                if (!candidates)
+                  __builtin___clear_cache(reinterpret_cast<char*>(vmaddr), reinterpret_cast<char*>(vmaddr + filesize));
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed

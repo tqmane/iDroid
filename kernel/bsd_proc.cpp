@@ -153,21 +153,10 @@ bool can_inspect(int32_t target, int32_t caller) {
   return proc::cred_of_pid(target, &tc) && tc.euid == proc::cred().euid;
 }
 
-// XNU's cansignal(): init may not be signalled even by root; root may signal anything
-// else; a non-root sender's real or effective UID must match the target's real or saved
-// UID. (SIGCONT's same-session exception does not apply to proc_terminate.)
-bool can_signal(int32_t target, int32_t caller) {
-  if (target == caller) return true;
-  if (target == 1) return false;
-  const proc::Cred cc = proc::cred();
-  if (cc.euid == 0) return true;
-  proc::Cred tc{};
-  return proc::cred_of_pid(target, &tc) &&
-         (cc.ruid == tc.ruid || cc.ruid == tc.svuid ||
-          cc.euid == tc.ruid || cc.euid == tc.svuid);
-}
-
-void fill_vinfo_stat(uint8_t* dst, const struct stat& st) {
+// host_path, where given, is the file's: one of the sealed System volume reports whole-second
+// times, as stat does (darwin.h sealed_volume_times).
+void fill_vinfo_stat(uint8_t* dst, struct stat st, const char* host_path = nullptr) {
+  if (host_path) d::sealed_volume_times(host_path, st);
   uint32_t dev = static_cast<uint32_t>(st.st_dev);
   uint16_t mode = static_cast<uint16_t>(st.st_mode);
   uint16_t nlink = static_cast<uint16_t>(st.st_nlink);
@@ -240,6 +229,19 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   return fd >= fileport::kPrivate;
 }
 
+// Parse a decimal /proc/<pid>/fd entry strictly, rejecting non-digits or overflow.
+bool parse_fd_name(const char* name, int* out) {
+  if (!name || !name[0]) return false;
+  uint64_t val = 0;
+  for (const char* p = name; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    val = val * 10 + static_cast<uint64_t>(*p - '0');
+    if (val > static_cast<uint64_t>(INT32_MAX)) return false;
+  }
+  *out = static_cast<int>(val);
+  return true;
+}
+
 // proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.
 // Count only slots visible through that same query.
 uint32_t visible_fd_count(int32_t target, int32_t caller) {
@@ -253,8 +255,9 @@ uint32_t visible_fd_count(int32_t target, int32_t caller) {
   uint32_t count = 0;
   int skip = target == caller ? dirfd(dir) : -1;
   while (dirent* ent = readdir(dir)) {
-    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-    if (!is_hidden_fd(target, caller, atoi(ent->d_name), skip)) ++count;
+    int fd = -1;
+    if (!parse_fd_name(ent->d_name, &fd)) continue;
+    if (!is_hidden_fd(target, caller, fd, skip)) ++count;
   }
   closedir(dir);
   return count;
@@ -336,15 +339,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         }
         uint32_t pgid = proc::pgid_of(self);
         memcpy(b + 100, &pgid, 4);
-        proc::Info info{};
-        uint64_t start_sec = 0;
-        uint64_t start_usec = 0;
-        if (proc::info_of_pid(pid, &info)) {
-          start_sec = static_cast<uint64_t>(info.start_sec);
-          start_usec = static_cast<uint64_t>(info.start_usec);
+        // pbi_start_tvsec and pbi_start_tvusec: when the process started.
+        int64_t sec;
+        int32_t usec;
+        if (!proc::start_time_of(pid, &sec, &usec)) {
+          sec = static_cast<int64_t>(g_start);
+          usec = 0;
         }
-        memcpy(b + 120, &start_sec, 8);
-        memcpy(b + 128, &start_usec, 8);
+        const uint64_t tv[2] = {static_cast<uint64_t>(sec), static_cast<uint64_t>(usec)};
+        memcpy(b + 120, tv, 16);
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};
@@ -375,8 +378,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           std::vector<FdEnt> fds;
           const int self_dir_fd = (pid == caller) ? dirfd(dir) : -1;
           while (dirent* ent = readdir(dir)) {
-            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-            int fd = atoi(ent->d_name);
+            int fd = -1;
+            if (!parse_fd_name(ent->d_name, &fd)) continue;
             if (is_hidden_fd(pid, caller, fd, self_dir_fd)) continue;
             char fpath[96];
             path::format_proc_pid_fd(fpath, sizeof fpath, hp, fd);
@@ -509,7 +512,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             memcpy(b + 88, &sz, 8);          // pri_size
             if (fpath[0]) {
               if (have_stat) {
-                fill_vinfo_stat(b + 96, st);
+                fill_vinfo_stat(b + 96, st, fpath);
                 int vtype = vnode_type_of(st.st_mode);
                 memcpy(b + 96 + 136, &vtype, 4);
               }
@@ -535,7 +538,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           auto fill_stat = [](uint8_t* dst, const char* hpath) {
             struct stat st{};
             if (hpath && stat(hpath, &st) == 0) {
-              fill_vinfo_stat(dst, st);
+              fill_vinfo_stat(dst, st, hpath);
               int vtype = vnode_type_of(st.st_mode);
               memcpy(dst + 136, &vtype, 4);
             }
@@ -587,17 +590,13 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         if (actual_type != 1) return Sys::fail(d::EBADF_);
         uint8_t b[24 + 152 + 1024] = {};
         memcpy(b + 16, &actual_type, 4);
-        fill_vinfo_stat(b + 24, st);
+        char link[path::kMax];
+        ssize_t n = readlink(fpath, link, sizeof link - 1);
+        link[n > 0 ? n : 0] = 0;
+        fill_vinfo_stat(b + 24, st, link);
         int vtype = vnode_type_of(st.st_mode);
         memcpy(b + 24 + 136, &vtype, 4);
-        if (flavor == 2) {
-          char link[path::kMax];
-          ssize_t n = readlink(fpath, link, sizeof link - 1);
-          if (n > 0) {
-            link[n] = 0;
-            host_to_guest_path(link, reinterpret_cast<char*>(b + 24 + 152), 1024);
-          }
-        }
+        if (flavor == 2 && n > 0) host_to_guest_path(link, reinterpret_cast<char*>(b + 24 + 152), 1024);
         size_t sz = flavor == 1 ? (24 + 152) : (24 + 152 + 1024);
         return copy_out(buf, cap, b, sz);
       }
@@ -732,7 +731,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (pid == caller) return Sys::fail(d::EPERM_);
       // XNU finds the process before checking whether the caller may signal it.
       if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
-      if (!can_signal(pid, caller)) return Sys::fail(d::EPERM_);
+      if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
       int error = proc::terminate_process(pid);
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);

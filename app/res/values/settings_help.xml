@@ -8,4 +8,6 @@
     <string name="settings_gpu_driver_help">Auto tries this device\'s Vulkan driver first and falls back to bundled Turnip on supported Adreno GPUs. Choosing Turnip prefers Mesa Turnip first (and falls back to System if unavailable). Takes effect on the next boot.</string>
     <string name="settings_turnip_help">This setting only applies when iDroid uses the Turnip graphics driver. If you see black dots or distorted graphics, choose Safe (No UBWC) and restart the guest.</string>
     <string name="settings_logs_help">Tap Share logs to create a ZIP file on this device and choose where to share it. The file may contain device details, file names and crash reports. Check for personal information before posting it publicly. The ZIP may include the last 64 KiB of the previous boot log.</string>
+    <string name="rebuild_icons">Rebuild app icons</string>
+    <string name="rebuild_icons_detail">For blank or incorrect icons. On the next full GPU startup, the system clears its icon cache and redraws icons on the CPU once. Allow several minutes. Apps and their data are kept.</string>
 </resources>

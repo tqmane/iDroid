@@ -6,8 +6,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -72,12 +76,12 @@ func TestPBKDF2SHA512Shape(t *testing.T) {
 }
 
 func TestMacVolumeUUID(t *testing.T) {
-	format := regexp.MustCompile(`^DAC0[0-9A-F]{4}-[0-9A-F]{4}-4000-8000-000000000001$`)
+	format := regexp.MustCompile(`^DAC0[0-9A-F]{4}-0000-4000-8000-[0-9A-F]{12}$`)
 	seen := map[string]string{}
 	for _, bsd := range []string{"disk0s1", "disk0s2", "disk1s1", ""} {
 		uuid := macVolumeUUID(bsd)
 		if len(uuid) != 36 || !format.MatchString(uuid) {
-			t.Errorf("macVolumeUUID(%q) = %q (len %d), not a 36-char UUID", bsd, uuid, len(uuid))
+			t.Errorf("macVolumeUUID(%q) = %q, not a 36-character UUID", bsd, uuid)
 		}
 		if again := macVolumeUUID(bsd); again != uuid {
 			t.Errorf("macVolumeUUID(%q) not stable: %q then %q", bsd, uuid, again)
@@ -130,9 +134,9 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 			}
 			vg, _ := n.props.get("VolGroupUUID")
 			switch bsd {
-			case vStr("disk0s1s1"):
+			case vStr("disk1s1"):
 				sysVG = vg
-			case vStr("disk0s1s2"):
+			case vStr("disk1s2"):
 				dataVG = vg
 			default:
 				if vg != nil {
@@ -150,9 +154,6 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 	}
 	if disk0Node == nil {
 		t.Fatal("missing disk0 IOMedia node")
-	}
-	if auto, idx := disk0Node.props.get("autodiskmount"); idx < 0 || auto != vBool(false) {
-		t.Fatalf("disk0 autodiskmount = %#v (idx %d), want false", auto, idx)
 	}
 	if icon, idx := disk0Parent.props.get("IOMediaIcon"); idx < 0 || icon == nil {
 		t.Fatalf("IOBlockStorageDevice missing IOMediaIcon")
@@ -461,5 +462,247 @@ func TestPruneMacSystemLibraryTreeStateMalformed(t *testing.T) {
 		nil,
 	} {
 		pruneMacSystemLibraryTreeState(doc) // must not panic
+	}
+}
+// StorageKit's copyPhysicalStoresMediaWithDADisk: from a container's whole disk, its parent
+// (the container scheme), then that scheme's parents that are IOMedia: the partition. With
+// none, storagekitd retries every 100 ms. Volumes sit under their container's disk.
+func TestMacAPFSPhysicalStores(t *testing.T) {
+	dt := &dtNode{props: []dtProp{{name: "model", value: []byte("MacBookAir10,1\x00")}}}
+	parent := map[*regNode]*regNode{}
+	byBSD := map[string]*regNode{}
+	var walk func(n *regNode)
+	walk = func(n *regNode) {
+		if v, i := n.props.get("BSD Name"); i >= 0 {
+			if byBSD[string(v.(vStr))] != nil {
+				t.Errorf("BSD Name %s twice", v)
+			}
+			byBSD[string(v.(vStr))] = n
+		}
+		for _, c := range n.children {
+			parent[c] = n
+			walk(c)
+		}
+	}
+	walk(buildMacRegistry(dt))
+	isMedia := func(n *regNode) bool { return n != nil && slices.Contains(n.chain, "IOMedia") }
+	for disk, store := range map[string]string{"disk1": "disk0s1", "disk2": "disk0s2"} {
+		d := byBSD[disk]
+		if d == nil || d.class != "AppleAPFSMedia" || !isMedia(d) {
+			t.Fatalf("%s: %v, want an AppleAPFSMedia", disk, d)
+		}
+		scheme := parent[d]
+		if scheme == nil || scheme.class != "AppleAPFSContainerScheme" {
+			t.Fatalf("%s's parent: %v, want AppleAPFSContainerScheme", disk, scheme)
+		}
+		if p := parent[scheme]; !isMedia(p) || p != byBSD[store] {
+			t.Errorf("%s's physical store: %v, want %s", disk, p, store)
+		}
+		if len(d.children) != 1 || d.children[0].class != "AppleAPFSContainer" {
+			t.Errorf("%s holds %v, want its AppleAPFSContainer", disk, d.children)
+		}
+	}
+	for _, vol := range []string{"disk1s1", "disk1s2", "disk1s3", "disk2s3"} {
+		v := byBSD[vol]
+		if v == nil || v.class != "AppleAPFSVolume" || parent[parent[v]] != byBSD[vol[:5]] {
+			t.Errorf("%s: %v, want a volume of %s's container", vol, v, vol[:5])
+		}
+	}
+	// The volumes keep the UUIDs they had as disk0s1sN (the Data volume was made with them).
+	if u, _ := byBSD["disk1s1"].props.get("UUID"); u != vStr(macVolumeUUID("disk0s1s1")) {
+		t.Errorf("System volume UUID %v changed", u)
+	}
+}
+
+func TestMacLaunchJobLost(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "System/Library/LaunchAgents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.plist"), []byte("<?xml"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	// Non-regular entries and non-.plist files must be ignored (and FIFOs must not block).
+	if err := os.Mkdir(filepath.Join(dir, "sub.plist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "zeros.bin"), make([]byte, 64), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	zeroTarget := filepath.Join(root, "zero-target.plist")
+	if err := os.WriteFile(zeroTarget, make([]byte, 64), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(zeroTarget, filepath.Join(dir, "link.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe.plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if macLaunchJobLost(root) {
+		t.Fatal("intact job file and ignored non-regular/non-plist entries counted as lost")
+	}
+
+	// A 0-byte regular .plist is treated as lost.
+	emptyPlist := filepath.Join(dir, "empty.plist")
+	if err := os.WriteFile(emptyPlist, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if !macLaunchJobLost(root) {
+		t.Fatal("an empty .plist job file is not seen")
+	}
+	if err := os.Remove(emptyPlist); err != nil {
+		t.Fatal(err)
+	}
+	if macLaunchJobLost(root) {
+		t.Fatal("after removing empty.plist, intact dir counted as lost")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "b.plist"), make([]byte, 530), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if !macLaunchJobLost(root) {
+		t.Fatal("a zero-filled job file is not seen")
+	}
+}
+
+// If a repair triggered by a lost job under a current stamp fails after removing
+// the damaged file, the stamp must already be gone so the next refresh rebuilds
+// any missing jobs instead of accepting the stale stamp.
+func TestRefreshMacLaunchdInvalidatesStampBeforeRebuild(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchDaemons.orig",
+		"System/Library/LaunchAgents",
+		"usr/libexec",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "usr/libexec/testd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "usr/libexec/finder"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	daemonJob := map[string]any{
+		"Label":            "com.example.testd",
+		"ProgramArguments": []string{"/usr/libexec/testd"},
+	}
+	daemonRaw, err := plist.Marshal(daemonJob, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentJob := map[string]any{
+		"Label":            "com.apple.Finder",
+		"ProgramArguments": []string{"/usr/libexec/finder"},
+	}
+	agentRaw, err := plist.Marshal(agentJob, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	cacheDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.example.testd.plist": daemonJob,
+		},
+	}
+	cacheBytes, err := plist.Marshal(cacheDoc, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, cacheBytes, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath+".orig", cacheBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.example.testd.plist"), daemonRaw, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	// Damaged (zero-filled) daemon plist under a current stamp.
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons/com.example.testd.plist"), make([]byte, 530), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if err := os.WriteFile(stampPath, []byte(macLaunchdPruneVersion), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a regular file at LaunchAgents.orig so pruning fails AFTER LaunchDaemons
+	// (and its zero-filled file) has already been wiped and recreated.
+	agentsOrig := filepath.Join(root, "System/Library/LaunchAgents.orig")
+	if err := os.WriteFile(agentsOrig, []byte("blocker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err == nil {
+		t.Fatal("refreshMacLaunchd succeeded despite LaunchAgents.orig being a regular file")
+	}
+	if macLaunchJobLost(root) {
+		t.Fatal("zero-filled daemon plist should already have been rebuilt before the failure")
+	}
+	if _, err := os.Stat(stampPath); !os.IsNotExist(err) {
+		t.Fatalf("stamp survived an interrupted rebuild (stat err = %v)", err)
+	}
+
+	// Restore LaunchAgents.orig and re-run: without the stamp, refreshMacLaunchd must
+	// rebuild the missing LaunchAgent and republish the stamp.
+	if err := os.Remove(agentsOrig); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(agentsOrig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsOrig, "com.apple.Finder.plist"), agentRaw, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("recovery refreshMacLaunchd failed: %v", err)
+	}
+	gotAgent, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.Finder.plist"))
+	if err != nil {
+		t.Fatalf("Finder LaunchAgent was not rebuilt on retry: %v", err)
+	}
+	if !bytes.Equal(gotAgent, agentRaw) {
+		t.Fatalf("rebuilt Finder LaunchAgent mismatch")
+	}
+	gotStamp, err := os.ReadFile(stampPath)
+	if err != nil || string(gotStamp) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", gotStamp, err, macLaunchdPruneVersion)
+	}
+}
+
+func TestApplyMacLaunchdPruningPropagatesStampInvalidationError(t *testing.T) {
+	root := t.TempDir()
+	stampDir := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if err := os.MkdirAll(stampDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory at stampPath cannot be unlinked by os.Remove (even as root).
+	if err := os.WriteFile(filepath.Join(stampDir, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
+	if err := os.MkdirAll(ldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(ldDir, "sentinel.plist")
+	if err := os.WriteFile(sentinel, []byte("<?xml"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := applyMacLaunchdPruning(root); err == nil {
+		t.Fatal("applyMacLaunchdPruning succeeded despite stamp invalidation error")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("live launch job was touched despite stamp invalidation failure: %v", err)
 	}
 }

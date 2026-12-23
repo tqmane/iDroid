@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "codesign_der.h"
 #include "codesign_parse.h"
 #include "darwin.h"
 #include "lock.h"
@@ -284,6 +285,9 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* e
   codesign_parse::parse_macho_signature(sfd.fd, &tmp, /*eager_cdhash=*/false,
                                         /*keep_superblob=*/false);
   const size_t path_len = strlen(guest_path) + 1;
+  // Entitlements as XML only: csops answers with their DER form too, as XNU does. Only
+  // where the pool has room for both beside the path, so that the XML is kept as before.
+  codesign_parse::add_der_entitlements(&tmp, align8(path_len) < kPoolCap ? kPoolCap - align8(path_len) : 0);
   const size_t need = align8(path_len) + align8(tmp.ents_len) + align8(tmp.der_len);
   const size_t used = cache->pool_used ? align8(cache->pool_used) : 8u;
   if (need <= kPoolCap && used > kPoolCap - need) {
@@ -535,6 +539,51 @@ bool entitlement_contains(const char* guest_path, const char* key, const char* v
   return match_string();
 }
 
+// Every string of an entitlement that is a string or a list of strings, one after another in
+// out, each ending in NUL; how many there are (0 when it is absent or of another kind). A string
+// that does not fit whole ends the list.
+int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap) {
+  if (cap) out[0] = 0;
+  proc::ExecImage img;
+  char own[path::kMax];
+  const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
+  Hold lock(g_sig_mu);
+  const Sig* s = sig_of(guest_path, self ? &img : nullptr);
+  if (!s) return 0;
+  const uint8_t* ents = sig_ents(g_state, *s);
+  if (!ents || s->parsed.ents_len <= 8) return 0;
+  char want[200];
+  int n = snprintf(want, sizeof want, "<key>%s</key>", key);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof want) return 0;
+  const char* p = static_cast<const char*>(memmem(ents + 8, s->parsed.ents_len - 8, want, static_cast<size_t>(n)));
+  if (!p) return 0;
+  const char* end = reinterpret_cast<const char*>(ents) + s->parsed.ents_len;
+  p += n;
+  auto skip = [&](const char* tag) {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p;
+    size_t len = strlen(tag);
+    if (static_cast<size_t>(end - p) < len || memcmp(p, tag, len)) return false;
+    p += len;
+    return true;
+  };
+  const bool list = skip("<array>");
+  int count = 0;
+  size_t used = 0;
+  while (skip("<string>")) {
+    const char* e = static_cast<const char*>(memmem(p, static_cast<size_t>(end - p), "</string>", 9));
+    if (!e) break;
+    size_t len = static_cast<size_t>(e - p);
+    if (used + len + 1 > cap) break;
+    memcpy(out + used, p, len);
+    out[used + len] = 0;
+    used += len + 1;
+    ++count;
+    p = e + 9;
+    if (!list) break;
+  }
+  return count;
+}
+
 // csops(pid, ops, useraddr, usersize) / csops_audittoken(pid, ops, useraddr, usersize, token)
 Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   int32_t pid = static_cast<int32_t>(a[0]);
@@ -560,7 +609,9 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   };
   switch (ops) {
     case 0: {  // STATUS: platform binaries report CS_PLATFORM_BINARY; third-party apps
-               // keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM | CS_SIGNED.
+               // keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM |
+               // CS_SIGNED so securityd/tccd still honor their signed entitlements without
+               // granting Apple platform-binary privileges.
                // Opt-in managed tweak-injection targets and akd's Anisette bridge drop
                // CS_RESTRICT/LV/HARD/KILL and set CS_DEBUGGED.
       uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
@@ -691,8 +742,7 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
       return Sys::ok();
     }
     case 17: {  // VALIDATION_CATEGORY: platform (1) for OS/Apple binaries, development (3)
-                // or App Store (4) for third-party binaries carrying a Team ID outside
-                // immutable system paths.
+                // or App Store (4) for third-party binaries.
       uint32_t cat = codesign_parse::kValidationCategoryPlatform;
       if (!codesign_parse::is_system_binary_path(gpath)) {
         Hold lock(g_sig_mu);
