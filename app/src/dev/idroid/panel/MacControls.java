@@ -99,7 +99,6 @@ final class MacControls extends FrameLayout {
     private boolean unicode;
     private final SparseArray<TextView> latched = new SparseArray<>(4);
     private int cmdKeyMap;
-    private boolean swapAltCmd;
     private boolean showKeyboardButton, showTopHandle, externalDisplayAvailable, externalDisplayActive;
     private boolean barOpen, keyboardOpen, imeVisible;
     private boolean blackedOut, phoneTouchActive, wakingFromBlackout;
@@ -746,31 +745,8 @@ final class MacControls extends FrameLayout {
         }
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         boolean down = action == KeyEvent.ACTION_DOWN;
-        int usage = MacKeyMap.androidKeyCodeToHid(code);
-        if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
-        if (usage != 0) {
-            if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
-            boolean mod = MacKeyMap.isModifier(usage);
-            // A soft keyboard's Shift is in each key's meta state; its own Shift key events
-            // may come down without ever coming up, which left Shift held in macOS
-            // ("darwin" typed as "DARWIN"). Shift is held only around the key it changes.
-            boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
-                    || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
-            if (soft && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
-            // A soft key is a whole tap at once: held between its down and up (the finger's
-            // time on the glass), macOS's own key repeat typed "dddddd" into password
-            // fields. The soft keyboard repeats a held key itself (repeat count > 0).
-            if (soft && !mod) {
-                if (down) tapHid(usage, e.isShiftPressed());
-                return true;
-            }
-            if (mod && pressedKeys.get(usage) == down) return true;
-            pressedKeys.set(usage, down);
-            if (latched.get(usage) == null) sendHid(usage, down);
-            if (mod) updateShortcuts();
-            if (!down && !mod) releaseLatchedModifiers();
-            return true;
-        }
+        boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
         int physical = scan != 0 ? scan : ~code;
         if (down) {
             if (e.getRepeatCount() > 0 && heldPhysical.indexOfKey(physical) >= 0) {
@@ -783,6 +759,11 @@ final class MacControls extends FrameLayout {
                 int usage = MacKeyMap.usageCode(full);
                 boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
                 boolean mod = isKbd && MacKeyMap.isModifier(usage);
+                if (soft && isKbd && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
+                if (soft && isKbd && !mod) {
+                    tapHid(usage, e.isShiftPressed());
+                    return true;
+                }
                 if (mod && pressedKeys.get(usage)) return true;
                 heldPhysical.put(physical, full);
                 if (isKbd) {
@@ -810,6 +791,8 @@ final class MacControls extends FrameLayout {
             int usage = MacKeyMap.usageCode(full);
             boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
             boolean mod = isKbd && MacKeyMap.isModifier(usage);
+            if (soft && isKbd && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
+            if (soft && isKbd && !mod) return true;
             if (isKbd) {
                 pressedKeys.set(usage, false);
                 if (latched.get(usage) == null) sendHidFull(full, false);

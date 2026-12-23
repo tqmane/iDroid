@@ -703,7 +703,10 @@ public final class MainActivity extends Activity {
             HapticLink.onUserInteraction();
         }
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
-        return super.dispatchTouchEvent(e);
+        boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
+        boolean handled = super.dispatchTouchEvent(e);
+        if (wakeAfter) macControls.wakeFromBlackout();
+        return handled;
     }
 
     @Override
@@ -805,21 +808,6 @@ public final class MainActivity extends Activity {
         return true;
     }
 
-    @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
-        if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
-        boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
-        boolean handled = super.dispatchTouchEvent(e);
-        if (wakeAfter) macControls.wakeFromBlackout();
-        return handled;
-    }
-
-    @Override
-    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
-        if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
-                || gamepad.motion(e))) return true;
-        return super.dispatchGenericMotionEvent(e);
-    }
     /**
      * Keyboards and controllers that come and go: iOS shows its software keyboard only while
      * there is no keyboard, and a controller that is gone lets go of what it held.

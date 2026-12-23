@@ -126,7 +126,7 @@ final class OrientationLockSync {
             }
             sharedState = state;
             syncedDevice = device;
-            seq = settleLocked(state, decision, now);
+            seq = settleLocked(state, decision, now, "duo-posture", guestReport);
         }
         applyDecision(state, decision, seq);
     }
