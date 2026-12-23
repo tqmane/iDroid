@@ -524,11 +524,11 @@ static void test_stale_pending(const std::string& top) {
   std::string place = top + "/root/Volumes/Orphan";
   check(reaped_ok(reserve_and_exit("/Volumes/Orphan", 78)), "a killed attach reserved a slot");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "its place is writable once its process is gone");
-  check(free_slots() == 8, "and its slot is free again");
+  check(free_slots() == 16, "and its slot is free again");
 
   // Nothing looks at it before an add_volume: that frees it by itself.
   check(reaped_ok(reserve_and_exit("/Volumes/Orphan", 78)), "another killed attach reserved a slot");
-  check(free_slots() == 8, "add_volume frees a dead process's reservation");
+  check(free_slots() == 16, "add_volume frees a dead process's reservation");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "and its place is writable");
 
   // Exited, not reaped yet: a zombie holds nothing.
@@ -536,7 +536,7 @@ static void test_stale_pending(const std::string& top) {
   for (int i = 0; i < 500 && proc_state(zombie) != 'Z'; ++i) usleep(10 * 1000);
   check(proc_state(zombie) == 'Z', "the reserving child is a zombie");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "a zombie's reservation protects nothing");
-  check(reaped_ok(zombie) && free_slots() == 8, "and its slot is free");
+  check(reaped_ok(zombie) && free_slots() == 16, "and its slot is free");
 
   check(trap::add_volume("/Volumes/Mine", "idroid-dmg:M", "M", 0x1, "/Users/u/M.dmg", 7, 79, 1 << 20, 0, true) >= 0 &&
             darwin::is_read_only_host_path((top + "/root/Volumes/Mine/x").c_str()),
@@ -564,7 +564,7 @@ static void test_reattach_same_place(const std::string& top) {
   fsid = trap::add_volume("/Volumes/Same", "idroid-dmg:S", "S", 0x1, "/Users/u/S.dmg", 7, 81, 1 << 20, 0, true);
   check(fsid >= 0 && darwin::is_read_only_host_path((place + "/x").c_str()), "a new attach reserves it");
   check(trap::cancel_volume(fsid) && !trap::cancel_volume(fsid), "its rollback cancels its own reservation, once");
-  check(!darwin::is_read_only_host_path((place + "/x").c_str()) && !trap::volumes_attached() && free_slots() == 8,
+  check(!darwin::is_read_only_host_path((place + "/x").c_str()) && !trap::volumes_attached() && free_slots() == 16,
         "and nothing is left reserved");
 }
 
@@ -619,7 +619,7 @@ static void test_killed_after_placing(const std::string& top) {
   mkdir(place.c_str(), 0755);
   lsetxattr(place.c_str(), "user.idroid.volume", "ffffffffffffffffffffffffffffffff", 32, 0);
   check(!darwin::is_read_only_host_path((place + "/new").c_str()) && !trap::is_volume("/Volumes/Placed") &&
-            free_slots() == 8,
+            free_slots() == 16,
         "a reservation killed before placing is freed, whatever folder is there");
   rmdir(place.c_str());
 }
@@ -663,7 +663,7 @@ static void test_settle_by_mount_list_and_unreadable_mark(const std::string& top
   check(ro && unseen, "its mark unreadable, it stays reserved: read-only, not yet mounted");
   check(trap::is_volume("/Volumes/Late") && darwin::is_read_only_host_path((place + "/new").c_str()),
         "once the mark can be read, it is mounted");
-  check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 8, "and it ejects");
+  check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 16, "and it ejects");
 }
 
 // A guest call that passed its read-only check and is about to make a file in an empty mount
@@ -1279,10 +1279,6 @@ static void test_volumes_mount_and_ownership(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
-namespace idroid::trap {
-bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
-}
-
 static void test_coresim_mount_and_cache(const std::string& top) {
   std::string root = top + "/coresim";
   std::string vols = root + "/Volumes";
@@ -1339,17 +1335,26 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             vname == "SimVol" && exists(mp + "/runtime.txt"),
         "attach into /Library/Developer/CoreSimulator/Volumes succeeds");
 
-  uint8_t sfs[2168] = {};
-  uint64_t sfs_args[2] = {reinterpret_cast<uint64_t>("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
-                          reinterpret_cast<uint64_t>(sfs)};
-  trap::Ctx ctx{};
-  trap::Sys sr{};
-  uint32_t sfs_flags = 0;
-  bool handled = trap::fs_call(ctx, 345 /* B_statfs64 */, sfs_args, &sr);
-  memcpy(&sfs_flags, sfs + 64, 4);
-  check(handled && !sr.err && strcmp(reinterpret_cast<const char*>(sfs + 1112), "/dev/disk16s1s1") == 0 &&
-            (sfs_flags & 0x100000u) != 0,
-        "statfs64 reports /dev/disk16s1s1 and MNT_DONTBROWSE for CoreSimulator mount");
+  uint32_t al[6] = {5, 0, 0x2u, 0xc000u, 0, 0};  // ATTR_CMN_DEVID | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE
+  uint8_t buf[256] = {};
+  trap::Sys gr = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                                        reinterpret_cast<uint64_t>(al),
+                                        reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  uint32_t devid = 0, mflags = 0, dev_len = 0;
+  int32_t dev_off = 0;
+  memcpy(&devid, buf + 4, 4);
+  memcpy(&mflags, buf + 8, 4);
+  memcpy(&dev_off, buf + 12, 4);
+  memcpy(&dev_len, buf + 16, 4);
+  std::string mdev;
+  if (dev_off >= 0 && 12 + static_cast<size_t>(dev_off) + dev_len <= sizeof buf && dev_len > 0)
+    mdev.assign(reinterpret_cast<const char*>(buf + 12 + dev_off), dev_len - 1);
+  check(!gr.err && devid >= 0x1000010u && (mflags & 0x100000u) != 0 && mdev == "/dev/disk16s1s1",
+        "getattrlist reports own fsid, MNT_DONTBROWSE, and /dev/disk16s1s1 for CoreSimulator mount");
+  check(trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == nullptr &&
+            trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == nullptr &&
+            trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes") != nullptr,
+        "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
 
   check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
         "detach CoreSimulator mount succeeds and stashes cache");

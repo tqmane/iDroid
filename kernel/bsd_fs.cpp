@@ -2514,6 +2514,16 @@ const char* firmlink_mount(const char* guest) {
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
   if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
       (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
+  if (g_volumes && g_volumes->gen.load(std::memory_order_acquire) != 0) {
+    int n_mounts = 0;
+    active_mounts(&n_mounts);
+    for (int i = 0; i < t_nvolumes; ++i) {
+      size_t len = strlen(t_volumes[i].on);
+      if (len > 1 && !strncmp(guest, t_volumes[i].on, len) &&
+          (!guest[len] || guest[len] == '/'))
+        return nullptr;
+    }
+  }
   for (const char* root : {
            "/Users",
            "/private",

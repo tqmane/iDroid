@@ -3357,7 +3357,7 @@ bool matches(int i, const Value& m, bool require_published) {
   if (const Value* v = m.get("IORegistryEntryID"))
     if (v->num != registry_id(object_data(i))) return false;
   if (const Value* v = m.get("IOParentMatch"))
-    if (n.parent < 0 || !matches(n.parent, *v)) return false;
+    if (n.parent < 0 || !matches(n.parent, *v, require_published)) return false;
   if (const Value* v = m.get("IOResourceMatch")) {
     int res = -1;
     for (size_t k = 0; k < g_nodes.size(); ++k)
