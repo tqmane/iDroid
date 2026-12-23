@@ -279,7 +279,7 @@ jobs:
           STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
       - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true'
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         with:
           path: build/gpu/dist
           key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
@@ -311,7 +311,7 @@ jobs:
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
       - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.driver.outputs.cache-hit != 'true'
+        if: steps.driver.outputs.cache-hit != 'true'
         with:
           path: build/gpu/driver
           key: ${{ steps.driver.outputs.cache-primary-key }}
