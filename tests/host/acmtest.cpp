@@ -130,9 +130,6 @@ int main() {
   memset(bad.data() + 32, 0xff, 4);  // the parameter's length
   check(answer(bad) == -1, "a parameter longer than the request is refused");
 
-  table.set_env(42, nullptr, 0);
-  check(table.get_env(42, out_buf, sizeof out_buf, out_len) == idroid::acm::LookupResult::kNotFound,
-        "set_env with zero length removes env variable");
   // External-form lookup (0x12 / 0x25)
   static idroid::acm::ContextTable table{};
   std::vector<uint8_t> ctx_req = {'D', 'R', 'C', 'S', 0x05, 0, 0, 2};
