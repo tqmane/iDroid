@@ -349,6 +349,50 @@ int main() {
   check(!errs && proc::g_state_reads.load() == st0 && kevent::kevent(ctx, 369, args_many).v0 == 0,
         "no reads once every watch is deleted");
 
+  // 9b. EVFILT_FS delivers VQ_MOUNT / VQ_UNMOUNT bits with EV_CLEAR and fflags filtering.
+  static kevent::FsEvents fs_ev{};
+  kevent::set_fs_events(&fs_ev);
+  auto fs_add_kq = [&](uint64_t ident, uint16_t flags, uint32_t fflags) {
+    Kevent64 c{};
+    c.ident = ident;
+    c.filter = -9;  // EVFILT_FS
+    c.flags = flags;
+    c.fflags = fflags;
+    uint64_t a[8] = {kq, reinterpret_cast<uint64_t>(&c), 1, 0, 0, 0, reinterpret_cast<uint64_t>(&none), 0};
+    return kevent::kevent(ctx, 369, a).err;
+  };
+  check(fs_add_kq(0, 0x1, 0) == 0, "EVFILT_FS registers with fflags 0");
+  sleep_ms(50);
+  check(kevent::kevent(ctx, 369, args_many).v0 == 0, "EVFILT_FS quiet before any FS event");
+  kevent::post_fs_event(kevent::VQ_MOUNT);
+  sleep_ms(50);
+  got = kevent::kevent(ctx, 369, args_many);
+  check(got.v0 == 1 && evs[0].filter == -9 && evs[0].ident == 0 &&
+            evs[0].fflags == kevent::VQ_MOUNT && evs[0].data == 0 && (evs[0].flags & 0x20) != 0,
+        "EVFILT_FS delivers VQ_MOUNT with EV_CLEAR");
+  check(kevent::kevent(ctx, 369, args_many).v0 == 0, "EVFILT_FS clears after delivery");
+  kevent::post_fs_event(kevent::VQ_MOUNT | kevent::VQ_UNMOUNT);
+  sleep_ms(50);
+  got = kevent::kevent(ctx, 369, args_many);
+  check(got.v0 == 1 && evs[0].filter == -9 &&
+            evs[0].fflags == (kevent::VQ_MOUNT | kevent::VQ_UNMOUNT),
+        "EVFILT_FS coalesces VQ_MOUNT and VQ_UNMOUNT");
+  check(fs_add_kq(0, 0x1, kevent::VQ_UNMOUNT) == 0, "EVFILT_FS updates fflags filter");
+  kevent::post_fs_event(kevent::VQ_MOUNT);
+  sleep_ms(50);
+  check(kevent::kevent(ctx, 369, args_many).v0 == 0, "EVFILT_FS ignores filtered-out VQ_MOUNT");
+  kevent::post_fs_event(kevent::VQ_UNMOUNT);
+  sleep_ms(50);
+  got = kevent::kevent(ctx, 369, args_many);
+  check(got.v0 == 1 && evs[0].fflags == kevent::VQ_UNMOUNT,
+        "EVFILT_FS delivers matching VQ_UNMOUNT");
+  check(fs_add_kq(0, 0x2, 0) == 0, "EVFILT_FS deletes cleanly");
+  kevent::post_fs_event(kevent::VQ_MOUNT | kevent::VQ_UNMOUNT);
+  sleep_ms(50);
+  check(kevent::kevent(ctx, 369, args_many).v0 == 0, "EVFILT_FS silent after EV_DELETE");
+  kevent::set_fs_events(nullptr);
+  shm::wake_all(&fs_ev.seq);
+
   // 10. A process with thousands of other knotes and one signal watch: each process event costs
   // its watcher a walk of the watch list, not of every knote slot. The watcher's CPU time over
   // the same events (the process's, less this thread's own) barely grows with 15800 more

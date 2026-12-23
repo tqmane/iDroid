@@ -318,11 +318,11 @@ char** make_argv(std::initializer_list<std::string> args) {
 
 // The device the volume pretends to be on (hdiutil prints one): disk4 onwards, by its slot.
 int disk_number(const char* on) {
-  char host[path::kMax];
-  struct stat st;
-  if (path::resolve(on, true, host) != 0 || stat(host, &st) != 0) return 4;
-  int32_t fsid = trap::volume_dev(host);
-  return fsid >= 0x1000010 ? 4 + (fsid - 0x1000010) : 4;
+  std::vector<trap::AttachedVolume> vols(kMaxListed);
+  int count = trap::list_volumes(vols.data(), kMaxListed);
+  for (int i = 0; i < count; ++i)
+    if (strcmp(vols[i].on, on) == 0) return vols[i].disk;
+  return 4;
 }
 
 // Whether a process has a file of the volume at host path `host` open or mapped (a program
@@ -648,7 +648,7 @@ std::string info(bool plist) {
   }
   for (int i = 0; i < n; ++i) {
     const trap::AttachedVolume& v = vols[i];
-    int disk = 4 + (v.fsid - 0x1000010);
+    int disk = v.disk;
     std::string d = "/dev/disk" + std::to_string(disk);
     if (plist) {
       out += "\t\t<dict>\n\t\t\t<key>image-path</key>\n\t\t\t<string>" + xml_escape(v.image) +
@@ -802,7 +802,7 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
         std::vector<trap::AttachedVolume> vols(kMaxListed);
         int count = trap::list_volumes(vols.data(), kMaxListed);
         for (int i = 0; i < count; ++i)
-          if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
+          if (vols[i].disk == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
       }
     } else if (path::resolve(target, false, host, canonical) != 0) {
       canonical[0] = 0;

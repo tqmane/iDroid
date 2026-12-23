@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/time.h>
@@ -33,6 +34,7 @@
 #include "darwin.h"
 #include "diskimage.h"
 #include "download.h"
+#include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -128,6 +130,8 @@ struct Volume {
   char image[1024];                    // the image's guest path
   uint32_t flags;
   int32_t fsid;
+  int disk;
+  uint8_t uuid[16];
   uint64_t image_dev, image_ino;  // the image file it came from
   uint64_t size, free;            // the volume's, as the image has it
 };
@@ -144,6 +148,8 @@ struct Volumes {
   // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
   std::atomic<int> hidden;
   uint64_t next_generation;
+  uint32_t next_fsid;
+  kevent::FsEvents fs_events;
   Volume v[kMaxVolumes];
 };
 Volumes* g_volumes = nullptr;
@@ -153,6 +159,7 @@ Volumes* g_volumes = nullptr;
 // slot meanwhile change nothing a caller is reading.
 struct VolumeCopy {
   char on[sizeof Volume::on], from[sizeof Volume::from], name[sizeof Volume::name];
+  uint8_t uuid[16];
   uint64_t size, free;
 };
 constexpr int kMaxMounts = 8 + kMaxVolumes;
@@ -185,6 +192,7 @@ const Mount* active_mounts(int* count) {
       memcpy(c.on, v.on, sizeof c.on);
       memcpy(c.from, v.from, sizeof c.from);
       memcpy(c.name, v.name, sizeof c.name);
+      memcpy(c.uuid, v.uuid, sizeof c.uuid);
       c.size = v.size;
       c.free = v.free;
       t_mounts[n++] = {c.on, "apfs", c.from, v.flags, v.fsid};
@@ -980,6 +988,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
+          if (strcmp(mnt.on, kMacPreboot) == 0) vn = "Preboot";
           if (strcmp(mnt.on, "/System/Volumes/Hardware") == 0) vn = "Hardware";
           if (mnt.on == g_fold_mount) vn = strrchr(g_fold_mount, '/') + 1;
           if (const VolumeCopy* v = attached_volume(mnt)) vn = v->name;  // an image's volume: its own name
@@ -1011,7 +1020,15 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put(caps, 32);
           break;
         }
-        case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
+        case 0x40000: {
+          if (const VolumeCopy* v = attached_volume(mnt)) {
+            o.put(v->uuid, 16);
+          } else {
+            uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)};
+            o.put(u, 16);
+          }
+          break;
+        }
         case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
@@ -1745,84 +1762,139 @@ void unpend(Volume& v) {
   return r;
 }
 
+void post_fs_event(uint32_t flags) {
+  if (!g_volumes || !flags) return;
+  auto& fe = g_volumes->fs_events;
+  if (flags & kevent::VQ_MOUNT) fe.mounts.fetch_add(1, std::memory_order_release);
+  if (flags & kevent::VQ_UNMOUNT) fe.unmounts.fetch_add(1, std::memory_order_release);
+  if (flags & kevent::VQ_UPDATE) fe.updates.fetch_add(1, std::memory_order_release);
+  fe.seq.fetch_add(1, std::memory_order_acq_rel);
+  shm::futex_wake_all(&fe.seq);
+}
+
 // A stale reservation (stale_pending): its attach was killed. Before its folder moved into
 // place, nothing is left of it: freed. After, the volume is there (and listed, for the next
 // boot to remove): published, so it is mounted and read-only, and an eject takes it away, as
 // if the attach had ended. One whose mark cannot be read stays reserved (read-only, unseen)
 // until a later check can tell. Under the lock.
-void settle(Volume& v) {
+bool settle(Volume& v) {
   int r = placed(v);
-  if (r > 0) unpend(v);
-  else if (r == 0) free_slot(v);
+  if (r > 0) {
+    unpend(v);
+    return true;
+  }
+  if (r == 0) free_slot(v);
+  return false;
 }
 
 // Every stale reservation settled, before a query: one whose attach was killed after placing
 // its folder is listed and found as the volume it is. Under the lock.
-void settle_stale() {
+bool settle_stale() {
+  bool mounted = false;
   for (Volume& v : g_volumes->v)
-    if (stale_pending(v)) settle(v);
+    if (stale_pending(v) && settle(v)) mounted = true;
+  return mounted;
 }
 
 void settle_stale_locked() {
-  shm::Hold h(g_volumes->lock);
-  settle_stale();
+  bool mounted = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    mounted = settle_stale();
+  }
+  if (mounted) post_fs_event(kevent::VQ_MOUNT);
 }
 }  // namespace
+
+kevent::FsEvents* fs_events() { return g_volumes ? &g_volumes->fs_events : nullptr; }
 
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending,
                const char* token) {
   if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
   int32_t fsid = -1;
+  bool settled_mount = false;
   {
     shm::Hold h(g_volumes->lock);
     for (Volume& v : g_volumes->v) {
-      if (stale_pending(v)) settle(v);
+      if (stale_pending(v) && settle(v)) settled_mount = true;
       // One volume or reservation per mount point: remove_volume finds it alone.
-      if (v.used && strcmp(v.on, on) == 0) return -2;
-    }
-    for (int i = 0; i < kMaxVolumes; ++i) {
-      Volume& v = g_volumes->v[i];
-      if (v.used) continue;
-      v = {};
-      v.generation = ++g_volumes->next_generation;
-      snprintf(v.on, sizeof v.on, "%s", on);
-      snprintf(v.from, sizeof v.from, "%s", from);
-      snprintf(v.name, sizeof v.name, "%s", name);
-      snprintf(v.image, sizeof v.image, "%s", image);
-      v.size = size;
-      v.free = free;
-      v.flags = flags;
-      // An fsid of its own (CarbonCore's FileIDTree aborts on a duplicate), past the fixed ones'.
-      v.fsid = 0x1000010 + i;
-      v.image_dev = image_dev;
-      v.image_ino = image_ino;
-      v.pending = pending;
-      if (token) snprintf(v.token, sizeof v.token, "%s", token);
-      if (pending) {
-        v.owner_pid = getpid();
-        v.owner_start = self_start();
-        g_volumes->pending.fetch_add(1, std::memory_order_acq_rel);
+      if (v.used && strcmp(v.on, on) == 0) {
+        fsid = -2;
+        break;
       }
-      v.used = true;
-      g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
-      fsid = v.fsid;
-      break;
     }
-    if (fsid >= 0) g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    if (fsid != -2) {
+      for (int i = 0; i < kMaxVolumes; ++i) {
+        Volume& v = g_volumes->v[i];
+        if (v.used) continue;
+        v = {};
+        v.generation = ++g_volumes->next_generation;
+        snprintf(v.on, sizeof v.on, "%s", on);
+        snprintf(v.from, sizeof v.from, "%s", from);
+        snprintf(v.name, sizeof v.name, "%s", name);
+        snprintf(v.image, sizeof v.image, "%s", image);
+        v.size = size;
+        v.free = free;
+        v.flags = flags;
+        // Monotonic fsid past the fixed ones so CoreServices/CarbonCore never alias a reused
+        // slot to a previously detached volume (e.g. a -nobrowse mount).
+        if (g_volumes->next_fsid < 0x1000010u || g_volumes->next_fsid > 0x1ffffffu)
+          g_volumes->next_fsid = 0x1000010u;
+        int32_t new_fsid = 0;
+        for (;;) {
+          uint32_t cand = g_volumes->next_fsid++;
+          if (g_volumes->next_fsid < 0x1000010u || g_volumes->next_fsid > 0x1ffffffu)
+            g_volumes->next_fsid = 0x1000010u;
+          bool in_use = false;
+          for (const Volume& o : g_volumes->v)
+            if (o.used && static_cast<uint32_t>(o.fsid) == cand) { in_use = true; break; }
+          if (!in_use) { new_fsid = static_cast<int32_t>(cand); break; }
+        }
+        v.fsid = new_fsid;
+        v.disk = 4 + i;
+        if (getrandom(v.uuid, sizeof v.uuid, 0) != static_cast<ssize_t>(sizeof v.uuid)) {
+          memset(v.uuid, 0, sizeof v.uuid);
+          memcpy(v.uuid, &v.fsid, sizeof v.fsid);
+          memcpy(v.uuid + 8, &v.generation, sizeof v.generation);
+        }
+        v.uuid[6] = static_cast<uint8_t>((v.uuid[6] & 0x0fu) | 0x40u);  // RFC 4122 v4
+        v.uuid[8] = static_cast<uint8_t>((v.uuid[8] & 0x3fu) | 0x80u);
+        v.image_dev = image_dev;
+        v.image_ino = image_ino;
+        v.pending = pending;
+        if (token) snprintf(v.token, sizeof v.token, "%s", token);
+        if (pending) {
+          v.owner_pid = getpid();
+          v.owner_start = self_start();
+          g_volumes->pending.fetch_add(1, std::memory_order_acq_rel);
+        }
+        v.used = true;
+        g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
+        fsid = v.fsid;
+        break;
+      }
+      if (fsid >= 0) g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+    }
   }
+  if ((fsid >= 0 && !pending) || settled_mount) post_fs_event(kevent::VQ_MOUNT);
   return fsid;
 }
 
 bool publish_volume(int32_t fsid) {
   if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
-    unpend(v);
-    return true;
+  bool published = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    for (Volume& v : g_volumes->v) {
+      if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
+      unpend(v);
+      published = true;
+      break;
+    }
   }
-  return false;
+  if (published) post_fs_event(kevent::VQ_MOUNT);
+  return published;
 }
 
 bool cancel_volume(int32_t fsid) {
@@ -1838,13 +1910,20 @@ bool cancel_volume(int32_t fsid) {
 
 bool remove_volume(const char* on) {
   if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || strcmp(v.on, on) != 0) continue;
-    free_slot(v);
-    return true;
+  bool removed = false;
+  bool was_pending = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    for (Volume& v : g_volumes->v) {
+      if (!v.used || strcmp(v.on, on) != 0) continue;
+      was_pending = v.pending;
+      free_slot(v);
+      removed = true;
+      break;
+    }
   }
-  return false;
+  if (removed && !was_pending) post_fs_event(kevent::VQ_UNMOUNT);
+  return removed;
 }
 
 bool under_volumes(const char* host_path) {
@@ -1929,14 +2008,20 @@ void hidden_folder_gone() {
 
 bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap) {
   if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  settle_stale();
-  for (const Volume& v : g_volumes->v) {
-    if (!v.used || v.pending || v.image_dev != image_dev || v.image_ino != image_ino) continue;
-    snprintf(on, cap, "%s", v.on);
-    return true;
+  bool found = false;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    settled_mount = settle_stale();
+    for (const Volume& v : g_volumes->v) {
+      if (!v.used || v.pending || v.image_dev != image_dev || v.image_ino != image_ino) continue;
+      snprintf(on, cap, "%s", v.on);
+      found = true;
+      break;
+    }
   }
-  return false;
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
+  return found;
 }
 
 VolumeAccess::VolumeAccess(const char* host_path, Kind kind) {
@@ -1989,26 +2074,40 @@ VolumeAccess::~VolumeAccess() {
 
 bool is_volume(const char* on) {
   if (!g_volumes) return false;
-  shm::Hold h(g_volumes->lock);
-  settle_stale();
-  for (const Volume& v : g_volumes->v)
-    if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
-  return false;
+  bool found = false;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    settled_mount = settle_stale();
+    for (const Volume& v : g_volumes->v) {
+      if (v.used && !v.pending && strcmp(v.on, on) == 0) {
+        found = true;
+        break;
+      }
+    }
+  }
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
+  return found;
 }
 
 int list_volumes(AttachedVolume* out, int cap) {
   if (!g_volumes) return 0;
   int n = 0;
-  shm::Hold h(g_volumes->lock);
-  settle_stale();
-  for (const Volume& v : g_volumes->v) {
-    if (!v.used || v.pending || n >= cap) continue;
-    AttachedVolume& a = out[n++];
-    snprintf(a.on, sizeof a.on, "%s", v.on);
-    snprintf(a.image, sizeof a.image, "%s", v.image);
-    a.fsid = v.fsid;
-    a.size = v.size;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    settled_mount = settle_stale();
+    for (const Volume& v : g_volumes->v) {
+      if (!v.used || v.pending || n >= cap) continue;
+      AttachedVolume& a = out[n++];
+      snprintf(a.on, sizeof a.on, "%s", v.on);
+      snprintf(a.image, sizeof a.image, "%s", v.image);
+      a.fsid = v.fsid;
+      a.disk = v.disk;
+      a.size = v.size;
+    }
   }
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
   return n;
 }
 
@@ -2030,22 +2129,28 @@ bool on_attached_volume(const char* host_path) {
   // An attach's or eject's hidden folder, whether its process still works on it or not.
   if (diskimage::in_hidden_folder(guest)) return true;
   if (!volumes_attached()) return false;
-  shm::Hold h(g_volumes->lock);
-  auto under = [guest](const char* on) {
-    size_t len = strlen(on);
-    return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
-  };
-  for (Volume& v : g_volumes->v) {
-    if (!v.used || !under(v.on)) continue;
-    // A reservation whose attach was cut short: freed, protecting nothing any more, or (its
-    // folder in place) mounted, read-only.
-    if (stale_pending(v)) {
-      settle(v);
-      if (!v.used) continue;
+  bool matched = false;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    auto under = [guest](const char* on) {
+      size_t len = strlen(on);
+      return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
+    };
+    for (Volume& v : g_volumes->v) {
+      if (!v.used || !under(v.on)) continue;
+      // A reservation whose attach was cut short: freed, protecting nothing any more, or (its
+      // folder in place) mounted, read-only.
+      if (stale_pending(v)) {
+        if (settle(v)) settled_mount = true;
+        if (!v.used) continue;
+      }
+      matched = true;
+      break;
     }
-    return true;
   }
-  return false;
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
+  return matched;
 }
 
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {

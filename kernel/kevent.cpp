@@ -97,6 +97,10 @@ struct Knote {
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
+  uint32_t fs_mounts, fs_unmounts, fs_updates;  // EVFILT_FS: last observed counts
+  uint32_t fs_pending;                          // EVFILT_FS: VQ_* bits not yet delivered
+  bool fs_listed;                               // on this process's EVFILT_FS list
+  uint16_t fs_prev, fs_next;                    // 1-based links (0 = none)
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -203,6 +207,8 @@ int g_free_knote_hint;
 // g_knote_end, and reads nothing without them.
 uint16_t g_pw_head, g_pw_tail;
 int g_pw_signals;
+uint16_t g_fs_head, g_fs_tail;
+std::atomic<FsEvents*> g_fs_events{nullptr};
 auto& g_kqs = g_t->kqs;
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -804,10 +810,34 @@ void pw_remove(int i) {
   proc::unwatch_proc(pid);
 }
 
+void fs_add(int i) {
+  Knote& k = g_knotes[i];
+  if (k.fs_listed) return;
+  k.fs_listed = true;
+  k.fs_next = 0;
+  k.fs_prev = g_fs_tail;
+  if (g_fs_tail) g_knotes[g_fs_tail - 1].fs_next = static_cast<uint16_t>(i + 1);
+  else g_fs_head = static_cast<uint16_t>(i + 1);
+  g_fs_tail = static_cast<uint16_t>(i + 1);
+}
+
+void fs_remove(int i) {
+  Knote& k = g_knotes[i];
+  if (!k.fs_listed) return;
+  uint16_t prev = k.fs_prev, next = k.fs_next;
+  if (prev) g_knotes[prev - 1].fs_next = next;
+  else g_fs_head = next;
+  if (next) g_knotes[next - 1].fs_prev = prev;
+  else g_fs_tail = prev;
+  k.fs_prev = k.fs_next = 0;
+  k.fs_listed = false;
+}
+
 void detach_knote(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
   pw_remove(i);
+  fs_remove(i);
   if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
   active_list_remove(i);
   timer_list_remove(i);
@@ -1040,6 +1070,42 @@ void proc_scan() {
     }
   }
   if (n) flush();
+}
+
+pthread_t g_fs_thread;
+bool g_fs_thread_started = false;
+
+void fs_scan() {
+  FsEvents* fe = g_fs_events.load(std::memory_order_acquire);
+  if (!g_fs_head || !fe) return;
+  const uint32_t mounts = fe->mounts.load(std::memory_order_acquire);
+  const uint32_t unmounts = fe->unmounts.load(std::memory_order_acquire);
+  const uint32_t updates = fe->updates.load(std::memory_order_acquire);
+  for (uint16_t cur = g_fs_head; cur; cur = g_knotes[cur - 1].fs_next) {
+    const int i = cur - 1;
+    Knote& k = g_knotes[i];
+    if (!k.used) continue;
+    uint32_t notes = 0;
+    if (mounts != k.fs_mounts) { notes |= VQ_MOUNT; k.fs_mounts = mounts; }
+    if (unmounts != k.fs_unmounts) { notes |= VQ_UNMOUNT; k.fs_unmounts = unmounts; }
+    if (updates != k.fs_updates) { notes |= VQ_UPDATE; k.fs_updates = updates; }
+    if (k.kev.fflags) notes &= k.kev.fflags;
+    if (!notes) continue;
+    k.fs_pending |= notes;
+    activate(i);
+  }
+}
+
+void* fs_main(void*) {
+  while (FsEvents* fe = g_fs_events.load(std::memory_order_acquire)) {
+    uint32_t seq = fe->seq.load(std::memory_order_acquire);
+    {
+      KevHold h;
+      fs_scan();
+    }
+    shm::wait(&fe->seq, seq, -1);
+  }
+  return nullptr;
 }
 
 pthread_t g_proc_thread;
@@ -1367,6 +1433,22 @@ int apply(int kq, const Kev& c) {
         pw_add(i);
         watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
+      case EVFILT_FS: {
+        k.kev.flags |= EV_CLEAR;
+        k.kev.data = 0;
+        FsEvents* fe = g_fs_events.load(std::memory_order_acquire);
+        if (fe) {
+          k.fs_mounts = fe->mounts.load(std::memory_order_acquire);
+          k.fs_unmounts = fe->unmounts.load(std::memory_order_acquire);
+          k.fs_updates = fe->updates.load(std::memory_order_acquire);
+        }
+        fs_add(i);
+        if (fe && !g_fs_thread_started) {
+          g_fs_thread_started = true;
+          create_host_thread(&g_fs_thread, nullptr, fs_main, nullptr);
+        }
+        break;
+      }
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
@@ -1427,9 +1509,10 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
-    uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
+    uint16_t keep = (c.filter == EVFILT_USER || c.filter == EVFILT_FS) ? EV_CLEAR : 0;
     if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
+    if (c.filter == EVFILT_FS) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
       // an already asserted level does, even if epoll has no new edge for it.
@@ -1565,6 +1648,29 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       out->data = (k.sock_state & kDisconnected) ? 2 : 1;
       k.active = false;
       break;
+    case EVFILT_FS: {
+      if (FsEvents* fe = g_fs_events.load(std::memory_order_acquire)) {
+        const uint32_t mounts = fe->mounts.load(std::memory_order_acquire);
+        const uint32_t unmounts = fe->unmounts.load(std::memory_order_acquire);
+        const uint32_t updates = fe->updates.load(std::memory_order_acquire);
+        uint32_t notes = 0;
+        if (mounts != k.fs_mounts) { notes |= VQ_MOUNT; k.fs_mounts = mounts; }
+        if (unmounts != k.fs_unmounts) { notes |= VQ_UNMOUNT; k.fs_unmounts = unmounts; }
+        if (updates != k.fs_updates) { notes |= VQ_UPDATE; k.fs_updates = updates; }
+        if (k.kev.fflags) notes &= k.kev.fflags;
+        k.fs_pending |= notes;
+      }
+      uint32_t notes = k.fs_pending;
+      k.fs_pending = 0;
+      k.active = false;
+      if (!notes) {
+        active_list_remove(i);
+        return false;
+      }
+      out->fflags = notes;
+      out->data = 0;
+      break;
+    }
     case EVFILT_USER:
       out->data = k.kev.data;
       if (k.kev.flags & EV_CLEAR) k.active = false;
@@ -2484,6 +2590,7 @@ static void reset_queues(bool exec) {
   g_edge_fd_count = 0;
   g_pw_head = g_pw_tail = 0;
   g_pw_signals = 0;
+  g_fs_head = g_fs_tail = 0;
   const pid_t pid = getpid();
   const bool forked = (pid != g_tables_pid);
   g_tables_pid = pid;
@@ -2551,6 +2658,7 @@ void reset_after_fork() {
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = false;
+  g_fs_thread_started = false;
 }
 
 void reset_after_exec() {
@@ -2562,6 +2670,18 @@ void reset_after_exec() {
 }
 
 void wake_timers() { kick_timers(); }
+
+void set_fs_events(FsEvents* events) { g_fs_events.store(events, std::memory_order_release); }
+
+void post_fs_event(uint32_t flags) {
+  FsEvents* fe = g_fs_events.load(std::memory_order_acquire);
+  if (!fe || !flags) return;
+  if (flags & VQ_MOUNT) fe->mounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UNMOUNT) fe->unmounts.fetch_add(1, std::memory_order_release);
+  if (flags & VQ_UPDATE) fe->updates.fetch_add(1, std::memory_order_release);
+  fe->seq.fetch_add(1, std::memory_order_acq_rel);
+  futex_call(&fe->seq, FUTEX_WAKE, INT_MAX);
+}
 
 void watch_processes() {
   const int32_t pid = proc::self_pid();

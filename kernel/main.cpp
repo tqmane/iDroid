@@ -43,6 +43,7 @@
 #include "tcp_endpoints.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "kevent.h"
 #include "sandbox.h"
 #include "sep.h"
 #include "shm.h"
@@ -426,6 +427,7 @@ int main(int argc, char** argv) {
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   hostlink::init();
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  kevent::set_fs_events(trap::fs_events());
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();

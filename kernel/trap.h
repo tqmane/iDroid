@@ -14,6 +14,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace kevent {
+struct FsEvents;
+}
 }
 
 namespace idroid::trap {
@@ -138,10 +141,12 @@ bool cancel_volume(int32_t fsid);
 struct AttachedVolume {
   char on[256], image[1024];
   int32_t fsid;
+  int disk;
   uint64_t size;
 };
 int list_volumes(AttachedVolume* out, int cap);
 bool remove_volume(const char* on);
+kevent::FsEvents* fs_events();
 // An attach or eject is about to make (or move a volume into) a hidden folder of /Volumes
 // (diskimage::in_hidden_folder), and it is gone again: while one may be there, a descriptor's
 // file is looked at by the read-only checks too (read_only_folders). Their paths are read-only
