@@ -93,10 +93,9 @@ func TestMacVolumeUUID(t *testing.T) {
 	}
 }
 
-func TestMacVolumeGroupUUID(t *testing.T) {
+func TestMacAPFSVolumeProperties(t *testing.T) {
 	uuidFormat := regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$`)
 	reg := buildMacRegistry(identityTestTree("MacBookAir10,1"))
-	var sysVG, dataVG value
 	var seenVols int
 	var disk0Parent *regNode
 	var disk0Node *regNode
@@ -132,16 +131,8 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 			if us, ok := u.(vStr); !ok || len(us) != 36 || !uuidFormat.MatchString(string(us)) {
 				t.Errorf("volume %v has invalid UUID %#v", bsd, u)
 			}
-			vg, _ := n.props.get("VolGroupUUID")
-			switch bsd {
-			case vStr("disk1s1"):
-				sysVG = vg
-			case vStr("disk1s2"):
-				dataVG = vg
-			default:
-				if vg != nil {
-					t.Errorf("volume %v unexpectedly has VolGroupUUID %v", bsd, vg)
-				}
+			if vg, _ := n.props.get("VolGroupUUID"); vg != nil {
+				t.Errorf("volume %v unexpectedly has VolGroupUUID %v", bsd, vg)
 			}
 		}
 		for _, child := range n.children {
@@ -160,13 +151,6 @@ func TestMacVolumeGroupUUID(t *testing.T) {
 	}
 	if seenVols < 9 {
 		t.Fatalf("saw only %d AppleAPFSVolume nodes, want at least 9", seenVols)
-	}
-	if sysVG == nil || dataVG == nil {
-		t.Fatalf("missing VolGroupUUID: system=%v data=%v", sysVG, dataVG)
-	}
-	s, ok := sysVG.(vStr)
-	if !ok || len(s) != 36 || !uuidFormat.MatchString(string(s)) || sysVG != dataVG {
-		t.Fatalf("system/data VolGroupUUID mismatch or invalid: system=%#v data=%#v", sysVG, dataVG)
 	}
 }
 
