@@ -1168,6 +1168,39 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+static void test_volumes_mount_and_ownership(const std::string& top) {
+  const std::string root = top + "/root";
+  const std::string volumes = root + "/Volumes";
+  const std::string vol = volumes + "/OwnerVol";
+  const bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  path::set_root(root.c_str());
+  trap::init_ino_cache();
+  if (mkdir(volumes.c_str(), 0755) && errno != EEXIST)
+    fatal("mkdir %s: %s", volumes.c_str(), strerror(errno));
+  chmod(volumes.c_str(), 0755);
+  if (mkdir(vol.c_str(), 0700) && errno != EEXIST)
+    fatal("mkdir %s: %s", vol.c_str(), strerror(errno));
+  chmod(vol.c_str(), 0700);
+  int32_t fsid = trap::add_volume("/Volumes/OwnerVol", "idroid-dmg:OwnerVol", "OwnerVol", 0x209019,
+                                  "/Users/u/OwnerVol.dmg", 1, 99, 1 << 20, 0);
+  check(fsid >= 0x1000010, "attached volume gets dynamic fsid");
+  check(trap::volume_dev(volumes.c_str()) == 0x1000001,
+        "/Volumes stays on root mount (0x1000001), not Data (0x1000002)");
+  check(trap::volume_dev(vol.c_str()) == fsid,
+        "attached disk image volume reports its own fsid");
+  struct stat st{};
+  check(stat(vol.c_str(), &st) == 0, "stat attached volume root");
+  darwin::apply_guest_mode(st, vol.c_str(), -1, true, true, true);
+  check(st.st_uid == 501 && st.st_gid == 20 && (st.st_mode & 0777) == 0700,
+        "macOS attached DMG root ignores ownership and defaults to darwin:staff (501:20)");
+  darwin::Owner vowner = darwin::default_owner(volumes.c_str(), -1);
+  check(vowner.uid == 0 && vowner.gid == 0, "/Volumes itself defaults to root:wheel");
+  trap::remove_volume("/Volumes/OwnerVol");
+  rmdir(vol.c_str());
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1198,6 +1231,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_volumes_mount_and_ownership(top);
   check(diskimage::is_image_path("/Users/darwin/Downloads/googlechrome.dmg"),
         "recognizes .dmg image path");
   check(diskimage::is_image_path("/Users/darwin/Downloads/App.DMG"),

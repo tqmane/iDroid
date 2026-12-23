@@ -235,8 +235,6 @@ const Mount& mount_of(const char* guest) {
   }
   if (best_len > 1) return *best;
   if (firmlink_mount(guest)) return kMacData;
-  if (d::g_macos_ssv && strncmp(guest, "/Volumes", 8) == 0 && (guest[8] == 0 || guest[8] == '/'))
-    return kMacData;
   return *best;
 }
 
@@ -2404,8 +2402,8 @@ const char* mount_point(int32_t fsid) {
 const char* firmlink_mount(const char* guest) {
   // tools/fwprep/macos.go represents these firmlinks with links pointing
   // from Data to the visible names. Match only a complete component boundary.
-  // /Volumes is intentionally omitted so attached disk images keep their own
-  // identity_mount/fsid; mount_of maps unmatched /Volumes paths to kMacData.
+  // /Volumes is omitted so /Volumes stays on "/" (0x1000001, browsable) and
+  // attached disk images keep their own identity_mount/fsid.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
   if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
       (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;

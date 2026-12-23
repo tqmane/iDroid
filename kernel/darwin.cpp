@@ -582,6 +582,7 @@ Owner default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   if (path::is_android_storage_host_path(host_path)) return user;
+  if (g_macos_ssv && g_on_attached_volume && g_on_attached_volume(host_path)) return user;
   const size_t rl = path::root_len();
   const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
                    (host_path[rl] == '/' || !host_path[rl]))
