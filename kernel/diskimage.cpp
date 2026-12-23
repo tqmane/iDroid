@@ -951,7 +951,16 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   }
   if (!target) return false;
 
-  request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force};
+  request = {};
+  request.verb = argv[1];
+  request.target = target;
+  request.mount_point = mount_point;
+  request.mount_root = mount_root;
+  request.attaching = attaching;
+  request.plist = plist;
+  request.quiet = quiet;
+  request.browse = browse;
+  request.force = force;
   return true;
 }
 
