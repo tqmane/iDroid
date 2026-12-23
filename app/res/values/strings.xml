@@ -344,6 +344,7 @@
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
+    <string name="settings_mac_resolution_native_detail">Native (%1$s)</string>
     <string name="settings_mac_resolution_desktop_override">Overridden by Desktop on a computer</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>

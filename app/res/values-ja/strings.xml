@@ -321,6 +321,10 @@
     <string name="mac_cmd_key_swap_ctrl">Ctrl ↔ Command (⌘) を入れ替え</string>
     <string name="mac_cmd_key_standard">標準（Meta/Win → ⌘、Alt → ⌥）</string>
     <string name="mac_bar_handle_desc">Mac コントロールバーを開く</string>
+    <string name="settings_mac_resolution">表示解像度</string>
+    <string name="settings_mac_resolution_auto_detail">自動（%1$s）</string>
+    <string name="settings_mac_resolution_native_detail">ネイティブ（%1$s）</string>
+    <string name="settings_mac_resolution_desktop_override">「PC 上のデスクトップ」で上書き中</string>
     <string name="settings_refresh">リフレッシュレート</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：この画面のリフレッシュレートに合わせて描画します</string>

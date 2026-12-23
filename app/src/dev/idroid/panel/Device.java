@@ -358,9 +358,10 @@ enum Device {
         return displayMetrics(c, disp);
     }
 
-    /** Optional max width cap for the local macOS display (0 = Auto / up to 2560 px). */
+    /** Optional width mode for the local macOS display (AUTO caps at 2560 px, NATIVE uses full panel). */
     enum MacResolutionCap {
-        AUTO(0),
+        AUTO(MacDesktop.LOCAL_CAP_AUTO),
+        NATIVE(MacDesktop.LOCAL_CAP_NATIVE),
         W1920(1920),
         W1600(1600),
         W1440(1440),

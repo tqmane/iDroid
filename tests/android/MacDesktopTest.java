@@ -86,12 +86,24 @@ public final class MacDesktopTest {
                 "1600x720@144", "local 1600 cap on tall phone keeps aspect ratio");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(0, 800, 600, 240)),
                 "1920x1080@240", "local AUTO small display fallback");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(
+                MacDesktop.LOCAL_CAP_NATIVE, 2400, 3392, 356)),
+                "3392x2400@356", "local NATIVE OPD2415 keeps full 3392x2400 and display DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(
+                MacDesktop.LOCAL_CAP_NATIVE, 1800, 2880, 320)),
+                "2880x1800@320", "local NATIVE 2880x1800 tablet keeps full resolution");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(
+                MacDesktop.LOCAL_CAP_NATIVE, 3840, 2880, 300)),
+                "3412x2560@300", "local NATIVE caps height proportionally at MAX_HEIGHT");
 
         // External display ignores local cap; Desktop mode overrides local cap
         MacDesktop.Config localOff = new MacDesktop.Config();
         localOff.enabled = false;
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320)),
                 "1440x900@144", "local mode applies local cap on built-in display");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(
+                localOff, false, MacDesktop.LOCAL_CAP_NATIVE, 2400, 3392, 356)),
+                "3392x2400@356", "local mode applies NATIVE on built-in display");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300)),
                 "2560x1440@300", "external monitor ignores local cap");
         MacDesktop.Config desktopOn = new MacDesktop.Config();
@@ -101,11 +113,23 @@ public final class MacDesktopTest {
                 "1920x1080@160", "desktop mode overrides local cap");
 
         // Chooser deduplication and selection on different display sizes
-        int[] allCaps = {0, 1920, 1600, 1440, 1280};
+        int[] allCaps = {MacDesktop.LOCAL_CAP_AUTO, MacDesktop.LOCAL_CAP_NATIVE, 1920, 1600, 1440, 1280};
+        int[] opdChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 2400, 3392, 356);
+        checkEq(opdChoices.length, 6, "3392x2400 tablet exposes Auto, Native, and all 4 caps");
+        check(opdChoices[0] == MacDesktop.LOCAL_CAP_AUTO && opdChoices[1] == MacDesktop.LOCAL_CAP_NATIVE,
+                "3392x2400 puts Auto then Native first");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(opdChoices, MacDesktop.LOCAL_CAP_NATIVE, 2400, 3392, 356), 1,
+                "saved NATIVE selects index 1 on OPD2415");
+        int[] phoneChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 1080, 2400, 420);
+        checkEq(phoneChoices.length, 5, "2400x1080 phone omits redundant Native choice");
+        check(phoneChoices[0] == MacDesktop.LOCAL_CAP_AUTO && phoneChoices[1] == 1920,
+                "2400x1080 starts with Auto then 1920");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(phoneChoices, MacDesktop.LOCAL_CAP_NATIVE, 1080, 2400, 420), 0,
+                "saved NATIVE on <=2560 phone falls back to Auto");
         int[] tabletChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 1800, 2880, 320);
-        checkEq(tabletChoices.length, 5, "2880x1800 tablet exposes all 5 caps");
-        checkEq(MacDesktop.selectedLocalResolutionIndex(tabletChoices, 1440, 1800, 2880, 320), 3,
-                "saved 1440 selects index 3 on tablet");
+        checkEq(tabletChoices.length, 6, "2880x1800 tablet exposes Auto, Native, and all 4 caps");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(tabletChoices, 1440, 1800, 2880, 320), 4,
+                "saved 1440 selects index 4 on tablet");
         int[] midChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 900, 1440, 240);
         checkEq(midChoices.length, 3, "1440x900 display drops duplicate 1920 and 1600 caps");
         check(midChoices[0] == 0 && midChoices[1] == 1440 && midChoices[2] == 1280,

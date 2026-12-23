@@ -1664,7 +1664,9 @@ public final class SettingsActivity extends Activity {
             String detail = desktopOverride
                     ? getString(R.string.settings_mac_resolution_desktop_override)
                     : cap == Device.MacResolutionCap.AUTO
-                            ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+                            ? getString(R.string.settings_mac_resolution_auto_detail, dims)
+                            : cap == Device.MacResolutionCap.NATIVE
+                                    ? getString(R.string.settings_mac_resolution_native_detail, dims) : dims;
             TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
                     R.string.settings_mac_resolution_help,
                     desktopOverride ? null : v -> chooseMacResolution(cap, dm));
@@ -2247,8 +2249,10 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < choiceCaps.length; i++) {
             int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2]);
             String dims = g[0] + "\u00d7" + g[1];
-            labels[i] = choiceCaps[i] == 0
-                    ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+            labels[i] = choiceCaps[i] == MacDesktop.LOCAL_CAP_AUTO
+                    ? getString(R.string.settings_mac_resolution_auto_detail, dims)
+                    : choiceCaps[i] == MacDesktop.LOCAL_CAP_NATIVE
+                            ? getString(R.string.settings_mac_resolution_native_detail, dims) : dims;
         }
         int checked = MacDesktop.selectedLocalResolutionIndex(choiceCaps, current.maxWidth, dm[0], dm[1], dm[2]);
         ui.choose(getString(R.string.settings_mac_resolution), labels, checked, which -> {
