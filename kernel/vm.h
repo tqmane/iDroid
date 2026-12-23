@@ -14,7 +14,7 @@ inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZ
 // (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
 inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS/watchOS/iPadOS)
-inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS: 128 GiB above commpages)
+inline constexpr uint64_t kGuestHiMac = 0x4000000000ull;      // 256 GiB (macOS: 192 GiB above commpages; V8 128 GiB sandbox + 64 GiB headroom)
 inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
 inline uint64_t g_guest_hi = kGuestHiDefault;
 inline uint64_t guest_hi() { return g_guest_hi; }

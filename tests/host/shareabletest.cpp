@@ -413,7 +413,7 @@ int main() {
             "iOS non-heap map_anon keeps 16 GiB cap (KERN_NO_SPACE)");
     }
 
-    // On macOS (192 GiB guest VA), non-heap map_anon uses [kHeapRangeHi, kGuestHiMac) for large
+    // On macOS (256 GiB guest VA), non-heap map_anon uses [kHeapRangeHi, kGuestHiMac) for large
     // or overflow allocations while never invading [kDefaultRangeEnd, kHeapRangeHi).
     bool mac_ok = false;
     pid_t mac_pid = fork();
@@ -447,6 +447,25 @@ int main() {
       if (kr2b == 0) vm::deallocate(aligned4g_hi, 4 * kGiB);
       if (kr2 == 0) vm::deallocate(aligned4g, 4 * kGiB);
 
+      // V8 128 GiB sandbox reservation with a hint above guest_hi lands at [64 GiB, 192 GiB)
+      // leaving [192 GiB, 256 GiB) free; subsequent non-huge high-hinted mappings (e.g. WebGPU
+      // transfer buffers) are placed top-down inside [v8_base + 128 GiB, kGuestHiMac).
+      uint64_t v8_base = 0x20000000000ull;
+      const int kr_v8 = vm::map_anon(&v8_base, 128 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
+      ok = ok && kr_v8 == 0 && (v8_base & mask4g) == 0 && v8_base >= 0x1000000000ull &&
+           v8_base + 128 * kGiB <= 0x3000000000ull;
+      uint64_t wb1 = 0x50000000000ull;
+      const int kr_wb1 = vm::map_anon(&wb1, 2ull << 20, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE);
+      uint64_t wb2 = 0x60000000000ull;
+      const int kr_wb2 = vm::map_anon(&wb2, 16ull << 20, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE);
+      const uint64_t v8_end = v8_base + 128 * kGiB;
+      ok = ok && kr_wb1 == 0 && wb1 >= v8_end && wb1 + (2ull << 20) <= vm::kGuestHiMac &&
+           kr_wb2 == 0 && wb2 >= v8_end && wb2 + (16ull << 20) <= vm::kGuestHiMac &&
+           (wb1 + (2ull << 20) <= wb2 || wb2 + (16ull << 20) <= wb1);
+      if (kr_wb2 == 0) vm::deallocate(wb2, 16ull << 20);
+      if (kr_wb1 == 0) vm::deallocate(wb1, 2ull << 20);
+      if (kr_v8 == 0) vm::deallocate(v8_base, 128 * kGiB);
+
       // Fill [kGuestLo, kDefaultRangeEnd): small non-heap spills above kHeapRangeHi (skipping
       // [kDefaultRangeEnd, kHeapRangeHi)), while heap-tagged stays in [kHeapRangeLo, kHeapRangeHi).
       vm::mark(vm::kGuestLo, vm::kDefaultRangeEnd - vm::kGuestLo, true);
@@ -462,10 +481,11 @@ int main() {
       vm::mark(vm::kGuestLo, vm::kDefaultRangeEnd - vm::kGuestLo, false);
       if (!ok) {
         fprintf(stderr,
-                "mac_child: guest_hi=%#llx kr1=%d cage=%#llx kr2=%d aligned4g=%#llx kr3=%d spill=%#llx kr4=%d heap_a=%#llx\n",
+                "mac_child: guest_hi=%#llx kr1=%d cage=%#llx kr2=%d aligned4g=%#llx kr_v8=%d v8=%#llx kr_wb1=%d wb1=%#llx kr_wb2=%d wb2=%#llx kr3=%d spill=%#llx kr4=%d heap_a=%#llx\n",
                 (unsigned long long)vm::guest_hi(), kr1, (unsigned long long)mac_cage, kr2,
-                (unsigned long long)aligned4g, kr3, (unsigned long long)spill, kr4,
-                (unsigned long long)heap_a);
+                (unsigned long long)aligned4g, kr_v8, (unsigned long long)v8_base, kr_wb1,
+                (unsigned long long)wb1, kr_wb2, (unsigned long long)wb2, kr3,
+                (unsigned long long)spill, kr4, (unsigned long long)heap_a);
       }
 
       _exit(ok ? 0 : 1);

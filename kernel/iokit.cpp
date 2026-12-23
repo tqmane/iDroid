@@ -1265,7 +1265,8 @@ void add_virtual_services() {
     dev.chain = {"AppleARMIODevice", "IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
     dev.props.dict = {{"IOClass", str("AppleARMIODevice")},
                       {"vendor-id", le4(vendor_id)},
-                      {"device-id", le4(device_id)}};
+                      {"device-id", le4(device_id)},
+                      {"class-code", le4(0x030000)}};
     publish(std::move(dev));
     gpu_parent = static_cast<int>(g_nodes.size() - 1);
   }
