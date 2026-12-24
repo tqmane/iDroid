@@ -131,7 +131,13 @@ func TestMacAPFSVolumeProperties(t *testing.T) {
 			if us, ok := u.(vStr); !ok || len(us) != 36 || !uuidFormat.MatchString(string(us)) {
 				t.Errorf("volume %v has invalid UUID %#v", bsd, u)
 			}
-			if vg, _ := n.props.get("VolGroupUUID"); vg != nil {
+			bsdStr, _ := bsd.(vStr)
+			vg, _ := n.props.get("VolGroupUUID")
+			if bsdStr == "disk1s1" || bsdStr == "disk1s2" {
+				if vgs, ok := vg.(vStr); !ok || len(vgs) != 36 || !uuidFormat.MatchString(string(vgs)) {
+					t.Errorf("volume %v missing valid VolGroupUUID (%#v)", bsd, vg)
+				}
+			} else if vg != nil {
 				t.Errorf("volume %v unexpectedly has VolGroupUUID %v", bsd, vg)
 			}
 		}
