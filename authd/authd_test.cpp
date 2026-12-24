@@ -137,7 +137,7 @@ int main() {
 
     // Clean up temporary directory.
     std::string cmd = std::string("rm -rf '") + dir + "'";
-    (void)system(cmd.c_str());
+    if (system(cmd.c_str()) != 0) {}
   }
 
   if (g_failures) {

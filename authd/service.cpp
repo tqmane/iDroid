@@ -265,6 +265,7 @@ bool AuthService::provision_gsa_locked(bool force_reset, std::string* err_out) {
       return fail("missing ptm/tk in finish response");
     }
     (void)plist_extract_string_or_data(end_xml_str, "X-Apple-I-MD-RINFO", rinfo);
+    if (rinfo.empty()) rinfo = end_resp.header("x-apple-i-md-rinfo");
     std::vector<uint8_t> ptm, tk;
     if (!base64_decode(ptm_b64, ptm) || !base64_decode(tk_b64, tk) ||
         ptm.empty() || tk.size() != 16) {

@@ -2951,60 +2951,7 @@ static NSDictionary *postJSONToSpRelay(NSString *path, NSDictionary *bodyObj) {
   NSInteger sc = 0;
   NSData *resp = nil;
   if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
-    NSString *host = endpoint.host;
-    if (!host.length) return nil;
-    NSInteger port = endpoint.port ? endpoint.port.integerValue : 80;
-    NSString *reqPath = endpoint.path.length ? endpoint.path : @"/";
-    struct addrinfo hints = {};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    char portStr[16];
-    snprintf(portStr, sizeof portStr, "%ld", (long)port);
-    struct addrinfo *res = NULL;
-    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) == 0 && res) {
-      int fd = -1;
-      for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-      }
-      freeaddrinfo(res);
-      if (fd >= 0) {
-        NSString *hdr = [NSString stringWithFormat:
-                                      @"POST %@ HTTP/1.1\r\n"
-                                       "Host: %@:%ld\r\n"
-                                       "Content-Type: application/json\r\n"
-                                       "Content-Length: %lu\r\n"
-                                       "Connection: close\r\n\r\n",
-                                      reqPath, host, (long)port, (unsigned long)jsonData.length];
-        NSData *hd = [hdr dataUsingEncoding:NSUTF8StringEncoding];
-        (void)write(fd, hd.bytes, hd.length);
-        (void)write(fd, jsonData.bytes, jsonData.length);
-        NSMutableData *raw = [NSMutableData dataWithCapacity:1024];
-        uint8_t tmp[4096];
-        while (raw.length < 1024 * 1024) {
-          ssize_t r = read(fd, tmp, sizeof tmp);
-          if (r < 0 && errno == EINTR) continue;
-          if (r <= 0) break;
-          [raw appendBytes:tmp length:(NSUInteger)r];
-        }
-        close(fd);
-        NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
-        NSRange rr = [raw rangeOfData:sep options:0 range:NSMakeRange(0, raw.length)];
-        if (rr.location != NSNotFound) {
-          NSString *head = [[NSString alloc] initWithBytes:raw.bytes length:rr.location encoding:NSUTF8StringEncoding];
-          NSArray<NSString *> *parts = [[head componentsSeparatedByString:@"\r\n"].firstObject
-              componentsSeparatedByString:@" "];
-          if (parts.count >= 2) sc = parts[1].integerValue;
-          resp = [raw subdataWithRange:NSMakeRange(rr.location + 4, raw.length - (rr.location + 4))];
-        }
-      }
-    }
+    resp = httpRequestPlain(@"POST", endpoint, jsonData, @"application/json", &sc);
   } else {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:endpoint];
     req.HTTPMethod = @"POST";
@@ -3091,7 +3038,8 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
   if (isLocalAuthdURL(gSpURL)) {
     BOOL useMD = (type == 1 && hasDSID);
     NSString *ep = useMD ? [NSString stringWithFormat:@"/md/start?dsid=%@", dsidStr] : @"/store/start";
-    NSDictionary *j = postJSONToSpRelay(ep, @{@"spim" : spimB64});
+    NSDictionary *startBody = useMD ? @{@"spim" : spimB64, @"dsid" : dsidStr} : @{@"spim" : spimB64};
+    NSDictionary *j = postJSONToSpRelay(ep, startBody);
     NSString *cpimB64 = [j[@"cpim"] isKindOfClass:[NSString class]] ? j[@"cpim"] : nil;
     uint32_t srvSid = [j[@"session_id"] unsignedIntValue];
     if ([j[@"ok"] boolValue] && cpimB64.length > 0 && srvSid > 0) {
@@ -3321,6 +3269,7 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
       @"ptm" : ptmB64,
       @"tk" : tkB64,
     } mutableCopy];
+    if (sType == 1 && sDsid.length > 0) payload[@"dsid"] = sDsid;
     if (rinfo.length > 0) payload[@"rinfo"] = rinfo;
     NSDictionary *j = postJSONToSpRelay(ep, payload);
     BOOL ok = [j[@"ok"] boolValue];

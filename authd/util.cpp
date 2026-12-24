@@ -616,7 +616,10 @@ bool plist_extract_urls_map(std::string_view xml, std::map<std::string, std::str
       dclose = next_o + 6;
     } else {
       --depth;
-      if (depth == 0) break;
+      if (depth == 0) {
+        dclose = next_c;
+        break;
+      }
       dclose = next_c + 7;
     }
   }
