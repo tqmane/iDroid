@@ -99,7 +99,7 @@ static int load_ca_dir(mbedtls_x509_crt* crt, const char* dir_path) {
 TlsClient::TlsClient() : impl_(new Impl()) {}
 TlsClient::~TlsClient() { delete impl_; }
 
-bool TlsClient::init(std::string* err_out) {
+bool TlsClient::init(std::string* err_out, const std::string& extra_ca_path) {
   static constexpr const char* kPers = "idroidauthd-tls";
   int rc = mbedtls_ctr_drbg_seed(&impl_->ctr_drbg, mbedtls_entropy_func, &impl_->entropy,
                                  reinterpret_cast<const unsigned char*>(kPers), strlen(kPers));
@@ -132,6 +132,22 @@ bool TlsClient::init(std::string* err_out) {
     if (n > 0) {
       certs_loaded = n;
       ca_source_ = "/etc/ssl/certs (" + std::to_string(n) + ")";
+    }
+  }
+  if (!extra_ca_path.empty()) {
+    struct stat est {};
+    if (stat(extra_ca_path.c_str(), &est) == 0) {
+      int extra_n = 0;
+      if (S_ISDIR(est.st_mode)) {
+        extra_n = load_ca_dir(&impl_->cacert, extra_ca_path.c_str());
+      } else if (S_ISREG(est.st_mode)) {
+        if (mbedtls_x509_crt_parse_file(&impl_->cacert, extra_ca_path.c_str()) == 0) extra_n = 1;
+      }
+      if (extra_n > 0) {
+        certs_loaded += extra_n;
+        ca_source_ += (ca_source_.empty() ? "" : " + ") + extra_ca_path + " (" +
+                      std::to_string(extra_n) + ")";
+      }
     }
   }
   if (certs_loaded == 0) {

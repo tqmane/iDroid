@@ -75,6 +75,14 @@ final class AuthHost {
             cmd.add("--corefp-dir");
             cmd.add(coreFpDir);
         }
+        File extraCa = new File(home, mac
+                ? "root/System/Library/Security/Certificates.bundle/Contents/Resources/Anchors"
+                : "root/System/Library/Security/Certificates.bundle/Anchors");
+        if (extraCa.isDirectory()) {
+            cmd.add("--extra-ca");
+            cmd.add(extraCa.getPath());
+        }
+        migrateLegacyAnisetteConf(new File(home, "root/private/var/idroid/anisette.conf"));
 
         File log = new File(home, "authd.log");
         ProcessBuilder pb = new ProcessBuilder(cmd)
@@ -113,6 +121,25 @@ final class AuthHost {
         process = null;
         if (p != null && p.isAlive()) {
             p.destroy();
+        }
+    }
+
+    private static void migrateLegacyAnisetteConf(File conf) {
+        if (!conf.isFile()) return;
+        try {
+            byte[] raw = java.nio.file.Files.readAllBytes(conf.toPath());
+            String txt = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            if (txt.contains("allow_remote=1") || txt.contains("allow_remote=true")) return;
+            if (!txt.contains("mac-ani.jkcoxson.com") && !txt.contains("ani.sidestore.io")) return;
+            boolean enabled = !txt.contains("enabled=0") && !txt.contains("enabled=false");
+            String next = "enabled=" + (enabled ? "1" : "0") + "\nurl=http://127.0.0.1:" + PORT + "\n";
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(conf)) {
+                out.write(next.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            try { Os.chmod(conf.getPath(), 0644); } catch (ErrnoException ignored) { }
+            Log.i(TAG, "migrated legacy anisette.conf to local authd");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot migrate anisette.conf", e);
         }
     }
 

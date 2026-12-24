@@ -19,6 +19,7 @@ struct AuthConfig {
   std::string state_dir;
   std::string serial;
   std::string corefp_dir;
+  std::string extra_ca_path;
   std::string device_class = "mac";  // "mac" or "ios"
 };
 

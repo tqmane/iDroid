@@ -62,7 +62,7 @@ bool AuthService::init(std::string* err_out) {
   }
 
   std::string tls_err;
-  if (!tls_.init(&tls_err)) {
+  if (!tls_.init(&tls_err, cfg_.extra_ca_path)) {
     fprintf(stderr, "[idroidauthd] warning: TLS init failed: %s\n", tls_err.c_str());
   } else {
     fprintf(stderr, "[idroidauthd] TLS CA loaded from %s\n", tls_.ca_source().c_str());

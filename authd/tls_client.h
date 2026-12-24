@@ -31,7 +31,7 @@ class TlsClient {
   TlsClient(const TlsClient&) = delete;
   TlsClient& operator=(const TlsClient&) = delete;
 
-  bool init(std::string* err_out = nullptr);
+  bool init(std::string* err_out = nullptr, const std::string& extra_ca_path = {});
   bool ready() const { return ready_; }
   const std::string& ca_source() const { return ca_source_; }
 
