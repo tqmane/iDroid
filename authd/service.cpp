@@ -14,6 +14,8 @@
 namespace idroid::authd {
 
 static constexpr const char* kMacClientInfo =
+    "<MacBookAir10,1> <macOS;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+static constexpr const char* kMacCompatClientInfo =
     "<MacBookAir10,1> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 static constexpr const char* kFallbackClientInfo =
     "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
@@ -148,7 +150,10 @@ void AuthService::load_profiles_locked() {
   std::vector<uint8_t> blob;
   if (read_file_bytes(gsa_prof_path(), blob, 65536) && !blob.empty()) {
     if (!cfg_.offline &&
-        (provisioned_client_info_.empty() || provisioned_client_info_ != client_info())) {
+        (provisioned_client_info_.empty() ||
+         provisioned_client_info_ == kFallbackClientInfo ||
+         (provisioned_client_info_ != kMacClientInfo &&
+          provisioned_client_info_ != kMacCompatClientInfo))) {
       fprintf(stderr,
               "[idroidauthd] discarding stale GSA profile (client_info=%s != %s); will re-provision\n",
               provisioned_client_info_.empty() ? "(legacy)" : provisioned_client_info_.c_str(),
@@ -214,7 +219,7 @@ bool AuthService::provision_gsa_locked(bool force_reset, std::string* err_out) {
     return false;
   };
 
-  const char* candidates[] = {kMacClientInfo, kFallbackClientInfo};
+  const char* candidates[] = {kMacClientInfo, kMacCompatClientInfo, kFallbackClientInfo};
   std::string last_err;
   for (const char* ci : candidates) {
     std::map<std::string, std::string> hdrs = {

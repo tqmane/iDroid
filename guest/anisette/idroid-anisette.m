@@ -1818,6 +1818,7 @@ static void runGetPhoto401Probe(NSURLRequest *origReq) {
 static NSInteger gFamily404Streak = 0;
 static NSInteger gGsa503Streak = 0;
 static int32_t gImgFailLogCount = 0;
+static NSString *formatErrChain(NSError *err);
 
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
