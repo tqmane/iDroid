@@ -946,7 +946,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-23\n"
+const macLaunchdPruneVersion = "mac-24\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -955,39 +955,65 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-23+app\n"
+		return "mac-24+app\n"
 	}
 	return macLaunchdPruneVersion
 }
 
-const simLaunchdPruneVersion = "sim-1\n"
+const simLaunchdPruneVersion = "sim-2\n"
 
-// Crash-looping and GB-scale AI/ML/indexer daemons pruned from CoreSimulator runtimes.
+// Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
+// launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
+// and audio path without stripping their original startup triggers.
+var simExtraCoreLabels = map[string]bool{
+	"com.apple.configd_sim":                  true,
+	"com.apple.iokitsimd":                    true,
+	"com.apple.ids_simd":                     true,
+	"com.apple.installcoordinationd":         true,
+	"com.apple.PosterBoard":                  true,
+	"com.apple.testmanagerd":                 true,
+	"com.apple.coredevice.dtdeviceinfod":     true,
+	"com.apple.coredevice.dtuhidd":           true,
+	"com.apple.audio.systemsoundserver-simd": true,
+}
+
+func isSimCoreLabel(label string) bool {
+	return launchdCoreKeepLabels[label] || launchdEagerLabels[label] || simExtraCoreLabels[label]
+}
+
+// Crash-looping, Watch companion, and telemetry daemons deleted from CoreSimulator runtimes.
+// Daemons whose clients look up their MachServices during boot (such as biomed, siriactionsd,
+// generativeexperiencesd, mediaanalysisd*, photoanalysisd, sirittsd, and triald) stay in the
+// cache as on-demand jobs with auto-start keys stripped instead of being removed.
 var simDisabledDaemons = map[string]bool{
 	"com.apple.fileindexerd":                true,
 	"com.apple.gamed":                       true,
 	"com.apple.spotlightknowledged":         true,
 	"com.apple.spotlightknowledged.updater": true,
 	"com.apple.mlhostd":                     true,
-	"com.apple.mediaanalysisd":              true,
-	"com.apple.mediaanalysisd.service":      true,
-	"com.apple.photoanalysisd":              true,
-	"com.apple.siriactionsd":                true,
-	"com.apple.siriinferenced":              true,
-	"com.apple.siriknowledged":              true,
-	"com.apple.sirittsd":                    true,
-	"com.apple.callintelligenced":           true,
-	"com.apple.fitnessintelligenced":        true,
-	"com.apple.generativeexperiencesd":      true,
-	"com.apple.intelligencecontextd":        true,
-	"com.apple.intelligenceflowd":           true,
-	"com.apple.intelligenceplatformd":       true,
-	"com.apple.intelligencetasksd":          true,
-	"com.apple.biomed":                      true,
-	"com.apple.biomesyncd":                  true,
-	"com.apple.triald":                      true,
-	"com.apple.corespotlightservice":        true,
-	"com.apple.modelcatalogd":               true,
+	"com.apple.wcd":                         true,
+	"com.apple.replicatord":                 true,
+	"com.apple.pairedsyncd":                 true,
+	"com.apple.bulletindistributord":        true,
+	"com.apple.nanoprefsyncd.2":             true,
+	"com.apple.brook.brookcompaniond":       true,
+	"com.apple.companionappd":               true,
+	"com.apple.addressbooksyncd":            true,
+	"com.apple.appconduitd":                 true,
+	"com.apple.eventkitsyncd":               true,
+	"com.apple.NPKCompanionAgent":           true,
+	"com.apple.analyticsd":                  true,
+	"com.apple.privacyaccountingd":          true,
+	"com.apple.batteryintelligenced":        true,
+	"com.apple.powerexperienced":            true,
+	"com.apple.symptomsd":                   true,
+	"com.apple.symptomsd-diag":              true,
+	"com.apple.symptomsd-darwin":            true,
+	"com.apple.symptomsd.distributed":       true,
+	"com.apple.symptomsd.helper":            true,
+	"com.apple.aps.tcpdump.en0":             true,
+	"com.apple.aps.tcpdump.pdp_ip0":         true,
+	"com.apple.locate":                      true,
 }
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
@@ -1675,8 +1701,10 @@ func pruneMacLaunchd(root string) error {
 	return nil
 }
 
-// pruneSimulatorRuntime removes crash-looping and GB-scale ML/indexer daemons from a
-// CoreSimulator RuntimeRoot's launchd cache and LaunchDaemons directory.
+// pruneSimulatorRuntime applies 3-tier pruning to a CoreSimulator RuntimeRoot's launchd
+// cache and LaunchDaemons directory: disabled daemons are deleted, core daemons stay
+// verbatim, and all other daemons keep their MachServices for on-demand launch with
+// auto-start keys stripped.
 func pruneSimulatorRuntime(runtimeRoot string) error {
 	cachePath := filepath.Join(runtimeRoot, "System/Library/xpc/launchd.plist")
 	if _, err := os.Stat(cachePath); err != nil {
@@ -1707,15 +1735,30 @@ func pruneSimulatorRuntime(runtimeRoot string) error {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
+	stripAutoStart := func(job map[string]any) {
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+	}
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		for key, rawJob := range lds {
 			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
 			label := ""
-			if job, ok := rawJob.(map[string]any); ok {
+			job, isMap := rawJob.(map[string]any)
+			if isMap {
 				label, _ = job["Label"].(string)
 			}
 			if simDisabledDaemons[label] || simDisabledDaemons[baseLabel] {
 				delete(lds, key)
+				continue
+			}
+			if isSimCoreLabel(label) || isSimCoreLabel(baseLabel) {
+				continue
+			}
+			if isMap {
+				stripAutoStart(job)
 			}
 		}
 	}
@@ -1757,17 +1800,25 @@ func pruneSimulatorRuntime(runtimeRoot string) error {
 			if err != nil {
 				return err
 			}
+			outBytes := b
 			var job map[string]any
-			if _, err := plist.Unmarshal(b, &job); err == nil {
-				if label, _ := job["Label"].(string); simDisabledDaemons[label] {
+			if _, err := plist.Unmarshal(b, &job); err == nil && job != nil {
+				label, _ := job["Label"].(string)
+				if simDisabledDaemons[label] {
 					continue
+				}
+				if !isSimCoreLabel(label) && !isSimCoreLabel(baseLabel) {
+					stripAutoStart(job)
+					if marshaled, merr := plist.Marshal(job, plist.XMLFormat); merr == nil {
+						outBytes = marshaled
+					}
 				}
 			}
 			perm := os.FileMode(0o444)
 			if info, err := e.Info(); err == nil {
 				perm = info.Mode().Perm()
 			}
-			if err := os.WriteFile(filepath.Join(ldDir, name), b, perm); err != nil {
+			if err := os.WriteFile(filepath.Join(ldDir, name), outBytes, perm); err != nil {
 				return err
 			}
 		}

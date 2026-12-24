@@ -793,17 +793,38 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 	if err := os.MkdirAll(ldDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	labels := []string{
+	dropLabels := []string{
 		"com.apple.mlhostd",
 		"com.apple.fileindexerd",
 		"com.apple.gamed",
+		"com.apple.wcd",
+	}
+	coreLabels := []string{
 		"com.apple.SpringBoard",
 		"com.apple.backboardd",
+		"com.apple.configd_sim",
+		"com.apple.chronod",
 		"com.apple.coredevice.dtdeviceinfod",
 	}
+	onDemandLabels := []string{
+		"com.apple.biomed",
+		"com.apple.routined",
+		"com.apple.mediaanalysisd",
+	}
+	autoStartKeys := []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"}
+	allLabels := append(append([]string(nil), dropLabels...), coreLabels...)
+	allLabels = append(allLabels, onDemandLabels...)
 	lds := map[string]any{}
-	for _, lbl := range labels {
-		j := map[string]any{"Label": lbl}
+	for _, lbl := range allLabels {
+		j := map[string]any{
+			"Label":                 lbl,
+			"MachServices":          map[string]any{lbl + ".xpc": true},
+			"RunAtLoad":             true,
+			"KeepAlive":             true,
+			"LaunchEvents":          map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"StartInterval":         60,
+			"StartCalendarInterval": map[string]any{"Hour": 3},
+		}
 		lds["/System/Library/LaunchDaemons/"+lbl+".plist"] = j
 		jb, err := plist.Marshal(j, plist.XMLFormat)
 		if err != nil {
@@ -833,7 +854,7 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotLds := out["LaunchDaemons"].(map[string]any)
-	for _, drop := range []string{"com.apple.mlhostd", "com.apple.fileindexerd", "com.apple.gamed"} {
+	for _, drop := range dropLabels {
 		if _, exists := gotLds["/System/Library/LaunchDaemons/"+drop+".plist"]; exists {
 			t.Fatalf("%s still present in launchd.plist", drop)
 		}
@@ -841,17 +862,46 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 			t.Fatalf("%s.plist still present on disk", drop)
 		}
 	}
-	for _, keep := range []string{"com.apple.SpringBoard", "com.apple.backboardd", "com.apple.coredevice.dtdeviceinfod"} {
-		if _, exists := gotLds["/System/Library/LaunchDaemons/"+keep+".plist"]; !exists {
-			t.Fatalf("%s was unexpectedly removed from launchd.plist", keep)
+	checkJob := func(lbl string, expectAutoStart bool) {
+		key := "/System/Library/LaunchDaemons/" + lbl + ".plist"
+		gotJob, ok := gotLds[key].(map[string]any)
+		if !ok || gotJob == nil {
+			t.Fatalf("%s was unexpectedly removed from launchd.plist", lbl)
 		}
-		if _, err := os.Stat(filepath.Join(ldDir, keep+".plist")); err != nil {
-			t.Fatalf("%s.plist missing on disk: %v", keep, err)
+		if gotJob["MachServices"] == nil {
+			t.Fatalf("%s MachServices missing in launchd.plist", lbl)
+		}
+		diskBytes, err := os.ReadFile(filepath.Join(ldDir, lbl+".plist"))
+		if err != nil {
+			t.Fatalf("%s.plist missing on disk: %v", lbl, err)
+		}
+		var diskJob map[string]any
+		if _, err := plist.Unmarshal(diskBytes, &diskJob); err != nil {
+			t.Fatalf("%s.plist unmarshal failed: %v", lbl, err)
+		}
+		if diskJob["MachServices"] == nil {
+			t.Fatalf("%s.plist MachServices missing on disk", lbl)
+		}
+		for _, k := range autoStartKeys {
+			_, inCache := gotJob[k]
+			_, inDisk := diskJob[k]
+			if inCache != expectAutoStart {
+				t.Fatalf("%s launchd.plist %s present=%v, want %v", lbl, k, inCache, expectAutoStart)
+			}
+			if inDisk != expectAutoStart {
+				t.Fatalf("%s.plist on disk %s present=%v, want %v", lbl, k, inDisk, expectAutoStart)
+			}
 		}
 	}
+	for _, keep := range coreLabels {
+		checkJob(keep, true)
+	}
+	for _, od := range onDemandLabels {
+		checkJob(od, false)
+	}
 	stamp, err := os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
-	if err != nil || string(stamp) != simLaunchdPruneVersion {
-		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, simLaunchdPruneVersion)
+	if err != nil || string(stamp) != "sim-2\n" {
+		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, "sim-2\n")
 	}
 	// Verify idempotency: second call with current stamp does not rewrite launchd.plist.
 	sentinel := []byte("sentinel")
