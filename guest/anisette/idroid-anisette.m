@@ -15,10 +15,12 @@
 #include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -454,6 +456,37 @@ static void writeLiveHeaders(NSDictionary<NSString *, NSString *> *hdrs) {
     [d writeToFile:kLivePath atomically:YES];
     chmod(kLivePath.UTF8String, 0644);
   }
+
+  NSMutableDictionary<NSString *, NSString *> *meta = [NSMutableDictionary dictionary];
+  if ([hdrs[@"X-Mme-Device-Id"] isKindOfClass:[NSString class]] && hdrs[@"X-Mme-Device-Id"].length > 0) {
+    meta[@"device_id"] = hdrs[@"X-Mme-Device-Id"];
+  }
+  if ([hdrs[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSString class]] && hdrs[@"X-Apple-I-MD-RINFO"].length > 0) {
+    meta[@"rinfo"] = hdrs[@"X-Apple-I-MD-RINFO"];
+  }
+  if ([hdrs[@"X-MMe-Client-Info"] isKindOfClass:[NSString class]] && hdrs[@"X-MMe-Client-Info"].length > 0) {
+    meta[@"client_info"] = hdrs[@"X-MMe-Client-Info"];
+  }
+  if ([hdrs[@"User-Agent"] isKindOfClass:[NSString class]] && hdrs[@"User-Agent"].length > 0) {
+    meta[@"user_agent"] = hdrs[@"User-Agent"];
+  }
+  if (meta.count > 0) {
+    NSDictionary<NSString *, NSString *> *curMeta = loadPublicMeta();
+    if (!curMeta || ![curMeta isEqualToDictionary:meta]) {
+      NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
+      if (md) {
+        [md writeToFile:kMetaPath atomically:YES];
+        chmod(kMetaPath.UTF8String, 0644);
+        struct stat mst;
+        time_t mtime = (stat(kMetaPath.UTF8String, &mst) == 0) ? mst.st_mtime : 0;
+        NSDictionary<NSString *, NSString *> *frozen = [meta copy];
+        [gLock lock];
+        gCachedMeta = frozen;
+        gCachedMetaMtime = mtime;
+        [gLock unlock];
+      }
+    }
+  }
 }
 
 static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefresh, BOOL forceRefresh) {
@@ -775,7 +808,7 @@ static NSDictionary<NSString *, NSString *> *fetchAnisetteHeaders(BOOL forceFres
   NSDictionary<NSString *, NSString *> *hdrs = nil;
 
   if (isLocalAuthdURL(gServerURL)) {
-    NSString *path = (forceFresh && allowEraseNow(@"gsa")) ? @"/reprovision" : @"/";
+    NSString *path = @"/";
     NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:path]];
     NSInteger sc = 0;
     NSData *data = u ? httpRequestPlain(@"GET", u, nil, nil, &sc) : nil;
@@ -2838,6 +2871,8 @@ static BOOL gHookedAMSAnisette = NO;
 static IMP gOrigAMSAnisetteHeadersInternal = NULL;
 static IMP gOrigAMSAnisetteHandleAction = NULL;
 static IMP gOrigAMSAnisetteHandleResp = NULL;
+static IMP gOrigAMSAnisetteErase = NULL;
+static IMP gOrigAMSAnisetteSync = NULL;
 static BOOL gHookedAMSProvisionTask = NO;
 static BOOL gHookedSSVFairy = NO;
 static IMP gOrigSSVSapSign = NULL;
@@ -3575,11 +3610,22 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLReques
   return out;
 }
 
+static BOOL isValidPositiveDSID(NSString *dsidStr) {
+  if (![dsidStr isKindOfClass:[NSString class]] || dsidStr.length == 0) return NO;
+  const char *s = dsidStr.UTF8String;
+  if (!s || !*s || *s == '-' || *s == '+' || isspace((unsigned char)*s)) return NO;
+  char *end = NULL;
+  errno = 0;
+  unsigned long long v = strtoull(s, &end, 10);
+  if (end == s || !end || *end != '\0' || errno != 0) return NO;
+  return (v > 0ULL && v != UINT64_MAX && v != (UINT64_MAX - 1ULL));
+}
+
 static NSDictionary<NSString *, NSString *> *fetchLocalAuthdStoreHeaders(NSString *dsidStr, NSInteger type) {
   if (!isLocalAuthdURL(gServerURL)) return nil;
   NSString *ep = nil;
   if (type == 1) {
-    if (!dsidStr.length) return @{};
+    if (!isValidPositiveDSID(dsidStr)) return @{};
     ep = [NSString stringWithFormat:@"/md?dsid=%@", dsidStr];
   } else if (type == 2) {
     ep = @"/store";
@@ -3597,15 +3643,23 @@ static NSDictionary<NSString *, NSString *> *fetchLocalAuthdStoreHeaders(NSStrin
   if (sc < 200 || sc >= 300 || !data.length) return nil;
   id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
   if (![obj isKindOfClass:[NSDictionary class]]) return nil;
-  NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
-  for (id k in (NSDictionary *)obj) {
-    if (![k isKindOfClass:[NSString class]]) continue;
-    id v = ((NSDictionary *)obj)[k];
-    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-      out[(NSString *)k] = (NSString *)v;
+  NSDictionary *dict = (NSDictionary *)obj;
+  if (type == 1) {
+    id md = dict[@"X-Apple-MD"];
+    id mdm = dict[@"X-Apple-MD-M"];
+    if (![md isKindOfClass:[NSString class]] || [(NSString *)md length] == 0 ||
+        ![mdm isKindOfClass:[NSString class]] || [(NSString *)mdm length] == 0) {
+      return nil;
     }
+    return @{@"X-Apple-MD" : (NSString *)md, @"X-Apple-MD-M" : (NSString *)mdm};
   }
-  return out;
+  id amd = dict[@"X-Apple-AMD"];
+  id amdm = dict[@"X-Apple-AMD-M"];
+  if (![amd isKindOfClass:[NSString class]] || [(NSString *)amd length] == 0 ||
+      ![amdm isKindOfClass:[NSString class]] || [(NSString *)amdm length] == 0) {
+    return nil;
+  }
+  return @{@"X-Apple-AMD" : (NSString *)amd, @"X-Apple-AMD-M" : (NSString *)amdm};
 }
 
 static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id account, NSInteger type) {
@@ -3618,27 +3672,25 @@ static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id accoun
   }
 #endif
   NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
-  Class promCls = NSClassFromString(@"AMSPromise");
-  SEL pSel = @selector(promiseWithResult:);
 
   if (isLocalAuthdURL(gServerURL) && (type == 1 || type == 2)) {
     NSString *dsidStr = extractAccountDSIDString(account);
     NSDictionary<NSString *, NSString *> *hdrs = fetchLocalAuthdStoreHeaders(dsidStr, type);
-    if (hdrs != nil && promCls && [promCls respondsToSelector:pSel]) {
+    if (hdrs != nil) {
       alog(@"AMSAnisette _headersForRequest(type=%ld) authd -> %lu headers hasDSID=%d url=%@",
            (long)type, (unsigned long)hdrs.count, (int)(dsidStr.length > 0), safeURLString(urlReq.URL));
-      return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
+      return hdrs;
     }
   }
 
   NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
-  if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
+  if (hdrs.count > 0) {
     alog(@"AMSAnisette _headersForRequest(type=%ld) -> supplied %lu headers hasAmd=%d hasDSID=%d url=%@",
          (long)type, (unsigned long)hdrs.count,
          (int)(hdrs[@"X-Apple-AMD"] != nil),
          (int)(extractAccountDSIDString(account).length > 0),
          safeURLString(urlReq.URL));
-    return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
+    return hdrs;
   }
   if (gOrigAMSAnisetteHeadersInternal) {
     return ((id (*)(id, SEL, id, id, NSInteger))gOrigAMSAnisetteHeadersInternal)(
@@ -3653,31 +3705,84 @@ static NSUInteger amsActionDataLength(id data) {
   return 0;
 }
 
+static BOOL triggerLocalAuthdErase(NSInteger type, id account, BOOL *rateLimitedOut) {
+  if (rateLimitedOut) *rateLimitedOut = NO;
+  if (!isLocalAuthdURL(gServerURL) || (type != 1 && type != 2)) return NO;
+  NSString *dsidStr = (type == 1) ? extractAccountDSIDString(account) : nil;
+  if (type == 1 && !isValidPositiveDSID(dsidStr)) return NO;
+  NSString *key = [NSString stringWithFormat:@"%ld:%@", (long)type, (type == 1 ? dsidStr : @"store")];
+  if (!allowEraseNow(key)) {
+    if (rateLimitedOut) *rateLimitedOut = YES;
+    return NO;
+  }
+  NSString *ep = (type == 1)
+                     ? [NSString stringWithFormat:@"/md/erase?dsid=%@", dsidStr]
+                     : @"/store/erase";
+  NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:ep]];
+  if (!u) return NO;
+  NSInteger sc = 0;
+  (void)httpRequestPlain(@"POST", u, [NSData data], @"application/json", &sc);
+  alog(@"AMSAnisette local erase type=%ld -> %@ sc=%ld", (long)type, ep, (long)sc);
+  if (sc >= 200 && sc < 300) {
+    [gLock lock];
+    gCachedAmdHeaders = nil;
+    gCachedAmdAt = 0;
+    [gLock unlock];
+    return YES;
+  }
+  return NO;
+}
+
+static id amsRetryAction(void) {
+  Class actCls = NSClassFromString(@"AMSURLAction");
+  SEL sel = NSSelectorFromString(@"retryAction");
+  if (actCls && [actCls respondsToSelector:sel]) {
+    return ((id (*)(id, SEL))objc_msgSend)(actCls, sel);
+  }
+  return nil;
+}
+
+static id hooked_amsAnisetteErase(id self, SEL _cmd, NSInteger type, id account) {
+  if (isLocalAuthdURL(gServerURL) && (type == 1 || type == 2)) {
+    BOOL limited = NO;
+    if (triggerLocalAuthdErase(type, account, &limited)) {
+      id retry = amsRetryAction();
+      if (retry) return retry;
+    }
+    if (limited) {
+      alog(@"AMSAnisette erase rate-limited type=%ld -> stop retry loop", (long)type);
+      return nil;
+    }
+  }
+  if (gOrigAMSAnisetteErase) {
+    return ((id (*)(id, SEL, NSInteger, id))gOrigAMSAnisetteErase)(self, _cmd, type, account);
+  }
+  return nil;
+}
+
+static id hooked_amsAnisetteSync(id self, SEL _cmd, id actionData, NSInteger type, id account, id bag) {
+  if (isLocalAuthdURL(gServerURL) && (type == 1 || type == 2)) {
+    BOOL limited = NO;
+    if (triggerLocalAuthdErase(type, account, &limited)) {
+      id retry = amsRetryAction();
+      if (retry) return retry;
+    }
+    if (limited) {
+      alog(@"AMSAnisette sync rate-limited type=%ld -> stop retry loop", (long)type);
+      return nil;
+    }
+  }
+  if (gOrigAMSAnisetteSync) {
+    return ((id (*)(id, SEL, id, NSInteger, id, id))gOrigAMSAnisetteSync)(
+        self, _cmd, actionData, type, account, bag);
+  }
+  return nil;
+}
+
 static id hooked_amsAnisetteHandleAction(id self, SEL _cmd, id name, id data, id account, NSInteger type, id bag) {
   NSString *dsidStr = extractAccountDSIDString(account);
   alog(@"AMSAnisette _handleActionName=%@ type=%ld dataLen=%lu hasDSID=%d",
        name, (long)type, (unsigned long)amsActionDataLength(data), (int)(dsidStr.length > 0));
-  if (isLocalAuthdURL(gServerURL) && [name isKindOfClass:[NSString class]]) {
-    NSString *act = [(NSString *)name uppercaseString];
-    if ([act isEqualToString:@"RP"] || [act isEqualToString:@"ER"]) {
-      NSString *key = [NSString stringWithFormat:@"%ld:%@", (long)type, dsidStr ?: @"store"];
-      if (allowEraseNow(key)) {
-        NSString *ep = (type == 1 && dsidStr.length > 0)
-                           ? [NSString stringWithFormat:@"/md/erase?dsid=%@", dsidStr]
-                           : @"/store/erase";
-        NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:ep]];
-        if (u) {
-          NSInteger sc = 0;
-          (void)httpRequestPlain(@"POST", u, [NSData data], @"application/json", &sc);
-          alog(@"AMSAnisette action %@ -> %@ sc=%ld", act, ep, (long)sc);
-        }
-        [gLock lock];
-        gCachedAmdHeaders = nil;
-        gCachedAmdAt = 0;
-        [gLock unlock];
-      }
-    }
-  }
   if (gOrigAMSAnisetteHandleAction) {
     return ((id (*)(id, SEL, id, id, id, NSInteger, id))gOrigAMSAnisetteHandleAction)(
         self, _cmd, name, data, account, type, bag);
@@ -4300,6 +4405,24 @@ static void installAMSHooksIfPresent(void) {
         } else if (rt && rt[0] == '@') {
           gOrigAMSAnisetteHandleResp = method_setImplementation(mResp, (IMP)hooked_amsAnisetteHandleRespObj);
           alog(@"hooked +[AMSAnisette handleResponse:account:type:bag:] (obj)");
+        }
+        free(rt);
+      }
+      Method mErase = class_getClassMethod(amsAni, NSSelectorFromString(@"_eraseProvisioningForType:account:"));
+      if (mErase) {
+        char *rt = method_copyReturnType(mErase);
+        if (rt && rt[0] == '@') {
+          gOrigAMSAnisetteErase = method_setImplementation(mErase, (IMP)hooked_amsAnisetteErase);
+          alog(@"hooked +[AMSAnisette _eraseProvisioningForType:account:]");
+        }
+        free(rt);
+      }
+      Method mSync = class_getClassMethod(amsAni, NSSelectorFromString(@"_syncMachineWithActionData:type:account:bag:"));
+      if (mSync) {
+        char *rt = method_copyReturnType(mSync);
+        if (rt && rt[0] == '@') {
+          gOrigAMSAnisetteSync = method_setImplementation(mSync, (IMP)hooked_amsAnisetteSync);
+          alog(@"hooked +[AMSAnisette _syncMachineWithActionData:type:account:bag:]");
         }
         free(rt);
       }

@@ -22,6 +22,8 @@ static constexpr const char* kSapSetupUrl =
     "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/signSapSetup";
 static constexpr const char* kStoreUserAgent =
     "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6";
+static constexpr const char* kStoreFinishUrl =
+    "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish";
 static constexpr const char* kDefaultRinfo = "17106176";
 static constexpr int64_t kProvSlotTtlMs = 120000LL;
 static constexpr size_t kMaxProvSlots = 16;
@@ -290,6 +292,138 @@ bool AuthService::provision_gsa_locked(bool force_reset, std::string* err_out) {
   }
 }
 
+bool AuthService::provision_store_locked(bool force_reset, std::string* err_out) {
+  if (force_reset) {
+    store_profile_.reset();
+    unlink(store_prof_path().c_str());
+    store_backoff_until_ms_ = 0;
+    store_backoff_delay_ms_ = 2000;
+  }
+  if (store_profile_) return true;
+  if (cfg_.offline) {
+    if (err_out) *err_out = "offline mode";
+    return false;
+  }
+
+  int64_t now_ms = monotonic_ms();
+  if (!force_reset && now_ms < store_backoff_until_ms_) {
+    if (err_out) *err_out = "store provisioning backoff active";
+    return false;
+  }
+  if (!tls_.ready()) {
+    if (err_out) *err_out = "TLS client unavailable";
+    return false;
+  }
+
+  auto fail = [&](const std::string& msg) {
+    store_backoff_until_ms_ = monotonic_ms() + store_backoff_delay_ms_;
+    store_backoff_delay_ms_ = std::min<int64_t>(store_backoff_delay_ms_ * 2, 30000);
+    if (err_out) *err_out = msg;
+    fprintf(stderr, "[idroidauthd] Store AMD provision failed: %s\n", msg.c_str());
+    return false;
+  };
+
+  std::map<std::string, std::string> hdrs = {
+      {"User-Agent", kGsaUserAgent},
+      {"Content-Type", "application/x-www-form-urlencoded"},
+      {"X-Mme-Device-Id", device_id_},
+      {"X-Apple-I-MD-LU", local_user_hash_},
+      {"X-MMe-Client-Info", kClientInfo},
+      {"X-Apple-Client-App-Name", "Setup"},
+      {"X-Apple-I-Client-Time", iso8601_utc_now()},
+      {"X-Apple-I-TimeZone", "UTC"},
+      {"X-Apple-Locale", "en_US"},
+  };
+
+  HttpResponse lookup = tls_.get("https://gsa.apple.com/grandslam/GsService2/lookup", hdrs);
+  if (lookup.status != 200 || lookup.body.empty()) {
+    return fail("store lookup HTTP " + std::to_string(lookup.status) + " " + lookup.error);
+  }
+  std::map<std::string, std::string> urls;
+  (void)plist_extract_urls_map(lookup.body_string(), urls);
+  std::string start_url = urls.count("midStartProvisioning")
+                              ? urls["midStartProvisioning"]
+                              : "https://gsa.apple.com/grandslam/GsService2/startProvisioning";
+
+  hdrs["X-Apple-I-Client-Time"] = iso8601_utc_now();
+  const std::string start_xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+      "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
+  HttpResponse spim_resp = tls_.post(start_url, hdrs, start_xml);
+  if (spim_resp.status != 200 || spim_resp.body.empty()) {
+    return fail("store midStartProvisioning HTTP " + std::to_string(spim_resp.status) + " " +
+                spim_resp.error);
+  }
+  std::string spim_b64;
+  if (!plist_extract_string_or_data(spim_resp.body_string(), "spim", spim_b64)) {
+    return fail("store missing spim in start response");
+  }
+  std::vector<uint8_t> spim;
+  if (!base64_decode(spim_b64, spim) || spim.empty()) {
+    return fail("store invalid spim base64");
+  }
+
+  try {
+    apple_auth::ProvisioningSession ps(
+        apple_auth::ByteView(spim.data(), spim.size()), hw_,
+        static_cast<uint32_t>(time(nullptr)), apple_auth::ProfileKind::store);
+    std::string cpim_b64 = apple_auth::base64(ps.request());
+    std::string store_guid = hex_encode_upper(hw6_.data(), hw6_.size());
+
+    std::map<std::string, std::string> store_hdrs = {
+        {"User-Agent", kStoreUserAgent},
+        {"Content-Type", "application/x-apple-plist"},
+        {"Accept-Language", "en-US"},
+    };
+    std::string end_xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>clientData</key><string>" + cpim_b64 + "</string>"
+        "<key>guid</key><string>" + store_guid + "</string>"
+        "</dict></plist>";
+    HttpResponse end_resp = tls_.post(kStoreFinishUrl, store_hdrs, end_xml);
+    if (end_resp.status != 200 || end_resp.body.empty()) {
+      return fail("store amd-finish HTTP " + std::to_string(end_resp.status) + " " +
+                  end_resp.error);
+    }
+    std::string end_xml_str = end_resp.body_string();
+    std::string si_b64, tk_b64, rinfo;
+    if (!plist_extract_string_or_data(end_xml_str, "settingInfo", si_b64) ||
+        !plist_extract_string_or_data(end_xml_str, "transportKey", tk_b64)) {
+      return fail("store missing settingInfo/transportKey in finish response");
+    }
+    (void)plist_extract_string_or_data(end_xml_str, "X-Apple-I-MD-RINFO", rinfo);
+    if (rinfo.empty()) rinfo = end_resp.header("x-apple-i-md-rinfo");
+    if (rinfo.empty()) rinfo = end_resp.header("x-apple-amd-rinfo");
+    std::vector<uint8_t> si, tk;
+    if (!base64_decode(si_b64, si) || !base64_decode(tk_b64, tk) ||
+        si.empty() || tk.size() != 16) {
+      return fail("store invalid settingInfo/transportKey lengths");
+    }
+
+    apple_auth::Block tk_blk{};
+    memcpy(tk_blk.data(), tk.data(), 16);
+    auto prof = ps.finish(apple_auth::ByteView(si.data(), si.size()), tk_blk);
+    auto blob = prof.export_file(hw_, "adi.pb");
+    if (!rinfo.empty()) {
+      store_rinfo_ = rinfo;
+      (void)save_meta_locked();
+    }
+    (void)write_file_atomic(store_prof_path(), blob.data(), blob.size(), 0600);
+    store_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
+    store_backoff_until_ms_ = 0;
+    store_backoff_delay_ms_ = 2000;
+    fprintf(stderr, "[idroidauthd] Store AMD auto-provisioned OK (%zu B)\n", blob.size());
+    return true;
+  } catch (const std::exception& e) {
+    return fail(std::string("store exception: ") + e.what());
+  }
+}
+
 bool AuthService::ensure_sap_apple_auth_locked(std::string* err_out) {
   if (sap_session_ && sap_session_->ready()) return true;
   if (!tls_.ready()) {
@@ -401,6 +535,9 @@ ApiResponse AuthService::handle_gsa_headers(bool force_reprovision) {
 
 ApiResponse AuthService::handle_store_headers() {
   std::lock_guard<std::mutex> lock(mu_);
+  if (!store_profile_ && !cfg_.offline) {
+    (void)provision_store_locked(false, nullptr);
+  }
   if (!store_profile_) {
     return json_err(404, "not_provisioned");
   }
@@ -424,6 +561,8 @@ ApiResponse AuthService::handle_store_erase() {
   std::lock_guard<std::mutex> lock(mu_);
   store_profile_.reset();
   unlink(store_prof_path().c_str());
+  store_backoff_until_ms_ = 0;
+  store_backoff_delay_ms_ = 2000;
   prov_slots_.erase(
       std::remove_if(prov_slots_.begin(), prov_slots_.end(),
                      [](const ProvSlot& s) { return s.is_store_amd; }),

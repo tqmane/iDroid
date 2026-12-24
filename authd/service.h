@@ -21,6 +21,7 @@ struct AuthConfig {
   std::string corefp_dir;
   std::string extra_ca_path;
   std::string device_class = "mac";  // "mac" or "ios"
+  bool offline = false;
 };
 
 struct ApiResponse {
@@ -59,6 +60,7 @@ class AuthService {
   }
 
   bool provision_gsa_locked(bool force_reset, std::string* err_out);
+  bool provision_store_locked(bool force_reset, std::string* err_out);
   bool ensure_sap_apple_auth_locked(std::string* err_out);
   void sweep_expired_slots_locked(int64_t now_ms);
 
@@ -99,6 +101,8 @@ class AuthService {
   uint32_t next_sid_ = 1;
   int64_t gsa_backoff_until_ms_ = 0;
   int64_t gsa_backoff_delay_ms_ = 2000;
+  int64_t store_backoff_until_ms_ = 0;
+  int64_t store_backoff_delay_ms_ = 2000;
 };
 
 }  // namespace idroid::authd

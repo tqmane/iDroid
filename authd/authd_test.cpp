@@ -110,6 +110,7 @@ int main() {
     AuthConfig cfg;
     cfg.state_dir = dir;
     cfg.device_class = "mac";
+    cfg.offline = true;
     AuthService svc(cfg);
     std::string err;
     check(svc.init(&err), "AuthService init");
