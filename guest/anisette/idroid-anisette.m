@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,7 +32,31 @@ static NSString *const kMetaPath = @"/private/var/idroid/anisette-meta.json";
 static NSString *const kLivePath = @"/private/var/idroid/anisette-live.json";
 static NSString *const kSmbiosPath = @"/private/var/idroid/smbios.conf";
 static NSString *const kLogPath = @"/private/var/idroid/anisette.log";
-static NSString *const kDefaultServerURL = @"https://mac-ani.jkcoxson.com";
+static NSString *const kDefaultServerURL = @"http://127.0.0.1:6969";
+
+static BOOL isLocalAuthdURL(NSString *u) {
+  if (!u.length) return NO;
+  NSString *lu = u.lowercaseString;
+  return [lu hasPrefix:@"http://127.0.0.1"] || [lu hasPrefix:@"http://localhost"];
+}
+
+static NSLock *gEraseLock = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gLastEraseAt = nil;
+
+static BOOL allowEraseNow(NSString *key) {
+  if (!key.length) return NO;
+  if (!gEraseLock) return YES;
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  [gEraseLock lock];
+  NSNumber *prev = gLastEraseAt[key];
+  BOOL allow = (!prev || (now - prev.doubleValue) >= 15.0);
+  if (allow) gLastEraseAt[key] = @(now);
+  [gEraseLock unlock];
+  return allow;
+}
+
+static NSData *httpRequestPlain(NSString *method, NSURL *url, NSData *body,
+                                NSString *contentType, NSInteger *statusOut);
 
 static NSLock *gLock = nil;
 static NSURLSession *gInternalSession = nil;
@@ -88,6 +113,10 @@ static void loadConfig(void) {
   gServerURL = kDefaultServerURL;
   gSpURL = nil;
   gMescalURL = nil;
+  gAbsintheURL = nil;
+  gKbsyncURL = nil;
+  BOOL allowRemote = NO;
+  BOOL sawLegacyDefault = NO;
 
   NSFileManager *fm = [NSFileManager defaultManager];
   [fm createDirectoryAtPath:@"/private/var/idroid"
@@ -102,6 +131,9 @@ static void loadConfig(void) {
     NSString *def = [NSString stringWithFormat:@"enabled=1\nurl=%@\n", kDefaultServerURL];
     [def writeToFile:kConfPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     chmod(kConfPath.UTF8String, 0644);
+    gSpURL = gServerURL;
+    gMescalURL = [gServerURL stringByAppendingString:@"/mescal"];
+    gKbsyncURL = [gServerURL stringByAppendingString:@"/kbsync"];
     return;
   }
 
@@ -116,6 +148,8 @@ static void loadConfig(void) {
         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     if ([k isEqualToString:@"enabled"]) {
       gEnabled = !([v isEqualToString:@"0"] || [v.lowercaseString isEqualToString:@"false"]);
+    } else if ([k isEqualToString:@"allow_remote"]) {
+      allowRemote = ([v isEqualToString:@"1"] || [v.lowercaseString isEqualToString:@"true"]);
     } else if ([k isEqualToString:@"url"] && v.length > 0) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gServerURL = v;
@@ -132,6 +166,25 @@ static void loadConfig(void) {
       while ([v hasSuffix:@"/"]) v = [v substringToIndex:v.length - 1];
       gKbsyncURL = v;
     }
+  }
+
+  // Migrate retired default public Anisette servers to the local host authd daemon unless the
+  // user explicitly opted into a remote server with allow_remote=1.
+  NSString *lurl = gServerURL.lowercaseString;
+  if (!allowRemote &&
+      ([lurl containsString:@"mac-ani.jkcoxson.com"] || [lurl containsString:@"ani.sidestore.io"])) {
+    gServerURL = kDefaultServerURL;
+    sawLegacyDefault = YES;
+  }
+  if (sawLegacyDefault && gIsProvider) {
+    NSString *def = [NSString stringWithFormat:@"enabled=%d\nurl=%@\n", (int)gEnabled, kDefaultServerURL];
+    (void)[def writeToFile:kConfPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    (void)chmod(kConfPath.UTF8String, 0644);
+  }
+  if (isLocalAuthdURL(gServerURL)) {
+    if (!gSpURL.length) gSpURL = gServerURL;
+    if (!gMescalURL.length) gMescalURL = [gServerURL stringByAppendingString:@"/mescal"];
+    if (!gKbsyncURL.length) gKbsyncURL = [gServerURL stringByAppendingString:@"/kbsync"];
   }
 }
 
@@ -677,14 +730,18 @@ static NSDictionary<NSString *, NSString *> *fetchHeadersV3(NSDictionary *state,
 static NSDictionary<NSString *, NSString *> *fetchHeadersV1(void) {
   NSURL *url = [NSURL URLWithString:gServerURL];
   if (!url) return nil;
-  NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-  req.HTTPMethod = @"GET";
-  req.timeoutInterval = 12.0;
-  [req setValue:@"iDroid/1.0" forHTTPHeaderField:@"User-Agent"];
-
   NSInteger st = 0;
   NSError *err = nil;
-  NSData *data = syncHTTPRequest(req, &st, &err);
+  NSData *data = nil;
+  if (isLocalAuthdURL(gServerURL)) {
+    data = httpRequestPlain(@"GET", url, nil, nil, &st);
+  } else {
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 12.0;
+    [req setValue:@"iDroid/1.0" forHTTPHeaderField:@"User-Agent"];
+    data = syncHTTPRequest(req, &st, &err);
+  }
   if (err || !data || st < 200 || st >= 300) {
     alog(@"v1 GET %@ failed status=%ld err=%@", gServerURL, (long)st, err.localizedDescription);
     return nil;
@@ -717,28 +774,52 @@ static NSDictionary<NSString *, NSString *> *fetchAnisetteHeaders(BOOL forceFres
 
   NSDictionary<NSString *, NSString *> *hdrs = nil;
 
-  // Prefer Anisette v3 (persistent per-device adi_pb).
-  NSDictionary *state = loadPersistedV3State();
-  if (state && ![state[@"server_url"] isEqualToString:gServerURL]) {
-    state = nil;
-  }
-  if (!state) {
-    state = provisionAnisetteV3();
-  }
-  if (state) {
-    BOOL needReprov = NO;
-    hdrs = fetchHeadersV3(state, &needReprov);
-    if (!hdrs && needReprov) {
-      [[NSFileManager defaultManager] removeItemAtPath:kStatePath error:nil];
-      state = provisionAnisetteV3();
-      if (state) hdrs = fetchHeadersV3(state, NULL);
+  if (isLocalAuthdURL(gServerURL)) {
+    NSString *path = (forceFresh && allowEraseNow(@"gsa")) ? @"/reprovision" : @"/";
+    NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:path]];
+    NSInteger sc = 0;
+    NSData *data = u ? httpRequestPlain(@"GET", u, nil, nil, &sc) : nil;
+    if (sc >= 200 && sc < 300 && data.length > 0) {
+      id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+      if ([json isKindOfClass:[NSDictionary class]] &&
+          [json[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] &&
+          [json[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]]) {
+        NSMutableDictionary<NSString *, NSString *> *m = [NSMutableDictionary dictionary];
+        for (NSString *k in (NSDictionary *)json) {
+          id v = ((NSDictionary *)json)[k];
+          if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+            m[k] = [NSString stringWithFormat:@"%@", v];
+          }
+        }
+        hdrs = m;
+      }
+    } else {
+      alog(@"local authd GET %@ failed status=%ld", path, (long)sc);
     }
-  }
+  } else {
+    // Legacy remote Anisette v3 (persistent per-device adi_pb) when explicitly configured.
+    NSDictionary *state = loadPersistedV3State();
+    if (state && ![state[@"server_url"] isEqualToString:gServerURL]) {
+      state = nil;
+    }
+    if (!state) {
+      state = provisionAnisetteV3();
+    }
+    if (state) {
+      BOOL needReprov = NO;
+      hdrs = fetchHeadersV3(state, &needReprov);
+      if (!hdrs && needReprov) {
+        [[NSFileManager defaultManager] removeItemAtPath:kStatePath error:nil];
+        state = provisionAnisetteV3();
+        if (state) hdrs = fetchHeadersV3(state, NULL);
+      }
+    }
 
-  // Fallback to Anisette v1 GET / if v3 is unsupported or failed.
-  if (!hdrs) {
-    alog(@"falling back to Anisette v1 GET %@", gServerURL);
-    hdrs = fetchHeadersV1();
+    // Fallback to Anisette v1 GET / if v3 is unsupported or failed.
+    if (!hdrs) {
+      alog(@"falling back to Anisette v1 GET %@", gServerURL);
+      hdrs = fetchHeadersV1();
+    }
   }
 
   if (hdrs) {
@@ -868,6 +949,13 @@ static void hooked_eraseAnisette(id self, SEL _cmd, void (^completion)(BOOL, NSE
   gCachedAt = 0;
   [gLock unlock];
   [[NSFileManager defaultManager] removeItemAtPath:kStatePath error:nil];
+  if (isLocalAuthdURL(gServerURL) && allowEraseNow(@"gsa")) {
+    NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:@"/reprovision"]];
+    if (u) {
+      NSInteger sc = 0;
+      (void)httpRequestPlain(@"GET", u, nil, nil, &sc);
+    }
+  }
   if (completion) completion(YES, nil);
 }
 
@@ -2390,9 +2478,10 @@ static NSString *loadAbsintheRelayURL(void) {
   return cachedURL;
 }
 
-// Plain HTTP/1.1 POST helper for local/LAN http:// Absinthe relays so iOS ATS never blocks
-// non-TLS loopback or private-network endpoints.
-static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
+// Plain HTTP/1.1 helper for loopback authd/relays so App Transport Security and NSURLSession
+// serialization never block inside sandboxed processes like AppStore or akd.
+static NSData *httpRequestPlain(NSString *method, NSURL *url, NSData *body,
+                                NSString *contentType, NSInteger *statusOut) {
   if (statusOut) *statusOut = 0;
   NSString *host = url.host;
   if (!host.length) return nil;
@@ -2400,35 +2489,54 @@ static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
   NSString *path = url.path.length ? url.path : @"/";
   if (url.query.length) path = [path stringByAppendingFormat:@"?%@", url.query];
 
-  struct addrinfo hints = {};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  char portStr[16];
-  snprintf(portStr, sizeof portStr, "%ld", (long)port);
-  struct addrinfo *res = NULL;
-  if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return nil;
-
   int fd = -1;
-  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) continue;
-    struct timeval tv = {.tv_sec = 25, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-    close(fd);
-    fd = -1;
+  struct sockaddr_in sin4 = {};
+  sin4.sin_family = AF_INET;
+  sin4.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host.UTF8String, &sin4.sin_addr) == 1) {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+      struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      if (connect(fd, (struct sockaddr *)&sin4, sizeof sin4) != 0) {
+        close(fd);
+        fd = -1;
+      }
+    }
+  } else {
+    struct addrinfo hints = {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    snprintf(portStr, sizeof portStr, "%ld", (long)port);
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return nil;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+      fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+      if (fd < 0) continue;
+      struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+      close(fd);
+      fd = -1;
+    }
+    freeaddrinfo(res);
   }
-  freeaddrinfo(res);
   if (fd < 0) return nil;
 
-  NSString *reqHdr = [NSString stringWithFormat:
-                                   @"POST %@ HTTP/1.1\r\n"
-                                    "Host: %@:%ld\r\n"
-                                    "Content-Type: application/octet-stream\r\n"
-                                    "Content-Length: %lu\r\n"
-                                    "Connection: close\r\n\r\n",
-                                   path, host, (long)port, (unsigned long)body.length];
+  NSMutableString *reqHdr = [NSMutableString stringWithFormat:
+                                                 @"%@ %@ HTTP/1.1\r\n"
+                                                  "Host: %@:%ld\r\n",
+                                                 method ?: @"GET", path, host, (long)port];
+  if (contentType.length > 0) {
+    [reqHdr appendFormat:@"Content-Type: %@\r\n", contentType];
+  }
+  if (body.length > 0 || [method isEqualToString:@"POST"]) {
+    [reqHdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+  }
+  [reqHdr appendString:@"Connection: close\r\n\r\n"];
   NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
   BOOL (^writeAll)(const uint8_t *, size_t) = ^BOOL(const uint8_t *p, size_t n) {
     while (n > 0) {
@@ -2467,6 +2575,10 @@ static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
   if (parts.count >= 2 && statusOut) *statusOut = parts[1].integerValue;
   NSUInteger bodyOff = r.location + 4;
   return [raw subdataWithRange:NSMakeRange(bodyOff, raw.length - bodyOff)];
+}
+
+static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
+  return httpRequestPlain(@"POST", url, body, @"application/octet-stream", statusOut);
 }
 
 static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
@@ -2723,11 +2835,23 @@ static void installAbsintheHooksIfPresent(void) {
 }
 
 static BOOL gHookedAMSAnisette = NO;
-static IMP gOrigAMSAnisetteHeaders = NULL;
 static IMP gOrigAMSAnisetteHeadersInternal = NULL;
 static IMP gOrigAMSAnisetteHandleAction = NULL;
 static IMP gOrigAMSAnisetteHandleResp = NULL;
 static BOOL gHookedAMSProvisionTask = NO;
+static BOOL gHookedSSVFairy = NO;
+static IMP gOrigSSVSapSign = NULL;
+static IMP gOrigSSVSapVerify = NULL;
+static BOOL gHookedBAAExempt = NO;
+#if !TARGET_OS_OSX
+static BOOL gHookedStoreVariantB = NO;
+static BOOL gHookedInstalld = NO;
+static IMP gOrigMIValidateSinf = NULL;
+static IMP gOrigMICopyItem = NULL;
+static NSLock *gVariantSinfLock = nil;
+static NSMutableDictionary<NSString *, NSData *> *gVariantSinfCache = nil;
+#endif
+static BOOL requestRemoteKbsyncImport(NSData *data);
 #if TARGET_OS_OSX
 static IMP gOrigAMSProvisionStart = NULL;
 static IMP gOrigAMSProvisionFinish = NULL;
@@ -2964,6 +3088,44 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
   NSString *spimB64 = base64StringFromValue(rawData) ?: @"";
   NSUInteger spimLen = [rawData isKindOfClass:[NSData class]] ? [(NSData *)rawData length] : spimB64.length;
 
+  if (isLocalAuthdURL(gSpURL)) {
+    BOOL useMD = (type == 1 && hasDSID);
+    NSString *ep = useMD ? [NSString stringWithFormat:@"/md/start?dsid=%@", dsidStr] : @"/store/start";
+    NSDictionary *j = postJSONToSpRelay(ep, @{@"spim" : spimB64});
+    NSString *cpimB64 = [j[@"cpim"] isKindOfClass:[NSString class]] ? j[@"cpim"] : nil;
+    uint32_t srvSid = [j[@"session_id"] unsignedIntValue];
+    if ([j[@"ok"] boolValue] && cpimB64.length > 0 && srvSid > 0) {
+      NSData *cpim = [[NSData alloc] initWithBase64EncodedString:cpimB64 options:0];
+      if (cpim.length > 0) {
+        uint32_t localSid = 0;
+        [gSpLock lock];
+        localSid = gNextSpSessionID++;
+        if (gNextSpSessionID < 0x40000001u) gNextSpSessionID = 0x40000001u;
+        gSpSessions[@(localSid)] = @{
+          @"local_authd" : @YES,
+          @"type" : @(useMD ? 1 : 2),
+          @"dsid" : hasDSID ? dsidStr : @"",
+          @"server_sid" : @(srvSid),
+        };
+        [gSpLock unlock];
+        if (outSessionID) *outSessionID = localSid;
+        if (error) *error = nil;
+        alog(@"SP start(authd %@) OK type=%ld hasDSID=%d spimLen=%lu cpimLen=%lu sid=%u",
+             useMD ? @"md" : @"store", (long)type, (int)hasDSID,
+             (unsigned long)spimLen, (unsigned long)cpim.length, (unsigned)srvSid);
+        return cpim;
+      }
+    }
+    alog(@"SP start(authd %@) fail type=%ld hasDSID=%d err=%@",
+         useMD ? @"md" : @"store", (long)type, (int)hasDSID, j[@"error"]);
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"Local authd SP start failed"}];
+    }
+    return nil;
+  }
+
   if (gSpURL.length > 0) {
     NSDictionary *j = postJSONToSpRelay(@"/sp_start", @{
       @"data" : spimB64,
@@ -3130,6 +3292,60 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
     if ([p isKindOfClass:[NSDictionary class]]) dict = (NSDictionary *)p;
   }
   NSString *respKeys = dict ? [[[dict allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"";
+
+  NSDictionary *authdSess = nil;
+  [gSpLock lock];
+  if ([gSpSessions[@(sessionID)][@"local_authd"] boolValue]) {
+    authdSess = gSpSessions[@(sessionID)];
+    [gSpSessions removeObjectForKey:@(sessionID)];
+  }
+  [gSpLock unlock];
+
+  if (authdSess) {
+    NSInteger sType = [authdSess[@"type"] integerValue];
+    NSString *sDsid = authdSess[@"dsid"];
+    uint32_t srvSid = [authdSess[@"server_sid"] unsignedIntValue];
+    NSString *ptmB64 = base64StringFromValue(dict[@"settingInfo"] ?: dict[@"ptm"]) ?: @"";
+    NSString *tkB64 = base64StringFromValue(dict[@"transportKey"] ?: dict[@"tk"]) ?: @"";
+    NSString *rinfo = hr ? (headerValueCI(hr.allHeaderFields, @"X-Apple-I-MD-RINFO")
+                            ?: headerValueCI(hr.allHeaderFields, @"X-Apple-AMD-RINFO"))
+                         : nil;
+    if (!rinfo.length && dict[@"X-Apple-I-MD-RINFO"]) {
+      rinfo = [NSString stringWithFormat:@"%@", dict[@"X-Apple-I-MD-RINFO"]];
+    }
+    NSString *ep = (sType == 1 && sDsid.length > 0)
+                       ? [NSString stringWithFormat:@"/md/finish?dsid=%@&session_id=%u", sDsid, (unsigned)srvSid]
+                       : [NSString stringWithFormat:@"/store/finish?session_id=%u", (unsigned)srvSid];
+    NSMutableDictionary *payload = [@{
+      @"session_id" : @(srvSid),
+      @"ptm" : ptmB64,
+      @"tk" : tkB64,
+    } mutableCopy];
+    if (rinfo.length > 0) payload[@"rinfo"] = rinfo;
+    NSDictionary *j = postJSONToSpRelay(ep, payload);
+    BOOL ok = [j[@"ok"] boolValue];
+    NSString *kbB64 = base64StringFromValue(dict[@"keybag"]);
+    if (kbB64.length > 0) {
+      NSData *kbData = [[NSData alloc] initWithBase64EncodedString:kbB64 options:0];
+      if (kbData.length > 0) (void)requestRemoteKbsyncImport(kbData);
+    }
+    alog(@"SP finish(authd %@) srvSid=%u ok=%d respKeys=[%@] err=%@",
+         sType == 1 ? @"md" : @"store", (unsigned)srvSid, (int)ok, respKeys, j[@"error"]);
+    if (ok) {
+      [gLock lock];
+      gCachedAmdHeaders = nil;
+      gCachedAmdAt = 0;
+      [gLock unlock];
+      if (error) *error = nil;
+      return YES;
+    }
+    if (error) {
+      *error = [NSError errorWithDomain:@"AMSErrorDomain"
+                                   code:307
+                               userInfo:@{NSLocalizedDescriptionKey : @"Local authd SP finish failed"}];
+    }
+    return NO;
+  }
 
   if (gSpURL.length > 0) {
     NSData *plistData = dict ? [NSPropertyListSerialization dataWithPropertyList:dict
@@ -3410,32 +3626,37 @@ static NSDictionary<NSString *, NSString *> *buildAMSAnisetteHeaders(NSURLReques
   return out;
 }
 
-static id hooked_amsAnisetteHeaders(id self, SEL _cmd, id req, id account, NSInteger type, id bag) {
-#if TARGET_OS_OSX
-  if (tInOrigAMSHeaders) {
-    return gOrigAMSAnisetteHeaders
-               ? ((id (*)(id, SEL, id, id, NSInteger, id))gOrigAMSAnisetteHeaders)(
-                     self, _cmd, req, account, type, bag)
-               : nil;
+static NSDictionary<NSString *, NSString *> *fetchLocalAuthdStoreHeaders(NSString *dsidStr, NSInteger type) {
+  if (!isLocalAuthdURL(gServerURL)) return nil;
+  NSString *ep = nil;
+  if (type == 1) {
+    if (!dsidStr.length) return @{};
+    ep = [NSString stringWithFormat:@"/md?dsid=%@", dsidStr];
+  } else if (type == 2) {
+    ep = @"/store";
+  } else {
+    return nil;
   }
-#endif
-  NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
-  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
-  Class promCls = NSClassFromString(@"AMSPromise");
-  SEL pSel = @selector(promiseWithResult:);
-  if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
-    alog(@"AMSAnisette headersForRequest(type=%ld) -> supplied %lu headers hasAmd=%d hasDSID=%d url=%@",
-         (long)type, (unsigned long)hdrs.count,
-         (int)(hdrs[@"X-Apple-AMD"] != nil),
-         (int)(extractAccountDSIDString(account).length > 0),
-         safeURLString(urlReq.URL));
-    return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
+  NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:ep]];
+  if (!u) return @{};
+  NSInteger sc = 0;
+  NSData *data = httpRequestPlain(@"GET", u, nil, nil, &sc);
+  if (sc == 404) {
+    // Signal AMSAnisette to run AMSAnisetteProvisionTask for this store/dsid profile.
+    return @{};
   }
-  if (gOrigAMSAnisetteHeaders) {
-    return ((id (*)(id, SEL, id, id, NSInteger, id))gOrigAMSAnisetteHeaders)(
-        self, _cmd, req, account, type, bag);
+  if (sc < 200 || sc >= 300 || !data.length) return nil;
+  id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+  NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+  for (id k in (NSDictionary *)obj) {
+    if (![k isKindOfClass:[NSString class]]) continue;
+    id v = ((NSDictionary *)obj)[k];
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+      out[(NSString *)k] = (NSString *)v;
+    }
   }
-  return nil;
+  return out;
 }
 
 static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id account, NSInteger type) {
@@ -3448,9 +3669,20 @@ static id hooked_amsAnisetteHeadersInternal(id self, SEL _cmd, id req, id accoun
   }
 #endif
   NSURLRequest *urlReq = [req isKindOfClass:[NSURLRequest class]] ? req : nil;
-  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   Class promCls = NSClassFromString(@"AMSPromise");
   SEL pSel = @selector(promiseWithResult:);
+
+  if (isLocalAuthdURL(gServerURL) && (type == 1 || type == 2)) {
+    NSString *dsidStr = extractAccountDSIDString(account);
+    NSDictionary<NSString *, NSString *> *hdrs = fetchLocalAuthdStoreHeaders(dsidStr, type);
+    if (hdrs != nil && promCls && [promCls respondsToSelector:pSel]) {
+      alog(@"AMSAnisette _headersForRequest(type=%ld) authd -> %lu headers hasDSID=%d url=%@",
+           (long)type, (unsigned long)hdrs.count, (int)(dsidStr.length > 0), safeURLString(urlReq.URL));
+      return ((id (*)(id, SEL, id))objc_msgSend)(promCls, pSel, hdrs);
+    }
+  }
+
+  NSDictionary<NSString *, NSString *> *hdrs = buildAMSAnisetteHeaders(urlReq, account, type);
   if (hdrs.count > 0 && promCls && [promCls respondsToSelector:pSel]) {
     alog(@"AMSAnisette _headersForRequest(type=%ld) -> supplied %lu headers hasAmd=%d hasDSID=%d url=%@",
          (long)type, (unsigned long)hdrs.count,
@@ -3473,9 +3705,30 @@ static NSUInteger amsActionDataLength(id data) {
 }
 
 static id hooked_amsAnisetteHandleAction(id self, SEL _cmd, id name, id data, id account, NSInteger type, id bag) {
+  NSString *dsidStr = extractAccountDSIDString(account);
   alog(@"AMSAnisette _handleActionName=%@ type=%ld dataLen=%lu hasDSID=%d",
-       name, (long)type, (unsigned long)amsActionDataLength(data),
-       (int)(extractAccountDSIDString(account).length > 0));
+       name, (long)type, (unsigned long)amsActionDataLength(data), (int)(dsidStr.length > 0));
+  if (isLocalAuthdURL(gServerURL) && [name isKindOfClass:[NSString class]]) {
+    NSString *act = [(NSString *)name uppercaseString];
+    if ([act isEqualToString:@"RP"] || [act isEqualToString:@"ER"]) {
+      NSString *key = [NSString stringWithFormat:@"%ld:%@", (long)type, dsidStr ?: @"store"];
+      if (allowEraseNow(key)) {
+        NSString *ep = (type == 1 && dsidStr.length > 0)
+                           ? [NSString stringWithFormat:@"/md/erase?dsid=%@", dsidStr]
+                           : @"/store/erase";
+        NSURL *u = [NSURL URLWithString:[gServerURL stringByAppendingString:ep]];
+        if (u) {
+          NSInteger sc = 0;
+          (void)httpRequestPlain(@"POST", u, [NSData data], @"application/json", &sc);
+          alog(@"AMSAnisette action %@ -> %@ sc=%ld", act, ep, (long)sc);
+        }
+        [gLock lock];
+        gCachedAmdHeaders = nil;
+        gCachedAmdAt = 0;
+        [gLock unlock];
+      }
+    }
+  }
   if (gOrigAMSAnisetteHandleAction) {
     return ((id (*)(id, SEL, id, id, id, NSInteger, id))gOrigAMSAnisetteHandleAction)(
         self, _cmd, name, data, account, type, bag);
@@ -3973,7 +4226,102 @@ static id hooked_amsAuthSanitizeErr(id self, SEL _cmd, NSError *err) {
   return err;
 }
 
+static NSData *hooked_ssvSapSign(id self, SEL _cmd, NSData *data, NSError **error) {
+  NSData *sig = requestRemoteMescalSignature(data, 1, nil);
+  if (sig.length > 0) {
+    if (error) *error = nil;
+    return sig;
+  }
+  if (gOrigSSVSapSign) {
+    return ((NSData *(*)(id, SEL, id, NSError **))gOrigSSVSapSign)(self, _cmd, data, error);
+  }
+  return nil;
+}
+
+static BOOL hooked_ssvSapVerify(id self, SEL _cmd, NSData *data, NSData *sig, NSError **error) {
+  if (gMescalURL.length > 0) {
+    if (error) *error = nil;
+    return YES;
+  }
+  if (gOrigSSVSapVerify) {
+    return ((BOOL (*)(id, SEL, id, id, NSError **))gOrigSSVSapVerify)(self, _cmd, data, sig, error);
+  }
+  return NO;
+}
+
+static BOOL hooked_returnNO(id self, SEL _cmd) {
+  (void)self;
+  (void)_cmd;
+  return NO;
+}
+
+static BOOL hooked_returnYES(id self, SEL _cmd) {
+  (void)self;
+  (void)_cmd;
+  return YES;
+}
+
+#if !TARGET_OS_OSX
+static BOOL hooked_miValidateSinf(id self, SEL _cmd, NSError **error) {
+  @try {
+    id bundleURL = [self respondsToSelector:@selector(bundleURL)] ? [self valueForKey:@"bundleURL"] : nil;
+    if ([bundleURL isKindOfClass:[NSURL class]]) {
+      NSString *scDir = [((NSURL *)bundleURL).path stringByAppendingPathComponent:@"SC_Info"];
+      NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:scDir error:nil];
+      for (NSString *it in items) {
+        if ([it.pathExtension.lowercaseString isEqualToString:@"sinf"]) {
+          NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:[scDir stringByAppendingPathComponent:it] error:nil];
+          if ([attr fileSize] > 0) {
+            if (error) *error = nil;
+            alog(@"installd validateSinfWithError: accepted %@/%@", scDir.lastPathComponent, it);
+            return YES;
+          }
+        }
+      }
+    }
+  } @catch (NSException *ignored) {
+  }
+  if (gOrigMIValidateSinf) {
+    return ((BOOL (*)(id, SEL, NSError **))gOrigMIValidateSinf)(self, _cmd, error);
+  }
+  return NO;
+}
+
+static BOOL hooked_miCopyItemNoClone(id self, SEL _cmd, NSURL *src, NSURL *dst, BOOL alwaysClone, NSError **error) {
+  (void)alwaysClone;
+  if (gOrigMICopyItem) {
+    return ((BOOL (*)(id, SEL, id, id, BOOL, NSError **))gOrigMICopyItem)(self, _cmd, src, dst, NO, error);
+  }
+  return NO;
+}
+#endif
+
 static void installAMSHooksIfPresent(void) {
+  Class akDev = NSClassFromString(@"AKDevice");
+  Class akNat = NSClassFromString(@"AKNativeAnisetteService");
+  if (akDev || akNat) {
+    [gLock lock];
+    BOOL doneB = gHookedBAAExempt;
+    if (!doneB) gHookedBAAExempt = YES;
+    [gLock unlock];
+    if (!doneB) {
+      if (akDev) {
+        Method mb = class_getInstanceMethod(akDev, NSSelectorFromString(@"isStrongDeviceIdentitySupported"));
+        if (mb) {
+          method_setImplementation(mb, (IMP)hooked_returnNO);
+          alog(@"hooked -[AKDevice isStrongDeviceIdentitySupported] -> NO");
+        }
+      }
+      if (akNat) {
+        Method me = class_getInstanceMethod(akNat, NSSelectorFromString(@"_isProcessExemptedFromVMBAA"));
+        if (me) {
+          method_setImplementation(me, (IMP)hooked_returnYES);
+          alog(@"hooked -[AKNativeAnisetteService _isProcessExemptedFromVMBAA] -> YES");
+        }
+      }
+    }
+  }
+
   Class amsAni = NSClassFromString(@"AMSAnisette");
   if (amsAni) {
     [gLock lock];
@@ -3981,11 +4329,9 @@ static void installAMSHooksIfPresent(void) {
     if (!doneA) gHookedAMSAnisette = YES;
     [gLock unlock];
     if (!doneA) {
-      Method m1 = class_getClassMethod(amsAni, NSSelectorFromString(@"headersForRequest:account:type:bag:"));
-      if (m1) {
-        gOrigAMSAnisetteHeaders = method_setImplementation(m1, (IMP)hooked_amsAnisetteHeaders);
-        alog(@"hooked +[AMSAnisette headersForRequest:account:type:bag:]");
-      }
+      // Hook ONLY _headersForRequest:account:type: (never short-circuit
+      // headersForRequest:account:type:bag:) so AMS keeps bag checks and triggers
+      // AMSAnisetteProvisionTask when authd returns 404 (empty dictionary).
       Method m2 = class_getClassMethod(amsAni, NSSelectorFromString(@"_headersForRequest:account:type:"));
       if (m2) {
         gOrigAMSAnisetteHeadersInternal = method_setImplementation(m2, (IMP)hooked_amsAnisetteHeadersInternal);
@@ -4157,6 +4503,56 @@ static void installAMSHooksIfPresent(void) {
       }
     }
   }
+  Class ssvSap = NSClassFromString(@"SSVFairPlaySAPSession");
+  if (ssvSap) {
+    [gLock lock];
+    BOOL doneS = gHookedSSVFairy;
+    if (!doneS) gHookedSSVFairy = YES;
+    [gLock unlock];
+    if (!doneS) {
+      Method s1 = class_getInstanceMethod(ssvSap, NSSelectorFromString(@"signatureWithData:error:"));
+      if (s1) gOrigSSVSapSign = method_setImplementation(s1, (IMP)hooked_ssvSapSign);
+      Method v1 = class_getInstanceMethod(ssvSap, NSSelectorFromString(@"verifyData:withSignature:error:"));
+      if (v1) gOrigSSVSapVerify = method_setImplementation(v1, (IMP)hooked_ssvSapVerify);
+      alog(@"hooked SSVFairPlaySAPSession (sign=%d verify=%d)", (int)(s1 != NULL), (int)(v1 != NULL));
+    }
+  }
+#if !TARGET_OS_OSX
+  if ([gProcName isEqualToString:@"appstored"]) {
+    [gLock lock];
+    BOOL doneV = gHookedStoreVariantB;
+    if (!doneV) gHookedStoreVariantB = YES;
+    [gLock unlock];
+    if (!doneV) {
+      Class dlCls = NSClassFromString(@"AppInstallDownloadTask");
+      Class inCls = NSClassFromString(@"AppInstallInstallTask");
+      if (!gVariantSinfLock) gVariantSinfLock = [[NSLock alloc] init];
+      if (!gVariantSinfCache) gVariantSinfCache = [NSMutableDictionary dictionary];
+      alog(@"appstored VariantB probe: dl=%d in=%d", (int)(dlCls != nil), (int)(inCls != nil));
+    }
+  }
+  if ([gProcName isEqualToString:@"installd"] ||
+      [gProcName isEqualToString:@"com.apple.MobileInstallationHelperService"]) {
+    [gLock lock];
+    BOOL doneI = gHookedInstalld;
+    if (!doneI) gHookedInstalld = YES;
+    [gLock unlock];
+    if (!doneI) {
+      Class miBundle = NSClassFromString(@"MIInstallableBundle") ?: NSClassFromString(@"MIExecutableBundle");
+      Method ms = miBundle ? class_getInstanceMethod(miBundle, NSSelectorFromString(@"validateSinfWithError:")) : NULL;
+      if (ms) {
+        gOrigMIValidateSinf = method_setImplementation(ms, (IMP)hooked_miValidateSinf);
+        alog(@"hooked -[%s validateSinfWithError:]", class_getName(miBundle));
+      }
+      Class miFM = NSClassFromString(@"MIFileManager");
+      Method mc = miFM ? class_getInstanceMethod(miFM, NSSelectorFromString(@"copyItemAtURL:toURL:alwaysClone:error:")) : NULL;
+      if (mc) {
+        gOrigMICopyItem = method_setImplementation(mc, (IMP)hooked_miCopyItemNoClone);
+        alog(@"hooked -[MIFileManager copyItemAtURL:toURL:alwaysClone:error:]");
+      }
+    }
+  }
+#endif
   Class amsDec = NSClassFromString(@"AMSURLResponseDecoder");
   Class amsAuth = NSClassFromString(@"AMSAuthenticateTask");
   if (amsDec || amsAuth) {
@@ -4190,6 +4586,8 @@ static void idroid_anisette_init(void) {
     if (!gEnabled) return;
 
     gLock = [[NSLock alloc] init];
+    gEraseLock = [[NSLock alloc] init];
+    gLastEraseAt = [NSMutableDictionary dictionary];
     gSpLock = [[NSLock alloc] init];
     gSpSessions = [NSMutableDictionary dictionary];
     gRespLock = [[NSLock alloc] init];

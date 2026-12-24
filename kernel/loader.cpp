@@ -28,6 +28,7 @@
 #include "codesign_parse.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "fairplay.h"
 #include "gpu.h"
 #include "isa_compat.h"
 #include "log.h"
@@ -1366,23 +1367,37 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   std::vector<uint8_t> command_bytes(sizeofcmds);
   uint8_t* cmds = command_bytes.data();
   if (!pread_all(fd, cmds, sizeofcmds, base + macho::kHeaderSize)) { close(fd); return 8; }
-  // Code the App Store encrypted is refused before anything of the file is mapped.
+  // Code the App Store encrypted is refused unless a matching FairPlay credential lets
+  // ikernel decrypt it strictly inside MAP_PRIVATE memory (leaving disk & CMS intact).
+  fairplay::Session fp_session;
+  bool has_fp = false;
+  uint32_t fp_cryptoff = 0, fp_cryptsize = 0;
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
     if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
       uint32_t at = 0, len = 0;
       if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
-        // Say why: the errno alone reads like a broken file.
-        if (e == 80 /* EAUTH */)
-          logf("ikernel: %s is still encrypted by the App Store (%#x bytes at %#x): it cannot run",
-               guest_path, len, at);
-        close(fd);
-        return e;
+        if (e == 80 /* EAUTH */ &&
+            fairplay::open_for_binary(host, base, header.cputype, header.cpusubtype, at, len,
+                                      &fp_session)) {
+          has_fp = true;
+          fp_cryptoff = at;
+          fp_cryptsize = len;
+          logf("ikernel: fairplay decrypting %s (%#x bytes at %#x)", guest_path, len, at);
+        } else {
+          // Say why: the errno alone reads like a broken file.
+          if (e == 80 /* EAUTH */)
+            logf("ikernel: %s is still encrypted by the App Store (%#x bytes at %#x): it cannot run",
+                 guest_path, len, at);
+          close(fd);
+          return e;
+        }
       }
     }
     off += size;
   }
+  if (filetype == 2) fairplay::clear_decrypted_ranges();
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
   uint8_t cdhash[20] = {};
@@ -1473,6 +1488,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
+          if (has_fp && fp_cryptsize > 0) {
+            size_t dec = fp_session.decrypt_range(reinterpret_cast<uint8_t*>(vmaddr), fileoff,
+                                                  static_cast<size_t>(filesize));
+            if (dec > 0) {
+              uint64_t o_lo = std::max<uint64_t>(fileoff, fp_cryptoff);
+              uint64_t o_hi = std::min<uint64_t>(fileoff + filesize,
+                                                 static_cast<uint64_t>(fp_cryptoff) + fp_cryptsize);
+              if (o_hi > o_lo) {
+                fairplay::note_decrypted_range(vmaddr + (o_lo - fileoff),
+                                               vmaddr + (o_hi - fileoff));
+              }
+            }
+          }
           if (initprot & 4) {
             auto* w = reinterpret_cast<uint32_t*>(vmaddr);
             const std::vector<uint32_t>* candidates = nullptr;

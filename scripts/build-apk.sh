@@ -169,6 +169,18 @@ if [ -f "$O/lib/arm64-v8a/libreims_vgpu.so" ]; then
   cat build/gpu/host/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
+# Local Apple authentication daemon (scripts/build-authd.sh android).
+if [ -f build/authd/idroidauthd ]; then
+  cp build/authd/idroidauthd "$O/lib/arm64-v8a/libidroidauthd.so"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libidroidauthd.so)
+  if [ -s build/authd/LICENSES.txt ]; then
+    mkdir -p "$O/assets"
+    cat build/authd/LICENSES.txt >> "$O/assets/NOTICES.txt"
+    (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+  fi
+else
+  echo "build-apk.sh: no build/authd/idroidauthd: local Apple auth daemon unavailable"
+fi
 # Both the standalone shim and a full driver build carry license notices.
 if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"

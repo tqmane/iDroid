@@ -21,6 +21,7 @@ PREBUILT_TESTS="
   deviceidtest
   displaygeometrytest
   displayreleasetest
+  fairplaytest
   gpuperftest
   iokittest
   keventdeletetest
@@ -45,6 +46,7 @@ PREBUILT_TESTS="
 
 HOST_TESTS="
   machotest
+  fairplaytest
   loaderheadertest
   pathtest
   credtest
@@ -210,7 +212,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net cellular commpage counter cred darwin device_id diskimage fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net cellular commpage counter cred darwin device_id diskimage fairplay fileport hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors sep shm signals \
            sysv_sem torch vm wifi; do
     # shellcheck disable=SC2086
@@ -252,6 +254,7 @@ if [ -x "$CXX" ]; then
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test cellulartest   tests/host/cellulartest.cpp "$OBJ/cellular.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test machotest      tests/host/machotest.cpp
+  link_test fairplaytest   tests/host/fairplaytest.cpp "$OBJ/fairplay.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test loaderheadertest tests/host/loaderheadertest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"

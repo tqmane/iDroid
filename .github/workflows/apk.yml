@@ -247,6 +247,18 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
+      - uses: actions/cache/restore@v6
+        id: authd-deps
+        with:
+          path: build/authd/deps/android
+          key: authd-deps-${{ env.NDK_VERSION }}-${{ hashFiles('authd/patches/**', 'scripts/build-authd.sh') }}
+      - name: Local Apple auth daemon (authd)
+        run: scripts/build-authd.sh android
+      - uses: actions/cache/save@v6
+        if: steps.authd-deps.outputs.cache-hit != 'true'
+        with:
+          path: build/authd/deps/android
+          key: ${{ steps.authd-deps.outputs.cache-primary-key }}
       # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
       # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
       # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
@@ -341,7 +353,7 @@ jobs:
           unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
             cmp - build/guest-airplay/H264H7.videoencoder
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
-          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
+          for lib in libidroidauthd.so libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
           done

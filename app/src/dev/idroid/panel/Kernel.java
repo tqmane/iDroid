@@ -163,6 +163,9 @@ final class Kernel {
         // Only trust the socket when we have no launchd handle (an earlier app process).
         if (process == null && panelAnswers(c)) {
             Device current = Device.current(c);
+            if (!AuthHost.listening()) {
+                AuthHost.start(c, home(c), effectiveSerial(c), current == Device.MAC);
+            }
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current.ios() || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
@@ -416,6 +419,7 @@ final class Kernel {
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
+            AuthHost.start(c, home, bootSerial, device == Device.MAC);
             LogShare.beforeBoot(home);
             Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
             process = new ProcessBuilder(cmd)
@@ -1306,6 +1310,7 @@ final class Kernel {
      */
     private static void killAll() {
         closeVideo();  // new boot, device switch or shutdown
+        AuthHost.stop();
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
@@ -1336,7 +1341,7 @@ final class Kernel {
                 String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
-                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                } else if (exe.endsWith("/" + Gpu.HOST) || exe.endsWith("/" + AuthHost.HOST)) {
                     hosts.add(pid);
                 } else {
                     for (String program : Gpu.PROGRAMS)
@@ -1400,7 +1405,7 @@ final class Kernel {
     }
 
     private static boolean isManagedProgram(String exe) {
-        if (exe.endsWith("/libikernel.so")) return true;
+        if (exe.endsWith("/libikernel.so") || exe.endsWith("/" + AuthHost.HOST)) return true;
         for (String program : Gpu.PROGRAMS)
             if (exe.endsWith("/" + program)) return true;
         return false;

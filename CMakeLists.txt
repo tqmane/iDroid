@@ -20,6 +20,7 @@ add_executable(ikernel
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/diskimage.cpp
+  kernel/fairplay.cpp
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp

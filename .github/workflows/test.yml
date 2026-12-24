@@ -117,7 +117,7 @@ jobs:
                 android=true ;;
               tests/host/test_*.py)
                 host_py=true ;;
-              tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
+              tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*|authd/*|scripts/build-authd.sh)
                 host=true ;;
               app/*|tests/android/*|scripts/check-translations.py)
                 android=true ;;
@@ -381,6 +381,8 @@ jobs:
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: authd unit tests
+        run: scripts/build-authd.sh test
       - uses: actions/upload-artifact@v7
         with:
           name: host-tests

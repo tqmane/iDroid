@@ -49,6 +49,7 @@
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.apple.android.music" />
     </queries>
 
     <application

@@ -53,6 +53,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "diskimage.h"
+#include "fairplay.h"
 #include "fsevents.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -66,6 +67,7 @@
 #include "darwin.h"
 #include "download.h"
 #include "loader.h"
+#include "macho.h"
 #include "lock.h"
 #include "log.h"
 #include "lock.h"
@@ -1301,6 +1303,51 @@ Sys do_mmap(const uint64_t* a) {
     if (meta.is_reg && meta.size > off) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
+      // Decrypt FairPlay-encrypted dylibs/frameworks strictly inside this MAP_PRIVATE copy
+      // before TSD rewrite and mprotect(PROT_READ|PROT_EXEC).
+      uint8_t mhdr[macho::kHeaderSize];
+      if (in_file >= macho::kHeaderSize &&
+          pread(fd, mhdr, sizeof mhdr, static_cast<off_t>(off)) == static_cast<ssize_t>(sizeof mhdr)) {
+        const macho::Header mh = macho::parse_header(mhdr);
+        if (mh.magic == macho::kMagic64 && mh.cputype == macho::kCpuTypeArm64 &&
+            mh.sizeofcmds <= 65536 && macho::commands_in_file(mh.sizeofcmds, in_file)) {
+          std::vector<uint8_t> cbuf(mh.sizeofcmds);
+          if (pread(fd, cbuf.data(), mh.sizeofcmds,
+                    static_cast<off_t>(off + macho::kHeaderSize)) ==
+              static_cast<ssize_t>(mh.sizeofcmds)) {
+            for (uint32_t i = 0, coff = 0; i < mh.ncmds; ++i) {
+              uint32_t cmd = 0, csz = macho::command_at(cbuf.data(), mh.sizeofcmds, coff, &cmd);
+              if (!csz) break;
+              if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
+                uint32_t at = 0, clen = 0;
+                if (macho::encrypted_errno(cbuf.data() + coff, csz, &at, &clen) == 80 /* EAUTH */) {
+                  char proc_fd[64];
+                  char hpath[path::kMax];
+                  snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+                  ssize_t hlen = readlink(proc_fd, hpath, sizeof hpath - 1);
+                  if (hlen > 0) {
+                    hpath[hlen] = 0;
+                    fairplay::Session fp;
+                    if (fairplay::open_for_binary(hpath, static_cast<uint64_t>(off),
+                                                  mh.cputype, mh.cpusubtype, at, clen, &fp)) {
+                      size_t dec = fp.decrypt_range(reinterpret_cast<uint8_t*>(addr), 0,
+                                                    static_cast<size_t>(bytes));
+                      if (dec > 0) {
+                        uint64_t hi = std::min<uint64_t>(bytes, static_cast<uint64_t>(at) + clen);
+                        if (hi > at) fairplay::note_decrypted_range(addr + at, addr + hi);
+                        __builtin___clear_cache(reinterpret_cast<char*>(addr),
+                                                reinterpret_cast<char*>(addr + bytes));
+                        logf("ikernel: fairplay decrypted mmap %s (%zu bytes)", hpath, dec);
+                      }
+                    }
+                  }
+                }
+              }
+              coff += csz;
+            }
+          }
+        }
+      }
       loader::rewrite_tpidrro(addr, bytes);
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
@@ -4012,6 +4059,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
 
     case B_mmap: return do_mmap(a);
+    case B_mremap_encrypted: {
+      uint64_t addr = a[0], len = a[1];
+      uint32_t cryptid = static_cast<uint32_t>(a[2]);
+      if (cryptid == 0 || cryptid == 0x10 || len == 0) return Sys::ok(0);
+      if (cryptid != 1) return Sys::fail(d::EINVAL_);
+      if (fairplay::is_decrypted_range(addr, len)) return Sys::ok(0);
+      ILOG(kVm, "mremap_encrypted %#llx+%#llx cryptid=%u denied (EAUTH)",
+           (unsigned long long)addr, (unsigned long long)len, cryptid);
+      return Sys::fail(80 /* EAUTH */);
+    }
     case B_munmap: {
       // A length of nothing is EINVAL, as an address off a page is: XNU unmaps no empty range.
       uint64_t addr = a[0], len = vm::round_up(a[1]);
