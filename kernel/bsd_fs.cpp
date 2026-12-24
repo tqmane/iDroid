@@ -121,6 +121,7 @@ struct Volume {
   bool used;
   bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
   char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
+  char backing[diskimage::kMountPointMax];  // shared guest backing dir ("" for normal /Volumes mounts)
   // The attach a pending slot is the work of (its process: pid and start time): a slot whose
   // process is gone (killed in the middle) is freed (stale_pending).
   char token[2 * diskimage::kTokenBytes + 1];  // its attachment's (kMarkAttr), "" for none
@@ -158,6 +159,7 @@ Volumes* g_volumes = nullptr;
 // slot meanwhile change nothing a caller is reading.
 struct VolumeCopy {
   char on[sizeof Volume::on], from[sizeof Volume::from], name[sizeof Volume::name];
+  char backing[sizeof Volume::backing];
   uint8_t uuid[16];
   uint64_t size, free;
 };
@@ -191,6 +193,7 @@ const Mount* active_mounts(int* count) {
       memcpy(c.on, v.on, sizeof c.on);
       memcpy(c.from, v.from, sizeof c.from);
       memcpy(c.name, v.name, sizeof c.name);
+      memcpy(c.backing, v.backing, sizeof c.backing);
       memcpy(c.uuid, v.uuid, sizeof c.uuid);
       c.size = v.size;
       c.free = v.free;
@@ -1682,12 +1685,17 @@ bool set_casefold_volume(const char* guest) {
   return true;
 }
 
+bool volume_to_host(const char* guest, char* host);
+bool volume_host_to_guest(const char* host_path, char* guest_out);
+
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
   d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
+  path::g_volume_to_host = volume_to_host;
+  path::g_volume_host_to_guest = volume_host_to_guest;
 }
 
 namespace {
@@ -1859,8 +1867,9 @@ kevent::FsEvents* fs_events() { return g_volumes ? &g_volumes->fs_events : nullp
 
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending,
-               const char* token) {
+               const char* token, const char* backing) {
   if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
+  if (backing && strlen(backing) >= sizeof Volume::backing) return -1;
   int32_t fsid = -1;
   bool settled_mount = false;
   {
@@ -1913,6 +1922,7 @@ int add_volume(const char* on, const char* from, const char* name, uint32_t flag
         v.image_ino = image_ino;
         v.pending = pending;
         if (token) snprintf(v.token, sizeof v.token, "%s", token);
+        if (backing && backing[0]) snprintf(v.backing, sizeof v.backing, "%s", backing);
         if (pending) {
           v.owner_pid = getpid();
           v.owner_start = self_start();
@@ -2075,6 +2085,129 @@ bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t ca
   return found;
 }
 
+bool volume_backing(const char* on, char* out, size_t cap) {
+  if (!g_volumes || !on || !out || cap == 0) return false;
+  bool found = false;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    settled_mount = settle_stale();
+    for (const Volume& v : g_volumes->v) {
+      if (!v.used || v.pending || strcmp(v.on, on) != 0) continue;
+      if (v.backing[0]) {
+        snprintf(out, cap, "%s", v.backing);
+        found = true;
+      }
+      break;
+    }
+  }
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
+  return found;
+}
+
+int volume_backing_refs(const char* backing) {
+  if (!g_volumes || !backing || !backing[0]) return 0;
+  int refs = 0;
+  bool settled_mount = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    settled_mount = settle_stale();
+    for (const Volume& v : g_volumes->v) {
+      if (v.used && strcmp(v.backing, backing) == 0) ++refs;
+    }
+  }
+  if (settled_mount) post_fs_event(kevent::VQ_MOUNT);
+  return refs;
+}
+
+namespace {
+constexpr const char kCoreSimCachePrefix[] = "/Library/Developer/CoreSimulator/.idroid-cache";
+constexpr const char kCoreSimVerifyPrefix[] = "/Library/Developer/CoreSimulator/Images/mnt/";
+thread_local bool t_in_vol_map = false;
+
+bool path_prefix_match(const char* p, const char* prefix, size_t* len_out = nullptr) {
+  const size_t len = strlen(prefix);
+  if (len == 0 || strncmp(p, prefix, len) != 0 || (p[len] != '\0' && p[len] != '/')) return false;
+  if (len_out) *len_out = len;
+  return true;
+}
+
+struct VolMapGuard {
+  VolMapGuard() { t_in_vol_map = true; }
+  ~VolMapGuard() { t_in_vol_map = false; }
+};
+}  // namespace
+
+bool volume_to_host(const char* guest, char* host) {
+  if (t_in_vol_map || !g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0 ||
+      !guest || guest[0] != '/' || !host) {
+    return false;
+  }
+  VolMapGuard guard;
+  int n_mounts = 0;
+  active_mounts(&n_mounts);
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  for (int i = 0; i < t_nvolumes; ++i) {
+    const VolumeCopy& c = t_volumes[i];
+    if (!c.backing[0]) continue;
+    size_t on_len = 0;
+    if (!path_prefix_match(guest, c.on, &on_len)) continue;
+    const char* suffix = guest + on_len;
+    const size_t blen = strlen(c.backing);
+    const size_t slen = strlen(suffix);
+    if (rl + blen + slen + 1 > path::kMax) return false;
+    memcpy(host, path::root(), rl);
+    memcpy(host + rl, c.backing, blen);
+    memcpy(host + rl + blen, suffix, slen + 1);
+    return true;
+  }
+  return false;
+}
+
+bool volume_host_to_guest(const char* host_path, char* guest_out) {
+  if (t_in_vol_map || !g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0 ||
+      !host_path || !guest_out) {
+    return false;
+  }
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  const char* rel = host_path + rl;
+  static constexpr size_t kCachePrefixLen = sizeof kCoreSimCachePrefix - 1;
+  if (strncmp(rel, kCoreSimCachePrefix, kCachePrefixLen) != 0 || rel[kCachePrefixLen] != '/') {
+    return false;
+  }
+  VolMapGuard guard;
+  int n_mounts = 0;
+  active_mounts(&n_mounts);
+  int best = -1;
+  size_t best_blen = 0;
+  for (int i = 0; i < t_nvolumes; ++i) {
+    const VolumeCopy& c = t_volumes[i];
+    if (!c.backing[0]) continue;
+    size_t blen = 0;
+    if (!path_prefix_match(rel, c.backing, &blen)) continue;
+    const bool is_verify = strncmp(c.on, kCoreSimVerifyPrefix, sizeof kCoreSimVerifyPrefix - 1) == 0;
+    if (best < 0 || (!is_verify &&
+                     strncmp(t_volumes[best].on, kCoreSimVerifyPrefix,
+                             sizeof kCoreSimVerifyPrefix - 1) == 0)) {
+      best = i;
+      best_blen = blen;
+      if (!is_verify) break;
+    }
+  }
+  if (best < 0) return false;
+  const VolumeCopy& c = t_volumes[best];
+  const char* rest = rel + best_blen;
+  const size_t on_len = strlen(c.on);
+  const size_t rlen = strlen(rest);
+  if (on_len + rlen + 1 > path::kMax) return false;
+  memcpy(guest_out, c.on, on_len);
+  memcpy(guest_out + on_len, rest, rlen + 1);
+  return true;
+}
+
 VolumeAccess::VolumeAccess(const char* host_path, Kind kind) {
   if (!g_volumes || !under_volumes(host_path)) return;
   const char* guest = host_path + path::root_len();
@@ -2083,8 +2216,9 @@ VolumeAccess::VolumeAccess(const char* host_path, Kind kind) {
   for (int i = 0; i < kMaxVolumes; ++i) {
     Volume& v = g_volumes->v[i];
     if (!v.used) continue;
-    size_t len = strlen(v.on);
-    if (strncmp(guest, v.on, len) || (guest[len] && guest[len] != '/')) continue;
+    const bool match_on = path_prefix_match(guest, v.on);
+    const bool match_backing = v.backing[0] && path_prefix_match(guest, v.backing);
+    if (!match_on && !match_backing) continue;
     // A killed thread cannot release its reservation. Reclaim only confirmed
     // deaths, never a /proc error. Check readers only on eject or saturation.
     auto live = [](int32_t& tid) {
@@ -2177,19 +2311,18 @@ bool on_attached_volume(const char* host_path) {
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
   const char* guest = host_path + rl;
-  // An attach's or eject's hidden folder, whether its process still works on it or not.
+  // An attach's or eject's hidden folder, whether its process still works on it or not, and
+  // the read-only shared backing cache for CoreSimulator disk images.
   if (diskimage::in_hidden_folder(guest)) return true;
+  if (path_prefix_match(guest, kCoreSimCachePrefix)) return true;
   if (!volumes_attached()) return false;
   bool matched = false;
   bool settled_mount = false;
   {
     shm::Hold h(g_volumes->lock);
-    auto under = [guest](const char* on) {
-      size_t len = strlen(on);
-      return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
-    };
+    auto under = [guest](const char* on) { return path_prefix_match(guest, on); };
     for (Volume& v : g_volumes->v) {
-      if (!v.used || !under(v.on)) continue;
+      if (!v.used || (!under(v.on) && !(v.backing[0] && under(v.backing)))) continue;
       // A reservation whose attach was cut short: freed, protecting nothing any more, or (its
       // folder in place) mounted, read-only.
       if (stale_pending(v)) {
@@ -2663,7 +2796,12 @@ int32_t volume_dev(const char* host_path, bool* at_root) {
   if (path::is_android_storage_host_path(host_path)) return mount_of("/private/var").fsid;
   const size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl])) {
+    char mapped[path::kMax];
     const char* guest = host_path[rl] ? host_path + rl : "/";
+    if (strncmp(guest, kCoreSimCachePrefix, sizeof kCoreSimCachePrefix - 1) == 0 &&
+        guest[sizeof kCoreSimCachePrefix - 1] == '/' && path::host_to_guest(host_path, mapped)) {
+      guest = mapped;
+    }
     const Mount& m = identity_mount(guest);
     if (at_root) *at_root = !strcmp(guest, m.on);
     return m.fsid;

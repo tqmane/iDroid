@@ -134,7 +134,9 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
 // cannot be told about (/proc unreadable) is kept.
 int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
                uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false,
-               const char* token = nullptr);
+               const char* token = nullptr, const char* backing = nullptr);
+bool volume_backing(const char* on, char* out, size_t cap);
+int volume_backing_refs(const char* backing);
 bool publish_volume(int32_t fsid);
 bool cancel_volume(int32_t fsid);
 // The attached volumes (hdiutil info): at most cap of them, and how many.

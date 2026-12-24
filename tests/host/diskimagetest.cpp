@@ -1331,8 +1331,11 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   std::string vname;
   int rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
                              false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
+  char resolved[path::kMax] = {};
+  bool has_rt = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, resolved) == 0 &&
+                exists(resolved);
   check(rc == 0 && strcmp(on, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0 &&
-            vname == "SimVol" && exists(mp + "/runtime.txt"),
+            vname == "SimVol" && has_rt,
         "attach into /Library/Developer/CoreSimulator/Volumes succeeds");
 
   uint32_t al[6] = {5, 0, 0x2u, 0xc000u, 0, 0};  // ATTR_CMN_DEVID | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE
@@ -1357,16 +1360,54 @@ static void test_coresim_mount_and_cache(const std::string& top) {
         "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
 
   check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
-        "detach CoreSimulator mount succeeds and stashes cache");
+        "detach CoreSimulator mount succeeds and keeps backing cached");
   mkdir(mp.c_str(), 0755);
   vname.clear();
   rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
                          false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
   struct stat cst{};
-  check(rc == 0 && vname == "SimVol" && exists(mp + "/runtime.txt") &&
+  resolved[0] = 0;
+  has_rt = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, resolved) == 0 &&
+           exists(resolved);
+  check(rc == 0 && vname == "SimVol" && has_rt &&
             stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
         "second CoreSimulator attach hits cache without re-running fwprep");
-  diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true);
+
+  // Concurrent second mount sharing the same backing directory.
+  std::string mnt_dir = cs + "/Images";
+  std::string mnt_root = mnt_dir + "/mnt";
+  std::string verify_guest = "/Library/Developer/CoreSimulator/Images/mnt/VerifyB";
+  mkdir(mnt_dir.c_str(), 0755);
+  mkdir(mnt_root.c_str(), 0755);
+  char on2[path::kMax] = {}, err2[256] = {};
+  std::string vname2;
+  int rc2 = diskimage::attach("/sim.dmg", verify_guest.c_str(),
+                              false, on2, sizeof on2, err2, sizeof err2, "/dev/disk17s1s1", &vname2);
+  char r1[path::kMax] = {}, r2[path::kMax] = {}, g1[path::kMax] = {}, g2[path::kMax] = {};
+  int e1 = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, r1, g1);
+  int e2 = path::resolve((verify_guest + "/runtime.txt").c_str(), true, r2, g2);
+  check(rc2 == 0 && strcmp(on2, verify_guest.c_str()) == 0 && e1 == 0 && e2 == 0 &&
+            strcmp(r1, r2) == 0 && strcmp(g1, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == 0 &&
+            strcmp(g2, (verify_guest + "/runtime.txt").c_str()) == 0 &&
+            stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
+        "concurrent CoreSimulator attach shares backing without re-unpacking");
+  int open_fd = open(r1, O_RDONLY);
+  char fd_guest[path::kMax] = {};
+  int fd_e = open_fd >= 0 ? path::fd_guest_path(open_fd, fd_guest) : -1;
+  int32_t dev_sim = trap::volume_dev(r1);
+  int32_t dev_root = trap::volume_dev((root + "/Users").c_str());
+  check(open_fd >= 0 && fd_e == 0 &&
+            strcmp(fd_guest, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == 0 &&
+            dev_sim >= 0x1000010 && dev_sim != dev_root && darwin::is_read_only_host_path(r1),
+        "fd_guest_path prefers Volumes mount, volume_dev reports own fsid, and backing is read-only");
+  check(diskimage::detach(verify_guest.c_str(), false) == 0 && exists(r1) &&
+            trap::is_volume("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
+        "detaching transient VerifyB succeeds while SimA holds an open fd");
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == darwin::EBUSY_,
+        "detaching last mount SimA while fd is open returns EBUSY");
+  if (open_fd >= 0) close(open_fd);
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == 0 && exists(r1),
+        "detaching last mount SimA after closing fd succeeds and keeps backing cached");
   diskimage::g_fwprep = nullptr;
   iokit::g_test_disk_img.clear();
   darwin::g_macos_ssv = was_mac;

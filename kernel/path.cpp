@@ -222,6 +222,9 @@ bool is_android_mount(const char* guest) {
   return match_android_mount(guest, &rest) && rest[0] == 0;
 }
 
+bool (*g_volume_to_host)(const char* guest, char* host) = nullptr;
+bool (*g_volume_host_to_guest)(const char* host, char* guest) = nullptr;
+
 bool to_host(const char* guest, char* host) {
   const char* rest = nullptr;
   if (match_android_mount(guest, &rest)) {
@@ -231,6 +234,7 @@ bool to_host(const char* guest, char* host) {
     memcpy(host + g_android_storage_len, rest, rlen + 1);
     return true;
   }
+  if (g_volume_to_host && g_volume_to_host(guest, host)) return true;
   size_t n = strlen(guest);
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
@@ -240,6 +244,7 @@ bool to_host(const char* guest, char* host) {
 
 bool host_to_guest(const char* host_path, char* guest_out) {
   if (!host_path || !guest_out) return false;
+  if (g_volume_host_to_guest && g_volume_host_to_guest(host_path, guest_out)) return true;
   if (g_root_len && strncmp(host_path, g_root, g_root_len) == 0 &&
       (host_path[g_root_len] == 0 || host_path[g_root_len] == '/')) {
     strcpy(guest_out, host_path[g_root_len] ? host_path + g_root_len : "/");
@@ -326,7 +331,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (g_direct_lookup && !no_link_anywhere &&
       direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
     if (guest_out) memcpy(guest_out, pending, plen + 1);
-    memcpy(host_out, tmp, g_root_len + plen + 1);
+    memcpy(host_out, tmp, strlen(tmp) + 1);
     ILOG(kPath, "path %s -> %s", pending, host_out);
     return 0;
   }
@@ -494,7 +499,7 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   if (n <= 0) return darwin::EBADF_;
   if (n == sizeof host) return darwin::ENAMETOOLONG_;
   host[n] = 0;
-  const bool rooted = strip_root(host, out);
+  const bool rooted = host_to_guest(host, out);
   if (!rooted) strcpy(out, host);
   if (sealed_host) {
     // The kernel's path to an open directory is already canonical. Keep

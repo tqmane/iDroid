@@ -112,6 +112,10 @@ const char* android_storage();
 size_t android_storage_len();
 bool is_android_storage_host_path(const char* host_path);
 bool is_android_mount(const char* guest);
+// Hooks installed by bsd_fs.cpp to map backed runtime volumes (e.g. CoreSimulator images
+// stored once under .idroid-cache/<key>) between guest mount points and their backing host path.
+extern bool (*g_volume_to_host)(const char* guest, char* host);
+extern bool (*g_volume_host_to_guest)(const char* host, char* guest);
 // Maps a resolved guest path to its host path (either inside root or android_storage).
 bool to_host(const char* guest, char* host);
 // Converts an absolute host path (inside root or android_storage) to its guest path.
