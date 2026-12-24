@@ -3619,7 +3619,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return copy_out(a[2], &count, sizeof count) ? Sys::ok() : Sys::fail(d::EFAULT_);
           }
           case 0x20006415u: {  // DKIOCEJECT
-            if (bsd_name && iokit::eject_disk_image_bsd(bsd_name)) return Sys::ok();
+            if (bsd_name && iokit::eject_disk_image_bsd(bsd_name)) {
+              logf("ikernel: DiskImages2 DKIOCEJECT %s", bsd_name);
+              return Sys::ok();
+            }
             return Sys::fail(d::ENOTSUP_);
           }
           case 0x20006416u:  // DKIOCSYNCHRONIZECACHE

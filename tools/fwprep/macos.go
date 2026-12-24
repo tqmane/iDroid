@@ -688,7 +688,8 @@ var macCoreDaemons = map[string]bool{
 // Keep softwareupdated on demand as well. With only mobile.softwareupdated,
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
-// Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// Telemetry (analyticsd, SubmitDiagInfo) stays cut: the pane does not wait for it.
+// com.apple.replayd stays on demand so ScreenCaptureKit / screencapture / Cmd+Shift+5 work.
 // com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
 // for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
 // With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
@@ -886,7 +887,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":             true,
 	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
-	"com.apple.replayd":                                      true,
 	"com.apple.sociallayerd":                                 true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
@@ -912,7 +912,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-21\n"
+const macLaunchdPruneVersion = "mac-22\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -921,7 +921,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-21+app\n"
+		return "mac-22+app\n"
 	}
 	return macLaunchdPruneVersion
 }
@@ -3057,22 +3057,29 @@ func ensureMacDisplayOverride(root string) error {
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}
-	want, err := plist.Marshal(doc, plist.XMLFormat)
-	if err != nil {
-		return err
+	// Write both 0xA045 (legacy override ID) and 0xA050 (registry DisplayAttributes ProductID)
+	// so CoreDisplay / WindowServer expose the booted panel's modes regardless of which ID matches.
+	for _, pid := range []uint64{0xA045, 0xA050} {
+		doc["DisplayProductID"] = pid
+		want, err := plist.Marshal(doc, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(root, fmt.Sprintf("Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-%x", pid))
+		if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(dst, want); err != nil {
+			return err
+		}
+		if err := os.Chmod(dst, 0o644); err != nil {
+			return err
+		}
 	}
-
-	dst := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
-	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if err := writeFileAtomic(dst, want); err != nil {
-		return err
-	}
-	return os.Chmod(dst, 0o644)
+	return nil
 }
 
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume

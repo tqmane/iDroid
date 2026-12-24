@@ -300,6 +300,9 @@ final class MacDesktop {
     static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
                                       int displayW, int displayH, int displayDpi) {
         if (cfg != null && cfg.enabled) {
+            if (!externalDisplay && (cfg.preset == null || cfg.preset == Preset.AUTO)) {
+                return resolveLocalGeometry(localMaxWidthCap, displayW, displayH, displayDpi);
+            }
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
         return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi);

@@ -1656,7 +1656,8 @@ public final class SettingsActivity extends Activity {
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
         if (current == Device.MAC) {
-            boolean desktopOverride = MacDesktopPrefs.load(this).enabled;
+            MacDesktop.Config macDesktopCfg = MacDesktopPrefs.load(this);
+            boolean desktopOverride = macDesktopCfg.enabled && macDesktopCfg.preset != MacDesktop.Preset.AUTO;
             Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
             int[] dm = Device.macLocalDisplayMetrics(this);
             int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2]);
@@ -2735,7 +2736,10 @@ public final class SettingsActivity extends Activity {
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
         if (!cfg.enabled) return getString(R.string.mac_desktop_summary_off);
         int[] dm = currentTargetDisplayMetrics();
-        return getString(R.string.mac_desktop_summary_on, MacDesktop.resolutionSummary(cfg, dm[0], dm[1], dm[2]));
+        int[] g = cfg.preset == MacDesktop.Preset.AUTO
+                ? MacDesktop.resolvePanelGeometry(cfg, false, Device.MacResolutionCap.current(this).maxWidth, dm[0], dm[1], dm[2])
+                : MacDesktop.resolveGeometry(cfg, dm[0], dm[1], dm[2]);
+        return getString(R.string.mac_desktop_summary_on, g[0] + "\u00d7" + g[1]);
     }
 
     private void macDesktop() {
@@ -3060,8 +3064,10 @@ public final class SettingsActivity extends Activity {
 
     private String presetDetail(MacDesktop.Config cfg, int dispW, int dispH, int dispDpi) {
         if (cfg.preset == MacDesktop.Preset.AUTO) {
-            return getString(R.string.mac_desktop_resolution_auto_detail,
-                    MacDesktop.resolutionSummary(cfg, dispW, dispH, dispDpi));
+            boolean external = ExternalDisplay.pickBootDisplay(this) != null;
+            int[] g = MacDesktop.resolvePanelGeometry(
+                    cfg, external, Device.MacResolutionCap.current(this).maxWidth, dispW, dispH, dispDpi);
+            return getString(R.string.mac_desktop_resolution_auto_detail, g[0] + "\u00d7" + g[1]);
         }
         if (cfg.preset == MacDesktop.Preset.CUSTOM) {
             return getString(R.string.mac_desktop_resolution_custom_detail,
@@ -3141,9 +3147,12 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < presets.length; i++) {
             if (presets[i] == MacDesktop.Preset.AUTO) {
                 MacDesktop.Config autoCfg = new MacDesktop.Config();
+                autoCfg.enabled = cfg.enabled;
                 autoCfg.preset = MacDesktop.Preset.AUTO;
-                labels[i] = getString(R.string.mac_desktop_resolution_auto_detail,
-                        MacDesktop.resolutionSummary(autoCfg, dm[0], dm[1], dm[2]));
+                boolean external = ExternalDisplay.pickBootDisplay(this) != null;
+                int[] g = MacDesktop.resolvePanelGeometry(
+                        autoCfg, external, Device.MacResolutionCap.current(this).maxWidth, dm[0], dm[1], dm[2]);
+                labels[i] = getString(R.string.mac_desktop_resolution_auto_detail, g[0] + "\u00d7" + g[1]);
             } else if (presets[i] == MacDesktop.Preset.CUSTOM) {
                 labels[i] = getString(R.string.mac_desktop_resolution_custom_detail,
                         cfg.customWidth + "\u00d7" + cfg.customHeight);

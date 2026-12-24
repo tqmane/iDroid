@@ -2045,7 +2045,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent, replayd, and axassetsd), keeps the host Wi-Fi bridge's
+// (including daemon-side PowerUIAgent and axassetsd, while keeping replayd on demand), keeps the host Wi-Fi bridge's
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
@@ -2307,13 +2307,23 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
-		"/System/Library/LaunchAgents/com.apple.replayd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
 		if lds[removed] != nil {
 			t.Errorf("expected %s pruned from launchd.plist", removed)
 		}
+	}
+	if replayd, _ := lds["/System/Library/LaunchAgents/com.apple.replayd.plist"].(map[string]any); replayd == nil {
+		t.Error("com.apple.replayd was unexpectedly removed")
+	} else {
+		svcs, _ := replayd["MachServices"].(map[string]any)
+		if svcs["com.apple.replayd"] != true || replayd["RunAtLoad"] != nil || replayd["KeepAlive"] != nil {
+			t.Errorf("expected com.apple.replayd on demand, got %v", replayd)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.replayd.plist")); err != nil {
+		t.Errorf("com.apple.replayd LaunchAgent plist was not kept: %v", err)
 	}
 	if lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"] == nil {
 		t.Error("WindowServer was unexpectedly removed")
@@ -2347,7 +2357,6 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Application Support/iDroid/desktop-init.rb",
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
-		"System/Library/LaunchAgents/com.apple.replayd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
@@ -3665,6 +3674,7 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	}
 
 	ovrPath := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
+	ovrPath50 := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a050")
 	raw, err := os.ReadFile(ovrPath)
 	if err != nil {
 		t.Fatalf("read override: %v", err)
@@ -3675,6 +3685,21 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	}
 	if doc["DisplayVendorID"] != uint64(0x0610) || doc["DisplayProductID"] != uint64(0xA045) {
 		t.Fatalf("DisplayIDs = (%#v, %#v), want (0x610, 0xa045)", doc["DisplayVendorID"], doc["DisplayProductID"])
+	}
+	raw50, err := os.ReadFile(ovrPath50)
+	if err != nil {
+		t.Fatalf("read override a050: %v", err)
+	}
+	var doc50 map[string]any
+	if _, err := plist.Unmarshal(raw50, &doc50); err != nil {
+		t.Fatalf("decode override a050: %v", err)
+	}
+	if doc50["DisplayVendorID"] != uint64(0x0610) || doc50["DisplayProductID"] != uint64(0xA050) {
+		t.Fatalf("a050 DisplayIDs = (%#v, %#v), want (0x610, 0xa050)", doc50["DisplayVendorID"], doc50["DisplayProductID"])
+	}
+	if !reflect.DeepEqual(doc50["scale-resolutions"], doc["scale-resolutions"]) ||
+		doc50["target-default-ppmm"] != doc["target-default-ppmm"] {
+		t.Fatalf("a050 override differs from a045: %#v vs %#v", doc50, doc)
 	}
 	if doc["IOGFlags"] != uint64(4) {
 		t.Errorf("IOGFlags = %#v, want 4", doc["IOGFlags"])
@@ -3788,15 +3813,21 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 		t.Error("ensureMacDisplayOverride rewrote identical file")
 	}
 
-	// jobCmd on a macOS root should also recreate it if missing.
+	// jobCmd on a macOS root should also recreate both overrides if missing.
 	if err := os.Remove(ovrPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ovrPath50); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobCmd([]string{"-root", root}); err != nil {
 		t.Fatalf("jobCmd: %v", err)
 	}
 	if _, err := os.Stat(ovrPath); err != nil {
-		t.Errorf("jobCmd did not create override: %v", err)
+		t.Errorf("jobCmd did not create override a045: %v", err)
+	}
+	if _, err := os.Stat(ovrPath50); err != nil {
+		t.Errorf("jobCmd did not create override a050: %v", err)
 	}
 }
 

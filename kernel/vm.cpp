@@ -214,9 +214,20 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 }  // namespace
 
 void reserve_all() {
-  if (identity::mac()) g_guest_hi = kGuestHiMac;
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  void* r = MAP_FAILED;
+  if (identity::mac()) {
+    g_guest_hi = kGuestHiMac;
+    r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (r != reinterpret_cast<void*>(kGuestLo)) {
+      g_guest_hi = kGuestHiMacFallback;
+      r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    }
+  } else {
+    r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  }
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));
@@ -588,9 +599,15 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
                                     can_fit_default ? kDefaultRangeEnd : 0, kAllocHint,
                                     /*r1_high_to_low=*/true);
         } else {
-          uint64_t h1 = (len < (64ull << 30) && addr >= kHeapRangeHi && addr < g_guest_hi)
-                            ? addr
-                            : kHeapRangeHi;
+          uint64_t h1 = kHeapRangeHi;
+          if (len < (64ull << 30)) {
+            if (addr >= kHeapRangeHi && addr < g_guest_hi) {
+              h1 = addr;
+            } else if (addr >= g_guest_hi) {
+              const uint64_t span = g_guest_hi - kHeapRangeHi;
+              h1 = kHeapRangeHi + round_down((addr - kHeapRangeHi) % span);
+            }
+          }
           addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, h1, nullptr,
                                     can_fit_default ? kGuestLo : 0,
                                     can_fit_default ? kDefaultRangeEnd : 0, kAllocHint);

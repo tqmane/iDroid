@@ -111,6 +111,18 @@ public final class MacDesktopTest {
         desktopOn.preset = MacDesktop.Preset.FHD_16_9;
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320)),
                 "1920x1080@160", "desktop mode overrides local cap");
+        MacDesktop.Config desktopAuto = new MacDesktop.Config();
+        desktopAuto.enabled = true;
+        desktopAuto.preset = MacDesktop.Preset.AUTO;
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(
+                desktopAuto, false, MacDesktop.LOCAL_CAP_NATIVE, 2400, 3392, 356)),
+                "3392x2400@356", "desktop mode AUTO on built-in display respects local NATIVE cap");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(
+                desktopAuto, true, MacDesktop.LOCAL_CAP_NATIVE, 3840, 2160, 300)),
+                "2560x1440@300", "desktop mode AUTO on external display keeps 2560 cap");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(
+                desktopAuto, true, MacDesktop.LOCAL_CAP_NATIVE, 2400, 3392, 356)),
+                "2560x1810@356", "desktop mode AUTO on external 3392x2400 display keeps 2560 cap");
 
         // Chooser deduplication and selection on different display sizes
         int[] allCaps = {MacDesktop.LOCAL_CAP_AUTO, MacDesktop.LOCAL_CAP_NATIVE, 1920, 1600, 1440, 1280};
