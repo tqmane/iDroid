@@ -66,7 +66,7 @@
 //   Apple Pencil stylus pose for the next stylus report: u32 'IDPA', f32 pressure (0..1),
 //     f32 tilt_rad (0..pi/2 from vertical), f32 azimuth_rad (0..2*pi), u32 flags;
 //   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
-//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
+//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel, 7 the Pencil's double-tap), u32 flags (bit 0 in_range, bit 1 touch,
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
@@ -125,6 +125,8 @@
 //   known), f32 horizontal accuracy (m), f32 vertical accuracy, f32 speed (m/s),
 //   f32 course (degrees; each of the last three < 0: not known), i64 when Android made
 //   the fix (ns of CLOCK_BOOTTIME, Location.getElapsedRealtimeNanos).
+// And the phone's SIM cards, for an iPhone's status bar: u32 'IDCL', then cellular::Report
+//   (kernel/cellular.h, 128 bytes).
 // An ikernel that does not know a record's magic ends the connection; the app connects again.
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory

@@ -26,6 +26,7 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   locktest
+  objectlisttest
   pathtest
   proclifecycle
   procsignaltest
@@ -33,6 +34,7 @@ PREBUILT_TESTS="
   scalertest
   scalertransfertest
   semtest
+  sysvsemtest
   stattest
   threadinfotest
   torchtest
@@ -65,6 +67,7 @@ HOST_TESTS="
   wifitest
   fileporttest
   sensorstest
+  cellulartest
   msgtest
   psettest
   memobjtest
@@ -78,9 +81,11 @@ HOST_TESTS="
   signtest
   sigpendingtest
   semtest
+  sysvsemtest
   codesigntest
   vmforktest
   knownfiletest
+  sigwaittest
   sysctltest
   pkgspawntest
   framehinttest
@@ -89,6 +94,7 @@ HOST_TESTS="
   framepacetest
   swapimagestest
   peerwatchtest
+  objectlisttest
   keventidletest
   signalkevtest
   keventdeletetest
@@ -116,6 +122,7 @@ HOST_TESTS="
   tsdtest
   pacgatest
   shmtest
+  lockreusetest
   inocachetest
   septest
   procpathtest
@@ -168,7 +175,8 @@ push_host_tests() {
 }
 
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
-NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
+SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
+NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
 TARGET="${IDROID_TARGET:-shell}"
 case "$TARGET" in
@@ -202,7 +210,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin device_id diskimage fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net cellular commpage counter cred darwin device_id diskimage fileport hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors sep shm signals \
            sysv_sem torch vm wifi; do
     # shellcheck disable=SC2086
@@ -217,9 +225,11 @@ if [ -x "$CXX" ]; then
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o" "$OBJ/path.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
+  link_test lockreusetest  tests/host/lockreusetest.cpp "$OBJ/counter.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
+  link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp
@@ -240,6 +250,7 @@ if [ -x "$CXX" ]; then
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test cellulartest   tests/host/cellulartest.cpp "$OBJ/cellular.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test machotest      tests/host/machotest.cpp
   link_test loaderheadertest tests/host/loaderheadertest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -256,6 +267,7 @@ if [ -x "$CXX" ]; then
   link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
+  link_test sigwaittest    tests/host/sigwaittest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp kernel/entry.S
   link_test pkgspawntest   tests/host/pkgspawntest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
@@ -264,6 +276,7 @@ if [ -x "$CXX" ]; then
   link_test framepacetest  tests/host/framepacetest.cpp
   link_test swapimagestest tests/host/swapimagestest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
+  link_test objectlisttest tests/host/objectlisttest.cpp
   link_test tsdtest        tests/host/tsdtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
@@ -322,7 +335,7 @@ if [ -x "$CXX" ]; then
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
-  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test keventactivetest tests/host/keventactivetest.cpp
   link_test fseventsidtest tests/host/fseventsidtest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
@@ -415,6 +428,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/sensorstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/sensorstest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/cellulartest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/cellulartest.cpp kernel/cellular.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/host/cellulartest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjsnapshotpintest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -456,6 +473,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/knownfiletest.cpp -o build/host/knownfiletest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sigwaittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/sigwaittest.cpp -o build/host/sigwaittest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -600,6 +621,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shmtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/lockreusetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/lockreusetest.cpp kernel/counter.cpp -o build/host/lockreusetest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventdeletetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -703,7 +728,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/owncontainertest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/owncontainertest.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
+    tests/host/owncontainertest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/owncontainertest
 fi

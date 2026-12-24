@@ -5,11 +5,14 @@
 // and csrctl. A good pointer still gets its answer.
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -20,17 +23,101 @@
 // (B_gethostuuid, B_iopolicysys, B_memorystatus_get_level, B_csrctl), which
 // tools/gen_trap_names.py generates from XNU's system call table. The four values below
 // (142, 322, 453, 483) agree with that table.
+#define BSD_read 3
+#define BSD_write 4
+#define BSD_readv 120
+#define BSD_writev 121
 #define BSD_gethostuuid 142
+#define BSD_pread 153
+#define BSD_pwrite 154
 #define BSD_thread_selfcounts 186
 #define BSD_iopolicysys 322
 #define BSD_auditon 351
 #define BSD_getaudit_addr 357
 #define BSD_memorystatus_get_level 453
 #define BSD_csrctl 483
+#define BSD_preadv 540
+#define BSD_pwritev 541
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static long bsd(int number, long a, long b, long c) { return syscall(number, a, b, c); }
+static long bsd4(int number, long a, long b, long c, long d) { return syscall(number, a, b, c, d); }
 #pragma clang diagnostic pop
+
+static void check_io_bounds(void* bad, void* ro) {
+  char path[] = "/tmp/idroid-miscfault-io-XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0);
+  unlink(path);
+
+  const char msg[] = "hello world";
+  assert(bsd(BSD_write, fd, (long)msg, 11) == 11);
+  assert(bsd4(BSD_pwrite, fd, (long)msg, 11, 0) == 11);
+
+  char buf[16] = {0};
+  assert(bsd4(BSD_pread, fd, (long)buf, 11, 0) == 11);
+  assert(lseek(fd, 0, SEEK_SET) == 0);
+  assert(bsd(BSD_read, fd, (long)buf, 11) == 11);
+
+  char w1[] = "hello ", w2[] = "world";
+  struct iovec wiov[2] = {{.iov_base = w1, .iov_len = 6}, {.iov_base = w2, .iov_len = 5}};
+  assert(bsd4(BSD_pwritev, fd, (long)wiov, 2, 0) == 11);
+  assert(lseek(fd, 0, SEEK_SET) == 0);
+  assert(bsd(BSD_writev, fd, (long)wiov, 2) == 11);
+  char r1[6] = {0}, r2[5] = {0};
+  struct iovec riov[2] = {{.iov_base = r1, .iov_len = 6}, {.iov_base = r2, .iov_len = 5}};
+  assert(bsd4(BSD_preadv, fd, (long)riov, 2, 0) == 11);
+  assert(__builtin_memcmp(r1, "hello ", 6) == 0 && __builtin_memcmp(r2, "world", 5) == 0);
+  __builtin_memset(r1, 0, sizeof r1);
+  __builtin_memset(r2, 0, sizeof r2);
+  assert(lseek(fd, 0, SEEK_SET) == 0);
+  assert(bsd(BSD_readv, fd, (long)riov, 2) == 11);
+  assert(__builtin_memcmp(r1, "hello ", 6) == 0 && __builtin_memcmp(r2, "world", 5) == 0);
+
+  void* bad_ptrs[] = {bad, (void*)0x7fffff000000ULL};
+  void* bad_wptrs[] = {bad, ro, (void*)0x7fffff000000ULL};
+  for (size_t i = 0; i < 2; ++i) {
+    errno = 0;
+    assert(bsd(BSD_write, fd, (long)bad_ptrs[i], 4) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_pwrite, fd, (long)bad_ptrs[i], 4, 0) == -1 && errno == EFAULT);
+    struct iovec iv = {.iov_base = bad_ptrs[i], .iov_len = 4};
+    errno = 0;
+    assert(bsd(BSD_writev, fd, (long)&iv, 1) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_pwritev, fd, (long)&iv, 1, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_writev, fd, (long)bad_ptrs[i], 1) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_pwritev, fd, (long)bad_ptrs[i], 1, 0) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd(BSD_readv, fd, (long)bad_ptrs[i], 1) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_preadv, fd, (long)bad_ptrs[i], 1, 0) == -1 && errno == EFAULT);
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    errno = 0;
+    assert(bsd(BSD_read, fd, (long)bad_wptrs[i], 4) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_pread, fd, (long)bad_wptrs[i], 4, 0) == -1 && errno == EFAULT);
+    struct iovec iv = {.iov_base = bad_wptrs[i], .iov_len = 4};
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    errno = 0;
+    assert(bsd(BSD_readv, fd, (long)&iv, 1) == -1 && errno == EFAULT);
+    errno = 0;
+    assert(bsd4(BSD_preadv, fd, (long)&iv, 1, 0) == -1 && errno == EFAULT);
+  }
+  errno = 0;
+  assert(bsd(BSD_readv, fd, (long)bad, 0) == -1 && errno == EINVAL);
+  errno = 0;
+  assert(bsd(BSD_writev, fd, (long)bad, 0) == -1 && errno == EINVAL);
+  errno = 0;
+  assert(bsd4(BSD_preadv, fd, (long)bad, 0, 0) == -1 && errno == EINVAL);
+  errno = 0;
+  assert(bsd4(BSD_pwritev, fd, (long)bad, 0, 0) == -1 && errno == EINVAL);
+  close(fd);
+}
 
 int main(void) {
   size_t page = (size_t)getpagesize();
@@ -105,6 +192,8 @@ int main(void) {
   #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   assert(syscall(529, 0, 0, 0, 0, bad, 0) == 0);
   #pragma clang diagnostic pop
+
+  check_io_bounds(bad, ro);
 
   assert(munmap(bad, page) == 0);
   assert(munmap(ro, page) == 0);

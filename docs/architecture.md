@@ -92,7 +92,10 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
    directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
-   with `-lockscreen` / `IDROID_LOCKSCREEN=1`), and the sparse APFS disk image formatted by
+   with `-lockscreen` / `IDROID_LOCKSCREEN=1`, or at boot prep from the app's Lock Screen
+   setting via `fwprep job -lockscreen`, which also presses the guest side button on
+   leaving/returning; there is no guest passcode, so it is not protection), and the
+   sparse APFS disk image formatted by
    the firmware's own `newfs_apfs` (what `/dev/disk0s1` reads as for boot-time `fsck`; the
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
@@ -281,6 +284,22 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   standard Android button positions, extra positions as observed, and wheel axes
   reported by the device. The panel never turns mouse input
   into touches; iOS handles the pointer and clicks.
+- **Stylus.** What an Android stylus means is decided in one place, `PenState` (plain Java,
+  `tests/android/PenStateTest.java`); `PanelView` feeds it the pen's samples and carries out
+  what it says. Nothing in it is particular to one brand of pen: it reads Android's stylus
+  tool types, buttons and axes. On the iPad the pen is an Apple Pencil: `PanelLink.stylus`
+  samples (pressure, tilt, azimuth, hovering, eraser) become the panel's stylus digitizer
+  events, and a click of the pen's button is the Pencil's double-tap: stylus phase 7, which
+  ikernel sends from the Pencil's service as a generic gesture tap (`pencil_tap_from_host`,
+  began and ended in one event, as backboardd drops one with no phase), for UIKit's
+  `UIPencilInteraction`. The iPhone and the Mac take no Pencil, so the pen is a mouse there:
+  hovering puts the pointer where the pen is (an absolute pointer report), the tip is a touch
+  on the iPhone and the left button on the Mac, and a click of the pen's button, or a stroke
+  begun with it held, is a right click. iOS on an iPhone draws a pointer only for a connected
+  mouse, so the pen joins `MouseState` as a mouse of its own when first used
+  (`MouseState.Device.pen`, which takes no pointer capture), and ikernel moves the pointer of
+  the first connected mouse (`pointer_service`), holding its reports until backboardd has
+  opened that mouse, as a mouse's own reports are held, so the pen's first click is not lost.
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.
@@ -337,6 +356,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
   the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
   which answers as the user allowed each of them.
+- **Mobile signal (`CellularLink.java`).** iOS has no baseband here. Where the user turns this on,
+  the phone's SIM cards (signal bars, carrier, network type) go over the battery link while
+  iDroid is in front, and `idroid-cellular` (`guest/cellular`) waits for each report in
+  `net.idroid.cellular` and publishes it as an override of iOS's status bar data
+  (SystemStatus's `STStatusBarOverridesStatusDomainPublisher`). Only the status bar and Control
+  Center's header change: CoreTelephony still reports no SIM card. SpringBoard keeps the
+  overrides in `StatusBarOverrides.archive` over a restart, so `GuestFiles` deletes that before
+  each boot, and installs the daemon only while the setting is on.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -758,7 +785,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | Path | What |
 | --- | --- |
 | `kernel/` | `ikernel` (C++20, static, Android arm64) |
-| `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (`x18` and `TPIDR_EL0` switching) |
+| `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (`x18` and `TPIDR_EL0` switching); where a suspended thread, or a whole process `pid_suspend` holds, stands still |
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
@@ -779,6 +806,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
+| `guest/cellular/` | the phone's signal in iOS's status bar, as overrides of its data (`scripts/build-cellular.sh`) |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
 | `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
 | `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`, `scripts/build-installer.sh`) |

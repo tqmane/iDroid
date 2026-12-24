@@ -261,6 +261,11 @@ final class MacDesktop {
 
     /** Resolves landscape {width, height, ppi} for the local macOS display with an optional width cap (0 = Auto/2560, -1 = Native). */
     static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi) {
+        return resolveLocalGeometry(maxWidthCap, displayW, displayH, displayDpi, false);
+    }
+
+    /** Resolves {width, height, ppi} for the local macOS display, swapping width/height when portrait is true. */
+    static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi, boolean portrait) {
         int w = Math.max(displayW, displayH);
         int h = Math.min(displayW, displayH);
         if (w < 1280 || h < 720) {
@@ -290,7 +295,7 @@ final class MacDesktop {
         int ppi = (maxWidthCap > 0 && w < 2560)
                 ? recommendedDpi(w, h)
                 : (displayDpi >= 120 && displayDpi <= 1000 ? displayDpi : 416);
-        return new int[] {w, h, ppi};
+        return portrait ? new int[] {h, w, ppi} : new int[] {w, h, ppi};
     }
 
     /**
@@ -299,13 +304,19 @@ final class MacDesktop {
      */
     static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
                                       int displayW, int displayH, int displayDpi) {
+        return resolvePanelGeometry(cfg, externalDisplay, localMaxWidthCap, displayW, displayH, displayDpi, false);
+    }
+
+    static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
+                                      int displayW, int displayH, int displayDpi, boolean localPortrait) {
         if (cfg != null && cfg.enabled) {
             if (!externalDisplay && (cfg.preset == null || cfg.preset == Preset.AUTO)) {
                 return resolveLocalGeometry(localMaxWidthCap, displayW, displayH, displayDpi);
             }
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
-        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi);
+        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
+                !externalDisplay && localPortrait);
     }
 
     /**

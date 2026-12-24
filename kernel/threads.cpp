@@ -96,6 +96,7 @@ void qos_nice_init() {
   g_base_nice = base;
   g_min_nice = min_nice;
   g_nice_usable = g_qos_nice && min_nice <= base;
+  if (g_nice_usable) g_nice_reset_new_thread = [] { qos_nice_reset_self(); };
   if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -199,6 +200,8 @@ void* host_thread_main(void* arg) {
     s.state.x[18] = 0;
     th->tsd = 0;
     if (s.ready) sem_post(s.ready);
+    wait_task_hold();
+    end_if_terminating();
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
@@ -214,6 +217,8 @@ void* host_thread_main(void* arg) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
+  wait_task_hold();
+  end_if_terminating();
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -476,7 +481,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     create_err = EAGAIN;
   } else {
     ++g_starting_workers;
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = create_guest_thread(&t, &attr, host_thread_main, s);
     if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
@@ -776,7 +781,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_guest_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;

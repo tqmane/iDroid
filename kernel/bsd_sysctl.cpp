@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "bluetooth.h"
+#include "cellular.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -81,6 +82,61 @@ char g_boot_session_uuid[37];
 
 const char* boot_session_uuid() {
   return g_boot_session_uuid;
+}
+
+const Entry kHwOptionalEntries[] = {
+    {"hw.optional.arm64", {0}, [] { return i32(1); }},
+    {"hw.optional.neon", {0}, [] { return i32(1); }},
+    {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
+    {"hw.optional.AdvSIMD", {0}, [] { return i32(1); }},
+    {"hw.optional.AdvSIMD_HPFPCvt", {0}, [] { return i32(hwcap(HWCAP_ASIMDHP)); }},
+    {"hw.optional.armv8_crc32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
+    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
+    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
+    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
+    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
+    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
+    {"hw.optional.arm.FEAT_FP", {0}, [] { return i32(1); }},
+    {"hw.optional.arm.FEAT_AdvSIMD", {0}, [] { return i32(1); }},
+    {"hw.optional.arm.FEAT_AES", {0}, [] { return i32(hwcap(HWCAP_AES)); }},
+    {"hw.optional.arm.FEAT_PMULL", {0}, [] { return i32(hwcap(HWCAP_PMULL)); }},
+    {"hw.optional.arm.FEAT_SHA1", {0}, [] { return i32(hwcap(HWCAP_SHA1)); }},
+    {"hw.optional.arm.FEAT_SHA256", {0}, [] { return i32(hwcap(HWCAP_SHA2)); }},
+    {"hw.optional.arm.FEAT_CRC32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
+    {"hw.optional.arm.FEAT_RDM", {0}, [] { return i32(hwcap(HWCAP_ASIMDRDM)); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
+    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(hwcap(HWCAP_USCAT)); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
+    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(hwcap(HWCAP_ASIMDDP)); }},
+    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(hwcap(HWCAP_JSCVT)); }},
+    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(hwcap(HWCAP_LRCPC)); }},
+    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(hwcap(HWCAP_ILRCPC)); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
+    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
+    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(hwcap(HWCAP_FLAGM)); }},
+    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(hwcap2(HWCAP2_FLAGM2)); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(hwcap2(HWCAP2_FRINT)); }},
+    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(hwcap2(HWCAP2_I8MM)); }},
+    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(hwcap2(HWCAP2_BF16)); }},
+    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(hwcap(HWCAP_DIT)); }},
+    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(hwcap(HWCAP_DCPOP)); }},
+    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(hwcap2(HWCAP2_DCPODP)); }},
+    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(hwcap(HWCAP_SB)); }},
+    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
+    {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
+    {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
+    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
+    {"hw.optional.amx_version", {0}, [] { return i32(0); }},
+};
+constexpr int kHwOptionalCount = sizeof kHwOptionalEntries / sizeof kHwOptionalEntries[0];
+constexpr int kHwOptionalBase = 0x1800;
+
+const Entry* by_hw_optional_name(const char* n, size_t len) {
+  for (const auto& e : kHwOptionalEntries)
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+  return nullptr;
 }
 
 const Entry kEntries[] = {
@@ -198,40 +254,6 @@ const Entry kEntries[] = {
     {"hw.perflevel1.l1icachesize", {0}, [] { return i32(131072); }},
     {"hw.perflevel1.l1dcachesize", {0}, [] { return i32(65536); }},
     {"hw.perflevel1.l2cachesize", {0}, [] { return i32(4194304); }},
-    {"hw.optional.arm64", {0}, [] { return i32(1); }},
-    {"hw.optional.neon", {0}, [] { return i32(1); }},
-    {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
-    {"hw.optional.armv8_crc32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
-    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(hwcap(HWCAP_USCAT)); }},
-    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
-    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(hwcap(HWCAP_ASIMDDP)); }},
-    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
-    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(hwcap(HWCAP_JSCVT)); }},
-    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(hwcap(HWCAP_LRCPC)); }},
-    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(hwcap(HWCAP_ILRCPC)); }},
-    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(hwcap(HWCAP_FLAGM)); }},
-    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(hwcap2(HWCAP2_FLAGM2)); }},
-    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(hwcap2(HWCAP2_FRINT)); }},
-    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(hwcap2(HWCAP2_I8MM)); }},
-    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(hwcap2(HWCAP2_BF16)); }},
-    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(hwcap(HWCAP_DIT)); }},
-    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(hwcap(HWCAP_DCPOP)); }},
-    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(hwcap2(HWCAP2_DCPODP)); }},
-    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(hwcap(HWCAP_SB)); }},
-    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
-    {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
-    {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {
       int32_t lvl = proc::memorystatus_level();
@@ -273,6 +295,7 @@ bool entry_visible(const Entry& e) {
 }
 
 const Entry* by_name(const char* n, size_t len) {
+  if (const Entry* e = by_hw_optional_name(n, len)) return e;
   for (const auto& e : kEntries)
     if (strlen(e.name) == len && memcmp(e.name, n, len) == 0)
       return entry_visible(e) ? &e : nullptr;
@@ -280,6 +303,9 @@ const Entry* by_name(const char* n, size_t len) {
 }
 
 const Entry* by_oid(const int* oid, unsigned n) {
+  if (n == 1 && oid[0] >= kHwOptionalBase && oid[0] < kHwOptionalBase + kHwOptionalCount) {
+    return &kHwOptionalEntries[oid[0] - kHwOptionalBase];
+  }
   if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount) {
     const Entry& e = kEntries[oid[0] - kSyntheticBase];
     return entry_visible(e) ? &e : nullptr;
@@ -396,6 +422,31 @@ Sys motion_value(const uint64_t* a) {
   close(fd);
   if (!ok) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+constexpr char kCellularName[] = "net.idroid.cellular";
+constexpr int kCellularOid = 0x1ff8;
+
+// net.idroid.cellular: the phone's SIM cards (kernel/cellular.h) for guest/cellular, on an
+// iPhone and for root only. The new value is the number of the report the caller has (u32,
+// 0: none); the call waits up to a minute for another one, then fails with EAGAIN. The old
+// value: u32 number of the report, then cellular::Report.
+Sys cellular_value(const uint64_t* a) {
+  struct {
+    uint32_t generation;
+    cellular::Report report;
+  } v;
+  static_assert(sizeof v == 132);
+  if (!identity::phone()) return Sys::fail(d::ENOENT_);
+  if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
+  uint32_t seen = 0;
+  uint64_t size = 0;
+  if (a[5] != sizeof seen) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&seen, a[4], sizeof seen) || !copy_in(&size, a[3], sizeof size))
+    return Sys::fail(d::EFAULT_);
+  if (size != sizeof v) return Sys::fail(d::EINVAL_);
+  if (!cellular::wait(seen, 60000, &v.report, &v.generation)) return Sys::fail(d::EAGAIN_);
+  return copy_out(a[2], &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 constexpr char kLocationName[] = "net.idroid.location";
@@ -751,6 +802,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     }
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
       return reply_oid(&kMotionOid, sizeof kMotionOid);
+    if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
+      return reply_oid(&kCellularOid, sizeof kCellularOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
@@ -782,6 +835,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     int oid[2];
     unsigned on = e->oid[0] ? 2 : 1;
     if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
+    else if (e >= kHwOptionalEntries && e < kHwOptionalEntries + kHwOptionalCount)
+      oid[0] = kHwOptionalBase + static_cast<int>(e - kHwOptionalEntries);
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
     return reply_oid(oid, on * sizeof(int));
   }
@@ -796,6 +851,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     return err ? Sys::fail(err) : Sys::ok();
   }
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
+  if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
@@ -852,6 +908,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return err ? Sys::fail(err) : Sys::ok();
   }
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
+  if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))

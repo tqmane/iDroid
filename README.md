@@ -138,7 +138,7 @@ The in-app setup guide checks your device automatically. See
    - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
 3. **Boot.** The first boot of iOS takes a few minutes at the Apple logo, like setting up a
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock). macOS starts at its login
+   (by default there is no lock screen, and the side button does not lock; Settings → Display and graphics → Lock Screen turns the guest's own Lock Screen on, locking iOS when you leave iDroid and waking it to the Cover Sheet when you return — swipe up to unlock, with no guest passcode, so Android's lock remains the protection). macOS starts at its login
    window instead: sign in as `darwin` with the password `darwin`.
 4. **Add another system** (optional) in **Settings → Device**, and switch between the
    installed ones there. Switching shuts down the one that is running.
@@ -166,6 +166,15 @@ movement, a mouse button press or scrolling. Typing alone does not capture the p
 For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
 in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the
 floating menu button.
+
+### Stylus
+
+An Android stylus such as the S Pen is an Apple Pencil on the iPad, with pressure, tilt,
+hovering and the eraser. A click of the pen's button is the Pencil's double-tap (in Notes,
+for example, it switches to the eraser and back). The iPhone and the Mac take no Apple Pencil,
+so there the pen is a mouse: hovering moves the pointer, the tip taps (the Mac's left
+button), and a click of the pen's button, or the tip with the button held, is a right click. The iPhone shows its
+pointer only with AssistiveTouch on, as for a mouse.
 
 ### Game controllers
 

@@ -157,6 +157,42 @@ int terminate_process(int32_t pid);
 // PROC_INFO_CALL_SIGNAL_AUDITTOKEN / PROC_INFO_CALL_SIGNAL_DELEGATE and kill()).
 // Returns 0 or a Darwin errno.
 int signal_process(int32_t gpid, int dsig);
+// What a process says of its work through proc_info(PROC_INFO_CALL_DIRTYCONTROL), libproc's
+// proc_track_dirty and proc_set_dirty: libxpc marks a daemon dirty while it has a transaction
+// open (a request it has not answered) and clean after, so that jetsam takes idle daemons
+// first. Zero for a new process, and again at each exec, as in XNU. The values are
+// bsd/sys/proc_info_private.h's.
+struct DirtyState {
+  // PROC_DIRTYCONTROL_*
+  enum Flavor : int { kTrack = 1, kSet = 2, kGet = 3, kClear = 4 };
+  // PROC_DIRTY_*, the argument of kTrack and kClear. SHUTDOWN_ON_CLEAN (0x20), with which XNU
+  // ends the process once it is clean, is accepted and does nothing here: in a whole boot of
+  // the firmware no daemon asked for it.
+  static constexpr uint32_t kTracked = 1, kIdleExit = 2, kDefer = 4, kLaunching = 8, kDeferAlways = 0x10;
+  // PROC_DIRTY_*, the answer of kGet: these, with kTracked and kIdleExit.
+  static constexpr uint32_t kIsDirty = 4, kIsLaunching = 8;
+  // XNU's longest stay in the aging band, for the daemons launchd starts again at once.
+  static constexpr int64_t kIdleAfterNs = 10000000000LL;
+
+  uint32_t flags;       // kTrack's, as asked for so far
+  bool by_self;         // dirty, as the process itself says
+  bool by_other;        // and as another one said of it (launchd, shutting down)
+  int64_t clean_at_ns;  // when it last went clean, or began to be tracked
+
+  bool dirty() const { return by_self || by_other; }
+  // In the middle of its work, or so shortly after it that more may follow: a daemon goes
+  // clean between the requests of one sign-in, and many go dirty and clean several times a second.
+  bool busy(int64_t now_ns) const {
+    return (flags & kTracked) && (dirty() || now_ns - clean_at_ns < kIdleAfterNs);
+  }
+  // Each returns 0 or a Darwin errno; get, kGet's answer.
+  int track(uint32_t want, int64_t now_ns);
+  int set(bool self, bool on, int64_t now_ns);
+  int clear(uint32_t what);
+  uint32_t get() const;
+};
+// proc_info(PROC_INFO_CALL_DIRTYCONTROL).
+trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
@@ -230,11 +266,14 @@ struct ShedLevels {
   long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
   long severe_pct;       // below it, WebKit helpers and non-core daemons (6%, 600 MB at least,
                          // but always under interactive_pct: 11% at most)
+  long critical_pct;     // below it, busy daemons too (DirtyState::busy): half of severe_pct
 };
 ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
-// then 1), or -1 when it is not shed at that level.
-int shed_tier(const char* path, long pct, const ShedLevels& levels);
+// then 1, then 2), or -1 when it is not shed at that level. busy: a daemon in the middle of
+// its work, which goes last and only once memory is critical. Its client would lose the
+// request (akd, a sign-in), and launchd starts it again for the client's next one.
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = false);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
@@ -527,6 +566,7 @@ struct TaskSuppressionPolicy {
 bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
 bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
+trap::Sys pid_suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 

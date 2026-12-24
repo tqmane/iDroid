@@ -216,6 +216,7 @@ struct Proc {
   int32_t status;
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
+  TaskHold hold;                  // pid_suspend: its guest threads stand still (signals.h)
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
@@ -260,6 +261,7 @@ struct Proc {
   int64_t start_sec;              // wall-clock time when this process started (p_starttime / pbi_start_tvsec)
   int32_t start_usec;             // microseconds part of start_sec
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  DirtyState dirty;               // whether it is at work, as it says itself (jetsam spares it)
   TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
@@ -543,7 +545,7 @@ Proc* by_pid(int32_t pid) {
 // Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
 constexpr int32_t kKilledByJetsam = -1;
 
-// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
+// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid (jetsam: shed_picked),
 // and records the sender first, so the parent that finds the process dead (poll_children)
 // names who ended it instead of an unknown host signal: launchd's proc_terminate and
 // RunningBoard's terminate_with_payload end processes this way, as Android's own kills
@@ -921,6 +923,7 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   set_start_time(p);
   g_self = 0;
+  g_task_hold = &self().hold;
 }
 
 int32_t self_pid() { return self().pid; }
@@ -1288,6 +1291,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
       // XNU resets requested suppression policy on exec while keeping task_role inherited
       // (osfmk/kern/task.c, osfmk/kern/task_policy.c).
       self().task_suppression = {};
+      self().dirty = {};
       self().execs++;
       w.add_watchers(self());
       w.bump();
@@ -1652,6 +1656,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
+  wait_task_hold();  // pid_suspend while this process was being made
   idroid_enter_guest_regs(&r.x[0]);
 }
 
@@ -2206,7 +2211,7 @@ bool is_early_shed_appex(const char* path) {
 }
 
 ShedLevels shed_levels(long total_kb) {
-  ShedLevels l{12, 12, 6};
+  ShedLevels l{12, 12, 6, 3};
   if (total_kb <= 0) return l;
   // Floors in bytes: with a MemTotal of 10 GB or more, 12% and 6% are already above them.
   constexpr long kOndemandFloorKb = 1200L * 1024, kSevereFloorKb = 600L * 1024;
@@ -2214,10 +2219,11 @@ ShedLevels shed_levels(long total_kb) {
   // Kept under the interactive level, so a helper of the page in use goes after Share.appex.
   l.severe_pct = std::min(l.interactive_pct - 1,
                           std::max(l.severe_pct, (kSevereFloorKb * 100 + total_kb - 1) / total_kb));
+  l.critical_pct = l.severe_pct / 2;
   return l;
 }
 
-int shed_tier(const char* path, long pct, const ShedLevels& levels) {
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
@@ -2233,8 +2239,11 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
     return pct < levels.interactive_pct ? 0 : -1;
   }
   if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
-      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-    return 1;  // a non-core system daemon binary, never an app or protected daemon
+      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
+    // a non-core system daemon binary, never an app or protected daemon
+    if (!busy) return 1;
+    return pct < levels.critical_pct ? 2 : -1;
+  }
   return -1;
 }
 
@@ -2344,6 +2353,23 @@ void ShedHistory::shed(const char* path, int64_t now_ns) {
 
 namespace {
 
+// Kills a process jetsam picked for `tier`, if it may still go there: since then it may have
+// taken a request, exited or become another program. A process needs g->lock to say that it is
+// at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
+// is not killed as an idle one. Returns whether it was killed.
+bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  const int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  if (still < 0 || still > tier) return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;  // first, as sigkill_from
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2411,7 +2437,7 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, act.effective_pct, levels);
+      const int tier = shed_tier(p.path, act.effective_pct, levels, p.dirty.busy(now));
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
@@ -2429,15 +2455,16 @@ void shed_under_pressure() {
   const int gentle_target = avail_kb >= 2400L * 1024 ? 40 : 24;
   const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - gentle_target)) : std::max(1, raw_budget));
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now)) continue;
       ++killed;
       history.shed(victims[i].path, now);
-      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
+      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
+           victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
+           tier == 2 ? ", at work" : "");
     }
   }
 }
@@ -3241,6 +3268,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
+    g_task_hold = &self().hold;
     claim_reservation_or_exit(pslot, pid);
     ipc::become_task(slot);
     threads::reset_after_fork();
@@ -3460,6 +3488,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
+  g_task_hold = &self().hold;
   claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
   threads::reset_after_fork();
@@ -4627,8 +4656,8 @@ bool may_signal(int32_t pid, int dsig) {
 
 // The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
 // (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
-// return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
-// path that launchd takes for the loginwindow prelogin jobs.
+// return value. XNU sends SIGTERM to a process that is dirty or not tracked; here every one
+// gets the SIGKILL of a clean process, which launchd expects for the loginwindow prelogin jobs.
 int terminate_process(int32_t gpid) {
   pid_t hpid;
   {
@@ -4935,6 +4964,69 @@ trap::Sys get_darwin_role(int32_t pid) {
   return trap::Sys::ok(static_cast<uint64_t>(darwin_role_of_role(p->task_role)));
 }
 
+int DirtyState::track(uint32_t want, int64_t now_ns) {
+  if (!(want & kTracked) && (want & (kIdleExit | kLaunching))) return d::EINVAL_;
+  if ((want & kDefer) && (want & kDeferAlways)) return d::EINVAL_;
+  if ((want & (kDefer | kDeferAlways)) && !(want & kIdleExit)) return d::EINVAL_;
+  if ((want & kTracked) && !(flags & kTracked)) clean_at_ns = now_ns;
+  flags |= want;  // cumulative: a later call takes nothing back
+  return 0;
+}
+
+int DirtyState::set(bool self, bool on, int64_t now_ns) {
+  if (!(flags & kTracked)) return d::EINVAL_;
+  bool& mark = self ? by_self : by_other;
+  if (mark == on) return d::EALREADY_;
+  mark = on;
+  if (!dirty()) clean_at_ns = now_ns;
+  return 0;
+}
+
+int DirtyState::clear(uint32_t what) {
+  constexpr uint32_t kMay = kLaunching | kDefer | kDeferAlways;
+  if (!(flags & kTracked) || !(what & kMay)) return d::EINVAL_;
+  if (what & kLaunching) flags &= ~kLaunching;
+  if (what & (kDefer | kDeferAlways)) flags &= ~(kDefer | kDeferAlways);
+  return 0;
+}
+
+uint32_t DirtyState::get() const {
+  if (!(flags & kTracked)) return 0;
+  // XNU leaves another process's mark out of the answer.
+  return kTracked | (flags & kIdleExit) | (by_self ? kIsDirty : 0) | (flags & kLaunching ? kIsLaunching : 0);
+}
+
+trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
+  // shed_under_pressure's clock.
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  shm::Hold h(g->lock);
+  Proc* p = pid == self().pid ? &self() : by_pid(pid);
+  // XNU still answers GET for a process that has exited and is not waited for yet.
+  if (!p || (p->exited && flavor != DirtyState::kGet)) return trap::Sys::fail(d::ESRCH_);
+  int error = 0;
+  switch (flavor) {
+    case DirtyState::kTrack:
+      if (p != &self() && p->ppid != self().pid && cred().euid != 0) return trap::Sys::fail(d::EPERM_);
+      error = p->dirty.track(arg, now);
+      break;
+    case DirtyState::kSet:
+      if (!may_signal_locked(*p, cred(), 9 /* SIGKILL */)) return trap::Sys::fail(d::EPERM_);
+      error = p->dirty.set(p == &self(), arg != 0, now);
+      break;
+    case DirtyState::kGet:
+      return trap::Sys::ok(p->dirty.get());
+    case DirtyState::kClear:
+      if (!may_signal_locked(*p, cred(), 9 /* SIGKILL */)) return trap::Sys::fail(d::EPERM_);
+      error = p->dirty.clear(arg);
+      break;
+    default:
+      break;  // XNU answers a flavor it does not know with success
+  }
+  return error ? trap::Sys::fail(error) : trap::Sys::ok();
+}
+
 bool task_role_of_pid(int32_t pid, int32_t* role) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
@@ -4968,6 +5060,29 @@ bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& polic
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }
+
+// pid_suspend and pid_resume. One hold, not a count: XNU refuses to suspend a process twice, and
+// one resume ends the hold (task_pidsuspend, task_pidresume).
+trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
+  if (pid <= 0) return trap::Sys::fail(d::EPERM_);
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+    if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
+    if (suspend) {
+      if (p->hold.held) return trap::Sys::fail(d::EPERM_);
+      __atomic_store_n(&p->hold.held, 1, __ATOMIC_RELEASE);
+      return trap::Sys::ok();
+    }
+    if (p->hold.held) {
+      __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
+      shm::wake_all(&p->hold.seq);
+      return trap::Sys::ok();
+    }
+  }
+  return suspend_resume(pid, false);  // a child still held by POSIX_SPAWN_START_SUSPENDED
+}
 
 trap::Sys suspend_resume(int32_t pid, bool suspend) {
   shm::Hold h(g->lock);
