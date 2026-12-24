@@ -855,6 +855,9 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 	}
 	// Verify idempotency: second call with current stamp does not rewrite launchd.plist.
 	sentinel := []byte("sentinel")
+	if err := os.Chmod(filepath.Join(xpcDir, "launchd.plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(xpcDir, "launchd.plist"), sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
