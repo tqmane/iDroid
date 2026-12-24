@@ -2683,10 +2683,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             stylusHovering = false;
         }
         if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
-        int buttons = e.getButtonState();
-        if ((buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
-            flags |= PanelLink.STYLUS_FLAG_BARREL;
-        }
+        // The pen's button is no barrel: a Pencil 2 has none, and its click is the double-tap (penButtonClick).
+        penButtonClick(e, touching);
         link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
     }
 
@@ -2714,7 +2712,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         android.graphics.Matrix back = null;
-        if (canPose()) {
+        if (hasPoseSource && canPose()) {
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);
@@ -2723,6 +2721,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         MotionEvent on = back == null ? e : MotionEvent.obtain(e);
         if (back != null) on.transform(back);
         try {
+            if (penMouse) {  // an iPhone: the hovering pen moves iOS's pointer
+                penAsMouse(on);
+                penButtonClick(on, false);
+                int action = on.getActionMasked();
+                if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE)
+                    penPointer(on, 0, 0);
+                return true;
+            }
             switch (on.getActionMasked()) {
                 case MotionEvent.ACTION_HOVER_ENTER:
                     sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_ENTER, true, false, on, 0, -1);
@@ -3340,59 +3346,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return super.onGenericMotionEvent(e);
     }
 
-    private static boolean isStylus(MotionEvent e, int pointerIndex) {
-        int tt = e.getToolType(pointerIndex);
-        return tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER;
-    }
-
-    private static float clamp01(float v) {
-        return v < 0f ? 0f : (v > 1f ? 1f : v);
-    }
-
-    private void sendStylusSample(long nanos, int phase, boolean inRange, boolean touching,
-                                  MotionEvent e, int i, int historyIndex) {
-        float px = historyIndex < 0 ? e.getX(i) : e.getHistoricalX(i, historyIndex);
-        float py = historyIndex < 0 ? e.getY(i) : e.getHistoricalY(i, historyIndex);
-        float pressure = historyIndex < 0 ? e.getPressure(i) : e.getHistoricalPressure(i, historyIndex);
-        float tiltRad = historyIndex < 0
-                ? e.getAxisValue(MotionEvent.AXIS_TILT, i)
-                : e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, historyIndex);
-        float orientRad = historyIndex < 0
-                ? e.getAxisValue(MotionEvent.AXIS_ORIENTATION, i)
-                : e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i, historyIndex);
-        float u, v;
-        int q;
-        synchronized (lock) {
-            float sw = screen.width(), sh = screen.height();
-            u = sw > 0f ? clamp01((px - screen.left) / sw) : 0.5f;
-            v = sh > 0f ? clamp01((py - screen.top) / sh) : 0.5f;
-            q = quarterTurns & 3;
-        }
-        float x, y;
-        switch (q) {
-            case 1:  x = 1f - v; y = u;      break;
-            case 2:  x = 1f - u; y = 1f - v; break;
-            case 3:  x = v;      y = 1f - u; break;
-            default: x = u;      y = v;      break;
-        }
-        float clampedPressure = clamp01(pressure);
-        float halfPi = (float) (Math.PI * 0.5);
-        float twoPi = (float) (Math.PI * 2.0);
-        float tiltFromVerticalRad = Math.max(0f, Math.min(halfPi, tiltRad));
-        float azimuthRad = ((orientRad + (1 + q) * halfPi) % twoPi + twoPi) % twoPi;
-        int flags = 0;
-        if (inRange) flags |= PanelLink.STYLUS_FLAG_IN_RANGE;
-        if (touching) {
-            flags |= PanelLink.STYLUS_FLAG_TOUCH;
-            stylusX = x;
-            stylusY = y;
-        }
-        if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
-        // The pen's button is no barrel: a Pencil 2 has none, and its click is the double-tap (penButtonClick).
-        penButtonClick(e, touching);
-        link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
-    }
-
     /** A sample of the pen's button, the tip touching or not: its click is penClicked (PenState.button). */
     private void penButtonClick(MotionEvent e, boolean touching) {
         if (link != null && pen.button(e.getEventTime(), penButton(e), touching)) penClicked(e);
@@ -3418,48 +3371,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    @Override
-    public boolean onHoverEvent(MotionEvent e) {
-        if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
-        if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
-        android.graphics.Matrix back = null;
-        if (hasPoseSource && canPose()) {
-            synchronized (lock) {
-                if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
-            }
-        }
-        MotionEvent on = back == null ? e : MotionEvent.obtain(e);
-        if (back != null) on.transform(back);
-        try {
-            if (penMouse) {  // an iPhone: the hovering pen moves iOS's pointer
-                penAsMouse(on);
-                penButtonClick(on, false);
-                int action = on.getActionMasked();
-                if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE)
-                    penPointer(on, 0, 0);
-                return true;
-            }
-            switch (on.getActionMasked()) {
-                case MotionEvent.ACTION_HOVER_ENTER:
-                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_ENTER, true, false, on, 0, -1);
-                    return true;
-                case MotionEvent.ACTION_HOVER_MOVE:
-                    for (int h = 0; h < on.getHistorySize(); ++h) {
-                        sendStylusSample(timeOf(on, h), PanelLink.STYLUS_HOVER_MOVE, true, false, on, 0, h);
-                    }
-                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_MOVE, true, false, on, 0, -1);
-                    return true;
-                case MotionEvent.ACTION_HOVER_EXIT:
-                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_EXIT, false, false, on, 0, -1);
-                    return true;
-                default:
-                    return super.onHoverEvent(e);
-            }
-        } finally {
-            if (on != e) on.recycle();
-        }
-    }
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (remote != null) {
