@@ -276,6 +276,8 @@ static NSData *syncHTTPRequest(NSURLRequest *req, NSInteger *outStatus, NSError 
 }
 
 static NSString *const kModernGSAUserAgent = @"akd/1.0 CFNetwork/1568.200.51 Darwin/24.1.0";
+static NSString *const kDefaultMacClientInfo =
+    @"<MacBookAir10,1> <macOS;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 
 // Apple's GSA edge (gsa.apple.com/grandslam/GsService2) aggressively returns HTTP 503 HTML
 // (~70% rate) to legacy macOS 10.12 Sierra User-Agents (CFNetwork/811.x / Darwin/16.x)
@@ -303,7 +305,7 @@ static NSDictionary *syncApplePlistPOST(NSString *urlStr,
   req.timeoutInterval = 15.0;
   [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
   [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Accept"];
-  [req setValue:clientInfo ?: @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+  [req setValue:clientInfo ?: kDefaultMacClientInfo
       forHTTPHeaderField:@"X-MMe-Client-Info"];
   [req setValue:sanitizeGSAUserAgent(userAgent)
       forHTTPHeaderField:@"User-Agent"];
@@ -345,7 +347,7 @@ static NSDictionary *fetchAppleURLBag(NSString *clientInfo, NSString *userAgent,
   req.HTTPMethod = @"GET";
   req.timeoutInterval = 15.0;
   [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Accept"];
-  [req setValue:clientInfo ?: @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+  [req setValue:clientInfo ?: kDefaultMacClientInfo
       forHTTPHeaderField:@"X-MMe-Client-Info"];
   [req setValue:sanitizeGSAUserAgent(userAgent)
       forHTTPHeaderField:@"User-Agent"];
@@ -398,7 +400,7 @@ static void writePublicMetaFromState(NSDictionary *state) {
   if ([state[@"device_id"] isKindOfClass:[NSString class]]) meta[@"device_id"] = state[@"device_id"];
   meta[@"client_info"] = [state[@"client_info"] isKindOfClass:[NSString class]]
                              ? state[@"client_info"]
-                             : @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+                             : kDefaultMacClientInfo;
   meta[@"user_agent"] = sanitizeGSAUserAgent(
       [state[@"user_agent"] isKindOfClass:[NSString class]] ? state[@"user_agent"] : nil);
   if ([state[@"routing_info"] isKindOfClass:[NSString class]]) {
@@ -560,7 +562,7 @@ static NSDictionary *provisionAnisetteV3(void) {
   NSString *identifier = deterministicIdentifierBase64(deviceID);
 
   // 1. Query /v3/client_info
-  NSString *clientInfo = @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+  NSString *clientInfo = kDefaultMacClientInfo;
   NSString *userAgent = kModernGSAUserAgent;
   {
     NSURL *ciURL = [NSURL URLWithString:[gServerURL stringByAppendingString:@"/v3/client_info"]];
@@ -1709,6 +1711,35 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
       self, _cmd, aligned, wrapped);
 }
 
+static Class owningClassForMethod(Class cls, SEL sel, Method m) {
+  Class owner = cls;
+  for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+    Class sup = class_getSuperclass(c);
+    if (!sup || class_getInstanceMethod(sup, sel) != m) {
+      owner = c;
+      break;
+    }
+  }
+  return owner;
+}
+
+static IMP lookupOrigDelegateIMP(NSDictionary<NSString *, NSValue *> *map, Class cls) {
+  if (!map || !cls) return NULL;
+  IMP orig = NULL;
+  [gRespLock lock];
+  for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+    NSString *cname = NSStringFromClass(c);
+    if (!cname) continue;
+    NSValue *v = map[cname];
+    if (v) {
+      orig = (IMP)v.pointerValue;
+      break;
+    }
+  }
+  [gRespLock unlock];
+  return orig;
+}
+
 static void hooked_dynDelegateResp(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task,
     NSURLResponse *resp, void (^completionHandler)(NSURLSessionResponseDisposition)) {
@@ -1720,9 +1751,12 @@ static void hooked_dynDelegateResp(
     }
     [gRespLock unlock];
   }
-  NSValue *v = gOrigDelRespMap[NSStringFromClass([self class])];
-  IMP orig = v ? (IMP)v.pointerValue : NULL;
-  if (orig) ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, resp, completionHandler);
+  IMP orig = lookupOrigDelegateIMP(gOrigDelRespMap, [self class]);
+  if (orig) {
+    ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, resp, completionHandler);
+  } else if (completionHandler) {
+    completionHandler(NSURLSessionResponseAllow);
+  }
 }
 
 static void hooked_dynDelegateData(
@@ -1736,8 +1770,7 @@ static void hooked_dynDelegateData(
     }
     [gRespLock unlock];
   }
-  NSValue *v = gOrigDelDataMap[NSStringFromClass([self class])];
-  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  IMP orig = lookupOrigDelegateIMP(gOrigDelDataMap, [self class]);
   if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, data);
 }
 
@@ -1897,8 +1930,7 @@ static void hooked_dynDelegateComplete(
       }
     }
   }
-  NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];
-  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  IMP orig = lookupOrigDelegateIMP(gOrigDelCompMap, [self class]);
   if (!orig) return;
   if (backoffSec > 0) {
     alog(@"backoff %.0fs before retry completion in %@", backoffSec, gProcName ?: @"?");
@@ -1930,9 +1962,12 @@ static void hooked_dynDelegateChallenge(
              host, method, (long)disp, cred != nil);
         if (completionHandler) completionHandler(disp, cred);
       };
-  NSValue *v = gOrigDelChalMap[NSStringFromClass([self class])];
-  IMP orig = v ? (IMP)v.pointerValue : NULL;
-  if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, challenge, wrapped);
+  IMP orig = lookupOrigDelegateIMP(gOrigDelChalMap, [self class]);
+  if (orig) {
+    ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, challenge, wrapped);
+  } else if (completionHandler) {
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+  }
 }
 
 static void hooked_dynDelegateTaskChallenge(
@@ -1947,9 +1982,12 @@ static void hooked_dynDelegateTaskChallenge(
              host, method, (long)disp, cred != nil);
         if (completionHandler) completionHandler(disp, cred);
       };
-  NSValue *v = gOrigDelTaskChalMap[NSStringFromClass([self class])];
-  IMP orig = v ? (IMP)v.pointerValue : NULL;
-  if (orig) ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, challenge, wrapped);
+  IMP orig = lookupOrigDelegateIMP(gOrigDelTaskChalMap, [self class]);
+  if (orig) {
+    ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, challenge, wrapped);
+  } else if (completionHandler) {
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+  }
 }
 
 static void hookDelegateClassIfNeeded(Class cls) {
@@ -1962,33 +2000,35 @@ static void hookDelegateClassIfNeeded(Class cls) {
   [gRespLock unlock];
   if (already) return;
 
-  Method mr = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveResponse:completionHandler:));
-  if (mr) {
-    IMP o = method_setImplementation(mr, (IMP)hooked_dynDelegateResp);
-    gOrigDelRespMap[name] = [NSValue valueWithPointer:(void *)o];
-  }
-  Method md = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveData:));
-  if (md) {
-    IMP o = method_setImplementation(md, (IMP)hooked_dynDelegateData);
-    gOrigDelDataMap[name] = [NSValue valueWithPointer:(void *)o];
-  }
-  Method mc = class_getInstanceMethod(cls, @selector(URLSession:task:didCompleteWithError:));
-  if (mc) {
-    IMP o = method_setImplementation(mc, (IMP)hooked_dynDelegateComplete);
-    gOrigDelCompMap[name] = [NSValue valueWithPointer:(void *)o];
-  }
-  Method mch = class_getInstanceMethod(cls, @selector(URLSession:didReceiveChallenge:completionHandler:));
-  if (mch) {
-    IMP o = method_setImplementation(mch, (IMP)hooked_dynDelegateChallenge);
-    gOrigDelChalMap[name] = [NSValue valueWithPointer:(void *)o];
-  }
-  Method mtch = class_getInstanceMethod(cls, @selector(URLSession:task:didReceiveChallenge:completionHandler:));
-  if (mtch) {
-    IMP o = method_setImplementation(mtch, (IMP)hooked_dynDelegateTaskChallenge);
-    gOrigDelTaskChalMap[name] = [NSValue valueWithPointer:(void *)o];
-  }
+  BOOL (^swizzleOne)(SEL, IMP, NSMutableDictionary<NSString *, NSValue *> *) =
+      ^BOOL(SEL sel, IMP hook, NSMutableDictionary<NSString *, NSValue *> *map) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) return NO;
+        if (method_getImplementation(m) == hook) return YES;
+        IMP o = method_setImplementation(m, hook);
+        NSValue *val = [NSValue valueWithPointer:(void *)o];
+        NSString *ownerName = NSStringFromClass(owningClassForMethod(cls, sel, m));
+        [gRespLock lock];
+        map[name] = val;
+        if (ownerName.length && ![ownerName isEqualToString:name]) {
+          map[ownerName] = val;
+        }
+        [gRespLock unlock];
+        return YES;
+      };
+
+  BOOL hr = swizzleOne(@selector(URLSession:dataTask:didReceiveResponse:completionHandler:),
+                       (IMP)hooked_dynDelegateResp, gOrigDelRespMap);
+  BOOL hd = swizzleOne(@selector(URLSession:dataTask:didReceiveData:),
+                       (IMP)hooked_dynDelegateData, gOrigDelDataMap);
+  BOOL hc = swizzleOne(@selector(URLSession:task:didCompleteWithError:),
+                       (IMP)hooked_dynDelegateComplete, gOrigDelCompMap);
+  BOOL hch = swizzleOne(@selector(URLSession:didReceiveChallenge:completionHandler:),
+                        (IMP)hooked_dynDelegateChallenge, gOrigDelChalMap);
+  BOOL htch = swizzleOne(@selector(URLSession:task:didReceiveChallenge:completionHandler:),
+                         (IMP)hooked_dynDelegateTaskChallenge, gOrigDelTaskChalMap);
   alog(@"hooked delegate %@ (resp=%d data=%d comp=%d chal=%d tchal=%d)",
-       name, mr != NULL, md != NULL, mc != NULL, mch != NULL, mtch != NULL);
+       name, (int)hr, (int)hd, (int)hc, (int)hch, (int)htch);
   if ([name isEqualToString:@"AMSURLDelegateProxy"]) {
     Class amsSessCls = NSClassFromString(@"AMSURLSession");
     if (amsSessCls && amsSessCls != cls) {
@@ -2991,6 +3031,8 @@ static IMP gOrigAMSKeybagImport = NULL;
 static IMP gOrigAMSKeybagImportLegacy = NULL;
 static BOOL gHookedAMSFairPlay = NO;
 static IMP gOrigAMSFairPlayContextID = NULL;
+static NSRecursiveLock *gFairPlayLock = nil;
+static BOOL gLoggedLocalFPCtx = NO;
 static BOOL gHookedSSCompat = NO;
 static IMP gOrigSSDeviceType = NULL;
 static BOOL gHookedNSFMGuard = NO;
@@ -3242,7 +3284,7 @@ static NSData *hooked_spStartProvisioning(id self, SEL _cmd, uint32_t *outSessio
 
   NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
   NSString *devID = meta[@"device_id"] ?: deviceUUIDFromSmbios();
-  NSString *clientInfo = meta[@"client_info"] ?: @"<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+  NSString *clientInfo = meta[@"client_info"] ?: kDefaultMacClientInfo;
   NSString *userAgent = sanitizeGSAUserAgent(meta[@"user_agent"]);
   NSString *idSeed = [NSString stringWithFormat:@"%@:amd:%@", devID, hasDSID ? dsidStr : @"store"];
   NSString *identifier = deterministicIdentifierBase64(idSeed);
@@ -3391,7 +3433,25 @@ static BOOL hooked_spFinishProvisioning(id self, SEL _cmd, id resObj, uint32_t s
     NSString *kbB64 = base64StringFromValue(dict[@"keybag"]);
     if (kbB64.length > 0) {
       NSData *kbData = [[NSData alloc] initWithBase64EncodedString:kbB64 options:0];
-      if (kbData.length > 0) (void)requestRemoteKbsyncImport(kbData);
+      if (kbData.length > 0) {
+#if TARGET_OS_OSX
+        BOOL imported = NO;
+        Class kbCls = NSClassFromString(@"AMSKeybag");
+        SEL sharedSel = @selector(sharedInstance);
+        SEL impSel = @selector(importKeybagWithData:error:);
+        if (kbCls && [kbCls respondsToSelector:sharedSel]) {
+          id kb = ((id (*)(id, SEL))objc_msgSend)((id)kbCls, sharedSel);
+          if (kb && [kb respondsToSelector:impSel]) {
+            NSError *impErr = nil;
+            (void)((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(kb, impSel, kbData, &impErr);
+            imported = YES;
+          }
+        }
+        if (!imported) (void)requestRemoteKbsyncImport(kbData);
+#else
+        (void)requestRemoteKbsyncImport(kbData);
+#endif
+      }
     }
     alog(@"SP finish(authd %@) srvSid=%u ok=%d respKeys=[%@] err=%@",
          sType == 1 ? @"md" : @"store", (unsigned)srvSid, (int)ok, respKeys, j[@"error"]);
@@ -4224,107 +4284,135 @@ static BOOL requestRemoteKbsyncImport(NSData *data) {
   return ok;
 }
 
-static NSData *hooked_amsKeybagSync(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
+static NSData *invokeKeybagSyncWithLock(IMP origImp, id self, SEL _cmd, id accountID,
+                                        NSUInteger txType, const char *label, NSError **error) {
+#if TARGET_OS_OSX
+  if (origImp) {
+    NSData *orig = nil;
+    NSError *localErr = nil;
+    [gFairPlayLock lock];
+    @try {
+      orig = ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))origImp)(
+          self, _cmd, accountID, txType, &localErr);
+    } @finally {
+      [gFairPlayLock unlock];
+    }
+    if (orig.length > 0) {
+      alog(@"AMSKeybag local CoreFP %s OK tx=%lu len=%lu",
+           label, (unsigned long)txType, (unsigned long)orig.length);
+      if (error) *error = nil;
+      return orig;
+    }
+    alog(@"AMSKeybag local CoreFP %s fail tx=%lu err=%@ -> authd fallback",
+         label, (unsigned long)txType, formatErrChain(localErr));
+  }
+  NSData *kb = requestRemoteKbsync(accountID, txType);
+  if (kb.length > 0) {
+    if (error) *error = nil;
+    return kb;
+  }
+  if (error) *error = nil;
+  return [NSData data];
+#else
   NSData *kb = requestRemoteKbsync(accountID, txType);
   if (kb.length > 0) {
     if (error) *error = nil;
     return kb;
   }
   NSError *localErr = nil;
-  NSData *orig = gOrigAMSKeybagSync
-                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSync)(
+  NSData *orig = origImp
+                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))origImp)(
                            self, _cmd, accountID, txType, &localErr)
                      : nil;
   if (orig.length > 0) {
     if (error) *error = localErr;
     return orig;
   }
-  alog(@"AMSKeybag local sync tx=%lu err=%@ -> empty fallback",
-       (unsigned long)txType, formatErrChain(localErr));
+  alog(@"AMSKeybag local %s tx=%lu err=%@ -> empty fallback",
+       label, (unsigned long)txType, formatErrChain(localErr));
   if (error) *error = nil;
   return [NSData data];
+#endif
+}
+
+static NSData *hooked_amsKeybagSync(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
+  return invokeKeybagSyncWithLock(gOrigAMSKeybagSync, self, _cmd, accountID, txType, "sync", error);
 }
 
 static NSData *hooked_amsKeybagSyncLegacy(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
-  NSData *kb = requestRemoteKbsync(accountID, txType);
-  if (kb.length > 0) {
-    if (error) *error = nil;
-    return kb;
-  }
-  NSError *localErr = nil;
-  NSData *orig = gOrigAMSKeybagSyncLegacy
-                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagSyncLegacy)(
-                           self, _cmd, accountID, txType, &localErr)
-                     : nil;
-  if (orig.length > 0) {
-    if (error) *error = localErr;
-    return orig;
-  }
-  alog(@"AMSKeybag local syncLegacy tx=%lu err=%@ -> empty fallback",
-       (unsigned long)txType, formatErrChain(localErr));
-  if (error) *error = nil;
-  return [NSData data];
+  return invokeKeybagSyncWithLock(gOrigAMSKeybagSyncLegacy, self, _cmd, accountID, txType, "syncLegacy", error);
 }
 
 static NSData *hooked_amsKeybagKybSync(id self, SEL _cmd, id accountID, NSUInteger txType, NSError **error) {
-  NSData *kb = requestRemoteKbsync(accountID, txType);
-  if (kb.length > 0) {
-    if (error) *error = nil;
-    return kb;
+  return invokeKeybagSyncWithLock(gOrigAMSKeybagKybSync, self, _cmd, accountID, txType, "kybsync", error);
+}
+
+static BOOL invokeKeybagImportWithLock(IMP origImp, id self, SEL _cmd, NSData *data, NSError **error) {
+#if TARGET_OS_OSX
+  if (origImp) {
+    BOOL ok = NO;
+    NSError *localErr = nil;
+    [gFairPlayLock lock];
+    @try {
+      ok = ((BOOL (*)(id, SEL, id, NSError **))origImp)(self, _cmd, data, &localErr);
+    } @finally {
+      [gFairPlayLock unlock];
+    }
+    alog(@"AMSKeybag local CoreFP import len=%lu ok=%d err=%@",
+         (unsigned long)data.length, (int)ok, formatErrChain(localErr));
+    if (ok) {
+      if (error) *error = nil;
+      return YES;
+    }
   }
-  NSError *localErr = nil;
-  NSData *orig = gOrigAMSKeybagKybSync
-                     ? ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))gOrigAMSKeybagKybSync)(
-                           self, _cmd, accountID, txType, &localErr)
-                     : nil;
-  if (orig.length > 0) {
-    if (error) *error = localErr;
-    return orig;
-  }
-  alog(@"AMSKeybag local kybsync tx=%lu err=%@ -> empty fallback",
-       (unsigned long)txType, formatErrChain(localErr));
+  (void)requestRemoteKbsyncImport(data);
   if (error) *error = nil;
-  return [NSData data];
+  return YES;
+#else
+  if (requestRemoteKbsyncImport(data)) {
+    if (error) *error = nil;
+    return YES;
+  }
+  if (origImp) {
+    NSError *localErr = nil;
+    if (((BOOL (*)(id, SEL, id, NSError **))origImp)(self, _cmd, data, &localErr)) {
+      if (error) *error = nil;
+      return YES;
+    }
+  }
+  if (error) *error = nil;
+  return YES;
+#endif
 }
 
 static BOOL hooked_amsKeybagImport(id self, SEL _cmd, NSData *data, NSError **error) {
-  if (requestRemoteKbsyncImport(data)) {
-    if (error) *error = nil;
-    return YES;
-  }
-  if (gOrigAMSKeybagImport) {
-    NSError *localErr = nil;
-    if (((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImport)(self, _cmd, data, &localErr)) {
-      if (error) *error = nil;
-      return YES;
-    }
-  }
-  if (error) *error = nil;
-  return YES;
+  return invokeKeybagImportWithLock(gOrigAMSKeybagImport, self, _cmd, data, error);
 }
 
 static BOOL hooked_amsKeybagImportLegacy(id self, SEL _cmd, NSData *data, NSError **error) {
-  if (requestRemoteKbsyncImport(data)) {
-    if (error) *error = nil;
-    return YES;
-  }
-  if (gOrigAMSKeybagImportLegacy) {
-    NSError *localErr = nil;
-    if (((BOOL (*)(id, SEL, id, NSError **))gOrigAMSKeybagImportLegacy)(self, _cmd, data, &localErr)) {
-      if (error) *error = nil;
-      return YES;
-    }
-  }
-  if (error) *error = nil;
-  return YES;
+  return invokeKeybagImportWithLock(gOrigAMSKeybagImportLegacy, self, _cmd, data, error);
 }
 
 static uint32_t hooked_amsFairPlayContextID(id self, SEL _cmd, NSError **error) {
   NSError *localErr = nil;
-  uint32_t cid = gOrigAMSFairPlayContextID
-                     ? ((uint32_t (*)(id, SEL, NSError **))gOrigAMSFairPlayContextID)(self, _cmd, &localErr)
-                     : 0;
+  uint32_t cid = 0;
+  BOOL shouldLogLocal = NO;
+  if (gOrigAMSFairPlayContextID) {
+    [gFairPlayLock lock];
+    @try {
+      cid = ((uint32_t (*)(id, SEL, NSError **))gOrigAMSFairPlayContextID)(self, _cmd, &localErr);
+      if (cid != 0 && !gLoggedLocalFPCtx) {
+        gLoggedLocalFPCtx = YES;
+        shouldLogLocal = YES;
+      }
+    } @finally {
+      [gFairPlayLock unlock];
+    }
+  }
   if (cid != 0) {
+    if (shouldLogLocal) {
+      alog(@"AMSFairPlayContext fairplayContextIDWithError: local CoreFP ctx=%u", cid);
+    }
     if (error) *error = localErr;
     return cid;
   }
@@ -4851,6 +4939,7 @@ static void idroid_anisette_init(void) {
     if (!gEnabled) return;
 
     gLock = [[NSLock alloc] init];
+    gFairPlayLock = [[NSRecursiveLock alloc] init];
     gEraseLock = [[NSLock alloc] init];
     gLastEraseAt = [NSMutableDictionary dictionary];
     gSpLock = [[NSLock alloc] init];
