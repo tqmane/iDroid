@@ -234,7 +234,7 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..9fa2a545fa06fb24c2053587070d2f0a
 +    assert_eq!(e.module.parts().globals.len(), 0, "{}", body_text(&e));
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb..0000000000000000000000000000000000000000 100644
+index b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb..ca88216705d0bf9fb3b06505cae226979e566dcf 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
