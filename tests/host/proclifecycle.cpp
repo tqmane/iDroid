@@ -1446,6 +1446,24 @@ void responsible_pid_basics() {
   check(p::responsible_pid_of(1) == 1, "exited responsible pid falls back to self");
   check(p::set_responsible_pid(1, 0), "clear parent responsible pid");
   close(c.go);
+
+  // Inheritance semantics: pid 1 children start independent (0); non-pid-1 children
+  // inherit the parent's effective responsible pid (self when 0, else parent's).
+  check(p::inherited_responsible_pid() == 0, "pid 1 children start independent");
+  Child mid = child(false, false);
+  check(p::inherited_responsible_pid() == 0, "pid 1 still spawns independent");
+  int prev_self = p::g_self;
+  p::g_self = mid.slot;
+  check(p::inherited_responsible_pid() == mid.pid, "non-pid-1 self=0 passes own pid");
+  check(p::set_responsible_pid(mid.pid, 1), "set mid responsible pid to 1");
+  check(p::inherited_responsible_pid() == 1, "non-pid-1 passes explicit responsible pid");
+  check(p::set_responsible_pid(mid.pid, 0), "reset mid responsible pid to 0");
+  p::g_self = prev_self;
+  check(p::signal_process(mid.pid, SIGTERM) == 0, "signal_process ends mid");
+  Sys mwr = wait_guest(mid.pid, 0, &st);
+  check(!mwr.err && static_cast<int32_t>(mwr.v0) == mid.pid, "mid reaped");
+  close(mid.go);
+
   refs(baseline_refs);
   puts("ok responsible_pid basics");
 }

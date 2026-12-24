@@ -856,6 +856,39 @@ int main() {
       printf("is_protected_daemon(kbd): FAILED\n");
       failures++;
     }
+    const char* sim_mlhost =
+        "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
+        "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/mlhostd";
+    const char* sim_render =
+        "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/"
+        "SimRenderingServices.simdeviceio/Contents/XPCServices/SimRenderServer.xpc/Contents/MacOS/SimRenderServer";
+    const char* sim_dtinfo =
+        "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/"
+        "Platforms/iphoneos/usr/libexec/dtdeviceinfod";
+    const char* sim_launchd =
+        "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
+        "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim";
+    const proc::ShedLevels big = proc::shed_levels(16000000);
+    if (proc::shed_tier(sim_mlhost, 5, big) != 1 || proc::shed_tier(sim_mlhost, 8, big) != -1 ||
+        proc::shed_tier(sim_render, 1, big) != -1 || proc::shed_tier(sim_dtinfo, 1, big) != -1 ||
+        proc::shed_tier(sim_launchd, 1, big) != -1) {
+      printf("shed_tier(Simulator daemons vs core): FAILED\n");
+      failures++;
+    }
+    // 1.7 GB free with swap 82% used: trims early at Warning (15) with eff < 12.
+    const proc::ShedAction swap82 = proc::plan_runtime_shed(15811252, 1700000, 12582908, 2264923, 4);
+    if (!swap82.shed || swap82.reported_level != 15 || swap82.effective_pct >= 12) {
+      printf("plan_runtime_shed(16 GB, 1.7 GB avail, swap 82%%): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             swap82.shed ? 1 : 0, swap82.reported_level, swap82.effective_pct);
+      failures++;
+    }
+    // 1.7 GB free with swap 86% used: sheds daemons severely at Critical (10) with eff < 6.
+    const proc::ShedAction swap86 = proc::plan_runtime_shed(15811252, 1700000, 12582908, 1761607, 4);
+    if (!swap86.shed || swap86.reported_level != 10 || swap86.effective_pct >= 6) {
+      printf("plan_runtime_shed(16 GB, 1.7 GB avail, swap 86%%): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             swap86.shed ? 1 : 0, swap86.reported_level, swap86.effective_pct);
+      failures++;
+    }
     // Genuinely low RAM (< 900 MB free): enters full pressure shedding.
     const proc::ShedAction tight = proc::plan_runtime_shed(15811252, 850000, 16777212, 2000000, 4);
     if (!tight.shed || tight.reported_level >= 12 || tight.effective_pct >= 6) {

@@ -20,6 +20,7 @@
 #include "codesign_der.h"
 #include "codesign_parse.h"
 #include "darwin.h"
+#include "identity.h"
 #include "lock.h"
 #include "log.h"
 #include "path.h"
@@ -426,6 +427,36 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
   return copy_out(uaddr, start, length) ? 0 : d::EFAULT_;
 }
 
+bool is_bundle_container_path(const char* gpath) {
+  return strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+         strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
+}
+
+bool is_bundle_user_app_sig(const char* gpath, const Sig* s) {
+  return is_bundle_container_path(gpath) && s && s->parsed.platform == 0 &&
+         !(!s->parsed.team[0] && strncmp(s->parsed.ident, "com.apple.", 10) == 0);
+}
+
+uint32_t adjusted_status_flags(const char* gpath, int32_t target_pid, const Sig* s,
+                               bool* user_app_out = nullptr) {
+  uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
+  bool user_app = false;
+  if (!codesign_parse::is_system_binary_path(gpath) && s) {
+    flags = codesign_parse::status_flags_for(gpath, s->parsed);
+    user_app = is_bundle_user_app_sig(gpath, s);
+  }
+  if (proc::tweak_injected(target_pid) || proc::anisette_injected(target_pid)) {
+    flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
+    flags |= 0x10000000u;  // CS_DEBUGGED
+  } else if (user_app) {
+    // Sideloaded user IPAs (including patched bundles such as Sunbird/Phoenix + ElleKit)
+    // must be allowed to dlopen embedded/rootless dylibs without library-validation kills.
+    flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
+  }
+  if (user_app_out) *user_app_out = user_app;
+  return flags;
+}
+
 }  // namespace
 
 void codesign_before_fork() { g_sig_mu.lock(); }
@@ -584,6 +615,53 @@ int entitlement_strings(const char* guest_path, const char* key, char* out, size
   return count;
 }
 
+bool responsibility_code_info(int32_t pid, ResponsibilityCodeInfo* out) {
+  if (!out) return false;
+  *out = {};
+  char gpath[path::kMax];
+  proc::ExecImage img;
+  if (!proc::image_of(pid, gpath, sizeof gpath, &img)) return false;
+
+  Hold lock(g_sig_mu);
+  const Sig* s = sig_of(gpath, &img);
+  const bool sys_path = codesign_parse::is_system_binary_path(gpath);
+  if (!s && !sys_path) return false;
+
+  bool user_app = false;
+  const uint32_t flags = adjusted_status_flags(gpath, pid, s, &user_app);
+  out->csflags = flags;
+  out->is_platform = (flags & codesign_parse::kCsPlatformBinary) != 0;
+
+  const char* ident = (s && s->parsed.ident[0]) ? s->parsed.ident : nullptr;
+  if (!ident) {
+    const char* base = strrchr(gpath, '/');
+    ident = (base && base[1]) ? base + 1 : gpath;
+  }
+  snprintf(out->ident, sizeof out->ident, "%s", ident);
+
+  const char* team = (s && s->parsed.team[0]) ? s->parsed.team : nullptr;
+  if (!team && user_app) team = "IDROID0000";
+  if (team) snprintf(out->team, sizeof out->team, "%s", team);
+
+  out->platform = (s && s->parsed.macho_platform) ? s->parsed.macho_platform
+                  : (s && s->parsed.platform)     ? static_cast<uint32_t>(s->parsed.platform)
+                                                  : (identity::mac() ? 1u : 2u);
+  out->sdk = s ? s->parsed.macho_sdk : 0;
+
+  if (s) {
+    const uint8_t* ents = sig_ents(g_state, *s);
+    if (ents && s->parsed.ents_len > 8) {
+      // Strip the 8-byte CS_Blob header (0xfade7171 + length); tccd passes the raw XML plist
+      // directly to IOCFUnserializeWithSize.
+      out->entitlements_xml.assign(ents + 8, ents + s->parsed.ents_len);
+    } else if (user_app) {
+      std::vector<uint8_t> synth = synthesize_user_app_entitlements(gpath, s, false);
+      if (synth.size() > 8) out->entitlements_xml.assign(synth.begin() + 8, synth.end());
+    }
+  }
+  return true;
+}
+
 // csops(pid, ops, useraddr, usersize) / csops_audittoken(pid, ops, useraddr, usersize, token)
 Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   int32_t pid = static_cast<int32_t>(a[0]);
@@ -600,13 +678,7 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   char gpath[path::kMax];
   proc::ExecImage img;
   if (!proc::image_of(target_pid, gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
-  const bool in_bundle_container =
-      strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-      strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
-  auto is_bundle_user_app = [&](const Sig* s) {
-    return in_bundle_container && s && s->parsed.platform == 0 &&
-           !(!s->parsed.team[0] && strncmp(s->parsed.ident, "com.apple.", 10) == 0);
-  };
+  auto is_bundle_user_app = [&](const Sig* s) { return is_bundle_user_app_sig(gpath, s); };
   switch (ops) {
     case 0: {  // STATUS: platform binaries report CS_PLATFORM_BINARY; third-party apps
                // keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM |
@@ -614,23 +686,15 @@ Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
                // granting Apple platform-binary privileges.
                // Opt-in managed tweak-injection targets and akd's Anisette bridge drop
                // CS_RESTRICT/LV/HARD/KILL and set CS_DEBUGGED.
-      uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
-      bool user_app = false;
+      uint32_t flags = 0;
       if (!codesign_parse::is_system_binary_path(gpath)) {
         Hold lock(g_sig_mu);
         int open_err = 0;
         const Sig* s = sig_of(gpath, &img, &open_err);
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
-        flags = codesign_parse::status_flags_for(gpath, s->parsed);
-        user_app = is_bundle_user_app(s);
-      }
-      if (proc::tweak_injected(target_pid) || proc::anisette_injected(target_pid)) {
-        flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
-        flags |= 0x10000000u;  // CS_DEBUGGED
-      } else if (user_app) {
-        // Sideloaded user IPAs (including patched bundles such as Sunbird/Phoenix + ElleKit)
-        // must be allowed to dlopen embedded/rootless dylibs without library-validation kills.
-        flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
+        flags = adjusted_status_flags(gpath, target_pid, s);
+      } else {
+        flags = adjusted_status_flags(gpath, target_pid, nullptr);
       }
       if (uaddr == 0 && usize == 0) return Sys::ok();
       if (usize < 4) return Sys::fail(d::ERANGE_);

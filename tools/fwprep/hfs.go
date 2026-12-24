@@ -110,6 +110,9 @@ func dmgCmd(args []string) error {
 	if err := markDownload(dest, q); err != nil {
 		return err
 	}
+	if err := pruneSimulatorVolume(dest); err != nil {
+		return err
+	}
 	name := strings.TrimSuffix(filepath.Base(args[0]), filepath.Ext(args[0]))
 	if r, err := img.reader(); err == nil {
 		if vn := r.VolumeName(); vn != "" {

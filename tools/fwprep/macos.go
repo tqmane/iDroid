@@ -946,7 +946,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-22\n"
+const macLaunchdPruneVersion = "mac-23\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -955,9 +955,39 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-22+app\n"
+		return "mac-23+app\n"
 	}
 	return macLaunchdPruneVersion
+}
+
+const simLaunchdPruneVersion = "sim-1\n"
+
+// Crash-looping and GB-scale AI/ML/indexer daemons pruned from CoreSimulator runtimes.
+var simDisabledDaemons = map[string]bool{
+	"com.apple.fileindexerd":                true,
+	"com.apple.gamed":                       true,
+	"com.apple.spotlightknowledged":         true,
+	"com.apple.spotlightknowledged.updater": true,
+	"com.apple.mlhostd":                     true,
+	"com.apple.mediaanalysisd":              true,
+	"com.apple.mediaanalysisd.service":      true,
+	"com.apple.photoanalysisd":              true,
+	"com.apple.siriactionsd":                true,
+	"com.apple.siriinferenced":              true,
+	"com.apple.siriknowledged":              true,
+	"com.apple.sirittsd":                    true,
+	"com.apple.callintelligenced":           true,
+	"com.apple.fitnessintelligenced":        true,
+	"com.apple.generativeexperiencesd":      true,
+	"com.apple.intelligencecontextd":        true,
+	"com.apple.intelligenceflowd":           true,
+	"com.apple.intelligenceplatformd":       true,
+	"com.apple.intelligencetasksd":          true,
+	"com.apple.biomed":                      true,
+	"com.apple.biomesyncd":                  true,
+	"com.apple.triald":                      true,
+	"com.apple.corespotlightservice":        true,
+	"com.apple.modelcatalogd":               true,
 }
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
@@ -1125,6 +1155,9 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := pruneMacLaunchd(root); err != nil {
+		return err
+	}
+	if err := pruneCachedSimulatorRuntimes(root); err != nil {
 		return err
 	}
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
@@ -1532,10 +1565,6 @@ func pruneMacLaunchd(root string) error {
 			label, _ := job["Label"].(string)
 			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
 			isAgent := strings.HasPrefix(key, "/System/Library/LaunchAgents/")
-			// Preserve the firmware's activation daemon definition verbatim.
-			if label == "com.apple.mobileactivationd" {
-				continue
-			}
 			prog := macJobProgram(job)
 			if isAgent {
 				if macDisabledAgents[label] || macDisabledAgents[baseLabel] {
@@ -1624,14 +1653,6 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			base := filepath.Base(key)
-			if base == "com.apple.mobileactivationd.plist" {
-				if origBytes, err := os.ReadFile(filepath.Join(ldOrig, base)); err == nil {
-					if err := os.WriteFile(filepath.Join(ldDir, base), origBytes, 0o444); err != nil {
-						return err
-					}
-					continue
-				}
-			}
 			b, err := plist.Marshal(rawJob, plist.XMLFormat)
 			if err != nil {
 				continue
@@ -1650,6 +1671,143 @@ func pruneMacLaunchd(root string) error {
 	}
 	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
 		return err
+	}
+	return nil
+}
+
+// pruneSimulatorRuntime removes crash-looping and GB-scale ML/indexer daemons from a
+// CoreSimulator RuntimeRoot's launchd cache and LaunchDaemons directory.
+func pruneSimulatorRuntime(runtimeRoot string) error {
+	cachePath := filepath.Join(runtimeRoot, "System/Library/xpc/launchd.plist")
+	if _, err := os.Stat(cachePath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	stampPath := filepath.Join(runtimeRoot, "System/Library/xpc/.sim-launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == simLaunchdPruneVersion {
+		return nil
+	}
+	origPath := cachePath + ".orig"
+	if _, err := os.Stat(origPath); os.IsNotExist(err) {
+		raw, err := os.ReadFile(cachePath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(origPath, raw, 0o644); err != nil {
+			return err
+		}
+	}
+	raw, err := os.ReadFile(origPath)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+		for key, rawJob := range lds {
+			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
+			label := ""
+			if job, ok := rawJob.(map[string]any); ok {
+				label, _ = job["Label"].(string)
+			}
+			if simDisabledDaemons[label] || simDisabledDaemons[baseLabel] {
+				delete(lds, key)
+			}
+		}
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(runtimeRoot, "System/Library/LaunchDaemons")
+	ldOrig := ldDir + ".orig"
+	if _, err := os.Stat(ldOrig); os.IsNotExist(err) {
+		if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+			if err := os.Rename(ldDir, ldOrig); err != nil {
+				return err
+			}
+		}
+	}
+	if entries, err := os.ReadDir(ldOrig); err == nil {
+		if err := os.RemoveAll(ldDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(ldDir, 0o755); err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			baseLabel := strings.TrimSuffix(name, ".plist")
+			if simDisabledDaemons[baseLabel] {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(ldOrig, name))
+			if err != nil {
+				return err
+			}
+			var job map[string]any
+			if _, err := plist.Unmarshal(b, &job); err == nil {
+				if label, _ := job["Label"].(string); simDisabledDaemons[label] {
+					continue
+				}
+			}
+			perm := os.FileMode(0o444)
+			if info, err := e.Info(); err == nil {
+				perm = info.Mode().Perm()
+			}
+			if err := os.WriteFile(filepath.Join(ldDir, name), b, perm); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	syscall.Sync()
+	if err := writeFileAtomic(stampPath, []byte(simLaunchdPruneVersion)); err != nil {
+		return err
+	}
+	return os.Chmod(stampPath, 0o444)
+}
+
+func pruneSimulatorVolume(volRoot string) error {
+	matches, err := filepath.Glob(filepath.Join(volRoot, "Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		return err
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneCachedSimulatorRuntimes(macRoot string) error {
+	cacheDir := filepath.Join(macRoot, "Library/Developer/CoreSimulator/.idroid-cache")
+	if _, err := os.Stat(cacheDir); os.IsNotExist(err) {
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		return err
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

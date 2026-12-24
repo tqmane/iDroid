@@ -4490,15 +4490,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
-          // macOS tccd calls this on every request to resolve the responsible audit token
-          // and executable path when building attribution chains (e.g. Dock's
-          // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
-          // ENOATTR fails every attribution lookup.
-          // Arg layout (10 x uint64_t):
-          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
-          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
-          //   [5] uint64_t* flags/id (optional),
-          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+          // Supports both:
+          //   - Legacy 10-slot query (responsibility_get_responsible_audit_token_for_audit_token,
+          //     and prebuilt tests/guest/bootfixes.c): [0] pid, [1] pidversion,
+          //     [2] audit_token_t*, [3..4] path len/buf, [5] unique_id, [6..9] secondary bufs.
+          //   - Full 25-slot attribution query (responsibility_get_attribution_for_audittoken):
+          //     [2] is null and [10..24] are all non-null pointers:
+          //       [10] 16-byte buffer (DO NOT write 32-byte audit_token_t here),
+          //       [11] uint64_t* flags (bit 0 = platform binary),
+          //       [12..13] size_t* ents_len / void* ents_buf (raw XML plist, ERANGE retries),
+          //       [14..15] hosted_path len/buf, [16] 32-byte responsible audit_token_t*,
+          //       [17] uint32_t* platform, [18] uint32_t* sdk, [19] uint64_t* csflags,
+          //       [20] uint32_t* fsid, [21] uint64_t* fileid, [22..23] hosted_team len/buf,
+          //       [24] uint8_t* has_fileid.
           uint64_t args[10] = {};
           if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
           if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
@@ -4506,11 +4510,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (!rpid) return Sys::fail(d::ESRCH_);
           proc::Cred cr{};
           if (!proc::cred_of_pid(rpid, &cr)) return Sys::fail(d::ESRCH_);
+          auto audit = trap::audit_identity_of_pid(rpid);
+          int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
+                            static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                            static_cast<int32_t>(cr.rgid), rpid, audit.asid, 1};
+
+          uint64_t ext[15] = {};  // args[10..24]
+          uint64_t ent_cap = 0, hp_cap = 0, ht_cap = 0;
+          bool full_attr = false;
+          if (args[2] == 0 && copy_in(ext, a[2] + sizeof args, sizeof ext)) {
+            bool all_nonnull = true;
+            for (uint64_t p : ext) {
+              if (!p) { all_nonnull = false; break; }
+            }
+            if (all_nonnull &&
+                copy_in(&ent_cap, ext[2], sizeof ent_cap) &&
+                copy_in(&hp_cap, ext[4], sizeof hp_cap) &&
+                copy_in(&ht_cap, ext[12], sizeof ht_cap)) {
+              full_attr = true;
+            }
+          }
+
           if (args[2]) {
-            auto audit = trap::audit_identity_of_pid(rpid);
-            int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
-                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                              static_cast<int32_t>(cr.rgid), rpid, audit.asid, 1};
             if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
           }
           if (args[3] && args[4]) {
@@ -4528,12 +4549,73 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
               if (!copy_out(args[3], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
             }
           }
-          // Secondary attribute buffers are not populated; report 0 length so callers do
-          // not interpret the input capacity as written bytes.
-          uint64_t zero = 0;
-          if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
-            return Sys::fail(d::EFAULT_);
-          if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+          if (!full_attr) {
+            uint64_t zero = 0;
+            if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
+              return Sys::fail(d::EFAULT_);
+            if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+              return Sys::fail(d::EFAULT_);
+            return Sys::ok();
+          }
+
+          trap::ResponsibilityCodeInfo info{};
+          (void)trap::responsibility_code_info(rpid, &info);
+          auto write_str = [](uint64_t len_ptr, uint64_t buf_ptr, const char* s) -> int {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, len_ptr, sizeof cap)) return d::EFAULT_;
+            if (!s || !s[0]) {
+              uint64_t zero = 0;
+              return copy_out(len_ptr, &zero, sizeof zero) ? 0 : d::EFAULT_;
+            }
+            uint64_t len = strlen(s) + 1;
+            if (cap < len) {
+              if (!copy_out(len_ptr, &len, sizeof len)) return d::EFAULT_;
+              return d::ERANGE_;
+            }
+            if (!copy_out(buf_ptr, s, len)) return d::EFAULT_;
+            return copy_out(len_ptr, &len, sizeof len) ? 0 : d::EFAULT_;
+          };
+
+          if (args[5]) {
+            uint64_t uid = static_cast<uint64_t>(rpid);
+            if (!copy_out(args[5], &uid, sizeof uid)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[6] && args[7]) {
+            if (int e = write_str(args[6], args[7], info.ident)) return Sys::fail(e);
+          }
+          if (args[8] && args[9]) {
+            if (int e = write_str(args[8], args[9], info.team)) return Sys::fail(e);
+          }
+          uint64_t fl = info.is_platform ? 1ull : 0ull;
+          if (!copy_out(ext[1], &fl, sizeof fl)) return Sys::fail(d::EFAULT_);
+
+          if (info.entitlements_xml.empty()) {
+            uint64_t zero = 0;
+            if (!copy_out(ext[2], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+          } else {
+            uint64_t need = info.entitlements_xml.size();
+            if (ent_cap < need) {
+              if (!copy_out(ext[2], &need, sizeof need)) return Sys::fail(d::EFAULT_);
+              return Sys::fail(d::ERANGE_);
+            }
+            if (!copy_out(ext[3], info.entitlements_xml.data(), need) ||
+                !copy_out(ext[2], &need, sizeof need))
+              return Sys::fail(d::EFAULT_);
+          }
+
+          uint64_t z64 = 0;
+          uint32_t z32 = 0;
+          uint8_t z8 = 0;
+          uint64_t cf = info.csflags;
+          if (!copy_out(ext[4], &z64, sizeof z64) ||
+              !copy_out(ext[6], tok, sizeof tok) ||
+              !copy_out(ext[7], &info.platform, sizeof info.platform) ||
+              !copy_out(ext[8], &info.sdk, sizeof info.sdk) ||
+              !copy_out(ext[9], &cf, sizeof cf) ||
+              !copy_out(ext[10], &z32, sizeof z32) ||
+              !copy_out(ext[11], &z64, sizeof z64) ||
+              !copy_out(ext[12], &z64, sizeof z64) ||
+              !copy_out(ext[14], &z8, sizeof z8))
             return Sys::fail(d::EFAULT_);
           return Sys::ok();
         }

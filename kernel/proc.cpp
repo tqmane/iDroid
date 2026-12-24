@@ -1905,6 +1905,11 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
   }
 }
 
+int32_t inherited_responsible_pid() {
+  if (self().pid == 1) return 0;
+  return self().responsible_pid ? self().responsible_pid : self().pid;
+}
+
 int32_t register_host_child(int32_t host_pid) {
   if (!g || host_pid <= 0) return -1;
   shm::Hold h(g->lock);
@@ -1926,7 +1931,7 @@ int32_t register_host_child(int32_t host_pid) {
   p.cred = self().cred;
   p.persona = self().persona;
   p.asid = self().asid ? self().asid : 100000;
-  p.responsible_pid = self().responsible_pid;
+  p.responsible_pid = inherited_responsible_pid();
   set_start_time(p);
   p.task = -1;
   p.task_gone = true;
@@ -2171,6 +2176,11 @@ bool is_protected_daemon(const char* path) {
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
       "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
       "amfid",                "pboard",              "xpcproxy",
+      // CoreSimulator & Device Hub host/runtime processes.
+      "launchd_sim",          "SimRenderServer",     "SimMetalHost",
+      "CoreSimulatorService", "SimLaunchHost-arm64", "dtdeviceinfod",
+      "dtuhidd",              "simdiskimaged",       "CoreDeviceService",
+      "DeviceHub",            "DevicesTrampoline",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
@@ -2238,8 +2248,12 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
+  const bool is_sim_daemon =
+      gp.starts_with("/Library/Developer/CoreSimulator/") &&
+      (gp.find("/RuntimeRoot/usr/libexec/") != std::string_view::npos ||
+       gp.find("/RuntimeRoot/System/Library/") != std::string_view::npos);
   if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
-      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
+      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/") || is_sim_daemon)) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
     return pct < levels.critical_pct ? 2 : -1;
@@ -2298,9 +2312,18 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
     const long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
                                   ? (swap_total_kb - swap_free_kb)
                                   : 0;
-    const bool swap_critical = swap_total_kb > 0 && (swap_used_kb * 100 / swap_total_kb) >= 85;
+    const long swap_used_pct = swap_total_kb > 0 ? (swap_used_kb * 100 / swap_total_kb) : 0;
+    const bool swap_critical = swap_used_pct >= 85;
     if (avail_kb >= 2400L * 1024 && !swap_critical) {
       return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
+    }
+    if (avail_kb < 2400L * 1024) {
+      if (swap_used_pct >= 85) {
+        return {10, std::min(pct, levels.severe_pct - 1), true};
+      }
+      if (swap_used_pct >= 80) {
+        return {15, std::min(pct, levels.interactive_pct - 1), true};
+      }
     }
     const int gentle_cap = avail_kb >= 2400L * 1024 ? 44 : 24;
     if (tier0_appex_count <= gentle_cap) {
@@ -2459,7 +2482,7 @@ void shed_under_pressure() {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now)) continue;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, act.effective_pct, levels, now)) continue;
       ++killed;
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
@@ -2957,6 +2980,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool have_persona = false;
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
+  bool spawn_disclaim = false;
   char spawn_container[512] = {};
   uint32_t spawn_darwin_role = 0;
   if (a[2]) {
@@ -2967,7 +2991,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&spawn_coal[0], ci, 8);
       memcpy(&spawn_coal[1], ci + 24, 8);
     }
-    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
+    if (desc[6] >= 8 && desc[7]) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
@@ -2981,7 +3005,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         uint8_t ent[144];
         if (!trap::copy_in(ent, desc[7] + 8 + static_cast<uint64_t>(i) * 144ull, sizeof ent))
           return trap::Sys::fail(d::EFAULT_);
-        if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
+        if (!identity::mac() && !strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
           memcpy(&sdata, ent + 128, 8);
@@ -3014,6 +3038,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                 spawn_container[got] = 0;
               }
             }
+          }
+        } else if (!strncmp(reinterpret_cast<const char*>(ent), "Quarantine", 128)) {
+          // responsibility_spawnattrs_setdisclaim (libquarantine): 0x18-byte struct,
+          // bit 0 of uint32_t flags at +0x08 is the disclaim flag.
+          uint64_t qdata = 0, qlen = 0;
+          memcpy(&qdata, ent + 128, 8);
+          memcpy(&qlen, ent + 136, 8);
+          if (qdata && qlen >= 12) {
+            uint32_t qflags = 0;
+            if (!trap::copy_in(&qflags, qdata + 8, sizeof qflags))
+              return trap::Sys::fail(d::EFAULT_);
+            if (qflags & 1u) spawn_disclaim = true;
           }
         }
       }
@@ -3125,6 +3161,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
+    if (spawn_disclaim) {
+      shm::Hold h(g->lock);
+      self().responsible_pid = 0;
+    }
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       shm::Hold ch(self().container_lock);
@@ -3154,7 +3194,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
-    p.responsible_pid = self().responsible_pid;
+    p.responsible_pid = spawn_disclaim ? 0 : inherited_responsible_pid();
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     set_start_time(p);
@@ -3441,7 +3481,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
-    p.responsible_pid = self().responsible_pid;
+    p.responsible_pid = inherited_responsible_pid();
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     set_start_time(p);
