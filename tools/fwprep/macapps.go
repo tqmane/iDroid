@@ -639,8 +639,8 @@ func (z zipApps) open(item apfs.Entry) (appFile, error) {
 		if int64(len(b)) != size {
 			return appFile{}, io.ErrUnexpectedEOF
 		}
-		return appFile{bytes.NewReader(b), size, false}, nil
+		return appFile{bytes.NewReader(b), size, false, nil}, nil
 	}
 	exec := n.file.Mode()&0111 != 0
-	return appFile{&streamReaderAt{zf: n.file, size: size}, size, exec}, nil
+	return appFile{&streamReaderAt{zf: n.file, size: size}, size, exec, nil}, nil
 }

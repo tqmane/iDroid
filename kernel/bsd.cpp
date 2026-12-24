@@ -2051,8 +2051,15 @@ Sys do_getdirentries64(const uint64_t* a) {
         g[base_len + e.namlen] = '\0';
         struct stat entry;
         if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
-            S_ISDIR(entry.st_mode))
+            S_ISDIR(entry.st_mode)) {
           memcpy(stage + record, &root_id, sizeof root_id);
+        } else if (path::is_android_mount(g)) {
+          struct stat ast{};
+          if (lstat(path::android_storage(), &ast) == 0) {
+            uint64_t real_ino = static_cast<uint64_t>(ast.st_ino);
+            memcpy(stage + record, &real_ino, 8);
+          }
+        }
       }
     }
   };
@@ -2175,21 +2182,11 @@ Sys do_getdirentries64(const uint64_t* a) {
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          struct stat entry;
-          if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
-              S_ISDIR(entry.st_mode)) {
-            memcpy(block + record, &root_id, sizeof root_id);
-          } else {
-            if (path::is_android_mount(g)) {
-              struct stat ast{};
-              if (lstat(path::android_storage(), &ast) == 0) {
-                uint64_t real_ino = static_cast<uint64_t>(ast.st_ino);
-                memcpy(block + record, &real_ino, 8);
-                e.ino = real_ino;
-              }
-            }
-            if (e.ino != 2 || !volume_root(g)) note_inode_path(fsid, e.ino, g);
+          if (path::is_android_mount(g)) {
+            struct stat ast{};
+            if (lstat(path::android_storage(), &ast) == 0) e.ino = static_cast<uint64_t>(ast.st_ino);
           }
+          if (e.ino != 2 || !volume_root(g)) note_inode_path(fsid, e.ino, g);
         }
       }
     }
