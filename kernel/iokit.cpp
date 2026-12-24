@@ -654,6 +654,7 @@ struct DiskMatcher {
 struct ShmDiskImages {
   shm::Lock lock;
   uint32_t event_seq;
+  uint32_t next_slot;
   DiskEvent events[64];
   DiskMatcher matchers[128];
   DiskSlot slots[kMaxDiskImages];
@@ -1224,11 +1225,13 @@ bool eject_disk_image_slot(int slot) {
   if (!g_disk_images || slot < 0 || slot >= kMaxDiskImages) return false;
   std::vector<std::pair<uint64_t, DiskNotifyHeader>> to_notify;
   bool was_allocated = false;
+  pid_t daemon_host = 0;
   {
     shm::Hold hold(g_disk_images->lock);
     DiskSlot& s = g_disk_images->slots[slot];
     was_allocated = s.allocated;
     bool was_active = s.active;
+    daemon_host = s.daemon_host_pid;
     s.active = false;
     s.allocated = false;
     s.daemon_pid = 0;
@@ -1237,11 +1240,30 @@ bool eject_disk_image_slot(int slot) {
       push_disk_event_locked(static_cast<int8_t>(slot), 6, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 4, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 3, false);
+    }
+    if (was_allocated) {
+      push_disk_event_locked(static_cast<int8_t>(slot), 1, false);
+    }
+    if (was_active || was_allocated) {
       collect_and_prune_disk_matchers_locked(to_notify, true);
     }
   }
   if (was_allocated) remove_disk_image_files(slot);
   notify_disk_matchers(to_notify);
+  if (was_allocated && daemon_host > 0 && daemon_host != getpid()) {
+    bool alive = true;
+    for (int i = 0; i < 100; ++i) {
+      if (kill(daemon_host, 0) != 0 && errno == ESRCH) {
+        alive = false;
+        break;
+      }
+      usleep(5000);
+    }
+    if (alive) {
+      logf("ikernel: DiskImages2 eject slot=%d: daemon host %d still alive",
+           slot, static_cast<int>(daemon_host));
+    }
+  }
   return was_allocated;
 }
 
@@ -8421,13 +8443,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
             }
             if (chosen < 0) {
-              for (int i = 0; i < kMaxDiskImages; ++i) {
+              for (int n = 0; n < kMaxDiskImages; ++n) {
+                int i = static_cast<int>((g_disk_images->next_slot + n) % kMaxDiskImages);
                 DiskSlot& s = g_disk_images->slots[i];
                 if (!s.allocated) { chosen = i; break; }
               }
             }
             if (chosen < 0) {
-              for (int i = 0; i < kMaxDiskImages; ++i) {
+              for (int n = 0; n < kMaxDiskImages; ++n) {
+                int i = static_cast<int>((g_disk_images->next_slot + n) % kMaxDiskImages);
                 DiskSlot& s = g_disk_images->slots[i];
                 if (!s.active ||
                     (s.daemon_host_pid > 0 && kill(s.daemon_host_pid, 0) != 0 && errno == ESRCH)) {
@@ -8437,6 +8461,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
             }
             if (chosen >= 0 && is_new) {
+              g_disk_images->next_slot = static_cast<uint32_t>((chosen + 1) % kMaxDiskImages);
               DiskSlot& s = g_disk_images->slots[chosen];
               uint32_t gen = s.generation + 1;
               s = {};

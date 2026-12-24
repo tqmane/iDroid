@@ -392,10 +392,54 @@ bool allowed_mount_point(const char* guest) {
 
 constexpr char kCacheKeyAttr[] = "user.idroid.cache-key";
 constexpr char kCacheDirGuest[] = "/Library/Developer/CoreSimulator/.idroid-cache";
-constexpr size_t kMaxCacheEntries = 4;
+constexpr size_t kMaxCacheEntries = 2;
 
-std::string cache_key_for(const struct stat& st) {
+std::string cache_key_for(const char* img_host, const struct stat& st) {
   char buf[128];
+  if (S_ISREG(st.st_mode) && img_host && img_host[0]) {
+    int fd = open(img_host, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      constexpr size_t kChunk = 65536;
+      std::vector<uint8_t> chunk(kChunk);
+      auto fnv1a = [](uint64_t h, const void* data, size_t n) -> uint64_t {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+          h ^= p[i];
+          h *= 0x100000001b3ULL;
+        }
+        return h;
+      };
+      uint64_t sz = static_cast<uint64_t>(st.st_size);
+      uint64_t h = fnv1a(0xcbf29ce484222325ULL, &sz, sizeof sz);
+      size_t want_head = static_cast<size_t>(std::min<uint64_t>(sz, kChunk));
+      bool ok = true;
+      auto read_at = [&](off_t off, size_t want) -> bool {
+        size_t got = 0;
+        while (got < want) {
+          ssize_t r = pread(fd, chunk.data() + got, want - got, off + static_cast<off_t>(got));
+          if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+          }
+          if (r == 0) return false;
+          got += static_cast<size_t>(r);
+        }
+        h = fnv1a(h, chunk.data(), got);
+        return true;
+      };
+      if (want_head > 0) ok = read_at(0, want_head);
+      if (ok && sz > kChunk) {
+        ok = read_at(static_cast<off_t>(sz - kChunk), kChunk);
+      }
+      close(fd);
+      if (ok) {
+        snprintf(buf, sizeof buf, "%llu-%016llx",
+                 static_cast<unsigned long long>(sz),
+                 static_cast<unsigned long long>(h));
+        return buf;
+      }
+    }
+  }
   snprintf(buf, sizeof buf, "%llu-%llu-%lld-%lld",
            static_cast<unsigned long long>(st.st_ino),
            static_cast<unsigned long long>(st.st_size),
@@ -576,7 +620,7 @@ const char* g_fwprep = nullptr;
   uint64_t size = 0, free = 0;
   bool from_cache = false;
   if (cacheable) {
-    cache_key = cache_key_for(st);
+    cache_key = cache_key_for(img_host, st);
     from_cache = take_cached_volume(cache_key, staging, &name, &size, &free);
   }
   if (!from_cache) {
