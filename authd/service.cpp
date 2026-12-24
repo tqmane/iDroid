@@ -13,7 +13,9 @@
 
 namespace idroid::authd {
 
-static constexpr const char* kClientInfo =
+static constexpr const char* kMacClientInfo =
+    "<MacBookAir10,1> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+static constexpr const char* kFallbackClientInfo =
     "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 static constexpr const char* kGsaUserAgent = "akd/1.0 CFNetwork/1568.200.51 Darwin/24.1.0";
 static constexpr const char* kSapCertUrl =
@@ -113,6 +115,7 @@ void AuthService::ensure_identity_locked() {
         device_id_ = meta.get_string("device_id");
         routing_info_ = meta.get_string("rinfo", kDefaultRinfo);
         store_rinfo_ = meta.get_string("store_rinfo", routing_info_);
+        provisioned_client_info_ = meta.get_string("client_info");
       }
     }
   }
@@ -127,11 +130,16 @@ void AuthService::ensure_identity_locked() {
   android_id16_ = hex_encode_lower(lu, 8);
 }
 
+std::string AuthService::client_info() const {
+  return kMacClientInfo;
+}
+
 bool AuthService::save_meta_locked() {
   std::map<std::string, std::string> m = {
       {"device_id", device_id_},
       {"rinfo", routing_info_},
       {"store_rinfo", store_rinfo_},
+      {"client_info", provisioned_client_info_.empty() ? client_info() : provisioned_client_info_},
   };
   return write_file_atomic(cfg_.state_dir + "/meta.json", json_from_string_map(m), 0600);
 }
@@ -139,13 +147,23 @@ bool AuthService::save_meta_locked() {
 void AuthService::load_profiles_locked() {
   std::vector<uint8_t> blob;
   if (read_file_bytes(gsa_prof_path(), blob, 65536) && !blob.empty()) {
-    try {
-      auto p = apple_auth::Profile::import_file(
-          apple_auth::ByteView(blob.data(), blob.size()), hw_, "adi.pb");
-      gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(p));
-      fprintf(stderr, "[idroidauthd] loaded persisted GrandSlam profile (%zu B)\n", blob.size());
-    } catch (const std::exception& e) {
-      fprintf(stderr, "[idroidauthd] ignoring stale GSA profile: %s\n", e.what());
+    if (!cfg_.offline &&
+        (provisioned_client_info_.empty() || provisioned_client_info_ != client_info())) {
+      fprintf(stderr,
+              "[idroidauthd] discarding stale GSA profile (client_info=%s != %s); will re-provision\n",
+              provisioned_client_info_.empty() ? "(legacy)" : provisioned_client_info_.c_str(),
+              client_info().c_str());
+      unlink(gsa_prof_path().c_str());
+      provisioned_client_info_.clear();
+    } else {
+      try {
+        auto p = apple_auth::Profile::import_file(
+            apple_auth::ByteView(blob.data(), blob.size()), hw_, "adi.pb");
+        gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(p));
+        fprintf(stderr, "[idroidauthd] loaded persisted GrandSlam profile (%zu B)\n", blob.size());
+      } catch (const std::exception& e) {
+        fprintf(stderr, "[idroidauthd] ignoring stale GSA profile: %s\n", e.what());
+      }
     }
   }
   if (read_file_bytes(store_prof_path(), blob, 65536) && !blob.empty()) {
@@ -196,100 +214,118 @@ bool AuthService::provision_gsa_locked(bool force_reset, std::string* err_out) {
     return false;
   };
 
-  std::map<std::string, std::string> hdrs = {
-      {"User-Agent", kGsaUserAgent},
-      {"Content-Type", "application/x-www-form-urlencoded"},
-      {"X-Mme-Device-Id", device_id_},
-      {"X-Apple-I-MD-LU", local_user_hash_},
-      {"X-MMe-Client-Info", kClientInfo},
-      {"X-Apple-Client-App-Name", "Setup"},
-      {"X-Apple-I-Client-Time", iso8601_utc_now()},
-      {"X-Apple-I-TimeZone", "UTC"},
-      {"X-Apple-Locale", "en_US"},
-  };
+  const char* candidates[] = {kMacClientInfo, kFallbackClientInfo};
+  std::string last_err;
+  for (const char* ci : candidates) {
+    std::map<std::string, std::string> hdrs = {
+        {"User-Agent", kGsaUserAgent},
+        {"Content-Type", "application/x-www-form-urlencoded"},
+        {"X-Mme-Device-Id", device_id_},
+        {"X-Apple-I-MD-LU", local_user_hash_},
+        {"X-MMe-Client-Info", ci},
+        {"X-Apple-Client-App-Name", "Setup"},
+        {"X-Apple-I-Client-Time", iso8601_utc_now()},
+        {"X-Apple-I-TimeZone", "UTC"},
+        {"X-Apple-Locale", "en_US"},
+    };
 
-  HttpResponse lookup = tls_.get("https://gsa.apple.com/grandslam/GsService2/lookup", hdrs);
-  if (lookup.status != 200 || lookup.body.empty()) {
-    return fail("lookup HTTP " + std::to_string(lookup.status) + " " + lookup.error);
-  }
-  std::map<std::string, std::string> urls;
-  (void)plist_extract_urls_map(lookup.body_string(), urls);
-  std::string start_url = urls.count("midStartProvisioning")
-                              ? urls["midStartProvisioning"]
-                              : "https://gsa.apple.com/grandslam/GsService2/startProvisioning";
-  std::string end_url = urls.count("midFinishProvisioning")
-                            ? urls["midFinishProvisioning"]
-                            : "https://gsa.apple.com/grandslam/GsService2/endProvisioning";
-
-  hdrs["X-Apple-I-Client-Time"] = iso8601_utc_now();
-  const std::string start_xml =
-      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-      "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
-  HttpResponse spim_resp = tls_.post(start_url, hdrs, start_xml);
-  if (spim_resp.status != 200 || spim_resp.body.empty()) {
-    return fail("midStartProvisioning HTTP " + std::to_string(spim_resp.status) + " " +
-                spim_resp.error);
-  }
-  std::string spim_b64;
-  if (!plist_extract_string_or_data(spim_resp.body_string(), "spim", spim_b64)) {
-    return fail("missing spim in start response");
-  }
-  std::vector<uint8_t> spim;
-  if (!base64_decode(spim_b64, spim) || spim.empty()) {
-    return fail("invalid spim base64");
-  }
-
-  try {
-    apple_auth::ProvisioningSession ps(
-        apple_auth::ByteView(spim.data(), spim.size()),
-        hw_, static_cast<uint32_t>(time(nullptr)), apple_auth::ProfilePlatform::mac);
-    std::string cpim_b64 = apple_auth::base64(ps.request());
+    HttpResponse lookup = tls_.get("https://gsa.apple.com/grandslam/GsService2/lookup", hdrs);
+    if (lookup.status != 200 || lookup.body.empty()) {
+      last_err = "lookup HTTP " + std::to_string(lookup.status) + " " + lookup.error;
+      continue;
+    }
+    std::map<std::string, std::string> urls;
+    (void)plist_extract_urls_map(lookup.body_string(), urls);
+    std::string start_url = urls.count("midStartProvisioning")
+                                ? urls["midStartProvisioning"]
+                                : "https://gsa.apple.com/grandslam/GsService2/startProvisioning";
+    std::string end_url = urls.count("midFinishProvisioning")
+                              ? urls["midFinishProvisioning"]
+                              : "https://gsa.apple.com/grandslam/GsService2/endProvisioning";
 
     hdrs["X-Apple-I-Client-Time"] = iso8601_utc_now();
-    std::string end_xml =
+    const std::string start_xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
         "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-        "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict>"
-        "<key>cpim</key><string>" +
-        cpim_b64 + "</string></dict></dict></plist>";
-    HttpResponse end_resp = tls_.post(end_url, hdrs, end_xml);
-    if (end_resp.status != 200 || end_resp.body.empty()) {
-      return fail("midFinishProvisioning HTTP " + std::to_string(end_resp.status) + " " +
-                  end_resp.error);
+        "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
+    HttpResponse spim_resp = tls_.post(start_url, hdrs, start_xml);
+    if (spim_resp.status != 200 || spim_resp.body.empty()) {
+      last_err = "midStartProvisioning HTTP " + std::to_string(spim_resp.status) + " " +
+                 spim_resp.error;
+      fprintf(stderr, "[idroidauthd] GSA start failed for %s: %s\n", ci, last_err.c_str());
+      continue;
     }
-    std::string end_xml_str = end_resp.body_string();
-    std::string ptm_b64, tk_b64, rinfo;
-    if (!plist_extract_string_or_data(end_xml_str, "ptm", ptm_b64) ||
-        !plist_extract_string_or_data(end_xml_str, "tk", tk_b64)) {
-      return fail("missing ptm/tk in finish response");
+    std::string spim_b64;
+    if (!plist_extract_string_or_data(spim_resp.body_string(), "spim", spim_b64)) {
+      last_err = "missing spim in start response";
+      fprintf(stderr, "[idroidauthd] GSA start missing spim for %s\n", ci);
+      continue;
     }
-    (void)plist_extract_string_or_data(end_xml_str, "X-Apple-I-MD-RINFO", rinfo);
-    if (rinfo.empty()) rinfo = end_resp.header("x-apple-i-md-rinfo");
-    std::vector<uint8_t> ptm, tk;
-    if (!base64_decode(ptm_b64, ptm) || !base64_decode(tk_b64, tk) ||
-        ptm.empty() || tk.size() != 16) {
-      return fail("invalid ptm/tk lengths");
+    std::vector<uint8_t> spim;
+    if (!base64_decode(spim_b64, spim) || spim.empty()) {
+      last_err = "invalid spim base64";
+      continue;
     }
 
-    apple_auth::Block tk_blk{};
-    memcpy(tk_blk.data(), tk.data(), 16);
-    auto prof = ps.finish(apple_auth::ByteView(ptm.data(), ptm.size()), tk_blk);
-    auto blob = prof.export_file(hw_, "adi.pb");
-    routing_info_ = rinfo.empty() ? kDefaultRinfo : rinfo;
-    (void)save_meta_locked();
-    (void)write_file_atomic(gsa_prof_path(), blob.data(), blob.size(), 0600);
-    gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
-    gsa_backoff_until_ms_ = 0;
-    gsa_backoff_delay_ms_ = 2000;
-    fprintf(stderr, "[idroidauthd] GrandSlam provisioned OK (%zu B, rinfo=%s)\n",
-            blob.size(), routing_info_.c_str());
-    return true;
-  } catch (const std::exception& e) {
-    return fail(std::string("exception: ") + e.what());
+    try {
+      apple_auth::ProvisioningSession ps(
+          apple_auth::ByteView(spim.data(), spim.size()),
+          hw_, static_cast<uint32_t>(time(nullptr)), apple_auth::ProfilePlatform::mac);
+      std::string cpim_b64 = apple_auth::base64(ps.request());
+
+      hdrs["X-Apple-I-Client-Time"] = iso8601_utc_now();
+      std::string end_xml =
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict>"
+          "<key>cpim</key><string>" +
+          cpim_b64 + "</string></dict></dict></plist>";
+      HttpResponse end_resp = tls_.post(end_url, hdrs, end_xml);
+      if (end_resp.status != 200 || end_resp.body.empty()) {
+        last_err = "midFinishProvisioning HTTP " + std::to_string(end_resp.status) + " " +
+                   end_resp.error;
+        fprintf(stderr, "[idroidauthd] GSA finish failed for %s: %s\n", ci, last_err.c_str());
+        continue;
+      }
+      std::string end_xml_str = end_resp.body_string();
+      std::string ptm_b64, tk_b64, rinfo;
+      if (!plist_extract_string_or_data(end_xml_str, "ptm", ptm_b64) ||
+          !plist_extract_string_or_data(end_xml_str, "tk", tk_b64)) {
+        last_err = "missing ptm/tk in finish response";
+        fprintf(stderr, "[idroidauthd] GSA finish missing ptm/tk for %s\n", ci);
+        continue;
+      }
+      (void)plist_extract_string_or_data(end_xml_str, "X-Apple-I-MD-RINFO", rinfo);
+      if (rinfo.empty()) rinfo = end_resp.header("x-apple-i-md-rinfo");
+      std::vector<uint8_t> ptm, tk;
+      if (!base64_decode(ptm_b64, ptm) || !base64_decode(tk_b64, tk) ||
+          ptm.empty() || tk.size() != 16) {
+        last_err = "invalid ptm/tk lengths";
+        continue;
+      }
+
+      apple_auth::Block tk_blk{};
+      memcpy(tk_blk.data(), tk.data(), 16);
+      auto prof = ps.finish(apple_auth::ByteView(ptm.data(), ptm.size()), tk_blk);
+      auto blob = prof.export_file(hw_, "adi.pb");
+      routing_info_ = rinfo.empty() ? kDefaultRinfo : rinfo;
+      provisioned_client_info_ = ci;
+      (void)save_meta_locked();
+      (void)write_file_atomic(gsa_prof_path(), blob.data(), blob.size(), 0600);
+      gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
+      gsa_backoff_until_ms_ = 0;
+      gsa_backoff_delay_ms_ = 2000;
+      fprintf(stderr, "[idroidauthd] GrandSlam provisioned OK (%zu B, rinfo=%s, ci=%s)\n",
+              blob.size(), routing_info_.c_str(), ci);
+      return true;
+    } catch (const std::exception& e) {
+      last_err = std::string("exception: ") + e.what();
+      fprintf(stderr, "[idroidauthd] GSA provision exception for %s: %s\n", ci, last_err.c_str());
+    }
   }
+  return fail(last_err.empty() ? "all client_info profiles failed" : last_err);
 }
 
 bool AuthService::provision_store_locked(bool force_reset, std::string* err_out) {
@@ -328,7 +364,7 @@ bool AuthService::provision_store_locked(bool force_reset, std::string* err_out)
       {"Content-Type", "application/x-www-form-urlencoded"},
       {"X-Mme-Device-Id", device_id_},
       {"X-Apple-I-MD-LU", local_user_hash_},
-      {"X-MMe-Client-Info", kClientInfo},
+      {"X-MMe-Client-Info", provisioned_client_info_.empty() ? client_info() : provisioned_client_info_},
       {"X-Apple-Client-App-Name", "Setup"},
       {"X-Apple-I-Client-Time", iso8601_utc_now()},
       {"X-Apple-I-TimeZone", "UTC"},
@@ -521,7 +557,7 @@ ApiResponse AuthService::handle_gsa_headers(bool force_reprovision) {
         {"X-Apple-I-MD-RINFO", routing_info_.empty() ? kDefaultRinfo : routing_info_},
         {"X-Apple-I-MD-LU", local_user_hash_},
         {"X-Mme-Device-Id", device_id_},
-        {"X-MMe-Client-Info", kClientInfo},
+        {"X-MMe-Client-Info", provisioned_client_info_.empty() ? client_info() : provisioned_client_info_},
         {"X-Apple-I-Client-Time", iso8601_utc_now()},
         {"X-Apple-Locale", "en_US"},
         {"X-Apple-I-TimeZone", "UTC"},

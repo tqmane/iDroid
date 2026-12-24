@@ -52,6 +52,7 @@ class AuthService {
   void ensure_identity_locked();
   bool save_meta_locked();
   void load_profiles_locked();
+  std::string client_info() const;
 
   std::string gsa_prof_path() const { return cfg_.state_dir + "/gsa/adi.pb"; }
   std::string store_prof_path() const { return cfg_.state_dir + "/store/adi.pb"; }
@@ -90,6 +91,7 @@ class AuthService {
   std::string android_id16_;
   std::string routing_info_ = "17106176";
   std::string store_rinfo_ = "17106176";
+  std::string provisioned_client_info_;
   std::map<uint64_t, std::string> md_rinfos_;
 
   std::unique_ptr<apple_auth::Profile> gsa_profile_;
