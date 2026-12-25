@@ -1572,7 +1572,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->has_cdhash = has_cdhash;
   if (has_cdhash) memcpy(out->cdhash, cdhash, sizeof cdhash);
   else memset(out->cdhash, 0, sizeof out->cdhash);
-  if (filetype == 2 && platform) g_platform = platform;
+  if (filetype == 2 && platform) {
+    g_platform = platform;
+    darwin::g_simulator_process = trap::codesign_parse::is_simulator_platform(platform);
+  }
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;

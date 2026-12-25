@@ -960,7 +960,7 @@ func macLaunchdPruneStamp(root string) string {
 	return macLaunchdPruneVersion
 }
 
-const simLaunchdPruneVersion = "sim-3\n"
+const simLaunchdPruneVersion = "sim-4\n"
 
 // Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
 // launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
@@ -1042,7 +1042,9 @@ var simDisabledDaemons = map[string]bool{
 	"com.apple.fitnessintelligenced":          true,
 	"com.apple.fitcore":                       true,
 	"com.apple.fitcore.session":               true,
-	"com.apple.sleepd":                        true,
+	// Keep com.apple.sleepd as an on-demand job: deleting it causes mobiletimerd
+	// and SpringBoard (Sleep.framework) to spin-retry com.apple.sleepd.sleepserver,
+	// flooding HighVolume diagnostics (>60 MB/min).
 	"com.apple.ap.adprivacyd":                 true,
 	"com.apple.ap.promotedcontentd":           true,
 	"com.apple.triald":                        true,

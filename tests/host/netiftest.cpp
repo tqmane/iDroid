@@ -33,6 +33,7 @@ bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<v
 bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
 Sys net_route_write(int, uint64_t, size_t);
+Sys net_route_write_buf(int, const void*, size_t);
 }
 int main() {
   using namespace idroid::trap;
@@ -196,6 +197,17 @@ int main() {
         rep[3] != 0x01 || (rep[8] & 0x40) == 0) {
       close(rfd);
       return 16;
+    }
+
+    // 7. net_route_write_buf (used by writev/sendmsg) resolves RTM_GET_SILENT to en0 (4)
+    fixture.addr = htonl(0x0a000002);
+    memset(dst4 + 4, 0, 4);
+    req = make_req(0x11, 0, 0x807, 0x11, 48, dst4, sizeof dst4);
+    wr = net_route_write_buf(rfd, req.data(), req.size());
+    rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.v0 != req.size() || parse_ifp_index(rep, rn, 48) != 4) {
+      close(rfd);
+      return 17;
     }
     close(rfd);
   }

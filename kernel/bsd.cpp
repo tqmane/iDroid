@@ -106,6 +106,7 @@ bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
+Sys net_route_write_buf(int fd, const void* buf, size_t len);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
@@ -3395,7 +3396,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const uint64_t* args = a + (guarded ? 2 : 1);
       int count = static_cast<int>(args[1]);
       bool dgram = local_dgram(fd);
-      if (dgram && net_ctl_fd(fd)) {
+      const bool route_fd = dgram && net_route_fd(fd);
+      if (route_fd || (dgram && net_ctl_fd(fd))) {
         iovec ctl_iov[64];
         if (int e = copy_guest_iovecs(args[0], count, ctl_iov, 64)) return Sys::fail(e);
         std::vector<uint8_t> flat;
@@ -3408,7 +3410,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                        ctl_iov[k].iov_len))
             return Sys::fail(d::EFAULT_);
         }
-        return net_ctl_write(fd, flat.data(), flat.size());
+        return route_fd ? net_route_write_buf(fd, flat.data(), flat.size())
+                        : net_ctl_write(fd, flat.data(), flat.size());
       }
       // sendmsg would send an empty datagram for zero vectors and return
       // EMSGSIZE for too many. Keep writev's count check before either.

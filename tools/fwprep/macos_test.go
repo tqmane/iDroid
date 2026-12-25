@@ -812,6 +812,7 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		"com.apple.biomed",
 		"com.apple.routined",
 		"com.apple.mediaanalysisd",
+		"com.apple.sleepd",
 	}
 	autoStartKeys := []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"}
 	allLabels := append(append([]string(nil), dropLabels...), coreLabels...)
@@ -902,8 +903,8 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		checkJob(od, false)
 	}
 	stamp, err := os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
-	if err != nil || string(stamp) != "sim-3\n" {
-		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, "sim-3\n")
+	if err != nil || string(stamp) != "sim-4\n" {
+		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, "sim-4\n")
 	}
 	// Verify idempotency: second call with current stamp does not rewrite launchd.plist.
 	sentinel := []byte("sentinel")
@@ -934,14 +935,14 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 	if err := os.Chmod(filepath.Join(xpcDir, ".sim-launchd.pruned"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(xpcDir, ".sim-launchd.pruned"), []byte("sim-2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(xpcDir, ".sim-launchd.pruned"), []byte("sim-3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := refreshMacLaunchd(macRoot); err != nil {
 		t.Fatalf("refreshMacLaunchd failed: %v", err)
 	}
 	stamp, err = os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
-	if err != nil || string(stamp) != "sim-3\n" {
-		t.Fatalf("refreshMacLaunchd sim stamp = %q (%v), want %q", stamp, err, "sim-3\n")
+	if err != nil || string(stamp) != "sim-4\n" {
+		t.Fatalf("refreshMacLaunchd sim stamp = %q (%v), want %q", stamp, err, "sim-4\n")
 	}
 }

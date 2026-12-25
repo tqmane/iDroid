@@ -434,10 +434,10 @@ void put_sdl(uint8_t* dst, uint16_t index) {
 // configd listens for its own route acknowledgements, while Simulator's Network.framework
 // (nw_route_get_ifindex) sends RTM_GET_SILENT (0x11) and expects an RTM_GET (0x04) reply
 // carrying RTA_IFP with sockaddr_dl.sdl_index.
-Sys net_route_write(int fd, uint64_t buf, size_t len) {
-  if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
-  std::vector<uint8_t> packet(len);
-  if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
+Sys net_route_write_buf(int fd, const void* buf, size_t len) {
+  if (!buf || len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
+  const uint8_t* raw = static_cast<const uint8_t*>(buf);
+  std::vector<uint8_t> packet(raw, raw + len);
   uint16_t size;
   memcpy(&size, packet.data(), 2);
   if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
@@ -593,6 +593,13 @@ Sys net_route_write(int fd, uint64_t buf, size_t len) {
   memset(packet.data() + 24, 0, 4);
   ssize_t n = send(fd, packet.data(), len, MSG_DONTWAIT | MSG_NOSIGNAL);
   return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(n);
+}
+
+Sys net_route_write(int fd, uint64_t buf, size_t len) {
+  if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
+  std::vector<uint8_t> packet(len);
+  if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
+  return net_route_write_buf(fd, packet.data(), len);
 }
 
 // SIOCGIFCONF on Darwin arm64 uses 4-byte packing, including the user pointer.

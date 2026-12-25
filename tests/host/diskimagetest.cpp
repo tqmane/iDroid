@@ -1359,6 +1359,43 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes") != nullptr,
         "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
 
+  // VOL_CAP_FMT_PATH_FROM_ID (0x4000): set on attached CoreSimulator volumes for all
+  // processes, and on "/" when running a Simulator process (darwin::g_simulator_process).
+  auto read_vol_caps_fmt = [](const char* guest, uint32_t* fmt_out) -> bool {
+    uint32_t al_caps[6] = {5, 0, 0x80020000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+    uint8_t cbuf[64] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_caps),
+                                         reinterpret_cast<uint64_t>(cbuf), sizeof cbuf, 0);
+    if (r.err) return false;
+    memcpy(fmt_out, cbuf + 4, 4);
+    return true;
+  };
+  auto read_vol_uuid = [](const char* guest, uint8_t uuid_out[16]) -> bool {
+    uint32_t al_u[6] = {5, 0, 0x80040000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_UUID
+    uint8_t ubuf[32] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_u),
+                                         reinterpret_cast<uint64_t>(ubuf), sizeof ubuf, 0);
+    if (r.err) return false;
+    memcpy(uuid_out, ubuf + 4, 16);
+    return true;
+  };
+  uint32_t sim_fmt = 0, root_fmt_mac = 0, root_fmt_sim = 0;
+  uint8_t sim_uuid1[16] = {}, sim_uuid2[16] = {}, verify_uuid[16] = {};
+  const bool was_sim = darwin::g_simulator_process;
+  darwin::g_simulator_process = false;
+  check(read_vol_caps_fmt("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", &sim_fmt) &&
+            (sim_fmt & 0x4000u) != 0,
+        "attached CoreSimulator volume advertises VOL_CAP_FMT_PATH_FROM_ID");
+  check(read_vol_caps_fmt("/", &root_fmt_mac) && (root_fmt_mac & 0x4000u) == 0,
+        "macOS process keeps VOL_CAP_FMT_PATH_FROM_ID clear on /");
+  darwin::g_simulator_process = true;
+  check(read_vol_caps_fmt("/", &root_fmt_sim) && (root_fmt_sim & 0x4000u) != 0,
+        "Simulator process sees VOL_CAP_FMT_PATH_FROM_ID on /");
+  darwin::g_simulator_process = was_sim;
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid1) &&
+            (sim_uuid1[6] >> 4) == 4 && (sim_uuid1[8] & 0xc0) == 0x80,
+        "CoreSimulator volume reports RFC 4122 v4 UUID");
+
   check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
         "detach CoreSimulator mount succeeds and keeps backing cached");
   mkdir(mp.c_str(), 0755);
@@ -1372,6 +1409,9 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   check(rc == 0 && vname == "SimVol" && has_rt &&
             stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
         "second CoreSimulator attach hits cache without re-running fwprep");
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid2) &&
+            memcmp(sim_uuid1, sim_uuid2, 16) == 0,
+        "re-attaching cached CoreSimulator volume preserves deterministic ATTR_VOL_UUID");
 
   // Concurrent second mount sharing the same backing directory.
   std::string mnt_dir = cs + "/Images";
@@ -1383,6 +1423,9 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   std::string vname2;
   int rc2 = diskimage::attach("/sim.dmg", verify_guest.c_str(),
                               false, on2, sizeof on2, err2, sizeof err2, "/dev/disk17s1s1", &vname2);
+  check(rc2 == 0 && read_vol_uuid(verify_guest.c_str(), verify_uuid) &&
+            memcmp(sim_uuid2, verify_uuid, 16) != 0,
+        "concurrent mount of same backing at different path gets distinct ATTR_VOL_UUID");
   char r1[path::kMax] = {}, r2[path::kMax] = {}, g1[path::kMax] = {}, g2[path::kMax] = {};
   int e1 = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, r1, g1);
   int e2 = path::resolve((verify_guest + "/runtime.txt").c_str(), true, r2, g2);

@@ -59,6 +59,8 @@ namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 bool net_route_fd(int fd);
+Sys net_route_write(int fd, uint64_t buf, size_t len);
+Sys net_route_write_buf(int fd, const void* buf, size_t len);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 bool local_dgram(int fd);
@@ -2595,7 +2597,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   }
   std::vector<uint8_t> control;
   if (!receive) {
-    if (net_ctl_fd(fd)) {
+    const bool route_fd = net_route_fd(fd);
+    if (route_fd || net_ctl_fd(fd)) {
       std::vector<uint8_t> flat;
       for (int32_t i = 0; i < h.count; ++i) {
         if (iovs[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
@@ -2606,7 +2609,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
             return Sys::fail(d::EFAULT_);
         }
       }
-      return net_ctl_write(fd, flat.data(), flat.size());
+      return route_fd ? net_route_write_buf(fd, flat.data(), flat.size())
+                      : net_ctl_write(fd, flat.data(), flat.size());
     }
     if (is_icmp_v4_fd(fd)) {
       if (h.control && h.control_len) {
@@ -5338,6 +5342,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
+      if (net_route_fd(fd)) {
+        *out = net_route_write(fd, a[1], a[2]);
+        return true;
+      }
       if (net_ctl_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
         std::vector<uint8_t> flat(a[2]);
