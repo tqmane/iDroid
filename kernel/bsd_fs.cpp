@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_set>
 
@@ -34,6 +35,7 @@
 #include "darwin.h"
 #include "diskimage.h"
 #include "download.h"
+#include "fsevents.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -214,6 +216,38 @@ const VolumeCopy* attached_volume(const Mount& m) {
   for (int i = 0; i < t_nvolumes; ++i)
     if (strcmp(t_volumes[i].on, m.on) == 0) return &t_volumes[i];
   return nullptr;
+}
+
+VolumeUuidFn g_volume_uuid_fn = nullptr;
+std::mutex g_vol_uuid_mu;
+struct CachedVolUuid {
+  int32_t fsid;
+  uint8_t uuid[16];
+  bool valid;
+};
+CachedVolUuid g_vol_uuid_cache[8]{};
+
+bool fixed_volume_uuid(const Mount& mnt, uint8_t out[16]) {
+  if (!g_volume_uuid_fn || strncmp(mnt.from, "/dev/", 5) != 0) return false;
+  std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
+  for (const CachedVolUuid& e : g_vol_uuid_cache) {
+    if (e.valid && e.fsid == mnt.fsid) {
+      memcpy(out, e.uuid, 16);
+      return true;
+    }
+  }
+  uint8_t parsed[16]{};
+  if (!g_volume_uuid_fn(mnt.from + 5, parsed)) return false;
+  for (CachedVolUuid& e : g_vol_uuid_cache) {
+    if (!e.valid) {
+      e.fsid = mnt.fsid;
+      memcpy(e.uuid, parsed, 16);
+      e.valid = true;
+      break;
+    }
+  }
+  memcpy(out, parsed, 16);
+  return true;
 }
 
 // macOS roots prepared without a raw APFS container image (disks/disk0s1) cannot
@@ -1157,8 +1191,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                                     !strcmp(mnt.on, kMacPreboot) || attached_volume(mnt) != nullptr;
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
+          const uint32_t vol_groups =
+              (d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid))
+                  ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/
+                  : 0u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 |
+                                    vol_groups |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
@@ -1170,10 +1209,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           break;
         }
         case 0x40000: {
+          uint8_t u[16] = {};
           if (const VolumeCopy* v = attached_volume(mnt)) {
             o.put(v->uuid, 16);
+          } else if (fixed_volume_uuid(mnt, u)) {
+            o.put(u, 16);
           } else {
-            uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)};
+            u[0] = static_cast<uint8_t>(mnt.fsid);
             o.put(u, 16);
           }
           break;
@@ -1810,6 +1852,12 @@ bool set_casefold_volume(const char* guest) {
 
 bool volume_to_host(const char* guest, char* host);
 bool volume_host_to_guest(const char* host_path, char* guest_out);
+
+void set_volume_uuid_resolver(VolumeUuidFn fn) {
+  std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
+  g_volume_uuid_fn = fn;
+  for (CachedVolUuid& e : g_vol_uuid_cache) e.valid = false;
+}
 
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
@@ -3141,6 +3189,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      fsevents::emit(fsevents::kCreateDir, hp);
       *out = Sys::ok();
       return true;
     }
@@ -3167,17 +3216,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      if (!e) {
+        struct stat cst{};
+        const bool have_st = lstat(hp2, &cst) == 0;
+        const int32_t ev = (have_st && S_ISDIR(cst.st_mode)) ? fsevents::kCreateDir : fsevents::kCreateFile;
+        fsevents::emit(ev, hp2, nullptr, -1, have_st ? &cst : nullptr);
+      }
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
-    case B_rmdir:
+    case B_rmdir: {
       if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
+      struct stat pre{};
+      const bool have_pre = fsevents::publish_fn() && lstat(hp, &pre) == 0;
       *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+      if (!out->err) fsevents::emit(fsevents::kDelete, hp, nullptr, -1, have_pre ? &pre : nullptr);
       return true;
+    }
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       const bool no_links = isat && (a[2] & d::AT_SYMLINK_NOFOLLOW_ANY_);
@@ -3191,9 +3250,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
+      struct stat pre{};
+      const bool have_pre = fsevents::publish_fn() && lstat(hp, &pre) == 0;
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
+      if (!out->err) fsevents::emit(fsevents::kDelete, hp, nullptr, -1, have_pre ? &pre : nullptr);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: case B_exchangedata: {
@@ -3220,7 +3282,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SECLUDE 0x1 / RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x7u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      struct stat pre{};
+      const bool have_pre = fsevents::publish_fn() && lstat(hp, &pre) == 0;
       *out = rename_files(hp, hp2, lf);
+      if (!out->err)
+        fsevents::emit((fl & 0x2) ? fsevents::kExchange : fsevents::kRename, hp, hp2, -1,
+                       have_pre ? &pre : nullptr);
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -3239,6 +3306,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           d::g_set_symlink_mode(st.st_dev, st.st_ino, mode);
         }
       }
+      if (!out->err) fsevents::emit(fsevents::kCreateFile, hp);
       return true;
     }
     case B_link: case B_linkat: {
@@ -3271,6 +3339,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         e = path::link_fallback(hp, hp2, errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
+      if (!out->err) fsevents::emit(fsevents::kCreateFile, hp2);
       return true;
     }
     case B_chmod_extended: {
@@ -3440,6 +3509,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
+      if (!out->err) fsevents::emit(fsevents::kContentModified, hp);
       return true;
     case B_ftruncate:
       if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -3451,6 +3521,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
+      if (!out->err) fsevents::emit(fsevents::kContentModified, nullptr, nullptr, static_cast<int>(a[0]));
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.

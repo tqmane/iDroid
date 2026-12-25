@@ -102,6 +102,10 @@ void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+// Hook registered by bsd.cpp so bsd_fs.cpp resolves fixed APFS volume UUIDs from IOKit
+// without pulling iokit.cpp into standalone host tests.
+using VolumeUuidFn = bool (*)(const char* bsd, uint8_t out[16]);
+void set_volume_uuid_resolver(VolumeUuidFn fn);
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);

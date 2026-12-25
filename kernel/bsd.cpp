@@ -879,6 +879,8 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
   return fd;
 }
 
+namespace { bool fse_clear_dirty(int fd); }
+
 Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   char gpth[path::kMax];
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
@@ -1051,6 +1053,11 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  if (fd >= 0) {
+    fse_clear_dirty(fd);
+    if (creating) fsevents::emit(fsevents::kCreateFile, host_path, nullptr, fd);
+    else if (lflags & O_TRUNC) fsevents::emit(fsevents::kContentModified, host_path, nullptr, fd);
+  }
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
@@ -2814,9 +2821,312 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
+namespace {
+
+constexpr size_t kFseRing = 256;
+constexpr size_t kFseDirtyWords = 16;  // covers fd 0..1023
+constexpr size_t kFseMaxIgnoredDevs = 32;
+
+struct FseBus {
+  shm::Lock lock;
+  std::atomic<uint32_t> active_watchers{0};
+  std::atomic<uint32_t> wake{0};
+  std::atomic<uint64_t> next_seq{1};
+  uint64_t last_event_id = 0;
+  fsevents::Record ring[kFseRing]{};
+};
+
+struct FseWatcherState {
+  std::atomic<uint32_t> refs{0};
+  pid_t owner_host_pid = 0;
+  int write_fd = -1;
+  uint64_t cursor = 1;
+  std::atomic<uint64_t> max_event_id{0};
+  std::atomic<bool> compact{false};
+  std::atomic<bool> extended{false};
+  uint8_t event_list[fsevents::kMaxEvents]{};
+  int32_t ignored_devs[kFseMaxIgnoredDevs]{};
+  uint32_t ignored_dev_count = 0;
+  Lock mu;
+};
+
+FseBus* g_fse_bus = nullptr;
+FseWatcherState g_fse_states[fsevents::kMaxWatched];
+Lock g_fse_states_lock;
+std::atomic<uint64_t> g_fse_dirty[kFseDirtyWords];
+
+bool fse_has_watchers() {
+  return g_fse_bus && g_fse_bus->active_watchers.load(std::memory_order_relaxed) > 0;
+}
+
+void fse_mark_dirty(int fd) {
+  if (fd < 0 || fd >= static_cast<int>(kFseDirtyWords * 64) || !fse_has_watchers()) return;
+  g_fse_dirty[fd / 64].fetch_or(uint64_t{1} << (fd % 64), std::memory_order_relaxed);
+}
+
+bool fse_clear_dirty(int fd) {
+  if (fd < 0 || fd >= static_cast<int>(kFseDirtyWords * 64)) return false;
+  const uint64_t bit = uint64_t{1} << (fd % 64);
+  return (g_fse_dirty[fd / 64].fetch_and(~bit, std::memory_order_relaxed) & bit) != 0;
+}
+
+uint64_t fse_monotonic_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool parse_uuid_36(const std::string& s, uint8_t out[16]) {
+  if (s.size() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  size_t si = 0;
+  for (size_t i = 0; i < 16; ++i) {
+    if (s[si] == '-') ++si;
+    int hi = hex(s[si++]), lo = hex(s[si++]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool resolve_apfs_volume_uuid(const char* bsd, uint8_t out[16]) {
+  if (!bsd || !bsd[0]) return false;
+  std::string uuid_str;
+  if (!iokit::apfs_volume(bsd, nullptr, &uuid_str)) return false;
+  return parse_uuid_36(uuid_str, out);
+}
+
+uint64_t fse_get_id(int sidx) {
+  if (sidx < 0 || static_cast<size_t>(sidx) >= fsevents::kMaxWatched) return 0;
+  return g_fse_states[sidx].max_event_id.load(std::memory_order_acquire);
+}
+
+void fse_ref_state(int sidx) {
+  if (sidx < 0 || static_cast<size_t>(sidx) >= fsevents::kMaxWatched) return;
+  g_fse_states[sidx].refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void fse_release_state(int sidx) {
+  if (sidx < 0 || static_cast<size_t>(sidx) >= fsevents::kMaxWatched) return;
+  FseWatcherState& ws = g_fse_states[sidx];
+  if (ws.refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+  int wfd = -1;
+  pid_t owner = 0;
+  {
+    Hold h(ws.mu);
+    wfd = ws.write_fd;
+    ws.write_fd = -1;
+    owner = ws.owner_host_pid;
+    ws.owner_host_pid = 0;
+    ws.ignored_dev_count = 0;
+  }
+  if (wfd >= 0) close(wfd);
+  if (owner == getpid() && g_fse_bus) {
+    g_fse_bus->active_watchers.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+
+int fse_alloc_state(int write_fd, const uint8_t event_list[fsevents::kMaxEvents]) {
+  Hold h(g_fse_states_lock);
+  for (size_t i = 0; i < fsevents::kMaxWatched; ++i) {
+    FseWatcherState& ws = g_fse_states[i];
+    uint32_t expected = 0;
+    if (ws.refs.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+      {
+        Hold wh(ws.mu);
+        ws.owner_host_pid = getpid();
+        ws.write_fd = write_fd;
+        ws.cursor = g_fse_bus ? g_fse_bus->next_seq.load(std::memory_order_acquire) : 1;
+        ws.max_event_id.store(0, std::memory_order_relaxed);
+        ws.compact.store(false, std::memory_order_relaxed);
+        ws.extended.store(false, std::memory_order_relaxed);
+        memcpy(ws.event_list, event_list, fsevents::kMaxEvents);
+        ws.ignored_dev_count = 0;
+      }
+      if (g_fse_bus) g_fse_bus->active_watchers.fetch_add(1, std::memory_order_acq_rel);
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+void fse_cleanup_process() {
+  for (size_t i = 0; i < fsevents::kMaxWatched; ++i) {
+    int f = fsevents::watchers().fd[i].load(std::memory_order_acquire);
+    if (f >= 0) fsevents::forget(f);
+  }
+}
+
+bool fse_fill_path_info(const char* host_path, int fd, const struct stat* pre_st,
+                        char* out_path, uint16_t* out_len, int32_t* out_dev,
+                        uint64_t* out_ino, int32_t* out_mode, uint32_t* out_uid,
+                        uint32_t* out_gid) {
+  char hbuf[path::kMax];
+  const char* hp = host_path;
+  if ((!hp || !hp[0]) && fd >= 0) {
+    char pfd[32];
+    path::format_proc_self_fd(pfd, sizeof pfd, fd);
+    ssize_t n = readlink(pfd, hbuf, sizeof hbuf - 1);
+    if (n <= 0) return false;
+    hbuf[n] = '\0';
+    hp = hbuf;
+  }
+  if (!hp || !hp[0]) return false;
+  char gbuf[path::kMax];
+  if (!path::host_to_guest(hp, gbuf)) return false;
+  const char* gp = gbuf;
+  if (strncmp(gp, "/System/Volumes/Data/", 21) == 0) gp += 20;
+  if (strstr(gp, "/.fseventsd") != nullptr ||
+      strncmp(gp, "/dev/", 5) == 0 ||
+      strncmp(gp, "/private/var/db/diagnostics/", 28) == 0) {
+    return false;
+  }
+  size_t len = strlen(gp);
+  if (len >= fsevents::kMaxPath) len = fsevents::kMaxPath - 1;
+  memcpy(out_path, gp, len);
+  out_path[len] = '\0';
+  *out_len = static_cast<uint16_t>(len);
+
+  bool is_root = false;
+  int32_t dev = volume_dev(hp, &is_root);
+  *out_dev = dev >= 0 ? dev : 0;
+
+  struct stat st{};
+  bool have_st = false;
+  if (pre_st) {
+    st = *pre_st;
+    have_st = true;
+  } else if (fd >= 0 && fstat(fd, &st) == 0) {
+    have_st = true;
+  } else if (lstat(hp, &st) == 0) {
+    have_st = true;
+  }
+  if (have_st) {
+    d::apply_guest_mode(st, hp, fd, false);
+    *out_ino = (is_root && S_ISDIR(st.st_mode)) ? 2ull : static_cast<uint64_t>(st.st_ino);
+    *out_mode = static_cast<int32_t>(st.st_mode);
+    *out_uid = static_cast<uint32_t>(st.st_uid);
+    *out_gid = static_cast<uint32_t>(st.st_gid);
+  }
+  return true;
+}
+
+void fse_publish_impl(int32_t type, const char* host_path, const char* dest_host_path,
+                      int fd, const struct stat* pre_st) {
+  if (!fse_has_watchers() || type < 0 || type >= fsevents::kMaxEvents) return;
+  fsevents::Record r{};
+  r.type = type;
+  r.pid = proc::self_pid();
+  if (!fse_fill_path_info(host_path, fd, pre_st, r.path, &r.path_len, &r.dev,
+                          &r.ino, &r.mode, &r.uid, &r.gid)) {
+    return;
+  }
+  if (dest_host_path && dest_host_path[0]) {
+    fse_fill_path_info(dest_host_path, -1, nullptr, r.dest_path, &r.dest_path_len,
+                       &r.dest_dev, &r.dest_ino, &r.dest_mode, &r.dest_uid, &r.dest_gid);
+  }
+  const uint64_t now_ns = fse_monotonic_ns();
+  {
+    shm::Hold h(g_fse_bus->lock);
+    const uint64_t seq = g_fse_bus->next_seq.load(std::memory_order_relaxed);
+    const uint64_t eid = std::max(g_fse_bus->last_event_id + 1, now_ns);
+    g_fse_bus->last_event_id = eid;
+    r.seq = seq;
+    r.event_id = eid;
+    g_fse_bus->ring[seq % kFseRing] = r;
+    g_fse_bus->next_seq.store(seq + 1, std::memory_order_release);
+    g_fse_bus->wake.fetch_add(1, std::memory_order_release);
+  }
+  shm::futex_wake_all(&g_fse_bus->wake);
+}
+
+bool fse_wants_record(const FseWatcherState& ws, const fsevents::Record& r) {
+  if (r.type >= 0 && r.type < fsevents::kMaxEvents && ws.event_list[r.type] != fsevents::kReport)
+    return false;
+  for (uint32_t i = 0; i < ws.ignored_dev_count; ++i) {
+    if (ws.ignored_devs[i] == r.dev) return false;
+  }
+  return true;
+}
+
+Sys fse_read_fd(ThreadHost* th, int fd, uint64_t buf_addr, size_t len) {
+  const int sidx = fsevents::state_of(fd);
+  if (sidx < 0 || !g_fse_bus) return Sys::fail(d::EBADF_);
+  if (len < 10) return Sys::fail(d::EINVAL_);
+  const size_t max_out = std::min<size_t>(len, 65536);
+  const int fl = fcntl(fd, F_GETFL);
+  const bool nonblock = fl >= 0 && (fl & O_NONBLOCK);
+  FseWatcherState& ws = g_fse_states[sidx];
+  std::vector<uint8_t> out(max_out);
+
+  for (;;) {
+    if (fsevents::state_of(fd) != sidx) return Sys::fail(d::EBADF_);
+    const uint32_t seen_wake = g_fse_bus->wake.load(std::memory_order_acquire);
+    const bool compact = ws.compact.load(std::memory_order_acquire);
+    const bool extended = ws.extended.load(std::memory_order_acquire);
+    size_t total = 0;
+    uint64_t highest_id = 0;
+    {
+      Hold wh(ws.mu);
+      shm::Hold bh(g_fse_bus->lock);
+      const uint64_t head = g_fse_bus->next_seq.load(std::memory_order_acquire);
+      if (head > ws.cursor && head - ws.cursor > kFseRing) {
+        fsevents::Record drop{};
+        drop.type = fsevents::kEventsDropped;
+        drop.pid = 0;
+        total = fsevents::encode_record(drop, compact, extended, out.data(), max_out);
+        ws.cursor = head - kFseRing;
+      } else {
+        while (ws.cursor < head) {
+          const fsevents::Record& r = g_fse_bus->ring[ws.cursor % kFseRing];
+          if (!fse_wants_record(ws, r)) {
+            ++ws.cursor;
+            continue;
+          }
+          const size_t n = fsevents::encode_record(r, compact, extended,
+                                                   out.data() + total, max_out - total);
+          if (n == 0) {
+            if (total == 0) ++ws.cursor;  // skip oversized single record rather than stalling forever
+            break;
+          }
+          total += n;
+          if (r.event_id > highest_id) highest_id = r.event_id;
+          ++ws.cursor;
+        }
+      }
+    }
+    if (total > 0) {
+      if (highest_id) {
+        uint64_t prev = ws.max_event_id.load(std::memory_order_relaxed);
+        while (highest_id > prev &&
+               !ws.max_event_id.compare_exchange_weak(prev, highest_id, std::memory_order_release)) {
+        }
+      }
+      return copy_out(buf_addr, out.data(), total) ? Sys::ok(total) : Sys::fail(d::EFAULT_);
+    }
+    if (nonblock) return Sys::fail(d::EAGAIN_);
+    bool interrupted = false;
+    {
+      threads::BlockingGuard bg(true);
+      shm::wait(&g_fse_bus->wake, seen_wake, -1, &interrupted);
+    }
+    if (interrupted || signals::guest_signal_has_pending(th)) return Sys::fail(d::EINTR_);
+  }
+}
+
+}  // namespace
+
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_fse_bus = new (shm::alloc(sizeof(FseBus))) FseBus();
+  fsevents::set_hooks(fse_get_id, fse_ref_state, fse_release_state, fse_publish_impl);
+  set_volume_uuid_resolver(resolve_apfs_volume_uuid);
 }
 
 void reset_sync_after_fork() {
@@ -2836,6 +3146,9 @@ void reset_sync_after_fork() {
 void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
   for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
+  new (&g_fse_states_lock) Lock();
+  for (auto& ws : g_fse_states) new (&ws.mu) Lock();
+  for (auto& w : g_fse_dirty) w.store(0, std::memory_order_relaxed);
 }
 
 int close_guest_slot(int fd) {
@@ -2988,6 +3301,7 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 
 [[noreturn]] void do_exit(int status) {
   ILOG(kTrap, "exit(%d)", status);
+  fse_cleanup_process();
   proc::on_exit(status << 8);
   _exit(status);
 }
@@ -3290,6 +3604,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_read: case B_read_nocancel: {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       const int fd = static_cast<int>(a[0]);
+      if (fsevents::watched(fd)) return fse_read_fd(c.th, fd, a[1], a[2]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -3335,6 +3650,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (copy_in(t, args[0], m))
           logf("[pid %d fd %d] %.*s", proc::self_pid(), fd, static_cast<int>(m), t);
       }
+      if (r >= 0) fse_mark_dirty(fd);
       return transfer(fd, true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
@@ -3344,9 +3660,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       return transfer(a[0], false, host(r));
     }
-    case B_pwrite: case B_pwrite_nocancel:
+    case B_pwrite: case B_pwrite_nocancel: {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
+      ssize_t r = pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      if (r >= 0) fse_mark_dirty(static_cast<int>(a[0]));
+      return transfer(a[0], true, host(r));
+    }
     case B_preadv: case B_preadv_nocancel: {
       int cnt = static_cast<int>(a[2]);
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
@@ -3366,12 +3685,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
+      ssize_t r = pwritev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      if (r >= 0) fse_mark_dirty(static_cast<int>(a[0]));
+      return transfer(a[0], true, host(r));
     }
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_pwrite_np:
+    case B_guarded_pwrite_np: {
       if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
+      ssize_t r = pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]));
+      if (r >= 0) fse_mark_dirty(static_cast<int>(a[0]));
+      return transfer(a[0], true, host(r));
+    }
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
       int cnt = static_cast<int>(a[2]);
@@ -3436,7 +3760,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return false;
       };
-      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, iovs, count); }, short_write)));
+      long r = pipe_write(fd, [&] { return writev(fd, iovs, count); }, short_write);
+      if (r >= 0) fse_mark_dirty(fd);
+      return transfer(fd, true, host(r));
     }
     case B_sendfile: {
       off_t sent = 0;
@@ -3451,6 +3777,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
+        if (fse_clear_dirty(fd) && fse_has_watchers()) {
+          struct stat st{};
+          if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+            fse_publish_impl(fsevents::kContentModified, nullptr, nullptr, fd, &st);
+        }
         net_fd_closed(fd);
         fsevents::forget(fd);  // the number can be another file's again
         dev_synth_drop(fd);
@@ -3884,24 +4215,77 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           uint32_t id = !strncmp(name, "com.apple.network.statistics", sizeof name) ? 2u : 1u;
           return copy_out(a[2], &id, sizeof id) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
-        case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
-          uint64_t out_fd_ptr = 0;
-          if (!a[2] || a[2] > UINT64_MAX - 24 || !copy_in(&out_fd_ptr, a[2] + 16, sizeof out_fd_ptr))
+        case fsevents::kIoctlClone: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
+          struct {
+            uint64_t event_list_ptr;
+            int32_t num_events;
+            int32_t event_queue_depth;
+            uint64_t out_fd_ptr;
+          } args{};
+          if (!a[2] || a[2] > UINT64_MAX - sizeof args || !copy_in(&args, a[2], sizeof args))
             return Sys::fail(d::EFAULT_);
-          if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
+          if (!args.out_fd_ptr) return Sys::fail(d::EINVAL_);
+          uint8_t ev_list[fsevents::kMaxEvents];
+          memset(ev_list, fsevents::kReport, sizeof ev_list);
+          if (args.event_list_ptr && args.num_events > 0) {
+            const size_t n = std::min<size_t>(static_cast<size_t>(args.num_events), fsevents::kMaxEvents);
+            if (!copy_in(ev_list, args.event_list_ptr, n)) return Sys::fail(d::EFAULT_);
+          }
           int pfd[2];
           if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
           int32_t rfd = pfd[0];
-          if (!copy_out(out_fd_ptr, &rfd, sizeof rfd)) {
+          if (!copy_out(args.out_fd_ptr, &rfd, sizeof rfd)) {
             close(pfd[0]);
             close(pfd[1]);
             return Sys::fail(d::EFAULT_);
           }
-          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
-          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
-          fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
+          const int sidx = fse_alloc_state(pfd[1], ev_list);
+          if (sidx < 0) {
+            close(pfd[0]);
+            close(pfd[1]);
+            return Sys::fail(d::ENOMEM_);
+          }
+          if (!fsevents::note_with_state(rfd, sidx)) {
+            fse_release_state(sidx);
+            close(pfd[0]);
+            return Sys::fail(d::ENOMEM_);
+          }
+          return Sys::ok();
+        }
+        case fsevents::kWantCompact: {
+          const int sidx = fsevents::state_of(static_cast<int>(a[0]));
+          if (sidx < 0) return Sys::fail(d::ENOTTY_);
+          g_fse_states[sidx].compact.store(true, std::memory_order_release);
+          return Sys::ok();
+        }
+        case fsevents::kWantExtended: {
+          const int sidx = fsevents::state_of(static_cast<int>(a[0]));
+          if (sidx < 0) return Sys::fail(d::ENOTTY_);
+          g_fse_states[sidx].extended.store(true, std::memory_order_release);
+          return Sys::ok();
+        }
+        case fsevents::kDeviceFilter: {
+          const int sidx = fsevents::state_of(static_cast<int>(a[0]));
+          if (sidx < 0) return Sys::fail(d::ENOTTY_);
+          struct __attribute__((packed)) {
+            uint32_t num_devices;
+            uint64_t devices_ptr;
+          } df{};
+          if (!a[2] || !copy_in(&df, a[2], sizeof df)) return Sys::fail(d::EFAULT_);
+          if (df.num_devices > 256) return Sys::fail(d::EINVAL_);
+          FseWatcherState& ws = g_fse_states[sidx];
+          Hold wh(ws.mu);
+          ws.ignored_dev_count = 0;
+          if (df.num_devices > 0 && df.devices_ptr) {
+            const uint32_t cap = std::min<uint32_t>(df.num_devices, kFseMaxIgnoredDevs);
+            if (!copy_in(ws.ignored_devs, df.devices_ptr, cap * sizeof(int32_t)))
+              return Sys::fail(d::EFAULT_);
+            ws.ignored_dev_count = cap;
+          }
+          return Sys::ok();
+        }
+        case fsevents::kUnmountPendingAck: {
+          if (fsevents::state_of(static_cast<int>(a[0])) < 0) return Sys::fail(d::ENOTTY_);
           return Sys::ok();
         }
         case fsevents::kGetCurrentId: {  // FSEVENTS_GET_CURRENT_ID: the id of the descriptor's last event

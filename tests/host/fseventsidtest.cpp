@@ -150,6 +150,104 @@ int main() {
         "an address past the mapped memory returns EFAULT");
   check(current_id(30, kBase - 1, copy_out) == d::EFAULT_, "an address below the mapped memory returns EFAULT");
 
+  // New ioctl numbers match Darwin <sys/fsevents.h>.
+  check(f::kIoctlClone == 0x80187301u, "FSEVENTS_CLONE is 0x80187301");
+  check(f::kDeviceFilter == 0x800c7364u, "FSEVENTS_DEVICE_FILTER is _IOW('s', 100, 12B)");
+  check(f::kWantCompact == 0x20007365u, "FSEVENTS_WANT_COMPACT_EVENTS is _IO('s', 101)");
+  check(f::kWantExtended == 0x20007366u, "FSEVENTS_WANT_EXTENDED_INFO is _IO('s', 102)");
+  check(f::kUnmountPendingAck == 0x80047368u, "FSEVENTS_UNMOUNT_PENDING_ACK is _IOW('s', 104, dev_t)");
+
+  // encode_record: non-compact kCreateFile, compact kCreateFile, kRename, kEventsDropped, short cap.
+  auto rd16 = [](const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; };
+  auto rd32 = [](const uint8_t* p) { int32_t v; memcpy(&v, p, 4); return v; };
+  auto rd64 = [](const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; };
+  {
+    f::Record r{};
+    r.event_id = 0x1122334455667788ull;
+    r.type = f::kCreateFile;
+    r.pid = 42;
+    r.dev = 0x1000001;
+    r.ino = 123456;
+    r.mode = 0100644;
+    r.uid = 501;
+    r.gid = 20;
+    const char* p = "/Users/test/a.png";
+    r.path_len = static_cast<uint16_t>(strlen(p));
+    memcpy(r.path, p, r.path_len + 1);
+
+    uint8_t buf[1024];
+    size_t n = f::encode_record(r, false, false, buf, sizeof buf);
+    check(n > 0 && rd32(buf) == f::kCreateFile && rd32(buf + 4) == 42 &&
+              rd16(buf + n - 2) == f::kArgDone && rd16(buf + 8) == f::kArgString &&
+              rd16(buf + 10) == r.path_len + 1 && strcmp(reinterpret_cast<char*>(buf + 12), p) == 0,
+          "encode_record non-compact kCreateFile header, path, and FSE_ARG_DONE");
+    check(f::encode_record(r, false, false, buf, n - 1) == 0,
+          "encode_record returns 0 when buffer is too small");
+
+    size_t nc = f::encode_record(r, true, true, buf, sizeof buf);
+    size_t off = 8 + 4 + r.path_len + 1;
+    check(nc > 0 && rd16(buf + off) == f::kArgFinfo && rd16(buf + off + 2) == 24 &&
+              rd64(buf + off + 4) == 123456ull && rd32(buf + off + 12) == 0x1000001 &&
+              rd16(buf + nc - 2) == f::kArgDone,
+          "encode_record compact kCreateFile packs 24-byte FSE_ARG_FINFO");
+    size_t id_off = off + 4 + 24;
+    check(rd16(buf + id_off) == f::kArgInt64 && rd16(buf + id_off + 2) == 8 &&
+              rd64(buf + id_off + 4) == r.event_id,
+          "encode_record compact kCreateFile writes event_id as FSE_ARG_INT64");
+  }
+  {
+    f::Record r{};
+    r.event_id = 99;
+    r.type = f::kRename;
+    r.pid = 7;
+    r.dev = 1;
+    r.ino = 10;
+    const char* s = "/tmp/old";
+    const char* dpath = "/tmp/new";
+    r.path_len = static_cast<uint16_t>(strlen(s));
+    memcpy(r.path, s, r.path_len + 1);
+    r.dest_path_len = static_cast<uint16_t>(strlen(dpath));
+    memcpy(r.dest_path, dpath, r.dest_path_len + 1);
+    r.dest_dev = 1;
+    r.dest_ino = 10;
+    uint8_t buf[1024];
+    size_t n = f::encode_record(r, true, false, buf, sizeof buf);
+    size_t d_off = 8 + (4 + r.path_len + 1) + (4 + 24);
+    check(n > 0 && rd16(buf + d_off) == f::kArgString && rd16(buf + d_off + 2) == r.dest_path_len + 1 &&
+              strcmp(reinterpret_cast<char*>(buf + d_off + 4), dpath) == 0 &&
+              rd16(buf + n - 2) == f::kArgDone,
+          "encode_record kRename emits both source and destination paths");
+  }
+  {
+    f::Record r{};
+    r.type = f::kEventsDropped;
+    r.pid = 0;
+    uint8_t buf[32];
+    size_t n = f::encode_record(r, true, true, buf, sizeof buf);
+    check(n == 10 && rd32(buf) == f::kEventsDropped && rd32(buf + 4) == 0 && rd16(buf + 8) == f::kArgDone,
+          "encode_record kEventsDropped is 10 bytes ending with FSE_ARG_DONE");
+  }
+
+  // Watcher state hook propagation across get_id / dup / release.
+  reset();
+  static uint64_t s_id = 0xabcd;
+  static int s_refs = 0, s_rels = 0;
+  s_refs = s_rels = 0;
+  f::set_hooks([](int idx) { return idx == 3 ? s_id : 0ull; },
+               [](int idx) { if (idx == 3) ++s_refs; },
+               [](int idx) { if (idx == 3) ++s_rels; },
+               nullptr);
+  check(f::note_with_state(12, 3), "note_with_state records watcher state");
+  check(current_id(12, kBase + 32, copy_out) == 0 && read_id(kBase + 32) == s_id,
+        "current_id returns hooked event id");
+  fd_duplicated(12, 13);
+  check(s_refs == 1 && f::state_of(13) == 3, "fd_duplicated refs and copies watcher state");
+  forget(12);
+  check(s_rels == 1 && f::state_of(13) == 3, "closing original releases once and keeps duplicate");
+  forget(13);
+  check(s_rels == 2 && !watched(13), "closing duplicate releases last ref");
+  f::set_hooks(nullptr, nullptr, nullptr, nullptr);
+
   if (failures) return 1;
   printf("all fseventsidtest checks passed\n");
   return 0;
