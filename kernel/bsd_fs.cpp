@@ -392,6 +392,8 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 72), m.type, 15);
   strncpy(reinterpret_cast<char*>(out + 88), m.on, 1023);
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
+  uint32_t flags_ext = (d::g_macos_ssv && m.fsid == kMacData.fsid) ? 0x1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u;
+  memcpy(out + 2136, &flags_ext, 4);
 }
 
 using path::fd_guest_path;
@@ -1220,7 +1222,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           }
           break;
         }
-        case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
+        case 0x80000:
+          o.put32((d::g_macos_ssv && mnt.fsid == kMacData.fsid) ? 0x1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u);
+          break;  // MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root

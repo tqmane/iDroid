@@ -233,7 +233,7 @@ int main() {
   static uint64_t s_id = 0xabcd;
   static int s_refs = 0, s_rels = 0;
   s_refs = s_rels = 0;
-  f::set_hooks([](int idx) { return idx == 3 ? s_id : 0ull; },
+  f::set_hooks([](int idx) -> uint64_t { return idx == 3 ? s_id : 0; },
                [](int idx) { if (idx == 3) ++s_refs; },
                [](int idx) { if (idx == 3) ++s_rels; },
                nullptr);
