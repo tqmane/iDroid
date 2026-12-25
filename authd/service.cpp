@@ -6,7 +6,9 @@
 #include <apple_auth/store_core.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <unistd.h>
@@ -27,6 +29,8 @@ static constexpr const char* kStoreFinishUrl =
 static constexpr const char* kDefaultRinfo = "17106176";
 static constexpr int64_t kProvSlotTtlMs = 120000LL;
 static constexpr size_t kMaxProvSlots = 16;
+static constexpr int64_t kKbcSlotTtlMs = 600000LL;
+static constexpr size_t kMaxKbcSlots = 32;
 
 static std::string make_uuid_v4_upper(const uint8_t bytes[16]) {
   uint8_t b[16];
@@ -58,7 +62,8 @@ bool AuthService::init(std::string* err_out) {
   if (!mkdir_p(cfg_.state_dir, 0700) ||
       !mkdir_p(cfg_.state_dir + "/gsa", 0700) ||
       !mkdir_p(cfg_.state_dir + "/store", 0700) ||
-      !mkdir_p(cfg_.state_dir + "/md", 0700)) {
+      !mkdir_p(cfg_.state_dir + "/md", 0700) ||
+      !mkdir_p(cfg_.state_dir + "/scinfo", 0700)) {
     if (err_out) *err_out = "failed to create state-dir subdirectories";
     return false;
   }
@@ -78,7 +83,8 @@ bool AuthService::init(std::string* err_out) {
 
   if (!cfg_.corefp_dir.empty()) {
     std::string fp_err;
-    if (corefp_.init(cfg_.corefp_dir, android_id16_, hw_.data(), &fp_err)) {
+    if (corefp_.init(cfg_.corefp_dir, android_id16_, hw_.data(), cfg_.state_dir + "/scinfo",
+                     &fp_err)) {
       fprintf(stderr, "[idroidauthd] CoreFP loaded: %s\n", corefp_.info().c_str());
     } else {
       fprintf(stderr, "[idroidauthd] CoreFP unavailable (%s); using pure apple-auth\n",
@@ -182,6 +188,19 @@ void AuthService::sweep_expired_slots_locked(int64_t now_ms) {
                        return now_ms < s.created_ms || (now_ms - s.created_ms) >= kProvSlotTtlMs;
                      }),
       prov_slots_.end());
+}
+
+void AuthService::sweep_kbc_slots_locked(int64_t now_ms) {
+  for (auto it = kbc_slots_.begin(); it != kbc_slots_.end();) {
+    if (now_ms < it->second.last_used_ms || (now_ms - it->second.last_used_ms) >= kKbcSlotTtlMs) {
+      if (it->second.use_corefp && it->second.corefp_sid != 0) {
+        (void)corefp_.kbcrypt_destroy(it->second.corefp_sid);
+      }
+      it = kbc_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 bool AuthService::provision_gsa_locked(bool force_reset, std::string* err_out) {
@@ -526,6 +545,9 @@ ApiResponse AuthService::handle_health() {
       ",\"store_provisioned\":" + (store_profile_ ? "true" : "false") +
       ",\"corefp\":" + (corefp_.available() ? "true" : "false") +
       ",\"corefp_prime\":" + (corefp_.has_prime() ? "true" : "false") +
+      ",\"corefp_keybag\":" + (corefp_.has_keybag() ? "true" : "false") +
+      ",\"corefp_kbcrypt\":" + (corefp_.has_kbcrypt() ? "true" : "false") +
+      ",\"transport_kbcrypt\":true" +
       ",\"sap_ready\":" + ((sap_session_ && sap_session_->ready()) ? "true" : "false") +
       ",\"tls_ready\":" + (tls_.ready() ? "true" : "false") +
       "}";
@@ -742,7 +764,9 @@ ApiResponse AuthService::handle_prov_finish(uint64_t dsid, bool is_store_amd, ui
   }
 }
 
-ApiResponse AuthService::handle_kbsync(uint64_t dsid, const std::string& hw_hex_opt) {
+ApiResponse AuthService::handle_kbsync(uint64_t dsid, uint32_t tx_type,
+                                       const std::string& hw_hex_opt) {
+  (void)tx_type;
   if (dsid == 0) return json_err(400, "invalid_dsid");
   std::vector<uint8_t> hw_bytes;
   if (!hw_hex_opt.empty()) {
@@ -753,10 +777,12 @@ ApiResponse AuthService::handle_kbsync(uint64_t dsid, const std::string& hw_hex_
     std::lock_guard<std::mutex> lock(mu_);
     hw_bytes = hw6_;
   }
+
   try {
     auto pkt = apple_auth::generate_kbsync(dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
     std::string b64 = base64_encode(pkt.data(), pkt.size());
-    std::string out = "{\"ok\":true,\"data\":\"" + b64 + "\",\"kbsync\":\"" + b64 + "\"}";
+    std::string out = "{\"ok\":true,\"backend\":\"apple-auth\",\"data\":\"" + b64 +
+                      "\",\"kbsync\":\"" + b64 + "\"}";
     return {200, std::move(out)};
   } catch (const std::exception& e) {
     return json_err(500, "kbsync_failed", e.what());
@@ -768,9 +794,20 @@ ApiResponse AuthService::handle_kbsync_import(const std::string& body) {
   if (!parse_json_object(body, req)) return json_err(400, "invalid_json");
   std::string b64 = req.get_string("data");
   std::vector<uint8_t> raw;
-  if (b64.empty() || !base64_decode(b64, raw)) return json_err(400, "invalid_data");
-  fprintf(stderr, "[idroidauthd] kbsync import accepted (%zu B)\n", raw.size());
-  return {200, "{\"ok\":true}"};
+  if (b64.empty() || !base64_decode(b64, raw) || raw.empty()) return json_err(400, "invalid_data");
+
+  if (corefp_.has_keybag()) {
+    std::string fp_err;
+    if (corefp_.import_keybag(raw, fp_err)) {
+      fprintf(stderr, "[idroidauthd] kbsync import best-effort CoreFP OK (%zu B)\n", raw.size());
+    } else {
+      fprintf(stderr, "[idroidauthd] kbsync import best-effort CoreFP ignored (%zu B): %s\n",
+              raw.size(), fp_err.c_str());
+    }
+  } else {
+    fprintf(stderr, "[idroidauthd] kbsync import accepted (%zu B)\n", raw.size());
+  }
+  return {200, "{\"ok\":true,\"backend\":\"accepted\"}"};
 }
 
 ApiResponse AuthService::handle_mescal(const std::string& body) {
@@ -849,8 +886,184 @@ ApiResponse AuthService::handle_fairplay_status() {
   std::lock_guard<std::mutex> lock(mu_);
   std::string out = std::string("{\"ok\":true,\"corefp\":") +
                     (corefp_.available() ? "true" : "false") +
+                    ",\"corefp_prime\":" + (corefp_.has_prime() ? "true" : "false") +
+                    ",\"corefp_keybag\":" + (corefp_.has_keybag() ? "true" : "false") +
+                    ",\"corefp_kbcrypt\":" + (corefp_.has_kbcrypt() ? "true" : "false") +
+                    ",\"transport_kbcrypt\":true" +
                     ",\"corefp_info\":\"" + json_escape(corefp_.info()) + "\"}";
   return {200, std::move(out)};
+}
+
+ApiResponse AuthService::handle_kbcrypt_create(const std::string& body) {
+  JsonObject req;
+  if (!parse_json_object(body, req)) return json_err(400, "invalid_json");
+  std::string dp_b64 = req.get_string("dp_info");
+  if (dp_b64.empty()) dp_b64 = req.get_string("dpInfo");
+  std::vector<uint8_t> dp;
+  if (dp_b64.empty() || !base64_decode(dp_b64, dp) || dp.empty()) {
+    return json_err(400, "invalid_dp_info");
+  }
+
+  std::string hw_hex = req.get_string("hw");
+  std::vector<uint8_t> hw_bytes;
+  if (!hw_hex.empty()) {
+    if (!hex_decode(hw_hex, hw_bytes) || (hw_bytes.size() != 6 && hw_bytes.size() != 20)) {
+      return json_err(400, "invalid_hw");
+    }
+  } else {
+    std::lock_guard<std::mutex> lock(mu_);
+    hw_bytes = hw6_;
+  }
+
+  uint8_t h0 = dp.size() > 0 ? dp[0] : 0;
+  uint8_t h1 = dp.size() > 1 ? dp[1] : 0;
+  uint8_t h2 = dp.size() > 2 ? dp[2] : 0;
+  uint8_t h3 = dp.size() > 3 ? dp[3] : 0;
+  fprintf(stderr, "[idroidauthd] kbcrypt create req dp_len=%zu head=%02x%02x%02x%02x hw_len=%zu\n",
+          dp.size(), h0, h1, h2, h3, hw_bytes.size());
+
+  TransportSlot slot;
+  std::string backend;
+  try {
+    if (dp.size() == 88 && dp[0] == 0 && dp[1] == 0 && dp[2] == 0 && dp[3] == 3 &&
+        hw_bytes.size() == 6) {
+      slot.mac = std::make_unique<apple_auth::AppStoreMacTransport>(
+          apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()),
+          apple_auth::ByteView(dp.data(), dp.size()));
+      backend = "apple-auth-mac";
+    } else if (dp.size() == 88 && hw_bytes.size() == 20) {
+      slot.tf = std::make_unique<apple_auth::TestFlightTransport>(
+          apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()),
+          apple_auth::ByteView(dp.data(), dp.size()));
+      backend = "apple-auth-tf";
+    } else if (corefp_.has_kbcrypt()) {
+      uint64_t csid = 0;
+      std::string err;
+      if (!corefp_.kbcrypt_create(dp, csid, err)) {
+        return json_err(500, "kbcrypt_create_failed", err);
+      }
+      slot.use_corefp = true;
+      slot.corefp_sid = csid;
+      backend = "corefp";
+    } else {
+      return json_err(503, "kbcrypt_unavailable");
+    }
+  } catch (const std::exception& e) {
+    return json_err(500, "kbcrypt_create_failed", e.what());
+  }
+
+  uint64_t sid = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    int64_t now_ms = monotonic_ms();
+    sweep_kbc_slots_locked(now_ms);
+    if (kbc_slots_.size() >= kMaxKbcSlots) {
+      auto oldest = kbc_slots_.begin();
+      for (auto it = kbc_slots_.begin(); it != kbc_slots_.end(); ++it) {
+        if (it->second.last_used_ms < oldest->second.last_used_ms) oldest = it;
+      }
+      if (oldest != kbc_slots_.end()) {
+        if (oldest->second.use_corefp && oldest->second.corefp_sid != 0) {
+          (void)corefp_.kbcrypt_destroy(oldest->second.corefp_sid);
+        }
+        kbc_slots_.erase(oldest);
+      }
+    }
+    sid = next_kbc_slot_id_++;
+    if (next_kbc_slot_id_ == 0) next_kbc_slot_id_ = 1;
+    slot.last_used_ms = now_ms;
+    kbc_slots_.emplace(sid, std::move(slot));
+  }
+
+  fprintf(stderr, "[idroidauthd] kbcrypt create OK sid=%llu backend=%s\n",
+          static_cast<unsigned long long>(sid), backend.c_str());
+  return {200, "{\"ok\":true,\"backend\":\"" + backend +
+                   "\",\"session_id\":" + std::to_string(sid) + "}"};
+}
+
+ApiResponse AuthService::handle_kbcrypt_decrypt(uint64_t session_id, uint32_t block_size,
+                                                const std::string& body) {
+  if (session_id == 0) return json_err(400, "invalid_session_id");
+  std::vector<uint8_t> buf(reinterpret_cast<const uint8_t*>(body.data()),
+                           reinterpret_cast<const uint8_t*>(body.data()) + body.size());
+  bool use_corefp = false;
+  uint64_t corefp_sid = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    int64_t now_ms = monotonic_ms();
+    sweep_kbc_slots_locked(now_ms);
+    auto it = kbc_slots_.find(session_id);
+    if (it == kbc_slots_.end()) {
+      return json_err(404, "kbcrypt_decrypt_failed", "session_not_found");
+    }
+    it->second.last_used_ms = now_ms;
+    if (it->second.mac || it->second.tf) {
+      const uint32_t step = (block_size > 0 && block_size <= 32768u) ? block_size : 32768u;
+      try {
+        for (size_t off = 0; off < buf.size(); off += step) {
+          size_t chunk_len = std::min<size_t>(step, buf.size() - off);
+          std::span<uint8_t> chunk(buf.data() + off, chunk_len);
+          if (it->second.mac) {
+            it->second.mac->decrypt_chunk(chunk);
+          } else {
+            it->second.tf->decrypt_chunk(chunk);
+          }
+        }
+      } catch (const std::exception& e) {
+        return json_err(500, "kbcrypt_decrypt_failed", e.what());
+      }
+      std::string raw(reinterpret_cast<const char*>(buf.data()), buf.size());
+      return {200, std::move(raw), "application/octet-stream"};
+    }
+    use_corefp = it->second.use_corefp;
+    corefp_sid = it->second.corefp_sid;
+  }
+
+  if (!use_corefp || !corefp_.has_kbcrypt()) {
+    return json_err(503, "kbcrypt_unavailable");
+  }
+  std::string err;
+  if (!corefp_.kbcrypt_decrypt(corefp_sid, buf, block_size, err)) {
+    int st = (err == "session_not_found") ? 404 : 500;
+    return json_err(st, "kbcrypt_decrypt_failed", err);
+  }
+  std::string raw(reinterpret_cast<const char*>(buf.data()), buf.size());
+  return {200, std::move(raw), "application/octet-stream"};
+}
+
+ApiResponse AuthService::handle_kbcrypt_destroy(uint64_t session_id, const std::string& body) {
+  uint64_t sid = session_id;
+  if (sid == 0 && !body.empty()) {
+    JsonObject req;
+    if (parse_json_object(body, req)) {
+      int64_t v = 0;
+      if (req.get_int("session_id", &v) && v > 0) sid = static_cast<uint64_t>(v);
+    }
+  }
+  if (sid == 0) return json_err(400, "invalid_session_id");
+
+  bool had_corefp = false;
+  uint64_t corefp_sid = 0;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = kbc_slots_.find(sid);
+    if (it != kbc_slots_.end()) {
+      found = true;
+      had_corefp = it->second.use_corefp;
+      corefp_sid = it->second.corefp_sid;
+      kbc_slots_.erase(it);
+    }
+  }
+  if (had_corefp && corefp_sid != 0) {
+    (void)corefp_.kbcrypt_destroy(corefp_sid);
+  }
+  if (found) {
+    fprintf(stderr, "[idroidauthd] kbcrypt destroy OK sid=%llu\n",
+            static_cast<unsigned long long>(sid));
+  }
+  return {200, "{\"ok\":true}"};
 }
 
 ApiResponse AuthService::handle_request(const std::string& method,
@@ -862,14 +1075,46 @@ ApiResponse AuthService::handle_request(const std::string& method,
   if (path == "/health") return handle_health();
   if (path == "/v1/fairplay/status") return handle_fairplay_status();
 
+  if (path == "/v1/fairplay/kbcrypt/create") {
+    if (method != "POST") return json_err(405, "method_not_allowed");
+    return handle_kbcrypt_create(body);
+  }
+  if (path == "/v1/fairplay/kbcrypt/decrypt") {
+    if (method != "POST") return json_err(405, "method_not_allowed");
+    uint64_t sid = 0;
+    uint32_t block_size = 0;
+    if (q.count("session_id")) (void)parse_positive_dsid(q["session_id"], &sid);
+    if (q.count("block_size")) {
+      const std::string& bs = q["block_size"];
+      char* endp = nullptr;
+      errno = 0;
+      unsigned long v = strtoul(bs.c_str(), &endp, 10);
+      if (errno == 0 && endp && *endp == '\0' && v <= 0x1000000UL) {
+        block_size = static_cast<uint32_t>(v);
+      }
+    }
+    return handle_kbcrypt_decrypt(sid, block_size, body);
+  }
+  if (path == "/v1/fairplay/kbcrypt/destroy") {
+    if (method != "POST") return json_err(405, "method_not_allowed");
+    uint64_t sid = 0;
+    if (q.count("session_id")) (void)parse_positive_dsid(q["session_id"], &sid);
+    return handle_kbcrypt_destroy(sid, body);
+  }
+
   if (path == "/kbsync/import") {
     if (method != "POST") return json_err(405, "method_not_allowed");
     return handle_kbsync_import(body);
   }
   if (path == "/kbsync") {
     uint64_t dsid = 0;
+    uint32_t tx_type = 1;
     std::string hw_opt;
     if (q.count("dsid")) (void)parse_positive_dsid(q["dsid"], &dsid);
+    if (q.count("transaction_type")) {
+      uint32_t tv = 0;
+      if (parse_u32_nonzero(q["transaction_type"], &tv)) tx_type = tv;
+    }
     if (q.count("hw")) hw_opt = q["hw"];
     if (method == "POST" && !body.empty()) {
       JsonObject req;
@@ -878,10 +1123,14 @@ ApiResponse AuthService::handle_request(const std::string& method,
         if (dsid == 0 && (req.get_int("account_id", &v) || req.get_int("dsid", &v)) && v > 0) {
           dsid = static_cast<uint64_t>(v);
         }
+        int64_t tv = 0;
+        if (req.get_int("transaction_type", &tv) && tv >= 0 && tv <= 0xFFFFFFFFLL) {
+          tx_type = static_cast<uint32_t>(tv);
+        }
         if (hw_opt.empty()) hw_opt = req.get_string("hw");
       }
     }
-    return handle_kbsync(dsid, hw_opt);
+    return handle_kbsync(dsid, tx_type, hw_opt);
   }
 
   if (path == "/mescal") {

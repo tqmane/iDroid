@@ -1045,7 +1045,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x20000: {
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
-          // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
+          // sensitive and preserving, fast statfs, 2TB, hidden files, 64-bit ids.
+          // Omit VOL_CAP_FMT_DECMPFS_COMPRESSION (0x10000): reads do not decompress decmpfs
+          // and setxattr/fsetxattr refuse com.apple.decmpfs with ENOTSUP.
           // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
           // FileIDTree can lose track of the App cryptex's nested bundle paths.
           // Leave the firmlinked Mac system/data tree on path-based bookmarks.
@@ -1053,7 +1055,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
-                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x10000 | 0x20000 |
+                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);

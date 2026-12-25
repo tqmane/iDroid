@@ -117,8 +117,70 @@ int main() {
 
     auto h = svc.handle_request("GET", "/health", "");
     check(h.status == 200 && h.json.find("\"ok\":true") != std::string::npos &&
-              h.json.find("\"corefp\":false") != std::string::npos,
+              h.json.find("\"corefp\":false") != std::string::npos &&
+              h.json.find("\"corefp_keybag\":false") != std::string::npos &&
+              h.json.find("\"corefp_kbcrypt\":false") != std::string::npos &&
+              h.json.find("\"transport_kbcrypt\":true") != std::string::npos,
           "GET /health");
+
+    auto fpst = svc.handle_request("GET", "/v1/fairplay/status", "");
+    check(fpst.status == 200 && fpst.json.find("\"corefp_kbcrypt\":false") != std::string::npos &&
+              fpst.json.find("\"transport_kbcrypt\":true") != std::string::npos,
+          "GET /v1/fairplay/status");
+
+    auto kbc_c = svc.handle_request("POST", "/v1/fairplay/kbcrypt/create", R"({"dp_info":"AQID"})");
+    check(kbc_c.status == 503, "POST /v1/fairplay/kbcrypt/create non-v3 without CoreFP -> 503");
+
+    auto kbc_d = svc.handle_request("POST", "/v1/fairplay/kbcrypt/decrypt?session_id=1&block_size=32768", "abcd");
+    check(kbc_d.status == 404, "POST /v1/fairplay/kbcrypt/decrypt missing session -> 404");
+
+    auto kbc_x = svc.handle_request("POST", "/v1/fairplay/kbcrypt/destroy?session_id=1", "");
+    check(kbc_x.status == 200, "POST /v1/fairplay/kbcrypt/destroy -> 200");
+
+    // 8. Pure-MIT AppStoreMacTransport (dpInfo v3 88B + hw 6B) create -> decrypt -> destroy.
+    std::vector<uint8_t> dp88(88, 0xA5);
+    dp88[0] = 0x00;
+    dp88[1] = 0x00;
+    dp88[2] = 0x00;
+    dp88[3] = 0x03;
+    std::string create_body = std::string(R"({"hw":"FE67B9E3FED6","dp_info":")") +
+                              base64_encode(dp88) + R"("})";
+    auto mac_c = svc.handle_request("POST", "/v1/fairplay/kbcrypt/create", create_body);
+    JsonObject mac_c_jo;
+    int64_t mac_sid = 0;
+    check(mac_c.status == 200 && parse_json_object(mac_c.json, mac_c_jo) &&
+              mac_c_jo.get_bool("ok", false) &&
+              mac_c_jo.get_string("backend") == "apple-auth-mac" &&
+              mac_c_jo.get_int("session_id", &mac_sid) && mac_sid > 0,
+          "POST /v1/fairplay/kbcrypt/create apple-auth-mac");
+
+    std::string blk(32768, '\x5A');
+    auto mac_d = svc.handle_request(
+        "POST",
+        "/v1/fairplay/kbcrypt/decrypt?session_id=" + std::to_string(mac_sid) + "&block_size=32768",
+        blk);
+    check(mac_d.status == 200 && mac_d.content_type == "application/octet-stream" &&
+              mac_d.json.size() == 32768 && mac_d.json != blk,
+          "POST /v1/fairplay/kbcrypt/decrypt 32768B apple-auth-mac");
+
+    std::string tail_blk(1024, '\x3C');
+    auto mac_dt = svc.handle_request(
+        "POST",
+        "/v1/fairplay/kbcrypt/decrypt?session_id=" + std::to_string(mac_sid) + "&block_size=0",
+        tail_blk);
+    check(mac_dt.status == 200 && mac_dt.content_type == "application/octet-stream" &&
+              mac_dt.json.size() == 1024 && mac_dt.json != tail_blk,
+          "POST /v1/fairplay/kbcrypt/decrypt tail apple-auth-mac");
+
+    auto mac_x = svc.handle_request(
+        "POST", "/v1/fairplay/kbcrypt/destroy?session_id=" + std::to_string(mac_sid), "");
+    check(mac_x.status == 200, "POST /v1/fairplay/kbcrypt/destroy apple-auth-mac");
+
+    auto mac_after = svc.handle_request(
+        "POST",
+        "/v1/fairplay/kbcrypt/decrypt?session_id=" + std::to_string(mac_sid) + "&block_size=32768",
+        blk);
+    check(mac_after.status == 404, "POST /v1/fairplay/kbcrypt/decrypt after destroy -> 404");
 
     auto st = svc.handle_request("GET", "/store", "");
     check(st.status == 404, "GET /store unprovisioned -> 404");

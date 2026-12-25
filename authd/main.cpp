@@ -25,7 +25,7 @@ volatile sig_atomic_t g_stop = 0;
 std::atomic<int> g_active_workers{0};
 constexpr int kMaxWorkers = 16;
 constexpr size_t kMaxHeaders = 8192;
-constexpr size_t kMaxBody = 1024 * 1024;
+constexpr size_t kMaxBody = 8 * 1024 * 1024;
 
 void on_signal(int) { g_stop = 1; }
 
@@ -53,16 +53,21 @@ bool send_all(int fd, const char* buf, size_t len) {
   return true;
 }
 
-void send_json(int fd, int status, const std::string& body) {
-  char head[256];
+void send_response(int fd, int status, const std::string& content_type, const std::string& body) {
+  const char* ct = content_type.empty() ? "application/json" : content_type.c_str();
+  char head[320];
   int hlen = snprintf(head, sizeof head,
                       "HTTP/1.1 %d %s\r\n"
-                      "Content-Type: application/json\r\n"
+                      "Content-Type: %s\r\n"
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",
-                      status, http_reason(status), body.size());
+                      status, http_reason(status), ct, body.size());
   if (hlen > 0) (void)send_all(fd, head, static_cast<size_t>(hlen));
   if (!body.empty()) (void)send_all(fd, body.data(), body.size());
+}
+
+void send_json(int fd, int status, const std::string& body) {
+  send_response(fd, status, "application/json", body);
 }
 
 void handle_client(int cfd, AuthService* svc) {
@@ -135,19 +140,27 @@ void handle_client(int cfd, AuthService* svc) {
     }
   }
 
-  std::string body = raw.substr(hdr_end);
+  std::string body;
+  body.reserve(content_len);
+  body.assign(raw.data() + hdr_end, raw.size() - hdr_end);
+  char body_buf[16384];
   while (body.size() < content_len) {
     size_t want = content_len - body.size();
-    if (want > sizeof buf) want = sizeof buf;
-    ssize_t n = recv(cfd, buf, want, 0);
+    if (want > sizeof body_buf) want = sizeof body_buf;
+    ssize_t n = recv(cfd, body_buf, want, 0);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
-    body.append(buf, static_cast<size_t>(n));
+    body.append(body_buf, static_cast<size_t>(n));
+  }
+  if (body.size() < content_len) {
+    send_json(cfd, 400, "{\"ok\":false,\"error\":\"truncated_body\"}");
+    close(cfd);
+    return;
   }
   if (body.size() > content_len) body.resize(content_len);
 
   ApiResponse resp = svc->handle_request(method, target, body);
-  send_json(cfd, resp.status, resp.json);
+  send_response(cfd, resp.status, resp.content_type, resp.json);
   close(cfd);
 }
 

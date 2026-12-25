@@ -2725,6 +2725,126 @@ static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
   return httpRequestPlain(@"POST", url, body, @"application/octet-stream", statusOut);
 }
 
+// Strict Content-Length binary HTTP POST helper for loopback KBCrypt chunk decryption
+// (handles multi-megabyte payloads without header/body truncation).
+static NSData *httpPostBinary(NSURL *url, const uint8_t *bytes, size_t len, NSInteger *statusOut) {
+  if (statusOut) *statusOut = 0;
+  NSString *host = url.host;
+  if (!host.length) return nil;
+  NSInteger port = url.port ? url.port.integerValue : 80;
+  NSString *path = url.path.length ? url.path : @"/";
+  if (url.query.length) path = [path stringByAppendingFormat:@"?%@", url.query];
+
+  int fd = -1;
+  struct sockaddr_in sin4 = {};
+  sin4.sin_family = AF_INET;
+  sin4.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host.UTF8String, &sin4.sin_addr) == 1) {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+      struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      if (connect(fd, (struct sockaddr *)&sin4, sizeof sin4) != 0) {
+        close(fd);
+        fd = -1;
+      }
+    }
+  }
+  if (fd < 0) return nil;
+
+  NSString *reqHdr = [NSString stringWithFormat:
+                                   @"POST %@ HTTP/1.1\r\n"
+                                    "Host: %@:%ld\r\n"
+                                    "Content-Type: application/octet-stream\r\n"
+                                    "Content-Length: %zu\r\n"
+                                    "Connection: close\r\n\r\n",
+                                   path, host, (long)port, len];
+  NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
+  BOOL (^writeAll)(const uint8_t *, size_t) = ^BOOL(const uint8_t *p, size_t n) {
+    while (n > 0) {
+      ssize_t w = write(fd, p, n);
+      if (w <= 0) {
+        if (w < 0 && errno == EINTR) continue;
+        return NO;
+      }
+      p += w;
+      n -= (size_t)w;
+    }
+    return YES;
+  };
+  if (!writeAll(hdrData.bytes, hdrData.length) ||
+      (len > 0 && bytes != NULL && !writeAll(bytes, len))) {
+    close(fd);
+    return nil;
+  }
+
+  NSMutableData *hdrBuf = [NSMutableData dataWithCapacity:512];
+  NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+  NSRange sepRange = NSMakeRange(NSNotFound, 0);
+  uint8_t tmp[16384];
+  while (sepRange.location == NSNotFound && hdrBuf.length < 8192) {
+    ssize_t r = read(fd, tmp, sizeof tmp);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    [hdrBuf appendBytes:tmp length:(NSUInteger)r];
+    sepRange = [hdrBuf rangeOfData:sep options:0 range:NSMakeRange(0, hdrBuf.length)];
+  }
+  if (sepRange.location == NSNotFound) {
+    close(fd);
+    return nil;
+  }
+
+  NSString *head = [[NSString alloc] initWithBytes:hdrBuf.bytes
+                                            length:sepRange.location
+                                          encoding:NSUTF8StringEncoding];
+  NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
+  NSArray<NSString *> *parts = [lines.firstObject componentsSeparatedByString:@" "];
+  if (parts.count >= 2 && statusOut) *statusOut = parts[1].integerValue;
+
+  BOOL hasContentLen = NO;
+  NSUInteger contentLen = 0;
+  for (NSUInteger i = 1; i < lines.count; ++i) {
+    NSRange col = [lines[i] rangeOfString:@":"];
+    if (col.location == NSNotFound) continue;
+    NSString *k = [[lines[i] substringToIndex:col.location]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].lowercaseString;
+    if ([k isEqualToString:@"content-length"]) {
+      NSString *v = [[lines[i] substringFromIndex:col.location + 1]
+          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+      long long cl = [v longLongValue];
+      if (cl >= 0 && cl <= 8 * 1024 * 1024) {
+        hasContentLen = YES;
+        contentLen = (NSUInteger)cl;
+      }
+      break;
+    }
+  }
+
+  NSUInteger bodyStart = sepRange.location + 4;
+  NSUInteger initialLen = hdrBuf.length - bodyStart;
+  NSMutableData *body = [NSMutableData dataWithCapacity:(hasContentLen ? contentLen : initialLen)];
+  if (initialLen > 0) {
+    [body appendBytes:((const uint8_t *)hdrBuf.bytes) + bodyStart length:initialLen];
+  }
+  const NSUInteger kMaxResp = 8 * 1024 * 1024;
+  while (body.length < kMaxResp) {
+    if (hasContentLen && body.length >= contentLen) break;
+    size_t want = sizeof tmp;
+    if (hasContentLen && (contentLen - body.length) < want) want = contentLen - body.length;
+    ssize_t r = read(fd, tmp, want);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    [body appendBytes:tmp length:(NSUInteger)r];
+  }
+  close(fd);
+  if (hasContentLen) {
+    if (body.length < contentLen) return nil;
+    if (body.length > contentLen) body.length = contentLen;
+  }
+  return body;
+}
+
 static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
   void (^wrapped)(NSData *, NSError *) = ^(NSData *sig, NSError *err) {
     alog(@"AAAbsintheSigner signatureForData: inLen=%lu sigLen=%lu err=%@",
@@ -4259,6 +4379,76 @@ static NSData *requestRemoteKbsync(id accountID, NSUInteger txType) {
   return nil;
 }
 
+static NSString *resolveAuthdBaseURL(void) {
+  NSString *kb = resolveKbsyncURL();
+  if ([kb hasSuffix:@"/kbsync"]) {
+    NSString *base = [kb substringToIndex:kb.length - 7];
+    if (isLocalAuthdURL(base)) return base;
+  }
+  if (isLocalAuthdURL(gServerURL)) return gServerURL;
+  return nil;
+}
+
+static NSLock *gAuthdCapsLock = nil;
+static BOOL gAuthdCapsChecked = NO;
+static NSTimeInterval gAuthdCapsAt = 0;
+static BOOL gAuthdHasCoreFpKeybag = NO;
+static BOOL gAuthdHasKbcrypt = NO;
+
+static void refreshAuthdCoreFpCaps(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ gAuthdCapsLock = [[NSLock alloc] init]; });
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  [gAuthdCapsLock lock];
+  BOOL fresh = gAuthdCapsChecked &&
+               ((gAuthdHasKbcrypt && (now - gAuthdCapsAt) < 60.0) ||
+                (!gAuthdHasKbcrypt && (now - gAuthdCapsAt) < 5.0));
+  [gAuthdCapsLock unlock];
+  if (fresh) return;
+
+  NSString *base = resolveAuthdBaseURL();
+  BOOL kb = NO;
+  BOOL tkbc = NO;
+  BOOL ckbc = NO;
+  if (base.length > 0) {
+    NSURL *u = [NSURL URLWithString:[base stringByAppendingString:@"/v1/fairplay/status"]];
+    NSInteger sc = 0;
+    NSData *resp = u ? httpRequestPlain(@"GET", u, nil, nil, &sc) : nil;
+    if (sc == 200 && resp.length > 0) {
+      id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+      if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)obj;
+        kb = [d[@"corefp_keybag"] boolValue];
+        tkbc = [d[@"transport_kbcrypt"] boolValue];
+        ckbc = [d[@"corefp_kbcrypt"] boolValue];
+      }
+    }
+  }
+  BOOL kbc = (tkbc || ckbc);
+  [gAuthdCapsLock lock];
+  BOOL changed = (!gAuthdCapsChecked || gAuthdHasCoreFpKeybag != kb || gAuthdHasKbcrypt != kbc);
+  gAuthdHasCoreFpKeybag = kb;
+  gAuthdHasKbcrypt = kbc;
+  gAuthdCapsChecked = YES;
+  gAuthdCapsAt = now;
+  [gAuthdCapsLock unlock];
+  if (changed) {
+    alog(@"authd caps: base=%@ transportKbcrypt=%d corefpKeybag=%d corefpKbcrypt=%d",
+         base ?: @"(none)", (int)tkbc, (int)kb, (int)ckbc);
+  }
+}
+
+__attribute__((unused))
+static BOOL authdHasCoreFpKeybag(void) {
+  refreshAuthdCoreFpCaps();
+  return gAuthdHasCoreFpKeybag;
+}
+
+static BOOL authdHasKbcrypt(void) {
+  refreshAuthdCoreFpCaps();
+  return gAuthdHasKbcrypt;
+}
+
 static BOOL requestRemoteKbsyncImport(NSData *data) {
   NSString *base = resolveKbsyncURL();
   if (!base.length || !data.length) return NO;
@@ -4270,7 +4460,7 @@ static BOOL requestRemoteKbsyncImport(NSData *data) {
   NSInteger sc = 0;
   NSData *resp = nil;
   if ([[endpoint.scheme lowercaseString] isEqualToString:@"http"]) {
-    resp = httpPostPlain(endpoint, jsonData, &sc);
+    resp = httpRequestPlain(@"POST", endpoint, jsonData, @"application/json", &sc);
   } else {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:endpoint];
     r.HTTPMethod = @"POST";
@@ -4279,8 +4469,21 @@ static BOOL requestRemoteKbsyncImport(NSData *data) {
     r.timeoutInterval = 10.0;
     resp = syncHTTPRequest(r, &sc, nil);
   }
-  BOOL ok = (resp.length > 0 && sc >= 200 && sc < 300);
-  alog(@"AMSKeybag remote import len=%lu sc=%ld ok=%d", (unsigned long)data.length, (long)sc, (int)ok);
+  BOOL ok = NO;
+  NSString *backend = @"?";
+  NSString *errMsg = nil;
+  if (resp.length > 0) {
+    id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *d = (NSDictionary *)obj;
+      ok = (sc >= 200 && sc < 300 && [d[@"ok"] boolValue]);
+      if ([d[@"backend"] isKindOfClass:[NSString class]]) backend = d[@"backend"];
+      if ([d[@"message"] isKindOfClass:[NSString class]]) errMsg = d[@"message"];
+      else if ([d[@"error"] isKindOfClass:[NSString class]]) errMsg = d[@"error"];
+    }
+  }
+  alog(@"AMSKeybag remote import len=%lu sc=%ld ok=%d backend=%@ err=%@",
+       (unsigned long)data.length, (long)sc, (int)ok, backend, errMsg ?: @"-");
   return ok;
 }
 
@@ -4302,6 +4505,26 @@ static NSData *invokeKeybagSyncWithLock(IMP origImp, id self, SEL _cmd, id accou
            label, (unsigned long)txType, (unsigned long)orig.length);
       if (error) *error = nil;
       return orig;
+    }
+    SEL resetSel = NSSelectorFromString(@"resetContext");
+    if ([self respondsToSelector:resetSel]) {
+      NSData *retry = nil;
+      NSError *retryErr = nil;
+      [gFairPlayLock lock];
+      @try {
+        ((void (*)(id, SEL))objc_msgSend)(self, resetSel);
+        retry = ((NSData *(*)(id, SEL, id, NSUInteger, NSError **))origImp)(
+            self, _cmd, accountID, txType, &retryErr);
+      } @finally {
+        [gFairPlayLock unlock];
+      }
+      if (retry.length > 0) {
+        alog(@"AMSKeybag local CoreFP %s OK (after resetContext) tx=%lu len=%lu",
+             label, (unsigned long)txType, (unsigned long)retry.length);
+        if (error) *error = nil;
+        return retry;
+      }
+      if (retryErr) localErr = retryErr;
     }
     alog(@"AMSKeybag local CoreFP %s fail tx=%lu err=%@ -> authd fallback",
          label, (unsigned long)txType, formatErrChain(localErr));
@@ -4612,6 +4835,677 @@ static BOOL hooked_miCopyItemNoClone(id self, SEL _cmd, NSURL *src, NSURL *dst, 
   return NO;
 }
 #endif
+
+// --- appstoreagent DecryptDataConsumer -> authd KBCrypt bridge ---
+
+static void destroyRemoteKbcSession(uint64_t sid) {
+  if (sid == 0) return;
+  NSString *base = resolveAuthdBaseURL();
+  if (!base.length) return;
+  NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/fairplay/kbcrypt/destroy?session_id=%llu",
+                                                             base, (unsigned long long)sid]];
+  if (!u) return;
+  NSInteger sc = 0;
+  (void)httpRequestPlain(@"POST", u, [NSData data], @"application/json", &sc);
+}
+
+@interface IDroidKbcState : NSObject
+@property(nonatomic, copy) NSData *dpInfo;
+@property(nonatomic, assign) uint64_t sessionId;
+@property(nonatomic, strong) NSMutableData *pending;
+@property(nonatomic, strong) dispatch_queue_t fallbackQueue;
+@property(nonatomic, assign) uint64_t totalBytesDecrypted;
+@property(nonatomic, assign) uint64_t chunkCalls;
+@end
+
+@implementation IDroidKbcState
+- (instancetype)initWithDpInfo:(NSData *)dpInfo {
+  self = [super init];
+  if (self) {
+    _dpInfo = [dpInfo copy];
+    _pending = [NSMutableData dataWithCapacity:65536];
+    _fallbackQueue = dispatch_queue_create("dev.idroid.kbc", DISPATCH_QUEUE_SERIAL);
+  }
+  return self;
+}
+- (void)resetSession {
+  uint64_t sid = _sessionId;
+  _sessionId = 0;
+  _pending.length = 0;
+  if (sid != 0) destroyRemoteKbcSession(sid);
+}
+- (void)dealloc {
+  uint64_t sid = _sessionId;
+  _sessionId = 0;
+  if (sid != 0) destroyRemoteKbcSession(sid);
+}
+@end
+
+static const void *const kIDroidKbcStateKey = &kIDroidKbcStateKey;
+static NSString *const kTlsDpInfoKey = @"dev.idroid.last_dp_info";
+static NSLock *gDpInfoLock = nil;
+static NSData *gRecentDpInfo = nil;
+static NSTimeInterval gRecentDpInfoAt = 0;
+static BOOL gHookedDecryptConsumer = NO;
+
+static IMP gOrigDDCAllocWithZone = NULL;
+static IMP gOrigDDCAlloc = NULL;
+static IMP gOrigDDCConsume = NULL;
+static IMP gOrigDDCConsumeWait = NULL;
+static IMP gOrigDDCFinish = NULL;
+static IMP gOrigDDCReset = NULL;
+static IMP gOrigDDCTruncate = NULL;
+
+static NSMutableDictionary<NSString *, NSValue *> *gOrigValForPropMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDpInfoGetterMap = nil;
+
+static void recordCapturedDpInfo(NSData *d, const char *src) {
+  if (![d isKindOfClass:[NSData class]] || d.length == 0) return;
+  NSData *copy = [d copy];
+  [NSThread currentThread].threadDictionary[kTlsDpInfoKey] = copy;
+  if (!gDpInfoLock) gDpInfoLock = [[NSLock alloc] init];
+  [gDpInfoLock lock];
+  gRecentDpInfo = copy;
+  gRecentDpInfoAt = [NSDate timeIntervalSinceReferenceDate];
+  [gDpInfoLock unlock];
+  alog(@"captured dpInfo len=%lu src=%s", (unsigned long)copy.length, src ?: "?");
+}
+
+static NSData *takeCapturedDpInfo(void) {
+  NSData *tls = [NSThread currentThread].threadDictionary[kTlsDpInfoKey];
+  if ([tls isKindOfClass:[NSData class]] && tls.length > 0) {
+    return [tls copy];
+  }
+  if (!gDpInfoLock) return nil;
+  NSData *recent = nil;
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  [gDpInfoLock lock];
+  if (gRecentDpInfo.length > 0 && (now - gRecentDpInfoAt) < 15.0) {
+    recent = [gRecentDpInfo copy];
+  }
+  [gDpInfoLock unlock];
+  return recent;
+}
+
+static id hooked_valueForPropertyCapture(id self, SEL _cmd, id prop) {
+  IMP orig = NULL;
+  Class cls = object_getClass(self);
+  while (cls && !orig) {
+    NSValue *v = gOrigValForPropMap[[NSString stringWithUTF8String:class_getName(cls)]];
+    if (v) orig = (IMP)[v pointerValue];
+    cls = class_getSuperclass(cls);
+  }
+  id ret = orig ? ((id (*)(id, SEL, id))orig)(self, _cmd, prop) : nil;
+  if ([prop isKindOfClass:[NSString class]] && [ret isKindOfClass:[NSData class]]) {
+    NSString *ps = (NSString *)prop;
+    if ([ps isEqualToString:@"dp_info"] || [ps isEqualToString:@"dpInfo"]) {
+      recordCapturedDpInfo((NSData *)ret, ps.UTF8String);
+    }
+  }
+  return ret;
+}
+
+static id hooked_dpInfoGetterCapture(id self, SEL _cmd) {
+  IMP orig = NULL;
+  Class cls = object_getClass(self);
+  while (cls && !orig) {
+    NSValue *v = gOrigDpInfoGetterMap[[NSString stringWithUTF8String:class_getName(cls)]];
+    if (v) orig = (IMP)[v pointerValue];
+    cls = class_getSuperclass(cls);
+  }
+  id ret = orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
+  if ([ret isKindOfClass:[NSData class]] && ((NSData *)ret).length > 0) {
+    recordCapturedDpInfo((NSData *)ret, class_getName(object_getClass(self)));
+  }
+  return ret;
+}
+
+static void attachKbcStateIfNeeded(id obj) {
+  if (!obj) return;
+  IDroidKbcState *st = objc_getAssociatedObject(obj, kIDroidKbcStateKey);
+  if (st) return;
+  NSData *dp = takeCapturedDpInfo();
+  st = [[IDroidKbcState alloc] initWithDpInfo:dp];
+  objc_setAssociatedObject(obj, kIDroidKbcStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  alog(@"DecryptDataConsumer allocated: attached dpInfo len=%lu", (unsigned long)dp.length);
+}
+
+static id hooked_ddcAllocWithZone(id self, SEL _cmd, struct _NSZone *zone) {
+  id obj = gOrigDDCAllocWithZone
+               ? ((id (*)(id, SEL, struct _NSZone *))gOrigDDCAllocWithZone)(self, _cmd, zone)
+               : class_createInstance((Class)self, 0);
+  attachKbcStateIfNeeded(obj);
+  return obj;
+}
+
+static id hooked_ddcAlloc(id self, SEL _cmd) {
+  id obj = gOrigDDCAlloc
+               ? ((id (*)(id, SEL))gOrigDDCAlloc)(self, _cmd)
+               : class_createInstance((Class)self, 0);
+  attachKbcStateIfNeeded(obj);
+  return obj;
+}
+
+static id ddcGetIvarObj(id obj, const char *ivarName) {
+  if (!obj || !ivarName) return nil;
+  Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+  if (!iv) return nil;
+  return object_getIvar(obj, iv);
+}
+
+static NSError *makeKbcError(NSInteger code, NSString *desc) {
+  return [NSError errorWithDomain:@"ASDErrorDomain"
+                             code:code
+                         userInfo:@{NSDebugDescriptionErrorKey : desc ?: @"KBCrypt error"}];
+}
+
+static BOOL ensureRemoteKbcSession(IDroidKbcState *st, NSError **errOut) {
+  if (st.sessionId != 0) return YES;
+  if (!st.dpInfo.length) {
+    NSData *late = takeCapturedDpInfo();
+    if (late.length > 0) st.dpInfo = late;
+  }
+  if (!st.dpInfo.length) {
+    if (errOut) *errOut = makeKbcError(711, @"Missing dpInfo for authd KBCrypt");
+    return NO;
+  }
+  NSString *base = resolveAuthdBaseURL();
+  if (!base.length) {
+    if (errOut) *errOut = makeKbcError(711, @"authd base URL unavailable");
+    return NO;
+  }
+  NSURL *u = [NSURL URLWithString:[base stringByAppendingString:@"/v1/fairplay/kbcrypt/create"]];
+  NSMutableDictionary *reqDict = [@{
+    @"dp_info" : [st.dpInfo base64EncodedStringWithOptions:0],
+  } mutableCopy];
+  NSString *hwHex = extractDeviceGUIDHex();
+  if (hwHex.length > 0) {
+    reqDict[@"hw"] = hwHex;
+  }
+  NSData *jsonBody = [NSJSONSerialization dataWithJSONObject:reqDict options:0 error:nil];
+  NSInteger sc = 0;
+  NSData *resp = u && jsonBody ? httpRequestPlain(@"POST", u, jsonBody, @"application/json", &sc) : nil;
+  if (sc == 200 && resp.length > 0) {
+    id obj = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *d = (NSDictionary *)obj;
+      NSNumber *sidNum = d[@"session_id"];
+      if ([sidNum isKindOfClass:[NSNumber class]] && sidNum.unsignedLongLongValue != 0) {
+        st.sessionId = sidNum.unsignedLongLongValue;
+        NSString *backend = [d[@"backend"] isKindOfClass:[NSString class]] ? d[@"backend"] : @"?";
+        alog(@"DecryptDataConsumer authd KBCrypt session created id=%llu backend=%@ dpInfoLen=%lu hwLen=%lu",
+             (unsigned long long)st.sessionId, backend, (unsigned long)st.dpInfo.length,
+             (unsigned long)hwHex.length);
+        return YES;
+      }
+    }
+  }
+  NSString *respStr = resp.length ? [[NSString alloc] initWithData:resp encoding:NSUTF8StringEncoding] : @"";
+  alog(@"DecryptDataConsumer authd KBCrypt create failed sc=%ld resp=%@", (long)sc, respStr ?: @"");
+  if (errOut) *errOut = makeKbcError(711, [NSString stringWithFormat:@"authd KBCrypt create failed sc=%ld %@",
+                                                                     (long)sc, respStr ?: @""]);
+  return NO;
+}
+
+static NSData *decryptRemoteKbcBytes(IDroidKbcState *st, const uint8_t *bytes, size_t len,
+                                     uint32_t blockSize, NSError **errOut) {
+  if (len == 0) return [NSData data];
+  if (!ensureRemoteKbcSession(st, errOut)) return nil;
+  NSString *base = resolveAuthdBaseURL();
+  if (!base.length) {
+    if (errOut) *errOut = makeKbcError(711, @"authd base URL unavailable");
+    return nil;
+  }
+  NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:
+                                                @"%@/v1/fairplay/kbcrypt/decrypt?session_id=%llu&block_size=%u",
+                                                base, (unsigned long long)st.sessionId, blockSize]];
+  if (!u) {
+    if (errOut) *errOut = makeKbcError(711, @"invalid kbcrypt decrypt URL");
+    return nil;
+  }
+
+  const size_t kMaxChunk = (blockSize > 0) ? (32u * (size_t)blockSize) : (2u * 1024u * 1024u);
+  NSMutableData *out = [NSMutableData dataWithCapacity:len];
+  size_t off = 0;
+  while (off < len) {
+    size_t piece = len - off;
+    if (piece > kMaxChunk) piece = kMaxChunk;
+    NSInteger sc = 0;
+    NSData *dec = httpPostBinary(u, bytes + off, piece, &sc);
+    if (sc != 200 || !dec || dec.length != piece) {
+      NSString *errTxt = (dec.length > 0 && dec.length < 512)
+                             ? [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding]
+                             : @"";
+      alog(@"DecryptDataConsumer authd KBCrypt decrypt failed sid=%llu off=%zu piece=%zu bs=%u sc=%ld got=%lu %@",
+           (unsigned long long)st.sessionId, off, piece, blockSize, (long)sc,
+           (unsigned long)dec.length, errTxt ?: @"");
+      if (errOut) {
+        *errOut = makeKbcError(711, [NSString stringWithFormat:@"authd KBCrypt decrypt failed sc=%ld %@",
+                                                               (long)sc, errTxt ?: @""]);
+      }
+      return nil;
+    }
+    [out appendData:dec];
+    off += piece;
+  }
+  st.totalBytesDecrypted += len;
+  st.chunkCalls += 1;
+  return out;
+}
+
+static void handleDDCConsume(id self, SEL _cmd, NSData *data,
+                             void (^completion)(NSError *, BOOL), IMP origImp) {
+  IDroidKbcState *st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
+  if (!st && authdHasKbcrypt()) {
+    attachKbcStateIfNeeded(self);
+    st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
+  }
+  if (!authdHasKbcrypt() || !st || (!st.dpInfo.length && !takeCapturedDpInfo().length)) {
+    alog(@"DecryptDataConsumer passthrough (kbcrypt=%d hasState=%d dpLen=%lu)",
+         (int)authdHasKbcrypt(), (int)(st != nil), (unsigned long)st.dpInfo.length);
+    if (origImp) {
+      ((void (*)(id, SEL, id, id))origImp)(self, _cmd, data, completion);
+    } else if (completion) {
+      completion(nil, NO);
+    }
+    return;
+  }
+
+  dispatch_queue_t q = ddcGetIvarObj(self, "_consumerQueue") ?: st.fallbackQueue;
+  NSData *inCopy = data;
+  void (^cb)(NSError *, BOOL) = [completion copy];
+  dispatch_async(q, ^{
+    id adapter = ddcGetIvarObj(self, "_streamAdapter");
+    if (!adapter) {
+      if (cb) cb(makeKbcError(701, @"No processor was set when consuming data"), NO);
+      return;
+    }
+    if (!inCopy.length) {
+      if (cb) cb(nil, NO);
+      return;
+    }
+    [st.pending appendData:inCopy];
+    const NSUInteger kBlock = 32768;
+    NSUInteger total = st.pending.length;
+    NSUInteger fullBytes = (total / kBlock) * kBlock;
+    if (fullBytes == 0) {
+      if (cb) cb(nil, NO);
+      return;
+    }
+    NSError *err = nil;
+    uint8_t inHead[16] = {0};
+    size_t inHeadLen = MIN(fullBytes, (NSUInteger)16);
+    memcpy(inHead, st.pending.bytes, inHeadLen);
+    BOOL isFirstChunk = (st.chunkCalls == 0);
+    NSData *decrypted = decryptRemoteKbcBytes(st, (const uint8_t *)st.pending.bytes, fullBytes,
+                                              (uint32_t)kBlock, &err);
+    if (!decrypted) {
+      if (cb) cb(err ?: makeKbcError(711, @"authd KBCrypt decrypt failed"), NO);
+      return;
+    }
+    if (isFirstChunk && decrypted.length >= 16) {
+      const uint8_t *dh = (const uint8_t *)decrypted.bytes;
+      alog(@"DecryptDataConsumer first chunk adapter=%@ len=%lu in=%02x%02x%02x%02x%02x%02x%02x%02x out=%02x%02x%02x%02x%02x%02x%02x%02x",
+           NSStringFromClass([adapter class]), (unsigned long)decrypted.length,
+           inHead[0], inHead[1], inHead[2], inHead[3], inHead[4], inHead[5], inHead[6], inHead[7],
+           dh[0], dh[1], dh[2], dh[3], dh[4], dh[5], dh[6], dh[7]);
+    }
+    NSUInteger rem = total - fullBytes;
+    if (rem > 0) {
+      memmove(st.pending.mutableBytes, ((const uint8_t *)st.pending.bytes) + fullBytes, rem);
+    }
+    st.pending.length = rem;
+
+    SEL consumeSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    if ([adapter respondsToSelector:consumeSel]) {
+      void (^wrappedCb)(NSError *, BOOL) = ^(NSError *cErr, BOOL hasSpace) {
+        if (cErr) {
+          alog(@"DecryptDataConsumer adapter consume err=%@ hasSpace=%d totalBytes=%llu",
+               formatErrChain(cErr), (int)hasSpace, (unsigned long long)st.totalBytesDecrypted);
+        }
+        if (cb) cb(cErr, hasSpace);
+      };
+      ((void (*)(id, SEL, id, id))objc_msgSend)(adapter, consumeSel, decrypted, wrappedCb);
+    } else if (cb) {
+      cb(makeKbcError(701, @"Stream adapter missing consumeData:withCompletionHandler:"), NO);
+    }
+  });
+}
+
+static void hooked_ddcConsume(id self, SEL _cmd, NSData *data, void (^completion)(NSError *, BOOL)) {
+  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsume);
+}
+
+static void hooked_ddcConsumeWait(id self, SEL _cmd, NSData *data, void (^completion)(NSError *, BOOL)) {
+  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsumeWait);
+}
+
+static void hooked_ddcFinish(id self, SEL _cmd, void (^completion)(NSError *)) {
+  IDroidKbcState *st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
+  if (!authdHasKbcrypt() || !st || (!st.dpInfo.length && st.sessionId == 0)) {
+    if (gOrigDDCFinish) {
+      ((void (*)(id, SEL, id))gOrigDDCFinish)(self, _cmd, completion);
+    } else if (completion) {
+      completion(nil);
+    }
+    return;
+  }
+
+  dispatch_queue_t q = ddcGetIvarObj(self, "_consumerQueue") ?: st.fallbackQueue;
+  void (^cb)(NSError *) = [completion copy];
+  dispatch_async(q, ^{
+    id adapter = ddcGetIvarObj(self, "_streamAdapter");
+    if (!adapter) {
+      if (cb) cb(makeKbcError(701, @"No processor was set when finishing"));
+      return;
+    }
+    SEL finishSel = NSSelectorFromString(@"finishWithCompletionHandler:");
+    SEL consumeSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    NSUInteger rem = st.pending.length;
+    if (rem > 0) {
+      NSError *err = nil;
+      NSData *tail = decryptRemoteKbcBytes(st, (const uint8_t *)st.pending.bytes, rem, 0, &err);
+      st.pending.length = 0;
+      if (!tail) {
+        [st resetSession];
+        if (cb) cb(err ?: makeKbcError(711, @"authd KBCrypt final decrypt failed"));
+        return;
+      }
+      alog(@"DecryptDataConsumer authd KBCrypt finish OK sid=%llu totalBytes=%llu chunks=%llu tail=%lu",
+           (unsigned long long)st.sessionId, (unsigned long long)st.totalBytesDecrypted,
+           (unsigned long long)st.chunkCalls, (unsigned long)rem);
+      [st resetSession];
+      void (^wrappedFinishCb)(NSError *) = ^(NSError *fErr) {
+        if (fErr) {
+          alog(@"DecryptDataConsumer adapter finish err=%@", formatErrChain(fErr));
+        }
+        if (cb) cb(fErr);
+      };
+      ((void (*)(id, SEL, id, id))objc_msgSend)(
+          adapter, consumeSel, tail, ^(NSError *cErr, BOOL ignored) {
+            (void)ignored;
+            if (cErr) {
+              alog(@"DecryptDataConsumer adapter tail consume err=%@", formatErrChain(cErr));
+              if (cb) cb(cErr);
+            } else {
+              ((void (*)(id, SEL, id))objc_msgSend)(adapter, finishSel, wrappedFinishCb);
+            }
+          });
+      return;
+    }
+    alog(@"DecryptDataConsumer authd KBCrypt finish OK (no tail) sid=%llu totalBytes=%llu chunks=%llu",
+         (unsigned long long)st.sessionId, (unsigned long long)st.totalBytesDecrypted,
+         (unsigned long long)st.chunkCalls);
+    [st resetSession];
+    void (^wrappedFinishCb)(NSError *) = ^(NSError *fErr) {
+      if (fErr) {
+        alog(@"DecryptDataConsumer adapter finish(no-tail) err=%@", formatErrChain(fErr));
+      }
+      if (cb) cb(fErr);
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(adapter, finishSel, wrappedFinishCb);
+  });
+}
+
+static void hooked_ddcReset(id self, SEL _cmd, void (^completion)(NSError *)) {
+  IDroidKbcState *st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
+  if (st) {
+    dispatch_queue_t q = ddcGetIvarObj(self, "_consumerQueue") ?: st.fallbackQueue;
+    dispatch_async(q, ^{ [st resetSession]; });
+  }
+  if (gOrigDDCReset) {
+    ((void (*)(id, SEL, id))gOrigDDCReset)(self, _cmd, completion);
+  } else if (completion) {
+    completion(nil);
+  }
+}
+
+static void hooked_ddcTruncate(id self, SEL _cmd, void (^completion)(NSError *)) {
+  IDroidKbcState *st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
+  if (st) {
+    dispatch_queue_t q = ddcGetIvarObj(self, "_consumerQueue") ?: st.fallbackQueue;
+    dispatch_async(q, ^{ [st resetSession]; });
+  }
+  if (gOrigDDCTruncate) {
+    ((void (*)(id, SEL, id))gOrigDDCTruncate)(self, _cmd, completion);
+  } else if (completion) {
+    completion(nil);
+  }
+}
+
+static void installDecryptDataConsumerHooksIfPresent(void) {
+  Class ddcCls = NSClassFromString(@"DecryptDataConsumer");
+  if (!ddcCls) return;
+  [gLock lock];
+  BOOL done = gHookedDecryptConsumer;
+  if (!done) gHookedDecryptConsumer = YES;
+  [gLock unlock];
+  if (done) return;
+
+  gDpInfoLock = [[NSLock alloc] init];
+  gOrigValForPropMap = [NSMutableDictionary dictionary];
+  gOrigDpInfoGetterMap = [NSMutableDictionary dictionary];
+
+  // Log all instance methods of DecryptDataConsumer once for verification.
+  unsigned int mcnt = 0;
+  Method *mlist = class_copyMethodList(ddcCls, &mcnt);
+  NSMutableArray<NSString *> *mnames = [NSMutableArray arrayWithCapacity:mcnt];
+  for (unsigned int i = 0; i < mcnt; ++i) {
+    [mnames addObject:[NSString stringWithFormat:@"%s(%s)",
+                                                 sel_getName(method_getName(mlist[i])),
+                                                 method_getTypeEncoding(mlist[i]) ?: "?"]];
+  }
+  free(mlist);
+  alog(@"DecryptDataConsumer methods (%u): %@", mcnt, [mnames componentsJoinedByString:@", "]);
+
+  // Hook valueForProperty: on SQLite entity classes to capture dp_info.
+  SEL vfpSel = NSSelectorFromString(@"valueForProperty:");
+  SEL dpSel = NSSelectorFromString(@"dpInfo");
+  for (NSString *cn in @[@"ASUSQLiteMemoryEntity", @"ASUSQLiteEntity", @"SQLiteMemoryEntity", @"SQLiteEntity", @"MemoryEntity"]) {
+    Class c = NSClassFromString(cn);
+    if (!c) continue;
+    Method m = class_getInstanceMethod(c, vfpSel);
+    if (m) {
+      IMP orig = method_setImplementation(m, (IMP)hooked_valueForPropertyCapture);
+      gOrigValForPropMap[cn] = [NSValue valueWithPointer:(void *)orig];
+      alog(@"hooked -[%@ valueForProperty:] for dp_info capture", cn);
+    }
+  }
+  // Also scan appstoreagent classes for direct valueForProperty: or dpInfo getters.
+  unsigned int ccnt = 0;
+  Class *clist = objc_copyClassList(&ccnt);
+  for (unsigned int i = 0; i < ccnt; ++i) {
+    Class c = clist[i];
+    const char *cname = class_getName(c);
+    if (!cname) continue;
+    // Only inspect classes defined in the main executable (avoid touching system frameworks).
+    const char *img = class_getImageName(c);
+    if (!img || !strstr(img, "appstoreagent")) continue;
+    unsigned int cmcnt = 0;
+    Method *cmlist = class_copyMethodList(c, &cmcnt);
+    for (unsigned int j = 0; j < cmcnt; ++j) {
+      SEL s = method_getName(cmlist[j]);
+      if (s == vfpSel) {
+        NSString *key = [NSString stringWithUTF8String:cname];
+        if (!gOrigValForPropMap[key]) {
+          IMP orig = method_setImplementation(cmlist[j], (IMP)hooked_valueForPropertyCapture);
+          gOrigValForPropMap[key] = [NSValue valueWithPointer:(void *)orig];
+          alog(@"hooked -[%s valueForProperty:] for dp_info capture", cname);
+        }
+      } else if (s == dpSel) {
+        NSString *key = [NSString stringWithUTF8String:cname];
+        if (!gOrigDpInfoGetterMap[key]) {
+          IMP orig = method_setImplementation(cmlist[j], (IMP)hooked_dpInfoGetterCapture);
+          gOrigDpInfoGetterMap[key] = [NSValue valueWithPointer:(void *)orig];
+          alog(@"hooked -[%s dpInfo] for dpInfo capture", cname);
+        }
+      }
+    }
+    free(cmlist);
+  }
+  free(clist);
+
+  // Hook +allocWithZone: and +alloc on DecryptDataConsumer metaclass so every new instance gets
+  // an IDroidKbcState holding the just-captured dpInfo.
+  Class meta = object_getClass((id)ddcCls);
+  if (meta) {
+    Method mawz = class_getInstanceMethod(meta, @selector(allocWithZone:));
+    if (mawz) {
+      gOrigDDCAllocWithZone = method_getImplementation(mawz);
+      if (!class_addMethod(meta, @selector(allocWithZone:), (IMP)hooked_ddcAllocWithZone,
+                           method_getTypeEncoding(mawz))) {
+        gOrigDDCAllocWithZone = method_setImplementation(mawz, (IMP)hooked_ddcAllocWithZone);
+      }
+    }
+    Method mall = class_getInstanceMethod(meta, @selector(alloc));
+    if (mall) {
+      gOrigDDCAlloc = method_getImplementation(mall);
+      if (!class_addMethod(meta, @selector(alloc), (IMP)hooked_ddcAlloc,
+                           method_getTypeEncoding(mall))) {
+        gOrigDDCAlloc = method_setImplementation(mall, (IMP)hooked_ddcAlloc);
+      }
+    }
+  }
+
+  Method mc1 = class_getInstanceMethod(ddcCls, NSSelectorFromString(@"consumeData:withCompletionHandler:"));
+  if (mc1) gOrigDDCConsume = method_setImplementation(mc1, (IMP)hooked_ddcConsume);
+  Method mc2 = class_getInstanceMethod(ddcCls, NSSelectorFromString(@"consumeData:andWaitWithCompletionHandler:"));
+  if (mc2) gOrigDDCConsumeWait = method_setImplementation(mc2, (IMP)hooked_ddcConsumeWait);
+  Method mfin = class_getInstanceMethod(ddcCls, NSSelectorFromString(@"finishWithCompletionHandler:"));
+  if (mfin) gOrigDDCFinish = method_setImplementation(mfin, (IMP)hooked_ddcFinish);
+  Method mrst = class_getInstanceMethod(ddcCls, NSSelectorFromString(@"resetWithCompletionHandler:"));
+  if (mrst) gOrigDDCReset = method_setImplementation(mrst, (IMP)hooked_ddcReset);
+  Method mtrn = class_getInstanceMethod(ddcCls, NSSelectorFromString(@"truncateWithCompletionHandler:"));
+  if (mtrn) gOrigDDCTruncate = method_setImplementation(mtrn, (IMP)hooked_ddcTruncate);
+
+  alog(@"hooked DecryptDataConsumer (consume=%d consumeWait=%d finish=%d reset=%d truncate=%d)",
+       (int)(mc1 != NULL), (int)(mc2 != NULL), (int)(mfin != NULL),
+       (int)(mrst != NULL), (int)(mtrn != NULL));
+}
+
+// --- Strip SZExtractorOptionsUseFilesystemCompression (AFSC) ---
+// ikernel does not support decmpfs/AFSC decompression and Linux caps xattr values at 64 KiB
+// (E2BIG on AAAFSCStream's com.apple.ResourceFork writes). AppStore daemons unconditionally
+// set SZExtractorOptionsUseFilesystemCompression = @YES; stripping it lets StreamingUnzipService
+// extract files cleanly via normal plain-file writes.
+
+typedef id (*idroid_ix_init5_fn)(__attribute__((ns_consumed)) id, SEL, id, uint64_t, id, uint64_t,
+                                 uint64_t);
+typedef id (*idroid_ix_init6_fn)(__attribute__((ns_consumed)) id, SEL, id, uint64_t, id, uint64_t,
+                                 uint64_t, id);
+typedef id (*idroid_sz_init_opts_err_fn)(__attribute__((ns_consumed)) id, SEL, id,
+                                         NSError *__autoreleasing *);
+
+static BOOL gHookedIXSZ = NO;
+static BOOL gHookedSZExtractor = NO;
+static IMP gOrigIXSeedSetSzOptions = NULL;
+static idroid_ix_init5_fn gOrigIXInit5 = NULL;
+static idroid_ix_init6_fn gOrigIXInit6 = NULL;
+static IMP gOrigSZSetUp = NULL;
+static idroid_sz_init_opts_err_fn gOrigSZInitOptsErr = NULL;
+
+static id stripFSCompressionOption(id opts, const char *src) {
+  if (![opts isKindOfClass:[NSDictionary class]]) return opts;
+  NSDictionary *dict = (NSDictionary *)opts;
+  id v = dict[@"SZExtractorOptionsUseFilesystemCompression"];
+  if (!v || ([v respondsToSelector:@selector(boolValue)] && ![v boolValue])) return opts;
+  NSMutableDictionary *m = [dict mutableCopy];
+  [m removeObjectForKey:@"SZExtractorOptionsUseFilesystemCompression"];
+  alog(@"stripped SZExtractorOptionsUseFilesystemCompression from %s (keys=%lu)",
+       src ?: "?", (unsigned long)m.count);
+  return [m copy];
+}
+
+static void hooked_ixSeedSetSzOptions(id self, SEL _cmd, id opts) {
+  id cleanOpts = stripFSCompressionOption(opts, "IXPromisedStreamingZipTransferSeed.setSzOptions:");
+  if (gOrigIXSeedSetSzOptions) {
+    ((void (*)(id, SEL, id))gOrigIXSeedSetSzOptions)(self, _cmd, cleanOpts);
+  }
+}
+
+__attribute__((ns_returns_retained))
+static id hooked_ixInit5(__attribute__((ns_consumed)) id self, SEL _cmd, id name,
+                         uint64_t client, id opts, uint64_t archiveSize, uint64_t diskSpace) {
+  id cleanOpts = stripFSCompressionOption(opts, "IXPromisedStreamingZipTransfer.init5");
+  return gOrigIXInit5
+             ? gOrigIXInit5(self, _cmd, name, client, cleanOpts, archiveSize, diskSpace)
+             : nil;
+}
+
+__attribute__((ns_returns_retained))
+static id hooked_ixInit6(__attribute__((ns_consumed)) id self, SEL _cmd, id name,
+                         uint64_t client, id opts, uint64_t archiveSize, uint64_t diskSpace,
+                         id location) {
+  id cleanOpts = stripFSCompressionOption(opts, "IXPromisedStreamingZipTransfer.init6");
+  return gOrigIXInit6
+             ? gOrigIXInit6(self, _cmd, name, client, cleanOpts, archiveSize, diskSpace, location)
+             : nil;
+}
+
+static BOOL hooked_szSetUp(id self, SEL _cmd, id path, id opts, NSError *__autoreleasing *error) {
+  id cleanOpts = stripFSCompressionOption(opts, "SZExtractor._setUpWithPath:options:error:");
+  return gOrigSZSetUp
+             ? ((BOOL (*)(id, SEL, id, id, NSError *__autoreleasing *))gOrigSZSetUp)(
+                   self, _cmd, path, cleanOpts, error)
+             : NO;
+}
+
+__attribute__((ns_returns_retained))
+static id hooked_szInitOptsErr(__attribute__((ns_consumed)) id self, SEL _cmd, id opts,
+                               NSError *__autoreleasing *error) {
+  id cleanOpts = stripFSCompressionOption(opts, "SZExtractor.initWithOptions:error:");
+  return gOrigSZInitOptsErr ? gOrigSZInitOptsErr(self, _cmd, cleanOpts, error) : nil;
+}
+
+static void installStreamingZipNoAFSCHooksIfPresent(void) {
+  Class ixCls = NSClassFromString(@"IXPromisedStreamingZipTransfer");
+  Class ixSeedCls = NSClassFromString(@"IXPromisedStreamingZipTransferSeed");
+  if (ixCls || ixSeedCls) {
+    [gLock lock];
+    BOOL done = gHookedIXSZ;
+    if (!done) gHookedIXSZ = YES;
+    [gLock unlock];
+    if (!done) {
+      Method ms = ixSeedCls
+                      ? class_getInstanceMethod(ixSeedCls, NSSelectorFromString(@"setSzOptions:"))
+                      : NULL;
+      if (ms) gOrigIXSeedSetSzOptions = method_setImplementation(ms, (IMP)hooked_ixSeedSetSzOptions);
+      Method m5 = ixCls ? class_getInstanceMethod(
+                              ixCls,
+                              NSSelectorFromString(
+                                  @"initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:"))
+                        : NULL;
+      if (m5) gOrigIXInit5 = (idroid_ix_init5_fn)method_setImplementation(m5, (IMP)hooked_ixInit5);
+      Method m6 = ixCls ? class_getInstanceMethod(
+                              ixCls,
+                              NSSelectorFromString(
+                                  @"initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:location:"))
+                        : NULL;
+      if (m6) gOrigIXInit6 = (idroid_ix_init6_fn)method_setImplementation(m6, (IMP)hooked_ixInit6);
+      alog(@"hooked IXPromisedStreamingZipTransfer AFSC strip (seed=%d init5=%d init6=%d)",
+           (int)(ms != NULL), (int)(m5 != NULL), (int)(m6 != NULL));
+    }
+  }
+
+  Class szCls = NSClassFromString(@"SZExtractor");
+  if (szCls) {
+    [gLock lock];
+    BOOL done = gHookedSZExtractor;
+    if (!done) gHookedSZExtractor = YES;
+    [gLock unlock];
+    if (!done) {
+      Method msu = class_getInstanceMethod(szCls, NSSelectorFromString(@"_setUpWithPath:options:error:"));
+      if (msu) gOrigSZSetUp = method_setImplementation(msu, (IMP)hooked_szSetUp);
+      Method mio = class_getInstanceMethod(szCls, NSSelectorFromString(@"initWithOptions:error:"));
+      if (mio) {
+        gOrigSZInitOptsErr =
+            (idroid_sz_init_opts_err_fn)method_setImplementation(mio, (IMP)hooked_szInitOptsErr);
+      }
+      alog(@"hooked SZExtractor AFSC strip (setup=%d initOptsErr=%d)",
+           (int)(msu != NULL), (int)(mio != NULL));
+    }
+  }
+}
 
 static void installAMSHooksIfPresent(void) {
   Class akDev = NSClassFromString(@"AKDevice");
@@ -4926,6 +5820,8 @@ static void installAMSHooksIfPresent(void) {
            (int)(gOrigAMSRespDecode != NULL), (int)(gOrigAMSAuthSanitizeErr != NULL));
     }
   }
+  installDecryptDataConsumerHooksIfPresent();
+  installStreamingZipNoAFSCHooksIfPresent();
 }
 
 __attribute__((constructor))
