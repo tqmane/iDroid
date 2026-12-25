@@ -960,7 +960,7 @@ func macLaunchdPruneStamp(root string) string {
 	return macLaunchdPruneVersion
 }
 
-const simLaunchdPruneVersion = "sim-2\n"
+const simLaunchdPruneVersion = "sim-3\n"
 
 // Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
 // launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
@@ -981,39 +981,77 @@ func isSimCoreLabel(label string) bool {
 	return launchdCoreKeepLabels[label] || launchdEagerLabels[label] || simExtraCoreLabels[label]
 }
 
-// Crash-looping, Watch companion, and telemetry daemons deleted from CoreSimulator runtimes.
-// Daemons whose clients look up their MachServices during boot (such as biomed, siriactionsd,
-// generativeexperiencesd, mediaanalysisd*, photoanalysisd, sirittsd, and triald) stay in the
-// cache as on-demand jobs with auto-start keys stripped instead of being removed.
+// Crash-looping, Watch companion, Apple Intelligence / Siri speech / model catalog,
+// Fitness / Sleep, and ad / telemetry daemons deleted from CoreSimulator runtimes.
+// Daemons whose clients look up core MachServices during boot (such as biomed, siriactionsd,
+// mediaanalysisd*, photoanalysisd, corespotlightservice, cloudd, passd, and amsaccountsd)
+// stay in the cache as on-demand jobs with auto-start keys stripped instead of being removed.
 var simDisabledDaemons = map[string]bool{
-	"com.apple.fileindexerd":                true,
-	"com.apple.gamed":                       true,
-	"com.apple.spotlightknowledged":         true,
-	"com.apple.spotlightknowledged.updater": true,
-	"com.apple.mlhostd":                     true,
-	"com.apple.wcd":                         true,
-	"com.apple.replicatord":                 true,
-	"com.apple.pairedsyncd":                 true,
-	"com.apple.bulletindistributord":        true,
-	"com.apple.nanoprefsyncd.2":             true,
-	"com.apple.brook.brookcompaniond":       true,
-	"com.apple.companionappd":               true,
-	"com.apple.addressbooksyncd":            true,
-	"com.apple.appconduitd":                 true,
-	"com.apple.eventkitsyncd":               true,
-	"com.apple.NPKCompanionAgent":           true,
-	"com.apple.analyticsd":                  true,
-	"com.apple.privacyaccountingd":          true,
-	"com.apple.batteryintelligenced":        true,
-	"com.apple.powerexperienced":            true,
-	"com.apple.symptomsd":                   true,
-	"com.apple.symptomsd-diag":              true,
-	"com.apple.symptomsd-darwin":            true,
-	"com.apple.symptomsd.distributed":       true,
-	"com.apple.symptomsd.helper":            true,
-	"com.apple.aps.tcpdump.en0":             true,
-	"com.apple.aps.tcpdump.pdp_ip0":         true,
-	"com.apple.locate":                      true,
+	"com.apple.fileindexerd":                  true,
+	"com.apple.gamed":                         true,
+	"com.apple.spotlightknowledged":           true,
+	"com.apple.spotlightknowledged.updater":   true,
+	"com.apple.mlhostd":                       true,
+	"com.apple.wcd":                           true,
+	"com.apple.replicatord":                   true,
+	"com.apple.pairedsyncd":                   true,
+	"com.apple.bulletindistributord":          true,
+	"com.apple.nanoprefsyncd.2":               true,
+	"com.apple.brook.brookcompaniond":         true,
+	"com.apple.companionappd":                 true,
+	"com.apple.addressbooksyncd":              true,
+	"com.apple.appconduitd":                   true,
+	"com.apple.eventkitsyncd":                 true,
+	"com.apple.NPKCompanionAgent":             true,
+	"com.apple.analyticsd":                    true,
+	"com.apple.privacyaccountingd":            true,
+	"com.apple.batteryintelligenced":          true,
+	"com.apple.powerexperienced":              true,
+	"com.apple.symptomsd":                     true,
+	"com.apple.symptomsd-diag":                true,
+	"com.apple.symptomsd-darwin":              true,
+	"com.apple.symptomsd.distributed":         true,
+	"com.apple.symptomsd.helper":              true,
+	"com.apple.aps.tcpdump.en0":               true,
+	"com.apple.aps.tcpdump.pdp_ip0":           true,
+	"com.apple.locate":                        true,
+	"com.apple.nanoregistryd":                 true,
+	"com.apple.nanoregistrylaunchd":           true,
+	"com.apple.nanobackupd":                   true,
+	"com.apple.nanotimekitcompaniond":         true,
+	"com.apple.nanoappregistryd":              true,
+	"com.apple.nanomapscd":                    true,
+	"com.apple.nanosystemsettingsd":           true,
+	"com.apple.modelcatalogd":                 true,
+	"com.apple.ModelCatalogAgent":             true,
+	"com.apple.modelmanagerd":                 true,
+	"com.apple.intelligenceplatformd":         true,
+	"com.apple.intelligencecontextd":          true,
+	"com.apple.intelligenceflowd":             true,
+	"com.apple.intelligencetasksd":            true,
+	"com.apple.GenerativeFunctions.agentstored": true,
+	"com.apple.generativeexperiencesd":        true,
+	"com.apple.corespeechd":                   true,
+	"com.apple.sirittsd":                      true,
+	"com.apple.speechmaintenanced":            true,
+	"com.apple.siriinferenced":                true,
+	"com.apple.siriknowledged":                true,
+	"com.apple.activityawardsd":               true,
+	"com.apple.activitysharingd":              true,
+	"com.apple.fitnesscoachingd":              true,
+	"com.apple.fitnessintelligenced":          true,
+	"com.apple.fitcore":                       true,
+	"com.apple.fitcore.session":               true,
+	"com.apple.sleepd":                        true,
+	"com.apple.ap.adprivacyd":                 true,
+	"com.apple.ap.promotedcontentd":           true,
+	"com.apple.triald":                        true,
+	"com.apple.parsec-fbf":                    true,
+	"com.apple.parsecd":                       true,
+	"com.apple.suggestd":                      true,
+	"com.apple.carkitd":                       true,
+	"com.apple.homed":                         true,
+	"com.apple.homeeventsd":                   true,
 }
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
@@ -1368,7 +1406,7 @@ func refreshMacLaunchd(root string) error {
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
 	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneStamp(root) &&
 		!macLaunchJobLost(root) {
-		return nil
+		return pruneCachedSimulatorRuntimes(root)
 	}
 	return applyMacLaunchdPruning(root)
 }

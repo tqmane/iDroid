@@ -798,6 +798,8 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		"com.apple.fileindexerd",
 		"com.apple.gamed",
 		"com.apple.wcd",
+		"com.apple.modelcatalogd",
+		"com.apple.nanoregistryd",
 	}
 	coreLabels := []string{
 		"com.apple.SpringBoard",
@@ -900,8 +902,8 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		checkJob(od, false)
 	}
 	stamp, err := os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
-	if err != nil || string(stamp) != "sim-2\n" {
-		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, "sim-2\n")
+	if err != nil || string(stamp) != "sim-3\n" {
+		t.Fatalf("sim stamp = %q (%v), want %q", stamp, err, "sim-3\n")
 	}
 	// Verify idempotency: second call with current stamp does not rewrite launchd.plist.
 	sentinel := []byte("sentinel")
@@ -917,5 +919,29 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 	after, err := os.ReadFile(filepath.Join(xpcDir, "launchd.plist"))
 	if err != nil || !bytes.Equal(after, sentinel) {
 		t.Fatalf("idempotent run rewrote launchd.plist")
+	}
+	// Verify refreshMacLaunchd upgrades an outdated sim-2 stamp even when macOS .launchd.pruned is current.
+	macXpc := filepath.Join(macRoot, "System/Library/xpc")
+	if err := os.MkdirAll(macXpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macXpc, "launchd.plist"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macXpc, ".launchd.pruned"), []byte(macLaunchdPruneStamp(macRoot)), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(xpcDir, ".sim-launchd.pruned"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpcDir, ".sim-launchd.pruned"), []byte("sim-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(macRoot); err != nil {
+		t.Fatalf("refreshMacLaunchd failed: %v", err)
+	}
+	stamp, err = os.ReadFile(filepath.Join(xpcDir, ".sim-launchd.pruned"))
+	if err != nil || string(stamp) != "sim-3\n" {
+		t.Fatalf("refreshMacLaunchd sim stamp = %q (%v), want %q", stamp, err, "sim-3\n")
 	}
 }

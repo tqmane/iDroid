@@ -278,6 +278,36 @@ inline bool parse_cdhash_at(int fd, uint64_t sig_file_offset, uint32_t sig_size,
   return has_cdhash;
 }
 
+inline bool is_simulator_platform(uint32_t macho_platform) {
+  // PLATFORM_IOSSIMULATOR (7), TVOSSIMULATOR (8), WATCHOSSIMULATOR (9), VISIONOSSIMULATOR (12)
+  return macho_platform == 7 || macho_platform == 8 ||
+         macho_platform == 9 || macho_platform == 12;
+}
+
+inline bool load_section_blob(int fd, uint64_t foff, uint64_t sz, uint32_t magic,
+                              uint8_t** dst, uint32_t* dst_len) {
+  if (sz == 0 || sz > kMaxSigBytes - 8) return false;
+  const uint32_t total = static_cast<uint32_t>(8 + sz);
+  uint8_t* p = static_cast<uint8_t*>(malloc(total));
+  if (!p) return false;
+  if (!pread_all(fd, p + 8, static_cast<size_t>(sz), foff)) {
+    free(p);
+    return false;
+  }
+  p[0] = static_cast<uint8_t>(magic >> 24);
+  p[1] = static_cast<uint8_t>(magic >> 16);
+  p[2] = static_cast<uint8_t>(magic >> 8);
+  p[3] = static_cast<uint8_t>(magic);
+  p[4] = static_cast<uint8_t>(total >> 24);
+  p[5] = static_cast<uint8_t>(total >> 16);
+  p[6] = static_cast<uint8_t>(total >> 8);
+  p[7] = static_cast<uint8_t>(total);
+  free(*dst);
+  *dst = p;
+  *dst_len = total;
+  return true;
+}
+
 // Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
 // When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred until
 // ensure_cdhash(s, fd) is called. When keep_superblob is false, the raw superblob is
@@ -287,6 +317,8 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
+  uint64_t sect_ents_off = 0, sect_ents_sz = 0;
+  uint64_t sect_der_off = 0, sect_der_sz = 0;
   if (!pread_all(fd, h, 32, 0)) return false;
   if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
@@ -313,7 +345,29 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
     for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
       uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
       if (csz < 8 || csz > sz - off) break;
-      if (cmd == 0x32 && csz >= 24) {  // LC_BUILD_VERSION
+      if (cmd == 0x19 && csz >= 72 && memcmp(cmds + off + 8, "__TEXT\0", 7) == 0) {
+        // LC_SEGMENT_64(__TEXT): Simulator binaries embed their real entitlements in
+        // __TEXT,__entitlements (XML) and __TEXT,__ents_der (DER) while leaving empty
+        // placeholders in LC_CODE_SIGNATURE.
+        uint32_t nsects = le32(cmds + off + 64);
+        const uint32_t max_sects = (csz - 72) / 80;
+        if (nsects > max_sects) nsects = max_sects;
+        for (uint32_t j = 0; j < nsects; ++j) {
+          const uint32_t so = off + 72 + j * 80;
+          const char* sectname = reinterpret_cast<const char*>(cmds + so);
+          uint64_t s_size = 0;
+          memcpy(&s_size, cmds + so + 40, 8);
+          const uint32_t s_foff = le32(cmds + so + 48);
+          if (s_size == 0 || s_size > kMaxSigBytes - 8) continue;
+          if (strncmp(sectname, "__entitlements", 16) == 0) {
+            sect_ents_off = base + s_foff;
+            sect_ents_sz = s_size;
+          } else if (strncmp(sectname, "__ents_der", 16) == 0) {
+            sect_der_off = base + s_foff;
+            sect_der_sz = s_size;
+          }
+        }
+      } else if (cmd == 0x32 && csz >= 24) {  // LC_BUILD_VERSION
         s->macho_platform = le32(cmds + off + 8);
         s->macho_sdk = le32(cmds + off + 16);
       } else if (cmd == 0x24 && csz >= 16) {  // LC_VERSION_MIN_MACOSX
@@ -394,6 +448,25 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
     }
   }
   free(cmds);
+  if (ok && is_simulator_platform(s->macho_platform)) {
+    bool loaded_xml = false;
+    bool loaded_der = false;
+    if (sect_ents_sz > 0) {
+      loaded_xml = load_section_blob(fd, sect_ents_off, sect_ents_sz, 0xfade7171u, &s->ents,
+                                     &s->ents_len);
+    }
+    if (sect_der_sz > 0) {
+      loaded_der = load_section_blob(fd, sect_der_off, sect_der_sz, 0xfade7172u, &s->der,
+                                     &s->der_len);
+    }
+    if (loaded_xml && !loaded_der) {
+      // Drop any empty LC_CODE_SIGNATURE DER placeholder so add_der_entitlements() can
+      // synthesize DER from the loaded __TEXT,__entitlements XML.
+      free(s->der);
+      s->der = nullptr;
+      s->der_len = 0;
+    }
+  }
   return ok;
 }
 

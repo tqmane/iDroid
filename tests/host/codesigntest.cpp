@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "../../kernel/codesign_der.h"
@@ -771,6 +772,158 @@ int main() {
           "LC_BUILD_VERSION extracts macho_platform and macho_sdk");
     cp::free_parsed_sig(&sig);
     if (fd >= 0) close(fd);
+  }
+
+  // Simulator binaries carry real entitlements in __TEXT,__entitlements and __TEXT,__ents_der
+  // while leaving empty placeholders in LC_CODE_SIGNATURE.
+  {
+    auto put_le64 = [](std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+      memcpy(buf.data() + off, &v, 8);
+    };
+    auto build_macho_with_text_sections = [&](uint32_t platform,
+                                              const std::vector<uint8_t>& superblob,
+                                              const std::string& xml_sect,
+                                              const std::string& der_sect) {
+      const uint32_t nsects =
+          (xml_sect.empty() ? 0u : 1u) + (der_sect.empty() ? 0u : 1u);
+      const uint32_t seg_sz = 72u + nsects * 80u;
+      const uint32_t cmds_sz = seg_sz + 24u + 16u;  // LC_SEGMENT_64 + LC_BUILD_VERSION + LC_CODE_SIGNATURE
+      const size_t data_base = 32u + cmds_sz + 64u;
+      const size_t xml_off = data_base;
+      const size_t der_off = xml_off + xml_sect.size();
+      const size_t sig_off = der_off + der_sect.size();
+      std::vector<uint8_t> img(sig_off + superblob.size(), 0);
+      put_le32(img, 0, 0xFEEDFACF);
+      put_le32(img, 16, 3);
+      put_le32(img, 20, cmds_sz);
+
+      size_t off = 32;
+      // LC_SEGMENT_64(__TEXT)
+      put_le32(img, off + 0, 0x19);
+      put_le32(img, off + 4, seg_sz);
+      memcpy(img.data() + off + 8, "__TEXT", 6);
+      put_le32(img, off + 64, nsects);
+      size_t so = off + 72;
+      if (!xml_sect.empty()) {
+        memcpy(img.data() + so + 0, "__entitlements", 14);
+        memcpy(img.data() + so + 16, "__TEXT", 6);
+        put_le64(img, so + 40, xml_sect.size());
+        put_le32(img, so + 48, static_cast<uint32_t>(xml_off));
+        memcpy(img.data() + xml_off, xml_sect.data(), xml_sect.size());
+        so += 80;
+      }
+      if (!der_sect.empty()) {
+        memcpy(img.data() + so + 0, "__ents_der", 10);
+        memcpy(img.data() + so + 16, "__TEXT", 6);
+        put_le64(img, so + 40, der_sect.size());
+        put_le32(img, so + 48, static_cast<uint32_t>(der_off));
+        memcpy(img.data() + der_off, der_sect.data(), der_sect.size());
+      }
+      off += seg_sz;
+      // LC_BUILD_VERSION
+      put_le32(img, off + 0, 0x32);
+      put_le32(img, off + 4, 24);
+      put_le32(img, off + 8, platform);
+      put_le32(img, off + 12, 0x001b0300);
+      put_le32(img, off + 16, 0x001b0300);
+      off += 24;
+      // LC_CODE_SIGNATURE
+      put_le32(img, off + 0, 0x1d);
+      put_le32(img, off + 4, 16);
+      put_le32(img, off + 8, static_cast<uint32_t>(sig_off));
+      put_le32(img, off + 12, static_cast<uint32_t>(superblob.size()));
+      memcpy(img.data() + sig_off, superblob.data(), superblob.size());
+      return img;
+    };
+
+    const char* empty_xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+    const char empty_der[] = {'\x70', '\x05', '\x02', '\x01', '\x01', '\xb0', '\x00'};
+    const std::string real_xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.runningboard.posterkit.host</key><true/>"
+        "</dict></plist>\n";
+    const std::string real_der = "SIM_REAL_DER_PAYLOAD";
+
+    auto cd = build_codedir(0x20400, 2, "com.apple.PosterBoard", true, nullptr, false);
+    auto sb = build_superblob({
+        {0, cd},
+        {5, build_blob(0xfade7171, empty_xml, strlen(empty_xml))},
+        {7, build_blob(0xfade7172, empty_der, sizeof empty_der)},
+    });
+
+    // (a) platform=7 with both __TEXT,__entitlements and __TEXT,__ents_der
+    {
+      auto img = build_macho_with_text_sections(7, sb, real_xml, real_der);
+      int fd = make_memfd(img);
+      cp::ParsedSig sig{};
+      bool ok = fd >= 0 && cp::parse_macho_signature(fd, &sig);
+      if (fd >= 0) close(fd);
+      check(ok && sig.ents && sig.ents_len == 8 + real_xml.size() &&
+                cp::be32(sig.ents) == 0xfade7171u && cp::be32(sig.ents + 4) == sig.ents_len &&
+                memcmp(sig.ents + 8, real_xml.data(), real_xml.size()) == 0,
+            "simulator binary overrides empty LC_CODE_SIGNATURE XML with __TEXT,__entitlements");
+      check(ok && sig.der && sig.der_len == 8 + real_der.size() &&
+                cp::be32(sig.der) == 0xfade7172u && cp::be32(sig.der + 4) == sig.der_len &&
+                memcmp(sig.der + 8, real_der.data(), real_der.size()) == 0,
+            "simulator binary overrides empty LC_CODE_SIGNATURE DER with __TEXT,__ents_der");
+      cp::free_parsed_sig(&sig);
+    }
+
+    // (b) platform=7 with __TEXT,__entitlements only: clears empty DER so add_der_entitlements works
+    {
+      auto img = build_macho_with_text_sections(7, sb, real_xml, "");
+      int fd = make_memfd(img);
+      cp::ParsedSig sig{};
+      bool ok = fd >= 0 && cp::parse_macho_signature(fd, &sig);
+      if (fd >= 0) close(fd);
+      check(ok && sig.ents && sig.ents_len == 8 + real_xml.size() &&
+                sig.der == nullptr && sig.der_len == 0,
+            "simulator binary with XML section only clears empty LC_CODE_SIGNATURE DER");
+      check(ok && cp::add_der_entitlements(&sig) && sig.der && sig.der_len > 8 &&
+                cp::be32(sig.der) == 0xfade7172u,
+            "add_der_entitlements synthesizes DER from simulator __TEXT,__entitlements");
+      cp::free_parsed_sig(&sig);
+    }
+
+    // (c) non-simulator (platform=1 macOS, platform=2 iOS) keeps LC_CODE_SIGNATURE entitlements
+    for (uint32_t plat : {1u, 2u}) {
+      auto img = build_macho_with_text_sections(plat, sb, real_xml, real_der);
+      int fd = make_memfd(img);
+      cp::ParsedSig sig{};
+      bool ok = fd >= 0 && cp::parse_macho_signature(fd, &sig);
+      if (fd >= 0) close(fd);
+      check(ok && sig.ents && sig.ents_len == 8 + strlen(empty_xml) &&
+                sig.der && sig.der_len == 8 + sizeof empty_der,
+            "non-simulator binary keeps LC_CODE_SIGNATURE entitlements untouched");
+      cp::free_parsed_sig(&sig);
+    }
+
+    // (d) fat Mach-O with platform=7 slice reads __TEXT sections relative to slice_offset
+    {
+      auto slice = build_macho_with_text_sections(7, sb, real_xml, real_der);
+      const size_t slice_off = 0x4000;
+      std::vector<uint8_t> fat(slice_off + slice.size(), 0);
+      put_be32(fat, 0, 0xCAFEBABE);
+      put_be32(fat, 4, 1);
+      put_be32(fat, 8 + 0, 0x0100000C);
+      put_be32(fat, 8 + 4, 0);
+      put_be32(fat, 8 + 8, static_cast<uint32_t>(slice_off));
+      memcpy(fat.data() + slice_off, slice.data(), slice.size());
+      int fd = make_memfd(fat);
+      cp::ParsedSig sig{};
+      bool ok = fd >= 0 && cp::parse_macho_signature(fd, &sig);
+      if (fd >= 0) close(fd);
+      check(ok && sig.slice_offset == slice_off &&
+                sig.ents && sig.ents_len == 8 + real_xml.size() &&
+                memcmp(sig.ents + 8, real_xml.data(), real_xml.size()) == 0 &&
+                sig.der && sig.der_len == 8 + real_der.size() &&
+                memcmp(sig.der + 8, real_der.data(), real_der.size()) == 0,
+            "fat simulator binary reads __TEXT,__entitlements and __ents_der from slice offset");
+      cp::free_parsed_sig(&sig);
+    }
   }
 
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");

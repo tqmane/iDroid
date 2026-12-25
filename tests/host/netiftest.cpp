@@ -2,10 +2,14 @@
 
 // Synthetic route records; exercise the real production NET_RT_DUMP serializer.
 #include <arpa/inet.h>
+#include <cstddef>
 #include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
 #include "../../kernel/network_route.h"
 #include "../../kernel/wifi.h"
 #include "../../kernel/proc.h"
@@ -28,6 +32,7 @@ bool net_loopback(const sockaddr_storage&) { return false; }
 bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }
 bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
+Sys net_route_write(int, uint64_t, size_t);
 }
 int main() {
   using namespace idroid::trap;
@@ -71,5 +76,128 @@ int main() {
     fixture.addr = old;
   }
   active = {};
+
+  // PF_ROUTE RTM_GET_SILENT / RTM_GET resolution for Simulator Network.framework.
+  {
+    int rfd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (rfd < 0) return 9;
+    sockaddr_un sun{};
+    sun.sun_family = AF_UNIX;
+    socklen_t slen = sizeof sun;
+    if (bind(rfd, reinterpret_cast<sockaddr*>(&sun), offsetof(sockaddr_un, sun_path)) ||
+        getsockname(rfd, reinterpret_cast<sockaddr*>(&sun), &slen) ||
+        connect(rfd, reinterpret_cast<sockaddr*>(&sun), slen)) {
+      close(rfd);
+      return 10;
+    }
+    auto make_req = [](uint8_t rtm_type, uint16_t idx, int32_t flags, int32_t addrs, int32_t seq,
+                       const uint8_t* dst, size_t dst_len) {
+      std::vector<uint8_t> req(92 + dst_len + 20, 0);
+      uint16_t len16 = static_cast<uint16_t>(req.size());
+      memcpy(req.data() + 0, &len16, 2);
+      req[2] = 5;
+      req[3] = rtm_type;
+      memcpy(req.data() + 4, &idx, 2);
+      memcpy(req.data() + 8, &flags, 4);
+      memcpy(req.data() + 12, &addrs, 4);
+      memcpy(req.data() + 20, &seq, 4);
+      memcpy(req.data() + 92, dst, dst_len);
+      req[92 + dst_len + 0] = 20;
+      req[92 + dst_len + 1] = 18;  // AF_LINK
+      return req;
+    };
+    auto parse_ifp_index = [](const uint8_t* buf, ssize_t n, int32_t want_seq) -> int {
+      if (n < 92 || buf[2] != 5 || buf[3] != 0x04) return -1;
+      int32_t addrs = 0, pid = 0, seq = 0;
+      memcpy(&addrs, buf + 12, 4);
+      memcpy(&pid, buf + 16, 4);
+      memcpy(&seq, buf + 20, 4);
+      if (pid != 1 || seq != want_seq || (addrs & 0x10) == 0) return -2;
+      size_t off = 92;
+      for (int bit = 0; bit < 4; ++bit) {
+        if ((addrs & (1 << bit)) == 0) continue;
+        if (off >= static_cast<size_t>(n)) return -3;
+        uint8_t sl = buf[off];
+        off += sl ? ((sl + 3u) & ~3u) : 4u;
+      }
+      if (off + 4 > static_cast<size_t>(n) || buf[off + 1] != 18) return -4;
+      uint16_t idx = 0;
+      memcpy(&idx, buf + off + 2, 2);
+      return idx;
+    };
+
+    fixture.addr = htonl(0x0a000002);
+    fixture.mask = htonl(0xffffff00);
+    fixture.gateway = htonl(0x0a000001);
+    fixture.published = true;
+    fixture.flags = 0x0865;
+
+    // 1. Default IPv4 route via RTM_GET_SILENT -> RTM_GET with en0 (4)
+    uint8_t dst4[16] = {};
+    dst4[0] = 16;
+    dst4[1] = 2;
+    auto req = make_req(0x11, 0, 0x807, 0x11, 42, dst4, sizeof dst4);
+    auto wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    uint8_t rep[316] = {};
+    ssize_t rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 42) != 4) {
+      close(rfd);
+      return 11;
+    }
+
+    // 2. IPv4 loopback 127.0.0.1 -> lo0 (1)
+    uint32_t lo4 = htonl(0x7f000001);
+    memcpy(dst4 + 4, &lo4, 4);
+    req = make_req(0x11, 0, 0x807, 0x11, 43, dst4, sizeof dst4);
+    wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 43) != 1) {
+      close(rfd);
+      return 12;
+    }
+
+    // 3. IPv6 loopback ::1 -> lo0 (1)
+    uint8_t dst6[28] = {};
+    dst6[0] = 28;
+    dst6[1] = 30;
+    dst6[23] = 1;
+    req = make_req(0x11, 0, 0x807, 0x11, 44, dst6, sizeof dst6);
+    wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 44) != 1) {
+      close(rfd);
+      return 13;
+    }
+
+    // 4. Scoped RTF_IFSCOPE index=1 for 0.0.0.0 -> lo0 (1)
+    memset(dst4 + 4, 0, 4);
+    req = make_req(0x11, 1, 0x01000807, 0x11, 45, dst4, sizeof dst4);
+    wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 45) != 1) {
+      close(rfd);
+      return 14;
+    }
+
+    // 5. Offline -> ESRCH (3)
+    fixture.addr = 0;
+    req = make_req(0x11, 0, 0x807, 0x11, 46, dst4, sizeof dst4);
+    wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    if (wr.err != 3) {
+      close(rfd);
+      return 15;
+    }
+
+    // 6. Non-GET (RTM_ADD = 1) keeps RTF_DONE echo behavior
+    req = make_req(0x01, 0, 0x1, 0x1, 47, dst4, sizeof dst4);
+    wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
+    rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
+    if (wr.err || wr.val != req.size() || rn != static_cast<ssize_t>(req.size()) ||
+        rep[3] != 0x01 || (rep[8] & 0x40) == 0) {
+      close(rfd);
+      return 16;
+    }
+    close(rfd);
+  }
   puts("route interface replay: default and scoped addresses ok");
 }

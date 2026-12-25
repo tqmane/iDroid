@@ -419,8 +419,21 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   return Sys::fail(d::ENOENT_);
 }
 
-// configd listens for its own route acknowledgements. As the actual route belongs
-// to Android, requests don't change it. Return an error if no reply could be queued.
+// Darwin sockaddr_dl (20 bytes, 4-byte aligned) for lo0 or en0.
+void put_sdl(uint8_t* dst, uint16_t index) {
+  memset(dst, 0, 20);
+  const char* name = (index == 1) ? "lo0" : "en0";
+  dst[0] = 20;
+  dst[1] = 18;  // AF_LINK
+  memcpy(dst + 2, &index, 2);
+  dst[4] = (index == 1) ? 0x18 : 0x06;  // IFT_LOOP / IFT_ETHER
+  dst[5] = 3;
+  memcpy(dst + 8, name, 3);
+}
+
+// configd listens for its own route acknowledgements, while Simulator's Network.framework
+// (nw_route_get_ifindex) sends RTM_GET_SILENT (0x11) and expects an RTM_GET (0x04) reply
+// carrying RTA_IFP with sockaddr_dl.sdl_index.
 Sys net_route_write(int fd, uint64_t buf, size_t len) {
   if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
   std::vector<uint8_t> packet(len);
@@ -428,6 +441,152 @@ Sys net_route_write(int fd, uint64_t buf, size_t len) {
   uint16_t size;
   memcpy(&size, packet.data(), 2);
   if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
+
+  const uint8_t rtm_type = packet[3];
+  if (rtm_type == 0x04 || rtm_type == 0x11) {  // RTM_GET / RTM_GET_SILENT
+    uint16_t rtm_index = 0;
+    int32_t rtm_flags = 0, rtm_addrs = 0, rtm_seq = 0;
+    memcpy(&rtm_index, packet.data() + 4, 2);
+    memcpy(&rtm_flags, packet.data() + 8, 4);
+    memcpy(&rtm_addrs, packet.data() + 12, 4);
+    memcpy(&rtm_seq, packet.data() + 20, 4);
+    if ((rtm_addrs & 0x1) == 0 || len < 94) return Sys::fail(d::EINVAL_);
+
+    const uint8_t sa_len = packet[92];
+    const uint8_t sa_family = packet[93];
+    const NetIfInfo info = net_if_info();
+    const bool scoped = (rtm_flags & 0x01000000) != 0 && rtm_index != 0;  // RTF_IFSCOPE
+    static constexpr uint8_t kLo6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint16_t out_idx = 0;
+    uint8_t chosen_v6[16] = {};
+
+    if (sa_family == 2) {  // AF_INET
+      if (sa_len < 8 || 92u + 8u > len) return Sys::fail(d::EINVAL_);
+      uint32_t dst_ip = 0;
+      memcpy(&dst_ip, packet.data() + 96, 4);
+      const bool is_lo = (packet[96] == 127);
+      if (scoped) {
+        if (rtm_index == 1) out_idx = 1;
+        else if (rtm_index == kEn0Index && info.addr != 0) out_idx = kEn0Index;
+        else return Sys::fail(d::ESRCH_);
+      } else {
+        if (is_lo) out_idx = 1;
+        else if (info.addr != 0 &&
+                 (info.has_default ||
+                  (info.mask != 0 && (dst_ip & info.mask) == (info.addr & info.mask))))
+          out_idx = kEn0Index;
+        else
+          return Sys::fail(d::ESRCH_);
+      }
+    } else if (sa_family == 30) {  // AF_INET6
+      if (sa_len < 24 || 92u + 24u > len) return Sys::fail(d::EINVAL_);
+      const uint8_t* dst6 = packet.data() + 100;
+      const bool is_lo6 = (memcmp(dst6, kLo6, 16) == 0);
+      const bool is_ll6 = (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80);
+      auto is_v6_ll = [](const uint8_t a[16]) { return a[0] == 0xfe && (a[1] & 0xc0) == 0x80; };
+      if (scoped) {
+        if (rtm_index == 1) {
+          out_idx = 1;
+        } else if (rtm_index == kEn0Index) {
+          const auto v6s = en0_ipv6();
+          if (v6s.empty()) return Sys::fail(d::ESRCH_);
+          const In6Addr* pick = &v6s.front();
+          for (const auto& a : v6s) {
+            if (!is_v6_ll(a.addr)) { pick = &a; break; }
+          }
+          memcpy(chosen_v6, pick->addr, 16);
+          out_idx = kEn0Index;
+        } else {
+          return Sys::fail(d::ESRCH_);
+        }
+      } else if (is_lo6) {
+        out_idx = 1;
+      } else {
+        const auto v6s = en0_ipv6();
+        const In6Addr* pick = nullptr;
+        for (const auto& a : v6s) {
+          if (is_ll6) {
+            if (is_v6_ll(a.addr)) { pick = &a; break; }
+            if (!pick) pick = &a;
+          } else if (!is_v6_ll(a.addr)) {
+            pick = &a;
+            break;
+          }
+        }
+        if (!pick) return Sys::fail(d::ESRCH_);
+        memcpy(chosen_v6, pick->addr, 16);
+        out_idx = kEn0Index;
+      }
+    } else {
+      return Sys::fail(d::ESRCH_);
+    }
+
+    const bool use_gw = (sa_family == 2 && out_idx == kEn0Index && info.gateway != 0);
+    const int32_t out_flags =
+        0x1 | 0x40 | 0x800 | (use_gw ? 0x2 : 0) | (scoped ? 0x01000000 : 0);
+    const bool want_ifa = (rtm_addrs & 0x20) != 0;
+    const int32_t out_addrs = 0x1 | 0x2 | 0x4 | 0x10 | (want_ifa ? 0x20 : 0);
+    const int32_t pid = proc::self_pid();
+
+    const size_t dst_sz = (sa_family == 2) ? 16 : 28;
+    const size_t gw_sz = use_gw ? 16 : 20;
+    const size_t mask_sz = (sa_family == 2) ? 16 : 28;
+    const size_t ifp_sz = 20;
+    const size_t ifa_sz = want_ifa ? ((sa_family == 2) ? 16 : 28) : 0;
+    std::vector<uint8_t> reply(92 + dst_sz + gw_sz + mask_sz + ifp_sz + ifa_sz, 0);
+    uint8_t* m = reply.data();
+    const uint16_t msglen = static_cast<uint16_t>(reply.size());
+    memcpy(m + 0, &msglen, 2);
+    m[2] = 5;     // RTM_VERSION
+    m[3] = 0x04;  // RTM_GET
+    memcpy(m + 4, &out_idx, 2);
+    memcpy(m + 8, &out_flags, 4);
+    memcpy(m + 12, &out_addrs, 4);
+    memcpy(m + 16, &pid, 4);
+    memcpy(m + 20, &rtm_seq, 4);
+
+    size_t cursor = 92;
+    if (sa_family == 2) {
+      put_sin(m + cursor, out_idx == 1 ? htonl(0x7f000000u) : 0u);
+    } else {
+      static constexpr uint8_t kZero6[16] = {};
+      put_sin6(m + cursor, out_idx == 1 ? kLo6 : kZero6, 0);
+    }
+    cursor += dst_sz;
+
+    if (use_gw) put_sin(m + cursor, info.gateway);
+    else put_sdl(m + cursor, out_idx);
+    cursor += gw_sz;
+
+    if (sa_family == 2) {
+      put_sin(m + cursor, out_idx == 1 ? htonl(0xff000000u) : 0u);
+    } else {
+      static constexpr uint8_t kZero6[16] = {};
+      uint8_t all_ff[16];
+      memset(all_ff, 0xff, sizeof all_ff);
+      put_sin6(m + cursor, out_idx == 1 ? all_ff : kZero6, 0);
+    }
+    cursor += mask_sz;
+
+    put_sdl(m + cursor, out_idx);
+    cursor += ifp_sz;
+
+    if (want_ifa) {
+      if (sa_family == 2) {
+        put_sin(m + cursor, out_idx == 1 ? htonl(0x7f000001u) : info.addr);
+      } else {
+        const uint32_t scope =
+            (out_idx == kEn0Index && chosen_v6[0] == 0xfe && (chosen_v6[1] & 0xc0) == 0x80)
+                ? kEn0Index
+                : 0;
+        put_sin6(m + cursor, out_idx == 1 ? kLo6 : chosen_v6, scope);
+      }
+    }
+
+    ssize_t n = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
+  }
+
   packet[8] |= 0x40;  // RTF_DONE
   int32_t pid = proc::self_pid();
   memcpy(packet.data() + 16, &pid, 4);
