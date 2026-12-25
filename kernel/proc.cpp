@@ -2200,6 +2200,17 @@ bool is_webkit_helper(std::string_view gp) {
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
 }
 
+bool is_macos_wallpaper_provider(std::string_view gp) {
+  static constexpr std::string_view kPrefix = "/System/Library/ExtensionKit/Extensions/";
+  if (!gp.starts_with(kPrefix)) return false;
+  const std::string_view rest = gp.substr(kPrefix.size());
+  const size_t appex = rest.find(".appex/");
+  if (appex == std::string_view::npos) return false;
+  const std::string_view bundle = rest.substr(0, appex);
+  if (bundle == "NeptuneOneWallpaper") return true;
+  return bundle.starts_with("Wallpaper") && bundle.ends_with("Extension");
+}
+
 }  // namespace
 
 bool is_early_shed_appex(const char* path) {
@@ -2243,6 +2254,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    // macOS WallpaperAgent does not re-request a killed desktop wallpaper provider, leaving a
+    // solid gray desktop until reboot/restart. Exempt desktop wallpaper providers from jetsam.
+    if (is_macos_wallpaper_provider(gp)) return -1;
     // PosterBoard renders live Lock/Home wallpapers via iOS Poster/Wallpaper .appex extensions
     // (CollectionsPoster, MercuryPosterExtension, PhotosPosterProvider, WidgetFaceExtension,
     // no /Contents/MacOS/); killing them above severe pressure turns the wallpaper black on

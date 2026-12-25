@@ -689,6 +689,8 @@ int main() {
     const char* aerial = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension";
     const char* photosPoster = "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
     const char* app = "/Applications/MobileSafari.app/MobileSafari";
+    const char* dynamic = "/System/Library/ExtensionKit/Extensions/WallpaperDynamicExtension.appex/Contents/MacOS/WallpaperDynamicExtension";
+    const char* neptune = "/System/Library/ExtensionKit/Extensions/NeptuneOneWallpaper.appex/Contents/MacOS/NeptuneOneWallpaper";
     struct {
       const char* path;
       long pct;
@@ -696,7 +698,7 @@ int main() {
     } cases[] = {
         {widget, 15, 0}, {share, 15, -1}, {folder, 15, -1}, {webkit, 15, -1}, {daemon, 15, -1},
         {settings, 33, -1}, {settings, 14, -1}, {settings, 11, 0},
-        {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
+        {image, 33, -1}, {aerial, 33, -1}, {image, 11, -1}, {aerial, 11, -1},
         {photosPoster, 33, -1}, {photosPoster, 14, -1}, {photosPoster, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
         {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
@@ -706,6 +708,21 @@ int main() {
       if (got != c.want) {
         printf("shed_tier(8 GB, %ld%%, %s): FAILED (got %d, expected %d)\n", c.pct, c.path, got, c.want);
         failures++;
+      }
+    }
+    // macOS desktop wallpaper providers are never shed, even at severe/critical pressure (level 5).
+    for (const char* wp : {aerial, image, dynamic, neptune}) {
+      for (const proc::ShedLevels& lv : {big, small}) {
+        for (long pct : {15L, 11L, 5L, 1L}) {
+          for (bool busy : {false, true}) {
+            int got = proc::shed_tier(wp, pct, lv, busy);
+            if (got != -1) {
+              printf("shed_tier(mac wallpaper %s, %ld%%, busy=%d): FAILED (got %d, expected -1)\n",
+                     wp, pct, busy ? 1 : 0, got);
+              failures++;
+            }
+          }
+        }
       }
     }
     // A 16 GB host still keeps WebKit and live Poster/Wallpaper .appex extensions until 6%.

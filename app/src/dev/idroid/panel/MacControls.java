@@ -695,7 +695,7 @@ final class MacControls extends FrameLayout {
         boolean desktopHidden = hideOverlay && hardwareKeyboard;
         boolean open = barOpen || keyboardOpen;
         boolean controlsHidden = blackedOut || wakingFromBlackout;
-        topHandle.setVisibility(controlsHidden || open || desktopHidden || !showTopHandle ? GONE : VISIBLE);
+        topHandle.setVisibility(controlsHidden || open || !showTopHandle ? GONE : VISIBLE);
         toggleBtn.setVisibility(controlsHidden || open || desktopHidden || !showKeyboardButton ? GONE : VISIBLE);
         if (externalBtn != null) {
             externalBtn.setVisibility(controlsHidden || !externalDisplayAvailable ? GONE : VISIBLE);
