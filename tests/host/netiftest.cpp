@@ -140,7 +140,7 @@ int main() {
     auto wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
     uint8_t rep[316] = {};
     ssize_t rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
-    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 42) != 4) {
+    if (wr.err || wr.v0 != req.size() || parse_ifp_index(rep, rn, 42) != 4) {
       close(rfd);
       return 11;
     }
@@ -151,7 +151,7 @@ int main() {
     req = make_req(0x11, 0, 0x807, 0x11, 43, dst4, sizeof dst4);
     wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
     rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
-    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 43) != 1) {
+    if (wr.err || wr.v0 != req.size() || parse_ifp_index(rep, rn, 43) != 1) {
       close(rfd);
       return 12;
     }
@@ -164,7 +164,7 @@ int main() {
     req = make_req(0x11, 0, 0x807, 0x11, 44, dst6, sizeof dst6);
     wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
     rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
-    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 44) != 1) {
+    if (wr.err || wr.v0 != req.size() || parse_ifp_index(rep, rn, 44) != 1) {
       close(rfd);
       return 13;
     }
@@ -174,7 +174,7 @@ int main() {
     req = make_req(0x11, 1, 0x01000807, 0x11, 45, dst4, sizeof dst4);
     wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
     rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
-    if (wr.err || wr.val != req.size() || parse_ifp_index(rep, rn, 45) != 1) {
+    if (wr.err || wr.v0 != req.size() || parse_ifp_index(rep, rn, 45) != 1) {
       close(rfd);
       return 14;
     }
@@ -192,7 +192,7 @@ int main() {
     req = make_req(0x01, 0, 0x1, 0x1, 47, dst4, sizeof dst4);
     wr = net_route_write(rfd, reinterpret_cast<uint64_t>(req.data()), req.size());
     rn = recv(rfd, rep, sizeof rep, MSG_DONTWAIT);
-    if (wr.err || wr.val != req.size() || rn != static_cast<ssize_t>(req.size()) ||
+    if (wr.err || wr.v0 != req.size() || rn != static_cast<ssize_t>(req.size()) ||
         rep[3] != 0x01 || (rep[8] & 0x40) == 0) {
       close(rfd);
       return 16;
