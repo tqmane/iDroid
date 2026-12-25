@@ -855,8 +855,8 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
 }
 
-constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
-                   kFsoptResolveBeneath = 0x1000;
+constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptReturnRealDev = 0x200,
+                   kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800, kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
 constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
@@ -1038,6 +1038,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const bool listed = bulk != nullptr;
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
+  // FSOPT_RETURN_REALDEV (bsd/sys/attr.h): return the physical mount's dev/fsid in
+  // ATTR_CMN_DEVID and ATTR_CMN_FSID (used by statfs_ext(STATFS_EXT_NOBLOCK)), while
+  // keeping inode-path cache entries indexed under the logical device.
+  const int32_t report_dev = (options & kFsoptReturnRealDev) ? mnt.fsid : devid;
   const bool hide_ro = strcmp(mnt.on, "/") == 0 && !d::is_macos_sealed_guest_path(guest_path) &&
                        macos_launchd_without_disk_image();
   bool sealed_sys = !hide_ro && d::g_macos_ssv && strcmp(mnt.on, "/") == 0 &&
@@ -1098,8 +1102,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
-      case 0x2: o.put32(static_cast<uint32_t>(devid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {devid, 0x1a}; o.put(f, 8); break; }
+      case 0x2: o.put32(static_cast<uint32_t>(report_dev)); break;  // DEVID: the fsid's first word
+      case 0x4: { int32_t f[2] = {report_dev, !strcmp(mnt.type, "apfs") ? 0x1a : 0x13}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
@@ -3977,8 +3981,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           Sys r = do_getattrlist(sc->ch, sc->cg, a[1], reinterpret_cast<uint64_t>(sc->rec), sizeof sc->rec - 8,
-                                 kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
-                                 &bulk);
+                                 kFsoptNoFollow | kFsoptCmnExtended |
+                                     (a[4] & (0x8 /*FSOPT_PACK_INVAL_ATTRS*/ | kFsoptReturnRealDev)),
+                                 -1, false, &bulk);
           if (r.err) {
             // A failed document lookup must not silently hide a Mac file.
             // Return completed records first, then retry from this entry.

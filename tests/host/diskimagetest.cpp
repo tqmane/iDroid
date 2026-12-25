@@ -1359,6 +1359,60 @@ static void test_coresim_mount_and_cache(const std::string& top) {
             trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes") != nullptr,
         "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
 
+  // FSOPT_RETURN_REALDEV (0x200): statfs_ext(STATFS_EXT_NOBLOCK) queries firmlinked paths
+  // with options=0x201 and expects the physical Data mount's dev/fsid while inode-path
+  // cache entries stay indexed under the logical "/" device.
+  {
+    uint32_t al_dev[6] = {5, 0x2u | 0x4u, 0, 0, 0, 0};  // ATTR_CMN_DEVID | ATTR_CMN_FSID
+    uint8_t dbuf[32] = {};
+    trap::Sys r_log = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                             reinterpret_cast<uint64_t>(al_dev),
+                                             reinterpret_cast<uint64_t>(dbuf), sizeof dbuf, 0x1u);
+    uint32_t log_len = 0, log_dev = 0;
+    int32_t log_fsid[2] = {};
+    memcpy(&log_len, dbuf, 4);
+    memcpy(&log_dev, dbuf + 4, 4);
+    memcpy(log_fsid, dbuf + 8, 8);
+    check(!r_log.err && log_len == 16 && log_dev == 0x1000001u && log_fsid[0] == 0x1000001 &&
+              log_fsid[1] == 0x1a,
+          "getattrlist on firmlink returns logical / dev/fsid without FSOPT_RETURN_REALDEV");
+
+    memset(dbuf, 0, sizeof dbuf);
+    trap::Sys r_real = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                              reinterpret_cast<uint64_t>(al_dev),
+                                              reinterpret_cast<uint64_t>(dbuf), sizeof dbuf, 0x201u);
+    uint32_t real_len = 0, real_dev = 0;
+    int32_t real_fsid[2] = {};
+    memcpy(&real_len, dbuf, 4);
+    memcpy(&real_dev, dbuf + 4, 4);
+    memcpy(real_fsid, dbuf + 8, 8);
+    check(!r_real.err && real_len == 16 && real_dev == 0x1000002u && real_fsid[0] == 0x1000002 &&
+              real_fsid[1] == 0x1a,
+          "getattrlist on firmlink returns Data dev/fsid with FSOPT_RETURN_REALDEV");
+
+    uint32_t al_sfe[6] = {5, 0x4u, 0x80080000u, 0, 0, 0};  // ATTR_CMN_FSID | ATTR_VOL_INFO | ATTR_VOL_MOUNTEXTFLAGS
+    uint8_t sbuf[32] = {};
+    trap::Sys r_sfe = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                             reinterpret_cast<uint64_t>(al_sfe),
+                                             reinterpret_cast<uint64_t>(sbuf), sizeof sbuf, 0x201u);
+    uint32_t sfe_len = 0, flags_ext = 0;
+    int32_t sfe_fsid[2] = {};
+    memcpy(&sfe_len, sbuf, 4);
+    memcpy(sfe_fsid, sbuf + 4, 8);
+    memcpy(&flags_ext, sbuf + 12, 4);
+    check(!r_sfe.err && sfe_len == 16 && sfe_fsid[0] == 0x1000002 && flags_ext == 0x1u,
+          "getattrlist with FSOPT_RETURN_REALDEV matches Data fsid and MNT_EXT_ROOT_DATA_VOL");
+
+    struct stat vst{};
+    char cached_log[path::kMax] = {}, cached_data[path::kMax] = {};
+    check(stat(csvols.c_str(), &vst) == 0 &&
+              trap::lookup_inode_path(0x1000001, vst.st_ino, cached_log, sizeof cached_log) &&
+              strcmp(cached_log, "/Library/Developer/CoreSimulator/Volumes") == 0 &&
+              trap::lookup_inode_path(0x1000002, vst.st_ino, cached_data, sizeof cached_data) &&
+              strcmp(cached_data, "/Library/Developer/CoreSimulator/Volumes") == 0,
+          "FSOPT_RETURN_REALDEV keeps inode-path cache indexed under logical / device");
+  }
+
   // VOL_CAP_FMT_PATH_FROM_ID (0x4000): set on attached CoreSimulator volumes for all
   // processes, and on "/" when running a Simulator process (darwin::g_simulator_process).
   auto read_vol_caps_fmt = [](const char* guest, uint32_t* fmt_out) -> bool {
