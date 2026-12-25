@@ -184,6 +184,8 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
 uint32_t dns_scope_id(const char* zone);
+Sys net_route_write(int, uint64_t, size_t len) { return Sys::ok(len); }
+Sys net_route_write_buf(int, const void*, size_t len) { return Sys::ok(len); }
 uint32_t net_ipv4_source() {
   ++route_probes;
   if (limited_probe) {
