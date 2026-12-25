@@ -487,6 +487,7 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     if (n < 0) return d::err(errno);
     target[n] = 0;
     if (symlink(target, dst) != 0) return d::err(errno);
+    d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
   } else if (S_ISDIR(st.st_mode)) {
     if (depth > 64) return d::ELOOP_;
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
@@ -666,6 +667,104 @@ struct AttrStripe {
   uint8_t pad[64 - sizeof(shm::Lock)];
 };
 AttrStripe* g_attr_stripes = nullptr;
+
+// Shared (dev, ino) -> POSIX mode (07777) table for symlinks. Linux fixes lstat() of a
+// symlink at 0777 and denies user.* xattrs on symlinks (EPERM), whereas XNU/APFS keeps a
+// symlink's own mode (applied by symlink() via umask, lchmod/fchmodat(AT_SYMLINK_NOFOLLOW),
+// setattrlist(FSOPT_NOFOLLOW), and clonefile; verified by AppleArchive's AAVerifyDirectory).
+// Modes equal to Linux's 0777 default are omitted rather than occupying a slot.
+constexpr size_t kSymlinkModeBuckets = 4096;
+constexpr size_t kSymlinkModeWays = 8;
+constexpr size_t kSymlinkModeStripes = 64;
+struct SymlinkModeEntry {
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  uint32_t seq = 0;   // 0 = unused; monotonic per-bucket LRU stamp
+  uint16_t mode = 0;  // low 12 bits (07777)
+  uint16_t pad = 0;
+};
+struct SymlinkModeBucket {
+  uint32_t clock = 0;
+  SymlinkModeEntry ways[kSymlinkModeWays];
+};
+struct SymlinkModeTable {
+  std::atomic<uint32_t> count{0};
+  AttrStripe stripes[kSymlinkModeStripes];
+  SymlinkModeBucket buckets[kSymlinkModeBuckets];
+};
+SymlinkModeTable* g_symlink_modes = nullptr;
+std::atomic<uint16_t> g_umask{0022};
+
+size_t symlink_mode_bucket(uint64_t dev, uint64_t ino) {
+  uint64_t h = ino ^ (dev * 0x9e3779b97f4a7c15ull);
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return static_cast<size_t>(h & (kSymlinkModeBuckets - 1));
+}
+
+void forget_symlink_mode(uint64_t dev, uint64_t ino) {
+  if (!g_symlink_modes || g_symlink_modes->count.load(std::memory_order_acquire) == 0) return;
+  const size_t b = symlink_mode_bucket(dev, ino);
+  shm::Hold h(g_symlink_modes->stripes[b % kSymlinkModeStripes].lock);
+  auto& bucket = g_symlink_modes->buckets[b];
+  for (auto& e : bucket.ways) {
+    if (e.seq && e.dev == dev && e.ino == ino) {
+      e.seq = 0;
+      e.dev = 0;
+      e.ino = 0;
+      e.mode = 0;
+      g_symlink_modes->count.fetch_sub(1, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+void set_symlink_mode(uint64_t dev, uint64_t ino, uint16_t mode) {
+  if (!g_symlink_modes) return;
+  mode &= 07777;
+  if (mode == 0777) {
+    forget_symlink_mode(dev, ino);
+    return;
+  }
+  const size_t b = symlink_mode_bucket(dev, ino);
+  shm::Hold h(g_symlink_modes->stripes[b % kSymlinkModeStripes].lock);
+  auto& bucket = g_symlink_modes->buckets[b];
+  if (++bucket.clock == 0) bucket.clock = 1;
+  const uint32_t stamp = bucket.clock;
+  SymlinkModeEntry* free_slot = nullptr;
+  SymlinkModeEntry* victim = &bucket.ways[0];
+  for (auto& e : bucket.ways) {
+    if (e.seq && e.dev == dev && e.ino == ino) {
+      e.mode = mode;
+      e.seq = stamp;
+      return;
+    }
+    if (!e.seq && !free_slot) free_slot = &e;
+    if (e.seq < victim->seq) victim = &e;
+  }
+  SymlinkModeEntry* dst = free_slot ? free_slot : victim;
+  const bool was_empty = dst->seq == 0;
+  dst->dev = dev;
+  dst->ino = ino;
+  dst->mode = mode;
+  dst->seq = stamp;
+  if (was_empty) g_symlink_modes->count.fetch_add(1, std::memory_order_release);
+}
+
+bool get_symlink_mode(uint64_t dev, uint64_t ino, uint16_t* mode) {
+  if (!g_symlink_modes || g_symlink_modes->count.load(std::memory_order_acquire) == 0) return false;
+  const size_t b = symlink_mode_bucket(dev, ino);
+  shm::Hold h(g_symlink_modes->stripes[b % kSymlinkModeStripes].lock);
+  const auto& bucket = g_symlink_modes->buckets[b];
+  for (const auto& e : bucket.ways) {
+    if (e.seq && e.dev == dev && e.ino == ino) {
+      *mode = e.mode;
+      return true;
+    }
+  }
+  return false;
+}
 class AttrHold {
  public:
   explicit AttrHold(const struct stat& st, const struct stat* other = nullptr) {
@@ -1284,12 +1383,20 @@ __attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[pa
 // Finish interrupted saves first while the original name is still visible
 // through /proc/self/fd, including when another process keeps the file open.
 Sys unlink_file(const char* name) {
-  if (!d::g_macos_ssv) return host(path::unlink_file(name));
+  if (!d::g_macos_ssv) {
+    struct stat st;
+    bool was_lnk = g_symlink_modes && g_symlink_modes->count.load(std::memory_order_acquire) != 0 &&
+                   lstat(name, &st) == 0 && S_ISLNK(st.st_mode) && st.st_nlink <= 1;
+    Sys r = host(path::unlink_file(name));
+    if (!r.err && was_lnk) forget_symlink_mode(st.st_dev, st.st_ino);
+    return r;
+  }
   AttrHold order(name, name);
   int fd = open(name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return Sys::fail(d::err(errno));
   struct stat st;
   int e = fstat(fd, &st) ? d::err(errno) : 0;
+  bool was_lnk = !e && S_ISLNK(st.st_mode) && st.st_nlink <= 1;
   if (!e && S_ISREG(st.st_mode)) {
     AttrHold hold(st);
     uint32_t flags;
@@ -1297,7 +1404,9 @@ Sys unlink_file(const char* name) {
   }
   close(fd);
   if (e) return Sys::fail(e);
-  return host(path::unlink_file(name));
+  Sys r = host(path::unlink_file(name));
+  if (!r.err && was_lnk) forget_symlink_mode(st.st_dev, st.st_ino);
+  return r;
 }
 
 // The configured mount is tied to its pathname. Keep that name and its
@@ -1326,6 +1435,10 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
   if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
   auto perform = [&] {
+    struct stat over;
+    bool over_lnk = !(flags & 3u) && g_symlink_modes &&
+                    g_symlink_modes->count.load(std::memory_order_acquire) != 0 &&
+                    lstat(to, &over) == 0 && S_ISLNK(over.st_mode) && over.st_nlink <= 1;
     long r = flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to);
     if (r < 0 && (flags & 2u) && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
       std::unique_ptr<char[]> tmp(new char[path::kMax]);
@@ -1337,7 +1450,9 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
         } else { int se = errno; rename(tmp.get(), from); errno = se; }
       }
     }
-    return host(r);
+    Sys res = host(r);
+    if (!res.err && over_lnk) forget_symlink_mode(over.st_dev, over.st_ino);
+    return res;
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
   if (!d::g_macos_ssv) return perform();
@@ -1569,7 +1684,9 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
       return Sys::fail(e);
   }
   if (has_mode) {
-    if (int e = d::set_guest_mode(host_path, fd, new_mode, follow)) return Sys::fail(e);
+    int e = is_link ? d::set_guest_mode(nullptr, held, new_mode, false)
+                    : d::set_guest_mode(host_path, fd, new_mode, follow);
+    if (e) return Sys::fail(e);
   }
   if (has_flags) {
     if (int e = d::set_guest_flags(host_path, fd, new_flags, follow)) return Sys::fail(e);
@@ -1693,9 +1810,13 @@ bool volume_host_to_guest(const char* host_path, char* guest_out);
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
+  if (!g_symlink_modes) g_symlink_modes = shm::make<SymlinkModeTable>();
   if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
   d::g_read_only_folders = read_only_folders;
   d::g_on_attached_volume = on_attached_volume;
+  d::g_set_symlink_mode = set_symlink_mode;
+  d::g_get_symlink_mode = get_symlink_mode;
+  d::g_forget_symlink_mode = forget_symlink_mode;
   path::g_volume_to_host = volume_to_host;
   path::g_volume_host_to_guest = volume_host_to_guest;
 }
@@ -3081,6 +3202,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gpath, hp));
+      if (!out->err && d::g_set_symlink_mode) {
+        struct stat st;
+        if (lstat(hp, &st) == 0 && S_ISLNK(st.st_mode)) {
+          uint16_t mode = static_cast<uint16_t>(0777u & ~g_umask.load(std::memory_order_relaxed));
+          d::g_set_symlink_mode(st.st_dev, st.st_ino, mode);
+        }
+      }
       return true;
     }
     case B_link: case B_linkat: {
@@ -3131,7 +3259,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const uint32_t fl = isat ? static_cast<uint32_t>(a[3]) : 0;
       if (fl & ~d::AT_ATTR_FLAGS_) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = copy_in_path(a[isat ? 1 : 0], gpath))) { *out = Sys::fail(e); return true; }
-      // A last link itself (AT_SYMLINK_NOFOLLOW, _ANY) is left as it is: its mode is not kept.
+      // With AT_SYMLINK_NOFOLLOW / _ANY, set_guest_mode updates the link's own mode in shm.
       // A name ending in a slash is the folder a last link names (path::names_directory).
       const bool as_dir = path::names_directory(gpath);
       const bool follow = as_dir || !(fl & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
@@ -3505,9 +3633,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity, so
     // not even a filesec of another magic fails it. mkfifo_extended(path, uid, gid, mode,
     // xsecurity): as mkdir_extended, the ACL is checked and not kept, uid and gid only audited.
-    case B_umask: case B_umask_extended:
-      *out = Sys::ok(umask(static_cast<mode_t>(a[0])));
+    case B_umask: case B_umask_extended: {
+      mode_t m = static_cast<mode_t>(a[0]) & 0777;
+      g_umask.store(static_cast<uint16_t>(m), std::memory_order_relaxed);
+      *out = Sys::ok(umask(m));
       return true;
+    }
     case B_mkfifo: case B_mkfifo_extended: {
       if (n == B_mkfifo_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, false, hp))) { *out = Sys::fail(e); return true; }

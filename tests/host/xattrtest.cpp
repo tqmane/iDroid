@@ -133,6 +133,39 @@ int main() {
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
 
+  // Symlink mode hooks: set_guest_mode(nofollow) records the symlink's own mode and
+  // apply_guest_mode restores it, while set_guest_mode(follow) changes the target file.
+  {
+    static uint64_t s_dev = 0, s_ino = 0;
+    static uint16_t s_mode = 0;
+    static bool s_has = false;
+    s_has = false;
+    darwin::g_set_symlink_mode = [](uint64_t dev, uint64_t ino, uint16_t mode) {
+      s_dev = dev;
+      s_ino = ino;
+      s_mode = mode & 07777;
+      s_has = true;
+    };
+    darwin::g_get_symlink_mode = [](uint64_t dev, uint64_t ino, uint16_t* mode) -> bool {
+      if (!s_has || dev != s_dev || ino != s_ino) return false;
+      *mode = s_mode;
+      return true;
+    };
+    check(darwin::set_guest_mode(lnk, -1, 0755, false) == 0, "set_guest_mode(nofollow) 0755 on symlink");
+    check(lstat(lnk, &st) == 0 && S_ISLNK(st.st_mode), "lstat symlink");
+    darwin::apply_guest_mode(st, lnk, -1, false);
+    check((st.st_mode & 07777) == 0755, "apply_guest_mode restores symlink mode 0755");
+    check(darwin::set_guest_mode(lnk, -1, 0644, true) == 0, "set_guest_mode(follow) 0644 updates target");
+    check(stat(reg, &st) == 0, "stat target after follow chmod");
+    darwin::apply_guest_mode(st, reg, -1, true);
+    check((st.st_mode & 07777) == 0644, "follow chmod changed target to 0644");
+    check(lstat(lnk, &st) == 0 && S_ISLNK(st.st_mode), "lstat symlink after follow chmod");
+    darwin::apply_guest_mode(st, lnk, -1, false);
+    check((st.st_mode & 07777) == 0755, "follow chmod preserved symlink mode 0755");
+    darwin::g_set_symlink_mode = nullptr;
+    darwin::g_get_symlink_mode = nullptr;
+  }
+
   // Restrictive guest modes (e.g. 0440 read-only package files) keep host files owner-writable,
   // allowing subsequent set_owner xattr updates and persisting 0440 across stat/apply_guest_mode.
   check(darwin::set_guest_mode(reg, -1, 0440) == 0, "set_guest_mode 0440");

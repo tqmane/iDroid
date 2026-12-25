@@ -5094,7 +5094,8 @@ static NSData *decryptRemoteKbcBytes(IDroidKbcState *st, const uint8_t *bytes, s
 }
 
 static void handleDDCConsume(id self, SEL _cmd, NSData *data,
-                             void (^completion)(NSError *, BOOL), IMP origImp) {
+                             void (^completion)(NSError *, BOOL), IMP origImp,
+                             BOOL andWait) {
   IDroidKbcState *st = objc_getAssociatedObject(self, kIDroidKbcStateKey);
   if (!st && authdHasKbcrypt()) {
     attachKbcStateIfNeeded(self);
@@ -5156,7 +5157,9 @@ static void handleDDCConsume(id self, SEL _cmd, NSData *data,
     }
     st.pending.length = rem;
 
-    SEL consumeSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    SEL waitSel = NSSelectorFromString(@"consumeData:andWaitWithCompletionHandler:");
+    SEL plainSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    SEL consumeSel = (andWait && [adapter respondsToSelector:waitSel]) ? waitSel : plainSel;
     if ([adapter respondsToSelector:consumeSel]) {
       void (^wrappedCb)(NSError *, BOOL) = ^(NSError *cErr, BOOL hasSpace) {
         if (cErr) {
@@ -5173,11 +5176,11 @@ static void handleDDCConsume(id self, SEL _cmd, NSData *data,
 }
 
 static void hooked_ddcConsume(id self, SEL _cmd, NSData *data, void (^completion)(NSError *, BOOL)) {
-  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsume);
+  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsume, NO);
 }
 
 static void hooked_ddcConsumeWait(id self, SEL _cmd, NSData *data, void (^completion)(NSError *, BOOL)) {
-  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsumeWait);
+  handleDDCConsume(self, _cmd, data, completion, gOrigDDCConsumeWait, YES);
 }
 
 static void hooked_ddcFinish(id self, SEL _cmd, void (^completion)(NSError *)) {
@@ -5200,7 +5203,10 @@ static void hooked_ddcFinish(id self, SEL _cmd, void (^completion)(NSError *)) {
       return;
     }
     SEL finishSel = NSSelectorFromString(@"finishWithCompletionHandler:");
-    SEL consumeSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    SEL waitSel = NSSelectorFromString(@"consumeData:andWaitWithCompletionHandler:");
+    SEL plainSel = NSSelectorFromString(@"consumeData:withCompletionHandler:");
+    BOOL useWait = [adapter respondsToSelector:waitSel];
+    SEL consumeSel = useWait ? waitSel : plainSel;
     NSUInteger rem = st.pending.length;
     if (rem > 0) {
       NSError *err = nil;
@@ -5211,9 +5217,9 @@ static void hooked_ddcFinish(id self, SEL _cmd, void (^completion)(NSError *)) {
         if (cb) cb(err ?: makeKbcError(711, @"authd KBCrypt final decrypt failed"));
         return;
       }
-      alog(@"DecryptDataConsumer authd KBCrypt finish OK sid=%llu totalBytes=%llu chunks=%llu tail=%lu",
+      alog(@"DecryptDataConsumer authd KBCrypt finish OK sid=%llu totalBytes=%llu chunks=%llu tail=%lu sel=%s",
            (unsigned long long)st.sessionId, (unsigned long long)st.totalBytesDecrypted,
-           (unsigned long long)st.chunkCalls, (unsigned long)rem);
+           (unsigned long long)st.chunkCalls, (unsigned long)rem, useWait ? "wait" : "plain");
       [st resetSession];
       void (^wrappedFinishCb)(NSError *) = ^(NSError *fErr) {
         if (fErr) {
