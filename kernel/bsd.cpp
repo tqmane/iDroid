@@ -4828,6 +4828,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             }
           }
         }
+        if (args[2]) {
+          // sandbox_query_approval_policy_for_path passes SYSCALL_CHECK_POLICY (call 2) with
+          // bit 28 set in args[5], an output buffer in args[8], and an in/out length pointer in
+          // args[9]. Report no approval category (*len = 0) so libsystem_sandbox yields NULL
+          // instead of strdup("") (which makes QuickLookSupport deny Finder thumbnails/previews).
+          uint64_t ext[5] = {};  // args[5..9]: {flags, ..., approval_buf, &approval_len}
+          if (copy_in(ext, a[2] + 5 * sizeof(uint64_t), sizeof ext) &&
+              (ext[0] & sandbox::kSandboxCheckApprovalPolicyFlag) != 0 && ext[3] && ext[4]) {
+            uint64_t cap = 0;
+            if (copy_in(&cap, ext[4], sizeof cap) &&
+                sandbox::is_approval_policy_query(ext[0], ext[3], ext[4], cap) &&
+                vm::range_in_guest(ext[3], cap)) {
+              uint8_t nul = 0;
+              uint64_t zero = 0;
+              if (!copy_out(ext[3], &nul, sizeof nul) || !copy_out(ext[4], &zero, sizeof zero))
+                return Sys::fail(d::EFAULT_);
+            }
+          }
+        }
         if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
