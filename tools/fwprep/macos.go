@@ -960,7 +960,7 @@ func macLaunchdPruneStamp(root string) string {
 	return macLaunchdPruneVersion
 }
 
-const simLaunchdPruneVersion = "sim-4\n"
+const simLaunchdPruneVersion = "sim-5\n"
 
 // Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
 // launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
@@ -1015,8 +1015,10 @@ var simDisabledDaemons = map[string]bool{
 	"com.apple.aps.tcpdump.en0":               true,
 	"com.apple.aps.tcpdump.pdp_ip0":           true,
 	"com.apple.locate":                        true,
-	"com.apple.nanoregistryd":                 true,
-	"com.apple.nanoregistrylaunchd":           true,
+	// Keep com.apple.nanoregistryd and com.apple.nanoregistrylaunchd on-demand:
+	// removing them makes Simulator donotdisturbd self-deadlock inside NanoRegistry
+	// during startup (issue #43), cascading into PosterBoard -> iconservicesagent ->
+	// SpringBoard main-thread hang (black wallpaper, blank icons, frozen display).
 	"com.apple.nanobackupd":                   true,
 	"com.apple.nanotimekitcompaniond":         true,
 	"com.apple.nanoappregistryd":              true,
@@ -1030,9 +1032,9 @@ var simDisabledDaemons = map[string]bool{
 	"com.apple.intelligenceflowd":             true,
 	"com.apple.intelligencetasksd":            true,
 	"com.apple.GenerativeFunctions.agentstored": true,
-	"com.apple.generativeexperiencesd":        true,
-	"com.apple.corespeechd":                   true,
-	"com.apple.sirittsd":                      true,
+	// Keep com.apple.generativeexperiencesd, com.apple.corespeechd, com.apple.sirittsd,
+	// and com.apple.homed on-demand to match launchdReenabledLabels (tools/fwprep/launchd.go)
+	// and prevent XPC lookup retry loops from Settings / SpringBoard / apps.
 	"com.apple.speechmaintenanced":            true,
 	"com.apple.siriinferenced":                true,
 	"com.apple.siriknowledged":                true,
@@ -1052,7 +1054,6 @@ var simDisabledDaemons = map[string]bool{
 	"com.apple.parsecd":                       true,
 	"com.apple.suggestd":                      true,
 	"com.apple.carkitd":                       true,
-	"com.apple.homed":                         true,
 	"com.apple.homeeventsd":                   true,
 }
 

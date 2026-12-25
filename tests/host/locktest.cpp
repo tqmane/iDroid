@@ -869,10 +869,22 @@ int main() {
         "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
         "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim";
     const proc::ShedLevels big = proc::shed_levels(16000000);
+    const char* widget_face =
+        "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/Library/Developer/CoreSimulator/"
+        "Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/System/Library/"
+        "ExtensionKit/Extensions/WidgetFaceExtension.appex/WidgetFaceExtension";
     if (proc::shed_tier(sim_mlhost, 5, big) != 1 || proc::shed_tier(sim_mlhost, 8, big) != -1 ||
         proc::shed_tier(sim_render, 1, big) != -1 || proc::shed_tier(sim_dtinfo, 1, big) != -1 ||
-        proc::shed_tier(sim_launchd, 1, big) != -1) {
+        proc::shed_tier(sim_launchd, 1, big) != -1 ||
+        proc::shed_tier(widget_face, 15, big) != -1 || proc::shed_tier(widget_face, 5, big) != 1) {
       printf("shed_tier(Simulator daemons vs core): FAILED\n");
+      failures++;
+    }
+    // 2.35 GB free with swap 82% used: keeps Normal (>= 25) without churning active widgets.
+    const proc::ShedAction steady_swap82 = proc::plan_runtime_shed(15811252, 2350000, 12582908, 2264923, 8);
+    if (steady_swap82.shed || steady_swap82.reported_level < 25 || steady_swap82.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 2.35 GB avail, swap 82%%): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             steady_swap82.shed ? 1 : 0, steady_swap82.reported_level, steady_swap82.effective_pct);
       failures++;
     }
     // 1.7 GB free with swap 82% used: trims early at Warning (15) with eff < 12.

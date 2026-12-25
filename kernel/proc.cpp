@@ -2244,10 +2244,12 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
     // PosterBoard renders live Lock/Home wallpapers via iOS Poster/Wallpaper .appex extensions
-    // (CollectionsPoster, MercuryPosterExtension, PhotosPosterProvider, no /Contents/MacOS/);
-    // killing them above severe pressure turns the wallpaper black on iPhone, iPad, and Duo.
+    // (CollectionsPoster, MercuryPosterExtension, PhotosPosterProvider, WidgetFaceExtension,
+    // no /Contents/MacOS/); killing them above severe pressure turns the wallpaper black on
+    // iPhone, iPad, Duo, and Simulator.
     if (gp.find("/Contents/MacOS/") == std::string_view::npos &&
-        (gp.find("Poster") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos)) {
+        (gp.find("Poster") != std::string_view::npos || gp.find("Wallpaper") != std::string_view::npos ||
+         gp.find("WidgetFaceExtension.appex/") != std::string_view::npos)) {
       return pct < levels.severe_pct ? 1 : -1;
     }
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
@@ -2311,7 +2313,7 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
   // widget + DockFolderViewService kill-respawn storm.
   if (avail_kb >= 1350L * 1024) {
     const long eff = std::max(pct, levels.interactive_pct);
-    // Unfolded Duo / iPad Home Screen + Today View hosts ~30-50 stock widgets; when >= 2.4 GB
+    // Unfolded Duo / iPad Home Screen + Today View hosts ~30-50 stock widgets; when >= 2.0 GB
     // is genuinely free and swap is not critically exhausted (< 85% used), keep memorystatus
     // Normal (>= 25) and avoid churning chronod with widget kill-respawn storms.
     const long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
@@ -2319,10 +2321,10 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
                                   : 0;
     const long swap_used_pct = swap_total_kb > 0 ? (swap_used_kb * 100 / swap_total_kb) : 0;
     const bool swap_critical = swap_used_pct >= 85;
-    if (avail_kb >= 2400L * 1024 && !swap_critical) {
+    if (avail_kb >= 2000L * 1024 && !swap_critical) {
       return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
     }
-    if (avail_kb < 2400L * 1024) {
+    if (avail_kb < 2000L * 1024) {
       if (swap_used_pct >= 85) {
         return {10, std::min(pct, levels.severe_pct - 1), true};
       }
@@ -2330,7 +2332,7 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
         return {15, std::min(pct, levels.interactive_pct - 1), true};
       }
     }
-    const int gentle_cap = avail_kb >= 2400L * 1024 ? 44 : 24;
+    const int gentle_cap = avail_kb >= 2000L * 1024 ? 44 : 24;
     if (tier0_appex_count <= gentle_cap) {
       return {static_cast<int32_t>(std::max<long>(pct, 25)), eff, false};
     }
@@ -2480,7 +2482,7 @@ void shed_under_pressure() {
   static ShedHistory history;
   const bool gentle_trim = !severe && avail_kb >= 1350L * 1024;
   const int raw_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  const int gentle_target = avail_kb >= 2400L * 1024 ? 40 : 24;
+  const int gentle_target = avail_kb >= 2000L * 1024 ? 40 : 24;
   const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - gentle_target)) : std::max(1, raw_budget));
   int killed = 0;
   for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
