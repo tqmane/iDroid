@@ -879,7 +879,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
   return fd;
 }
 
-namespace { bool fse_clear_dirty(int fd); }
+bool fse_clear_dirty(int fd);
 
 Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   char gpth[path::kMax];
@@ -3115,7 +3115,7 @@ Sys fse_read_fd(ThreadHost* th, int fd, uint64_t buf_addr, size_t len) {
       threads::BlockingGuard bg(true);
       shm::wait(&g_fse_bus->wake, seen_wake, -1, &interrupted);
     }
-    if (interrupted || signals::guest_signal_has_pending(th)) return Sys::fail(d::EINTR_);
+    if (interrupted || guest_signal_has_pending(th)) return Sys::fail(d::EINTR_);
   }
 }
 
