@@ -1933,12 +1933,22 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
       !host_exists("/var/mobile/.eksafemode") &&
       !host_exists("/var/jb/var/mobile/.eksafemode") &&
       !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
-    const char* injector = nullptr;
-    if (host_exists("/var/jb/usr/lib/TweakInject.dylib"))
-      injector = "/var/jb/usr/lib/TweakInject.dylib";
-    else if (host_exists("/var/jb/usr/lib/ellekit/libinjector.dylib"))
-      injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
-    const bool have_tweak_dylibs = injector != nullptr &&
+    static constexpr const char kTweakInjectPath[] = "/var/jb/usr/lib/TweakInject.dylib";
+    static constexpr const char kEllekitInjectorPath[] = "/var/jb/usr/lib/ellekit/libinjector.dylib";
+    const bool has_tweak_inject = host_exists(kTweakInjectPath);
+    const bool has_ellekit = host_exists(kEllekitInjectorPath);
+    bool distinct_injectors = false;
+    if (has_tweak_inject && has_ellekit) {
+      char hp1[path::kMax], hp2[path::kMax];
+      struct stat st1 {}, st2 {};
+      if (path::resolve(kTweakInjectPath, true, hp1) == 0 &&
+          path::resolve(kEllekitInjectorPath, true, hp2) == 0 &&
+          stat(hp1, &st1) == 0 && stat(hp2, &st2) == 0) {
+        distinct_injectors = (st1.st_dev != st2.st_dev || st1.st_ino != st2.st_ino);
+      }
+    }
+    const bool have_injector = has_tweak_inject || has_ellekit;
+    const bool have_tweak_dylibs = have_injector &&
         (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
          dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"));
     const bool is_prefs = is_preferences_app(exe_path);
@@ -1947,24 +1957,35 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
     if (have_tweak_dylibs || have_prefloader) {
       // Preload GeneralSettingsUI before TweakInject in Preferences.app so PSGGeneralController
       // is already registered when PreferenceLoader initializes, and append iDroid's iOS 27
-      // PreferenceLoader bridge (libidroid-prefloader.dylib).
+      // PreferenceLoader bridge (libidroid-prefloader.dylib). When a standalone TweakInject.dylib
+      // (e.g. dev.idroid.ext.appleauth) coexists beside ellekit/libinjector.dylib via dpkg-divert,
+      // insert both so ElleKit tweaks and standalone DYLD_INTERPOSE hooks both run.
+      const char* existing = insert_idx >= 0 ? envp[insert_idx] + 22 : nullptr;
       std::string inject_list;
+      auto append_item = [&](const char* item) {
+        if (existing && strstr(existing, item) != nullptr) return;
+        if (!inject_list.empty()) inject_list += ":";
+        inject_list += item;
+      };
       if (is_prefs && have_tweak_dylibs) {
-        inject_list =
-            "/System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework/GeneralSettingsUI";
+        append_item("/System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework/GeneralSettingsUI");
       }
       if (have_tweak_dylibs) {
-        if (!inject_list.empty()) inject_list += ":";
-        inject_list += injector;
+        if (distinct_injectors) {
+          append_item(kEllekitInjectorPath);
+          append_item(kTweakInjectPath);
+        } else if (has_tweak_inject) {
+          append_item(kTweakInjectPath);
+        } else {
+          append_item(kEllekitInjectorPath);
+        }
       }
       if (have_prefloader) {
-        if (!inject_list.empty()) inject_list += ":";
-        inject_list += "/usr/libexec/libidroid-prefloader.dylib";
+        append_item("/usr/libexec/libidroid-prefloader.dylib");
       }
-      const char* dedup_token = have_tweak_dylibs ? injector : "/usr/libexec/libidroid-prefloader.dylib";
       bool injected = false;
       if (insert_idx >= 0) {
-        if (strstr(envp[insert_idx] + 22, dedup_token) != nullptr) {
+        if (inject_list.empty()) {
           injected = true;
         } else {
           size_t need = strlen(envp[insert_idx]) + 1 + inject_list.size() + 1;
@@ -1976,7 +1997,7 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
             injected = true;
           }
         }
-      } else {
+      } else if (!inject_list.empty()) {
         char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
         if (new_envp) {
           envp = new_envp;

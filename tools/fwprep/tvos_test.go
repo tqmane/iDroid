@@ -92,7 +92,7 @@ func TestTVCacheSelection(t *testing.T) {
 	dir := t.TempDir()
 	old := activePatches
 	defer func() { activePatches = old }()
-	for _, id := range []string{phoneCacheUUID, "ea61f97a47773ae1b13f1679d66c1aba", "547d8c2fd4093c43925b559e06c4c148", padCacheUUID} {
+	for _, id := range []string{phoneCacheUUID, "ea61f97a47773ae1b13f1679d66c1aba", "547d8c2fd4093c43925b559e06c4c148", padCacheUUID, padProCacheUUID} {
 		uuid, err := hex.DecodeString(id)
 		if err != nil {
 			t.Fatal(err)
@@ -101,7 +101,7 @@ func TestTVCacheSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 		selectCodePatches(dir)
-		if (len(activePatches) > 0) != (id == phoneCacheUUID || id == padCacheUUID) {
+		if (len(activePatches) > 0) != (id == phoneCacheUUID || isPadCache(id)) {
 			t.Errorf("wrong patch selection for %s", id)
 		}
 	}

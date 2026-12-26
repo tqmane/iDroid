@@ -27,6 +27,15 @@ final class MouseState {
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
 
+    /** True for stylus companion HID devices (e.g. OnePlus Stylo 2 Mouse) that advertise
+     * external mouse/keyboard interfaces without SOURCE_STYLUS and must not claim pointer capture
+     * or virtual keyboard slots. */
+    static boolean isStylusName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil");
+    }
+
     /** Whether an Android InputDevice belongs in the panel's mouse inventory.
      * Built-in non-external devices (such as fingerprint or key drivers that also
      * advertise SOURCE_MOUSE) are excluded, matching Keyboard.isKeyboard, so they

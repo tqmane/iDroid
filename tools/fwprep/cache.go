@@ -1192,7 +1192,7 @@ func selectCodePatches(dir string) {
 				activePatches = append(activePatches, p)
 			}
 		}
-	} else if id == padCacheUUID {
+	} else if isPadCache(id) {
 		for _, p := range codePatches {
 			if (p.phone && p.alsoPad) || p.pad {
 				activePatches = append(activePatches, p)
@@ -1328,9 +1328,14 @@ func saveRestoreFiles(dir string) error {
 // snapshots depend on the window server, app rendering on whether the process
 // itself has Metal. Those can differ on the same boot.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
-const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
+const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"    // iPad14,1 (iPad mini 6, 24B156)
+const padProCacheUUID = "c60f94f273933e58966f83d6e167ddf6" // iPad14,3..6 (iPad Pro M2 11"/12.9", 24B156)
 const cpuFile = "idroid-cpu"
 const cpuAppsFile = "idroid-cpu-apps"
+
+func isPadCache(id string) bool {
+	return id == padCacheUUID || id == padProCacheUUID
+}
 
 // For what a system needs with a GPU as well: the patches ikernel makes in each process's own
 // copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
@@ -1351,7 +1356,7 @@ func saveCPUOverlay(dir string) error {
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
 	id := hex.EncodeToString(uuid[:])
-	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
+	if err != nil || (id != phoneCacheUUID && !isPadCache(id)) {
 		return nil
 	}
 	if id == phoneCacheUUID {
@@ -1377,7 +1382,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == phoneCacheUUID && p.pad) || (id == padCacheUUID && !p.padCPU && !p.pad) || overlayFile(p) != name {
+		if p.cpuSubcache == "" || (id == phoneCacheUUID && p.pad) || (isPadCache(id) && !p.padCPU && !p.pad) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
@@ -1733,7 +1738,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-17\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16..17: Duo 24B91034, PathRasterizer rotated targets, iPad Chamois keyboard bar
+	phoneCachePatchVersion = "phone-18\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16..18: Duo 24B91034, PathRasterizer rotated targets, iPad/iPad Pro M2 Chamois keyboard bar & overlays
 )
 
 func refreshCachePatches(root string) error {

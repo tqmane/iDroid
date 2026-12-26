@@ -211,6 +211,7 @@ final class SileoBootstrap {
         }
 
         seedDefaultRepositoriesOnce(jb, modes);
+        ensureDpkgLogConfig(jb, modes);
         ensureVirtualPackages(new File(jb, "Library/dpkg/status"));
         repairDpkgTriggers(jb, modes);
         normalizeTweakInjectLayout(jb, modes);
@@ -323,6 +324,20 @@ final class SileoBootstrap {
             out.write("1\n".getBytes(StandardCharsets.UTF_8));
         }
         modes.setMode(stamp, 0644, false);
+    }
+
+    private static void ensureDpkgLogConfig(File jb, ModeSetter modes) throws IOException {
+        File cfgDir = new File(jb, "etc/dpkg/dpkg.cfg.d");
+        if (!cfgDir.isDirectory() && !cfgDir.mkdirs()) return;
+        modes.setMode(cfgDir.getParentFile(), 0755, true);
+        modes.setMode(cfgDir, 0755, true);
+        File logCfg = new File(cfgDir, "idroid-log");
+        if (!logCfg.exists()) {
+            try (OutputStream out = new FileOutputStream(logCfg)) {
+                out.write("log /var/jb/var/log/dpkg.log\n".getBytes(StandardCharsets.UTF_8));
+            }
+            modes.setMode(logCfg, 0644, false);
+        }
     }
 
     /**

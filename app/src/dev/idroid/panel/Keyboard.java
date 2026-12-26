@@ -283,7 +283,8 @@ final class Keyboard {
 
     private static boolean isKeyboard(InputDevice d) {
         if (d == null || d.isVirtual() || !d.supportsSource(InputDevice.SOURCE_KEYBOARD)
-                || (Build.VERSION.SDK_INT >= 27 && !d.isEnabled()) || (Build.VERSION.SDK_INT >= 29 && !d.isExternal()))
+                || (Build.VERSION.SDK_INT >= 27 && !d.isEnabled()) || (Build.VERSION.SDK_INT >= 29 && !d.isExternal())
+                || MouseState.isStylusName(d.getName()))
             return false;
         if (d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
         // Android also labels remotes, media controls and controller buttons

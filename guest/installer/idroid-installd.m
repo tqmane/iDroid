@@ -1306,6 +1306,14 @@ static void prepBootstrapOnce(void) {
 
       // Repair duplicate trigger lines and virtual package stanzas before prep_bootstrap.sh
       // invokes dpkg so modstatdb_open never aborts with exit code 2.
+      NSString* dpkgCfgDir = @"/private/var/jb/etc/dpkg/dpkg.cfg.d";
+      NSString* dpkgLogCfg = [dpkgCfgDir stringByAppendingPathComponent:@"idroid-log"];
+      if (![fm fileExistsAtPath:dpkgLogCfg]) {
+        [fm createDirectoryAtPath:dpkgCfgDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"log /var/jb/var/log/dpkg.log\n" writeToFile:dpkgLogCfg atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(dpkgLogCfg.fileSystemRepresentation, 0644);
+      }
+
       repairDpkgStatusVirtualPackages();
       repairSileoDpkgTriggers();
 
@@ -1366,6 +1374,14 @@ static void prepBootstrapOnce(void) {
           chmod(ekSrc.fileSystemRepresentation, 0644);
         }
         [@"1\n" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      }
+
+      NSString* dpkgCfgDir = @"/private/var/jb/etc/dpkg/dpkg.cfg.d";
+      NSString* dpkgLogCfg = [dpkgCfgDir stringByAppendingPathComponent:@"idroid-log"];
+      if (![fm fileExistsAtPath:dpkgLogCfg]) {
+        [fm createDirectoryAtPath:dpkgCfgDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"log /var/jb/var/log/dpkg.log\n" writeToFile:dpkgLogCfg atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(dpkgLogCfg.fileSystemRepresentation, 0644);
       }
 
       repairDpkgStatusVirtualPackages();
@@ -1745,11 +1761,20 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
 
   int pkgLogFd = -1;
   {
-    const char* logPath = "/private/var/log/idroid-pkgd.log";
-    struct stat lst;
-    int flags = O_WRONLY | O_CREAT | O_CLOEXEC |
-                ((stat(logPath, &lst) == 0 && lst.st_size > (2 << 20)) ? O_TRUNC : O_APPEND);
-    pkgLogFd = open(logPath, flags, 0644);
+    static const char* const kLogPaths[] = {
+        "/private/var/log/idroid-pkgd.log",
+        "/private/var/idroid/pkgd.log",
+    };
+    for (size_t li = 0; li < sizeof(kLogPaths) / sizeof(kLogPaths[0]) && pkgLogFd < 0; ++li) {
+      const char* logPath = kLogPaths[li];
+      struct stat lst;
+      int flags = O_WRONLY | O_CREAT | O_CLOEXEC |
+                  ((stat(logPath, &lst) == 0 && lst.st_size > (2 << 20)) ? O_TRUNC : O_APPEND);
+      pkgLogFd = open(logPath, flags, 0644);
+      if (pkgLogFd < 0) {
+        NSLog(@"pkgd: open %s failed: %s", logPath, strerror(errno));
+      }
+    }
     if (pkgLogFd >= 0) {
       NSMutableString* cmdLine = [NSMutableString stringWithFormat:@"\n=== pkgd exec (%d): %s", (int)child, binPath];
       for (uint32_t i = 0; i < argc && argv[i]; ++i) {
@@ -1824,6 +1849,83 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
   }
   if (sendExitOnSuccess) pkgSendExit(cfd, code);
   return code;
+}
+
+// Divert ellekit's compatibility symlink at /var/jb/usr/lib/TweakInject.dylib so standalone
+// injector packages (such as dev.idroid.ext.appleauth) can install cleanly alongside ellekit
+// without dpkg file-ownership overwrite errors. ikernel (kernel/proc.cpp) loads both when
+// /var/jb/usr/lib/ellekit/libinjector.dylib and /var/jb/usr/lib/TweakInject.dylib are distinct.
+static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc, char* const* argv) {
+  if (!cmd || (strcmp(cmd, "apt-get") != 0 && strcmp(cmd, "apt") != 0 && strcmp(cmd, "dpkg") != 0)) {
+    return;
+  }
+  BOOL mentionsAppleAuth = NO;
+  BOOL mentionsEllekit = NO;
+  for (uint32_t i = 1; i < argc && argv[i]; ++i) {
+    if (strstr(argv[i], "dev.idroid.ext.appleauth") != NULL || strstr(argv[i], "appleauth") != NULL) {
+      mentionsAppleAuth = YES;
+    }
+    if (strstr(argv[i], "ellekit") != NULL) {
+      mentionsEllekit = YES;
+    }
+  }
+  if (!mentionsAppleAuth && !mentionsEllekit) return;
+  if (access("/var/jb/usr/bin/dpkg-divert", X_OK) != 0) return;
+
+  NSString* diversions = [NSString stringWithContentsOfFile:@"/private/var/jb/Library/dpkg/diversions"
+                                                   encoding:NSUTF8StringEncoding
+                                                      error:nil];
+  if (diversions) {
+    for (NSString* line in [diversions componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+      if ([line isEqualToString:@"/var/jb/usr/lib/TweakInject.dylib"]) return;
+    }
+  }
+
+  struct stat st;
+  if (lstat("/private/var/jb/usr/lib/TweakInject.dylib", &st) != 0) return;
+
+  const char* renameFlag = NULL;
+  if (S_ISLNK(st.st_mode) && mentionsAppleAuth) {
+    char target[PATH_MAX];
+    ssize_t n = readlink("/private/var/jb/usr/lib/TweakInject.dylib", target, sizeof(target) - 1);
+    if (n <= 0) return;
+    target[n] = '\0';
+    if (strstr(target, "ellekit/libinjector.dylib") == NULL) return;
+    renameFlag = "--rename";
+  } else if (S_ISREG(st.st_mode) && mentionsEllekit) {
+    renameFlag = "--no-rename";
+  } else {
+    return;
+  }
+
+  char* dargv[] = {
+      (char*)"/var/jb/usr/bin/dpkg-divert",
+      (char*)"--quiet",
+      (char*)"--package",
+      (char*)"dev.idroid.ext.appleauth",
+      (char*)"--divert",
+      (char*)"/var/jb/usr/lib/TweakInject.ellekit.dylib",
+      (char*)renameFlag,
+      (char*)"--add",
+      (char*)"/var/jb/usr/lib/TweakInject.dylib",
+      NULL,
+  };
+  char* denvp[] = {
+      (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin",
+      (char*)"HOME=/var/root",
+      (char*)"TMPDIR=/var/jb/tmp",
+      NULL,
+  };
+  pid_t pid = -1;
+  int rc = posix_spawn(&pid, "/var/jb/usr/bin/dpkg-divert", NULL, NULL, dargv, denvp);
+  if (rc == 0 && pid > 0) {
+    int stCode = 0;
+    while (waitpid(pid, &stCode, 0) < 0 && errno == EINTR) {}
+    NSLog(@"pkgd: dpkg-divert TweakInject.dylib (%s) exit=%d", renameFlag,
+          WIFEXITED(stCode) ? WEXITSTATUS(stCode) : -1);
+  } else {
+    NSLog(@"pkgd: dpkg-divert spawn failed: %s", strerror(rc));
+  }
 }
 
 static const char* pkgResolveCommandName(const char* raw) {
@@ -2014,6 +2116,7 @@ static void handlePkgClient(int cfd) {
   };
   for (size_t i = 0; i < sizeof(kPkgManagers) / sizeof(kPkgManagers[0]); ++i) {
     if (strcmp(cmd, kPkgManagers[i]) == 0) {
+      ensureTweakInjectDiversionForCommand(cmd, argc, argv);
       char binPath[128];
       snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
       char* orig0 = argv[0];

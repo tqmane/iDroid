@@ -459,8 +459,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         homeView = device == Device.HOMEVIEW;
         mac = device == Device.MAC;
         // The iPad takes an Apple Pencil; the iPhone and the Mac take none, so a mouse.
-        pen = new PenState(device == Device.PAD ? PenState.Target.PENCIL
-                : device == Device.PHONE || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
+        pen = new PenState(device.ipad() ? PenState.Target.PENCIL
+                : device == Device.PHONE || device.duo() || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
         penMouse = pen.mouse();
         pencil = pen.pencil();
         int slop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -2815,6 +2815,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onHoverEvent(MotionEvent e) {
+        if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         if (!watch && isMouseEvent(e)) {
             if (handleMouseEvent(e, getWidth(), getHeight())) return true;
         }
@@ -2909,6 +2910,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     static boolean isMouseEvent(MotionEvent e) {
+        if (e.getPointerCount() > 0 && !MouseState.mouseTool(e.getToolType(0))) return false;
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)
                 || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return true;
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
@@ -3196,11 +3198,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_POINTER_UP:
                     if (e.getPointerCount() <= 2) {
                         touchpadGestures.onRawTwoFingerEnd(timeOf(e), false, gestureSink);
+                        mouseRawHasLast = false;
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     touchpadGestures.onRawTwoFingerEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
+                    mouseRawHasLast = false;
                     return true;
                 default:
                     return true;
@@ -3220,6 +3224,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
         if (action == MotionEvent.ACTION_CANCEL) {
             mouseHasLast = false;
+            mouseRawHasLast = false;
             if (penMouse(e)) penButtons(e);  // the pen's stroke ends here too (PenState.tip)
             touchpadGestures.cancelActive(timeOf(e), gestureSink);
             if (mouseButtons != 0) {
@@ -3248,11 +3253,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 // Record potential 2-finger swipe anchor and single-tap click without moving
                 // the guest cursor or synthesizing a down before knowing if it becomes a swipe.
                 touchpadGestures.onPendingTapDown(timeOf(e), x, y);
+                mouseRawLastX = x;
+                mouseRawLastY = y;
+                mouseRawHasLast = true;
                 return true;
             }
             if (action == MotionEvent.ACTION_MOVE) {
                 touchpadGestures.onPendingTapMove(x, y, density);
                 if (touchpadGestures.isPendingTap()) {
+                    mouseRawLastX = x;
+                    mouseRawLastY = y;
+                    mouseRawHasLast = true;
                     return true;
                 }
             }
@@ -3303,26 +3314,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             mouseLastY = norm[1];
             mouseHasLast = true;
         }
+        // Android fans one hardware click out as DOWN/UP plus BUTTON_PRESS/BUTTON_RELEASE with
+        // the same relative axes; only motion actions carry pointer movement.
+        boolean hasMove = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP;
         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-        float relX = 0f, relY = 0f;
-        int hist = e.getHistorySize();
-        for (int h = 0; h < hist; ++h) {
-            relX += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h);
-            relY += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h);
-        }
-        relX += e.getAxisValue(MotionEvent.AXIS_RELATIVE_X, 0);
-        relY += e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0);
         float dx = 0f, dy = 0f;
-        if (relX != 0f || relY != 0f) {
-            dx = relX / density;
-            dy = relY / density;
-        } else if (action != MotionEvent.ACTION_HOVER_ENTER && mouseRawHasLast) {
-            dx = (x - mouseRawLastX) / density;
-            dy = (y - mouseRawLastY) / density;
+        if (hasMove) {
+            float relX = 0f, relY = 0f;
+            int hist = e.getHistorySize();
+            for (int h = 0; h < hist; ++h) {
+                relX += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h);
+                relY += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h);
+            }
+            relX += e.getAxisValue(MotionEvent.AXIS_RELATIVE_X, 0);
+            relY += e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0);
+            if (relX != 0f || relY != 0f) {
+                dx = relX / density;
+                dy = relY / density;
+            } else if (mouseRawHasLast) {
+                dx = (x - mouseRawLastX) / density;
+                dy = (y - mouseRawLastY) / density;
+            }
         }
-        mouseRawLastX = x;
-        mouseRawLastY = y;
-        mouseRawHasLast = true;
+        if (hasMove || action == MotionEvent.ACTION_HOVER_ENTER) {
+            mouseRawLastX = x;
+            mouseRawLastY = y;
+            mouseRawHasLast = true;
+        } else if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            mouseRawHasLast = false;
+        }
         if (!mouseCursorAwake && dx == 0f && dy == 0f) {
             dx = 0.5f;
         }
@@ -3632,8 +3653,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
         if (watch || mac || link == null) return false;
-        if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD)) {
-            if (link.gamepad.touch(e)) return true;
+        InputDevice dev = e.getDevice();
+        if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD)
+                || (dev != null && dev.supportsSource(android.view.InputDevice.SOURCE_TOUCHPAD))) {
+            if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) return true;
             // External keyboard-cover touchpad fired while a physical mouse held capture:
             // suspend capture until a dedicated mouse button is pressed again.
             releaseMouseCapture(true);
@@ -3645,7 +3668,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseEvent(MotionEvent e, boolean captured) {
         if (!mice.active()) return true;
         int slot = mouseSlot(e.getDeviceId());
-        if (slot >= 0) Mouse.samples(mice, slot, e, captured);
+        if (slot < 0) return false;
+        int action = e.getActionMasked();
+        if (!captured && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)) {
+            pointerCaptureUserReleased = false;
+            updateMouseCapture();
+        }
+        Mouse.samples(mice, slot, e, captured);
         return true;
     }
 

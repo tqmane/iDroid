@@ -7168,8 +7168,11 @@ void input_from_host(const hostlink::Input& in) {
         return p.kind == hostlink::Input::kPointer && p.source == in.source;
       });
     if (set_pointer_buttons(in.source, 0) || release) {
-      if (HidService* p = pointer_service())
-        pointer_from_host(*p, 0.0, 0.0, 0);
+      HidService* p = nullptr;
+      if (g_trackpad_device.node >= 0 && published(g_nodes[g_trackpad_device.node]))
+        p = hid_service(g_trackpad_device.node);
+      if (!p) p = pointer_service();
+      if (p) pointer_from_host(*p, 0.0, 0.0, 0);
     }
     g_trackpad_sources.erase(in.source);
     if (g_trackpad_sources.empty() && g_trackpad_device.node >= 0 &&

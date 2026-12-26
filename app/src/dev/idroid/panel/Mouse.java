@@ -18,11 +18,7 @@ final class Mouse {
         List<MouseState.Device> result = new ArrayList<>();
         for (int id : ids) {
             InputDevice d = InputDevice.getDevice(id);
-            if (d == null || d.supportsSource(InputDevice.SOURCE_TOUCHPAD)
-                    || !MouseState.isMouseDevice(d.isVirtual(),
-                    Build.VERSION.SDK_INT < 27 || d.isEnabled(),
-                    Build.VERSION.SDK_INT < 29 || d.isExternal(),
-                    d.getSources())) continue;
+            if (!isRegisteredMouse(d)) continue;
             int source = d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                     ? InputDevice.SOURCE_MOUSE_RELATIVE : InputDevice.SOURCE_MOUSE;
             result.add(new MouseState.Device(id, d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName(),
@@ -32,11 +28,20 @@ final class Mouse {
         return result;
     }
 
+    private static boolean isRegisteredMouse(InputDevice d) {
+        return d != null && !d.supportsSource(InputDevice.SOURCE_TOUCHPAD)
+                && !MouseState.isStylusName(d.getName())
+                && MouseState.isMouseDevice(d.isVirtual(),
+                        Build.VERSION.SDK_INT < 27 || d.isEnabled(),
+                        Build.VERSION.SDK_INT < 29 || d.isExternal(),
+                        d.getSources());
+    }
+
     static boolean motion(MotionEvent e) {
         if (e.getDeviceId() < 0 || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return false;
         if (Build.VERSION.SDK_INT >= 29 && e.getClassification() != 0) return false;
         InputDevice d = e.getDevice();
-        if (d != null && d.supportsSource(InputDevice.SOURCE_TOUCHPAD)) return false;
+        if (d != null && !isRegisteredMouse(d)) return false;
         return MouseState.mouseEventSource(e.getSource())
                 && (e.getPointerCount() <= 0 || MouseState.mouseTool(e.getToolType(0)));
     }

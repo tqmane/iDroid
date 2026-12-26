@@ -1509,28 +1509,30 @@ func TestSelectCodePatchesPadIsolation(t *testing.T) {
 		seenPhone[p.addr] = true
 	}
 
-	writeUUID(padCacheUUID)
-	selectCodePatches(dir)
-	seenPad := map[uint64]bool{}
-	hasWinSW := false
-	hasVisWin := false
-	for _, p := range activePatches {
-		if p.phone && !p.alsoPad {
-			t.Fatalf("phone-only patch %#x selected for padCacheUUID", p.addr)
+	for _, padID := range []string{padCacheUUID, padProCacheUUID} {
+		writeUUID(padID)
+		selectCodePatches(dir)
+		seenPad := map[uint64]bool{}
+		hasWinSW := false
+		hasVisWin := false
+		for _, p := range activePatches {
+			if p.phone && !p.alsoPad {
+				t.Fatalf("phone-only patch %#x selected for %s", p.addr, padID)
+			}
+			if p.cpuSubcache == "" && seenPad[p.addr] {
+				t.Fatalf("duplicate patch %#x on %s", p.addr, padID)
+			}
+			seenPad[p.addr] = true
+			if p.addr == 0x1854E84B8 {
+				hasWinSW = true
+			}
+			if p.addr == 0x184B1AC88 {
+				hasVisWin = true
+			}
 		}
-		if p.cpuSubcache == "" && seenPad[p.addr] {
-			t.Fatalf("duplicate patch %#x on padCacheUUID", p.addr)
+		if !hasWinSW || !hasVisWin {
+			t.Fatalf("missing iPad UIKeyboardVisualModeManager patches on %s (winSW=%v visWin=%v)", padID, hasWinSW, hasVisWin)
 		}
-		seenPad[p.addr] = true
-		if p.addr == 0x1854E84B8 {
-			hasWinSW = true
-		}
-		if p.addr == 0x184B1AC88 {
-			hasVisWin = true
-		}
-	}
-	if !hasWinSW || !hasVisWin {
-		t.Fatalf("missing iPad UIKeyboardVisualModeManager patches (winSW=%v visWin=%v)", hasWinSW, hasVisWin)
 	}
 }
 

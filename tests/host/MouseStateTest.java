@@ -98,6 +98,12 @@ public final class MouseStateTest implements MouseState.Output {
                 "built-in device advertising SOURCE_MOUSE_RELATIVE is excluded");
         check(!MouseState.isMouseDevice(false, true, true, pen),
                 "external pen tablet is excluded from mouse inventory");
+        check(MouseState.isStylusName("OnePlus Stylo 2 Mouse"),
+                "stylus companion HID mouse must be excluded by name");
+        check(MouseState.isStylusName("Apple Pencil"),
+                "pencil companion HID device must be excluded by name");
+        check(!MouseState.isStylusName("Logitech MX Master 3S"),
+                "ordinary mouse name is not excluded");
         check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE),
                 "virtual mouse is excluded");
         check(!MouseState.isMouseDevice(false, false, true, InputDevice.SOURCE_MOUSE),
