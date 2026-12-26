@@ -14,11 +14,13 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 
 namespace idroid {
@@ -42,6 +44,60 @@ void logf(const char* fmt, ...) {
 using namespace idroid;
 
 static int failures;
+
+// Like openlock's probe_race, target the next free descriptor. Both
+// change_fd on an empty slot and open_before_fork take this guard. At
+// that point a temporary lookup fd must never be visible to either.
+static void lookup_race(const char* name, const struct stat& expected) {
+  const int source = open("/dev/null", O_RDONLY);
+  const int slot = dup(source);
+  if (slot < 0 || close(slot)) {
+    if (source >= 0) close(source);
+    ++failures;
+    return;
+  }
+  auto check = [&] {
+    char host[path::kMax];
+    struct stat st{};
+    bool have = false;
+    return !path::resolve_stat(name, true, host, &st, &have) && have &&
+           st.st_dev == expected.st_dev && st.st_ino == expected.st_ino;
+  };
+  {
+    Hold guard(trap::g_open_lock);
+    if (!check()) ++failures;  // fallback must also work with the guard held
+  }
+  std::atomic<bool> started{false}, stop{false};
+  bool lookup_ok = true, slot_ok = true;
+  std::thread reader([&] {
+    do {
+      if (!check()) lookup_ok = false;
+      started = true;
+    } while (!stop);
+  });
+  while (!started) std::this_thread::yield();
+  for (int i = 0; i < 1024; ++i) {
+    {
+      Hold guard(trap::g_open_lock);
+      if (fcntl(slot, F_GETFD) >= 0 || errno != EBADF || dup2(source, slot) != slot) {
+        slot_ok = false;
+        break;
+      }
+    }
+    struct stat st{};
+    if (fstat(slot, &st) || !S_ISCHR(st.st_mode) || close(slot)) {
+      slot_ok = false;
+      break;
+    }
+  }
+  stop = true;
+  reader.join();
+  close(source);
+  if (!lookup_ok || !slot_ok) {
+    fprintf(stderr, "FAIL direct lookup racing descriptor replacement\n");
+    ++failures;
+  }
+}
 
 // Resolves path; it has to fail with want (0: succeed), into host_want when given.
 static void expect(const char* path, int want, const char* host_want = nullptr, bool follow = true,
@@ -84,7 +140,20 @@ static bool cache_links(const char* base_guest, bool nested_records) {
   std::string source = std::string(base_guest) + "/Blobs/hash";
   std::string rec_guest = std::string(base_guest) + (nested_records ? "/Records/part/Resource/key-blob" : "/Records/key-blob");
   bool ok = path::link_fallback(hash.c_str(), record.c_str(), EACCES) == 0 && check(source.c_str(), 2);
-  if (ok) ok = path::link_fallback(body, other.c_str(), EPERM) == 0 && check(source.c_str(), 3);
+  // A second link starts from the hash again, now the alias link_fallback left there (WebKit
+  // links the hash to each record): linkat takes the alias for the body it stands for.
+  char alias[path::kMax];
+  if (ok) ok = path::blob_alias(hash.c_str(), alias) && !strcmp(alias, body);
+  // A guest's own link to the hash leads to the body too, but is no alias: it stays a link.
+  std::string guest_link = blobs + "/guest-link";
+  if (ok && symlink("hash", guest_link.c_str())) ok = false;
+  if (ok && path::blob_alias(guest_link.c_str(), alias)) {
+    fprintf(stderr, "FAIL a guest link to the hash alias taken for one\n");
+    ok = false;
+  }
+  unlink(guest_link.c_str());
+  if (ok) ok = path::link_fallback(alias, other.c_str(), EPERM) == 0 && check(source.c_str(), 3);
+  if (ok) ok = check((std::string(base_guest) + (nested_records ? "/Records/part/Resource/other-blob" : "/Records/other-blob")).c_str(), 3);
   if (ok) ok = check(rec_guest.c_str(), 3);
   if (path::unlink_file(record.c_str()) || !check(source.c_str(), 2)) ok = false;
   if (path::unlink_file(other.c_str()) || !check(source.c_str(), 1)) ok = false;
@@ -139,6 +208,133 @@ int main() {
     ++failures;
   }
   at("/WebKitCache", p); rmdir(p);
+  // A guest's own links are no aliases of a body: outside a cache, and inside one.
+  char alias[path::kMax];
+  at("/link", p);
+  if (path::blob_alias(p, alias)) {
+    fprintf(stderr, "FAIL an ordinary link taken for a blob alias\n");
+    ++failures;
+  }
+  at("/NetworkCache", p); mkdir(p, 0700);
+  at("/NetworkCache/Blobs", p); mkdir(p, 0700);
+  at("/NetworkCache/Blobs/real", p); if (FILE* f = fopen(p, "w")) fclose(f);
+  at("/NetworkCache/Blobs/guest-link", p); symlink("real", p);
+  if (path::blob_alias(p, alias)) {
+    fprintf(stderr, "FAIL a guest link in Blobs taken for a blob alias\n");
+    ++failures;
+  } else {
+    printf("ok blob aliases are publish_blob's links only\n");
+  }
+  unlink(p);
+  at("/NetworkCache/Blobs/real", p); unlink(p);
+  at("/NetworkCache/Blobs", p); rmdir(p);
+  at("/NetworkCache", p); rmdir(p);
+
+  // Sibling cache directories sharing a path prefix (e.g. "Version 1" vs "Version 17") and
+  // nested subdirectories must not be treated as aliases of another cache's backing blob or
+  // decrement/unlink its reference-counted file.
+  {
+    std::string wk = std::string(root) + "/WebKitCache";
+    std::string c1 = wk + "/Version 1";
+    std::string c1_blobs = c1 + "/Blobs";
+    std::string c1_rec = c1 + "/Records";
+    std::string c1_hash = c1_blobs + "/hash";
+    std::string c1_record = c1_rec + "/key-blob";
+    std::string c17 = wk + "/Version 17";
+    std::string c17_blobs = c17 + "/Blobs";
+    std::string c17_rec = c17 + "/Records";
+    std::string c17_link = c17_blobs + "/guest-link";
+    std::string c17_rec_link = c17_rec + "/key-blob";
+    std::string c1_sub = c1 + "/sub";
+    std::string c1_sub_blobs = c1_sub + "/Blobs";
+    std::string c1_sub_link = c1_sub_blobs + "/guest-link";
+    std::string c1_nested_blobs = c1_blobs + "/sub";
+    std::string c1_nested_link = c1_nested_blobs + "/guest-link";
+    std::string c1_idroid_link = c1_blobs + "/.idroid/guest-link";
+
+    bool ok_bound = !mkdir(wk.c_str(), 0700) &&
+                    !mkdir(c1.c_str(), 0700) && !mkdir(c1_blobs.c_str(), 0700) &&
+                    !mkdir(c1_rec.c_str(), 0700) &&
+                    !mkdir(c17.c_str(), 0700) && !mkdir(c17_blobs.c_str(), 0700) &&
+                    !mkdir(c17_rec.c_str(), 0700) &&
+                    !mkdir(c1_sub.c_str(), 0700) && !mkdir(c1_sub_blobs.c_str(), 0700) &&
+                    !mkdir(c1_nested_blobs.c_str(), 0700);
+    if (ok_bound) {
+      if (FILE* f = fopen(c1_hash.c_str(), "w")) {
+        fputs("body", f);
+        fclose(f);
+      } else {
+        ok_bound = false;
+      }
+    }
+    char c1_body[path::kMax] = {};
+    if (ok_bound) {
+      ok_bound = path::link_fallback(c1_hash.c_str(), c1_record.c_str(), EACCES) == 0 &&
+                 path::resolve("/WebKitCache/Version 1/Blobs/hash", true, c1_body) == 0;
+    }
+    const char* c1_body_guest = c1_body + strlen(root);
+    if (ok_bound) {
+      ok_bound = !symlink(c1_body_guest, c17_link.c_str()) &&
+                 !symlink(c1_body_guest, c17_rec_link.c_str()) &&
+                 !symlink(c1_body_guest, c1_sub_link.c_str()) &&
+                 !symlink(c1_body_guest, c1_nested_link.c_str()) &&
+                 !symlink(c1_body_guest, c1_idroid_link.c_str());
+    }
+    auto check_links = [&](uint32_t want_links) {
+      uint32_t got = 0;
+      return lgetxattr(c1_body, darwin::kBlobLinks, &got, sizeof got) == sizeof got &&
+             got == want_links;
+    };
+    if (ok_bound) {
+      if (path::blob_alias(c17_link.c_str(), alias) ||
+          path::blob_alias(c17_rec_link.c_str(), alias) ||
+          path::blob_alias(c1_sub_link.c_str(), alias) ||
+          path::blob_alias(c1_nested_link.c_str(), alias) ||
+          path::blob_alias(c1_idroid_link.c_str(), alias)) {
+        fprintf(stderr, "FAIL cross-cache or nested symlink accepted as blob_alias\n");
+        ok_bound = false;
+      }
+      if (path::unlink_file(c17_link.c_str()) || !check_links(2) ||
+          path::unlink_file(c17_rec_link.c_str()) || !check_links(2) ||
+          path::unlink_file(c1_sub_link.c_str()) || !check_links(2) ||
+          path::unlink_file(c1_nested_link.c_str()) || !check_links(2) ||
+          path::unlink_file(c1_idroid_link.c_str()) || !check_links(2) ||
+          access(c1_body, F_OK) != 0) {
+        fprintf(stderr, "FAIL unlinking sibling/nested symlink touched Version 1 blob refcount\n");
+        ok_bound = false;
+      }
+    }
+    if (ok_bound) {
+      // Legitimate aliases in Version 1 still resolve and decrement to zero cleanly.
+      ok_bound = path::blob_alias(c1_hash.c_str(), alias) && strcmp(alias, c1_body) == 0 &&
+                 path::unlink_file(c1_record.c_str()) == 0 && check_links(1) &&
+                 path::unlink_file(c1_hash.c_str()) == 0 && access(c1_body, F_OK) != 0;
+    }
+    if (!ok_bound) {
+      ++failures;
+    } else {
+      printf("ok blob_alias and unlink_file enforce cache directory boundary\n");
+    }
+    unlink(c17_link.c_str());
+    unlink(c17_rec_link.c_str());
+    unlink(c1_sub_link.c_str());
+    unlink(c1_nested_link.c_str());
+    unlink(c1_idroid_link.c_str());
+    unlink(c1_record.c_str());
+    unlink(c1_hash.c_str());
+    if (c1_body[0]) unlink(c1_body);
+    rmdir(c1_nested_blobs.c_str());
+    rmdir(c1_sub_blobs.c_str());
+    rmdir(c1_sub.c_str());
+    rmdir(c17_rec.c_str());
+    rmdir(c17_blobs.c_str());
+    rmdir(c17.c_str());
+    rmdir((c1_blobs + "/.idroid").c_str());
+    rmdir(c1_rec.c_str());
+    rmdir(c1_blobs.c_str());
+    rmdir(c1.c_str());
+    rmdir(wk.c_str());
+  }
 
   // A path through directories: "." and ".." take back what they follow.
   at("/dir/file", want);
@@ -214,6 +410,55 @@ int main() {
   snprintf(want, sizeof want, "%s/", root);
   expect("/.nofollow/", 0, want);
 
+  // The optional single-lookup path must agree with the walk and must not
+  // reuse the previous identity of a writable directory.
+  {
+    at("/Users", p); mkdir(p, 0755);
+    at("/Users/app", p); mkdir(p, 0755);
+    at("/Users/app/cache", p); mkdir(p, 0755);
+    at("/Users/app/cache/.file", p); if (FILE* f = fopen(p, "w")) fclose(f);
+    darwin::g_macos_ssv = true;
+    // Match the kernel's opt-in on Android hosts with older syscall filters.
+#ifdef __ANDROID__
+    path::g_direct_lookup = getenv("IDROID_TEST_DIRECT_LOOKUP") != nullptr;
+#else
+    path::g_direct_lookup = true;
+#endif
+    const char* file = "/Users/app/cache/.file";
+    char host[path::kMax], guest[path::kMax];
+    struct stat st{}, expected{};
+    bool have = false;
+    if (stat(p, &expected) || path::resolve_stat(file, true, host, &st, &have) || !have ||
+        strcmp(host, p) || st.st_ino != expected.st_ino || st.st_dev != expected.st_dev ||
+        path::resolve(file, true, host, guest) || strcmp(host, p) || strcmp(guest, file)) {
+      fprintf(stderr, "FAIL mutable path spelling or metadata\n");
+      ++failures;
+    }
+    if (path::g_direct_lookup) lookup_race(file, expected);
+    expect("/Users/app//cache/./.file", 0, p);
+    expect("/Users/app/cache/../cache/.file", 0, p);
+    expect("/Users/app/cache/.file/..", darwin::ENOTDIR_);
+    at("/Users/app/cache/new", want);
+    expect("/Users/app/cache/new", 0, want);
+    unlink(p);
+    at("/Users/app/cache", p); rmdir(p);
+    if (symlink("/dir", p)) { perror("symlink"); ++failures; }
+    expect("/Users/app/cache", 0, p, false);
+    expect("/Users/app/cache/file", darwin::ELOOP_, nullptr, true, true);
+    expect("/.nofollow/Users/app/cache/file", darwin::ELOOP_);
+    at("/dir/file", want);
+    expect("/Users/app/cache/file", 0, want);
+    unlink(p);
+    if (symlink("../../other", p)) { perror("symlink"); ++failures; }
+    at("/other", want);
+    expect("/Users/app/cache", 0, want);
+    unlink(p);
+    at("/Users/app", p); rmdir(p);
+    at("/Users", p); rmdir(p);
+    path::g_direct_lookup = false;
+    darwin::g_macos_ssv = false;
+  }
+
   // System path cache: writable iOS roots (g_macos_ssv == false) must never cache
   // symlinks across mutations, while sealed macOS roots cache eligible entries, reuse
   // final lstat metadata in resolve_stat, and stay race-free on slot collisions.
@@ -267,6 +512,43 @@ int main() {
       ++failures;
     } else {
       printf("ok resolve_stat metadata reuse\n");
+    }
+    // fchdir may use the host's canonical directory only inside the sealed
+    // tree. Neither a file nor an invalid fd may change the caller's cwd.
+    for (const char* dir : {"/usr/lib", "/usr/local", "/System/Library/Caches", "/System/Volumes/Data"}) {
+      const std::string old = path::process_cwd();
+      at(dir, p);
+      int fd = open(p, O_RDONLY | O_DIRECTORY);
+      char guest[path::kMax], sealed[path::kMax];
+      const bool immutable = !strcmp(dir, "/usr/lib");
+      if (fd < 0 || path::fd_guest_path(fd, guest, sealed) || strcmp(guest, dir) ||
+          strcmp(sealed, immutable ? p : "") || path::chdir_fd(fd, true) ||
+          strcmp(path::cwd(), dir) || old != path::process_cwd()) {
+        fprintf(stderr, "FAIL fchdir for %s\n", dir);
+        ++failures;
+      }
+      if (fd >= 0) close(fd);
+      path::thread_cwd_clear();
+    }
+    {
+      const std::string old = path::cwd();
+      at("/usr/lib/a", p);
+      int fd = open(p, O_RDONLY);
+      if (fd < 0 || path::chdir_fd(fd) != darwin::ENOTDIR_ || path::chdir_fd(-1) != darwin::EBADF_ ||
+          old != path::cwd()) {
+        fprintf(stderr, "FAIL fchdir invalid or non-directory fd\n");
+        ++failures;
+      }
+      if (fd >= 0) close(fd);
+    }
+
+    // /usr/local is Data's (a firmlink): writable, as the rest of /usr is not.
+    if (!darwin::is_macos_sealed_guest_path("/usr/lib/a") || darwin::is_macos_sealed_guest_path("/usr/local/share") ||
+        darwin::is_macos_sealed_guest_path("/usr/local") || !darwin::is_macos_sealed_guest_path("/usr/localx")) {
+      fprintf(stderr, "FAIL /usr/local writable on a sealed system\n");
+      ++failures;
+    } else {
+      printf("ok /usr/local writable on a sealed system\n");
     }
     // Excluded writable subtree (/usr/local) must reflect symlink replacement even when ssv=true.
     at("/usr/local/a", want);
@@ -470,6 +752,333 @@ int main() {
 
     at("/private/var", jb1); rmdir(jb1);
     at("/private", jb1); rmdir(jb1);
+  }
+
+  // Same-directory target-derived `.tmp` staged publication fallback vs ordinary hard links.
+  {
+    std::string stage_dir = std::string(root) + "/dir/stage";
+    mkdir(stage_dir.c_str(), 0755);
+    auto write_file_str = [](const std::string& path, const char* data, size_t len) -> bool {
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd < 0) return false;
+      bool ok = write(fd, data, len) == static_cast<ssize_t>(len);
+      return close(fd) == 0 && ok;
+    };
+    auto read_file_str = [](const std::string& path, std::string& out) -> bool {
+      int fd = open(path.c_str(), O_RDONLY);
+      if (fd < 0) return false;
+      char buf[64];
+      ssize_t n = read(fd, buf, sizeof buf);
+      close(fd);
+      if (n < 0) return false;
+      out.assign(buf, static_cast<size_t>(n));
+      return true;
+    };
+
+    // 1. Target-derived `<dst>.<suffix>.tmp` -> `<dst>` publishes atomically with metadata,
+    //    guest extended attributes, and non-clobber EEXIST.
+    std::string pub = stage_dir + "/session.v4.jsonl.zstd";
+    std::string tmp_hex = pub + ".d0f78981b36e.tmp";
+    bool ok_stage = write_file_str(tmp_hex, "zstd-payload", 12);
+    if (ok_stage) {
+      (void)darwin::set_guest_mode(tmp_hex.c_str(), -1, 0640);
+      (void)darwin::set_owner(tmp_hex.c_str(), -1, 501, 20);
+      const bool have_xattr =
+          setxattr(tmp_hex.c_str(), "user.com.apple.quarantine", "0081;staged", 11, 0) == 0;
+      if (have_xattr) {
+        ok_stage = ok_stage &&
+                   setxattr(tmp_hex.c_str(), "user.com.example.empty", "", 0, 0) == 0 &&
+                   darwin::set_guest_crtime(tmp_hex.c_str(), -1, 1699999000, 123, false) == 0 &&
+                   darwin::set_guest_flags(tmp_hex.c_str(), -1, 0x20, false) == 0;
+      } else if (errno != ENOTSUP && errno != EOPNOTSUPP) {
+        ok_stage = false;
+      }
+      struct timespec ts[2] = {{1700000100, 0}, {1700000200, 0}};
+      (void)utimensat(AT_FDCWD, tmp_hex.c_str(), ts, AT_SYMLINK_NOFOLLOW);
+      int r1 = path::link_fallback(tmp_hex.c_str(), pub.c_str(), EACCES);
+      std::string tmp_dup = pub + ".deadbeef.tmp";
+      int r_dup = write_file_str(tmp_dup, "overwrite", 9)
+                      ? path::link_fallback(tmp_dup.c_str(), pub.c_str(), EACCES)
+                      : -1;
+      unlink(tmp_dup.c_str());
+      unlink(tmp_hex.c_str());
+      struct stat pst{};
+      std::string body;
+      ok_stage = ok_stage && (r1 == 0 && r_dup == EEXIST && stat(pub.c_str(), &pst) == 0 &&
+                  read_file_str(pub, body) && body == "zstd-payload");
+      if (ok_stage) {
+        darwin::apply_guest_mode(pst, pub.c_str(), -1);
+        ok_stage = ((pst.st_mode & 07777) == 0640 && pst.st_uid == 501 && pst.st_gid == 20 &&
+                    pst.st_mtim.tv_sec == 1700000200);
+      }
+      if (ok_stage && have_xattr) {
+        char qbuf[32] = {};
+        ssize_t qn = getxattr(pub.c_str(), "user.com.apple.quarantine", qbuf, sizeof qbuf);
+        ssize_t en = getxattr(pub.c_str(), "user.com.example.empty", qbuf, sizeof qbuf);
+        int64_t cr_s = 0, cr_ns = 0;
+        ok_stage = (qn == 11 && memcmp(qbuf, "0081;staged", 11) == 0 && en == 0 &&
+                    darwin::get_guest_crtime(pub.c_str(), -1, false, &cr_s, &cr_ns) &&
+                    cr_s == 1699999000 && cr_ns == 123 &&
+                    darwin::get_guest_flags(pub.c_str(), -1, false) == 0x20);
+      }
+      unlink(pub.c_str());
+    }
+
+    // 1b. Metadata restoration failure aborts publication with a Linux errno and cleans up temp files.
+    {
+      std::string fail_dir = stage_dir + "/meta-fail";
+      mkdir(fail_dir.c_str(), 0755);
+      std::string fail_dst = fail_dir + "/report.txt";
+      std::string fail_tmp = fail_dst + ".1.tmp";
+      ok_stage = ok_stage && write_file_str(fail_tmp, "important", 9);
+      auto saved_ro = darwin::g_on_attached_volume;
+      darwin::g_on_attached_volume = [](const char* hp) -> bool {
+        return hp && strstr(hp, "/.idroid-link-") != nullptr;
+      };
+      int r_fail = path::link_fallback(fail_tmp.c_str(), fail_dst.c_str(), EACCES);
+      darwin::g_on_attached_volume = saved_ro;
+      struct stat absent{};
+      ok_stage = ok_stage && r_fail == EROFS && lstat(fail_dst.c_str(), &absent) != 0 &&
+                 errno == ENOENT;
+      unlink(fail_tmp.c_str());
+      ok_stage = ok_stage && rmdir(fail_dir.c_str()) == 0;
+    }
+
+    // 1c. Restrictive umask (0222) still restores guest xattrs and preserves implicit crtime.
+    {
+      std::string um_dst = stage_dir + "/masked.dat";
+      std::string um_tmp = um_dst + ".1.tmp";
+      ok_stage = ok_stage && write_file_str(um_tmp, "umask-data", 10);
+      bool um_xattr = false;
+      if (ok_stage) {
+        if (setxattr(um_tmp.c_str(), "user.com.apple.quarantine", "0081;umask", 10, 0) == 0) {
+          um_xattr = true;
+        } else if (errno != ENOTSUP && errno != EOPNOTSUPP) {
+          ok_stage = false;
+        }
+      }
+      struct stat src_st{};
+      ok_stage = ok_stage && lstat(um_tmp.c_str(), &src_st) == 0;
+      mode_t saved_umask = umask(0222);
+      int r_um = ok_stage ? path::link_fallback(um_tmp.c_str(), um_dst.c_str(), EACCES) : -1;
+      umask(saved_umask);
+      unlink(um_tmp.c_str());
+      std::string got;
+      ok_stage = ok_stage && r_um == 0 && read_file_str(um_dst, got) && got == "umask-data";
+      if (ok_stage && um_xattr) {
+        char qbuf[32] = {};
+        ssize_t qn = getxattr(um_dst.c_str(), "user.com.apple.quarantine", qbuf, sizeof qbuf);
+        int64_t cr_s = 0, cr_ns = 0;
+        ok_stage = (qn == 10 && memcmp(qbuf, "0081;umask", 10) == 0 &&
+                    darwin::get_guest_crtime(um_dst.c_str(), -1, false, &cr_s, &cr_ns) &&
+                    cr_s == src_st.st_ctim.tv_sec && cr_ns == src_st.st_ctim.tv_nsec);
+      }
+      unlink(um_dst.c_str());
+    }
+    // 2. Direct `<dst>.tmp`, hidden `.<dst>.<suffix>.tmp`, and dotfile `.env.<suffix>.tmp` also publish.
+    auto check_pub = [&](const std::string& s, const std::string& d) {
+      if (!write_file_str(s, "ok", 2)) return false;
+      int rc = path::link_fallback(s.c_str(), d.c_str(), EACCES);
+      std::string got;
+      bool ok = (rc == 0 && read_file_str(d, got) && got == "ok");
+      unlink(s.c_str());
+      unlink(d.c_str());
+      return ok;
+    };
+    ok_stage = ok_stage &&
+               check_pub(stage_dir + "/state.json.tmp", stage_dir + "/state.json") &&
+               check_pub(stage_dir + "/.config.json.42.tmp", stage_dir + "/config.json") &&
+               check_pub(stage_dir + "/.env.9f8a.tmp", stage_dir + "/.env") &&
+               check_pub(stage_dir + "/.codex-profile.926aee0f-9066-4acb-b91d-1c10d57a6649",
+                         stage_dir + "/.codex-profile") &&
+               check_pub(stage_dir + "/state.json.0141A7CB-DB86-459C-8C8F-C36D9E8B43E4",
+                         stage_dir + "/state.json");
+
+    // 3. Ordinary, non-matching `.tmp`, cross-dir, malformed, symlink, dir, out-of-root, WebKit,
+    //    and multi-linked sources must NOT silently copy.
+    std::string plain_a = stage_dir + "/plain-a";
+    std::string plain_b = stage_dir + "/plain-b";
+    ok_stage = ok_stage && write_file_str(plain_a, "v1", 2) &&
+               path::link_fallback(plain_a.c_str(), plain_b.c_str(), EACCES) == EACCES;
+
+    // When the host permits real hard links, verify ordinary links share identity and write visibility,
+    // and verify a multi-linked `.tmp` file (st_nlink > 1) is refused by link_fallback.
+    if (link(plain_a.c_str(), plain_b.c_str()) == 0) {
+      struct stat sa{}, sb{};
+      std::string seen_a, seen_b;
+      ok_stage = ok_stage && stat(plain_a.c_str(), &sa) == 0 && stat(plain_b.c_str(), &sb) == 0 &&
+                 sa.st_ino == sb.st_ino && sa.st_nlink == 2 &&
+                 write_file_str(plain_b, "v2", 2) && read_file_str(plain_a, seen_a) && seen_a == "v2" &&
+                 write_file_str(plain_a, "v3", 2) && read_file_str(plain_b, seen_b) && seen_b == "v3";
+      unlink(plain_b.c_str());
+
+      std::string shared_tmp = stage_dir + "/shared.123.tmp";
+      std::string shared_alias = stage_dir + "/shared-alias";
+      std::string shared_dst = stage_dir + "/shared";
+      ok_stage = ok_stage && write_file_str(shared_tmp, "x", 1) &&
+                 link(shared_tmp.c_str(), shared_alias.c_str()) == 0 &&
+                 path::link_fallback(shared_tmp.c_str(), shared_dst.c_str(), EACCES) == EACCES &&
+                 lstat(shared_dst.c_str(), &sa) != 0;
+      unlink(shared_alias.c_str());
+      unlink(shared_tmp.c_str());
+    }
+    unlink(plain_a.c_str());
+
+    std::string other_tmp = stage_dir + "/other.tmp";
+    std::string bad_dots = stage_dir + "/target..tmp";
+    std::string tmp_to_tmp = stage_dir + "/target.tmp.tmp";
+    std::string bad_uuid_short = stage_dir + "/target.926aee0f-9066-4acb-b91d-1c10d57a664";
+    std::string bad_uuid_hex = stage_dir + "/target.926aee0f-9066-4acb-b91d-1c10d57a664g";
+    std::string bad_uuid_dash = stage_dir + "/target.926aee0f_9066-4acb-b91d-1c10d57a6649";
+    std::string sym_tmp = stage_dir + "/sym.1.tmp";
+    std::string dir_tmp = stage_dir + "/sub.1.tmp";
+    std::string cross_tmp = stage_dir + "/xdir.1.tmp";
+    ok_stage = ok_stage && write_file_str(other_tmp, "a", 1) && write_file_str(bad_dots, "a", 1) &&
+               write_file_str(tmp_to_tmp, "a", 1) && write_file_str(bad_uuid_short, "a", 1) &&
+               write_file_str(bad_uuid_hex, "a", 1) && write_file_str(bad_uuid_dash, "a", 1) &&
+               write_file_str(cross_tmp, "a", 1) &&
+               symlink("other.tmp", sym_tmp.c_str()) == 0 && mkdir(dir_tmp.c_str(), 0755) == 0;
+    ok_stage = ok_stage &&
+               path::link_fallback(other_tmp.c_str(), (stage_dir + "/target").c_str(), EACCES) == EACCES &&
+               path::link_fallback(bad_dots.c_str(), (stage_dir + "/target").c_str(), EACCES) == EACCES &&
+               path::link_fallback(tmp_to_tmp.c_str(), (stage_dir + "/target.tmp").c_str(), EACCES) == EACCES &&
+               path::link_fallback(bad_uuid_short.c_str(), (stage_dir + "/target").c_str(), EACCES) == EACCES &&
+               path::link_fallback(bad_uuid_hex.c_str(), (stage_dir + "/target").c_str(), EACCES) == EACCES &&
+               path::link_fallback(bad_uuid_dash.c_str(), (stage_dir + "/target").c_str(), EACCES) == EACCES &&
+               path::link_fallback(sym_tmp.c_str(), (stage_dir + "/sym").c_str(), EACCES) == EACCES &&
+               path::link_fallback(dir_tmp.c_str(), (stage_dir + "/sub").c_str(), EACCES) == EPERM &&
+               path::link_fallback(cross_tmp.c_str(), (std::string(root) + "/other/xdir").c_str(), EACCES) == EACCES &&
+               path::link_fallback(cross_tmp.c_str(), (std::string(root) + "-outside").c_str(), EACCES) == EACCES;
+    unlink(other_tmp.c_str());
+    unlink(bad_dots.c_str());
+    unlink(tmp_to_tmp.c_str());
+    unlink(bad_uuid_short.c_str());
+    unlink(bad_uuid_hex.c_str());
+    unlink(bad_uuid_dash.c_str());
+    unlink(sym_tmp.c_str());
+    rmdir(dir_tmp.c_str());
+    unlink(cross_tmp.c_str());
+
+    // WebKit cache paths stay excluded even if named like a staged temp file.
+    at("/NetworkCache", p); mkdir(p, 0700);
+    at("/NetworkCache/Blobs", p); mkdir(p, 0700);
+    std::string wk_tmp = std::string(root) + "/NetworkCache/Blobs/hash.1.tmp";
+    std::string wk_dst = std::string(root) + "/NetworkCache/Blobs/hash";
+    ok_stage = ok_stage && write_file_str(wk_tmp, "b", 1) &&
+               path::link_fallback(wk_tmp.c_str(), wk_dst.c_str(), EACCES) == EACCES;
+    unlink(wk_tmp.c_str());
+    at("/NetworkCache/Blobs", p); rmdir(p);
+    at("/NetworkCache", p); rmdir(p);
+
+    // Ensure no leftover `.idroid-link-*` files prevent clean directory removal.
+    ok_stage = ok_stage && rmdir(stage_dir.c_str()) == 0;
+    if (!ok_stage) {
+      fprintf(stderr, "FAIL staged .tmp link_fallback checks\n");
+      ++failures;
+    } else {
+      printf("ok staged .tmp link_fallback checks\n");
+    }
+  }
+
+  // macOS BOMCopier SELinux linkat(2) fallback: same-directory ".BC.*" staged symlinks and
+  // single-link regular files only; arbitrary hard links, cross-directory links, and out-of-root
+  // destinations still return the original error.
+  {
+    darwin::g_macos_ssv = true;
+    char appdir[path::kMax], tmpdir[path::kMax], bc[path::kMax], dst[path::kMax];
+    char bc_reg[path::kMax], reg_dst[path::kMax], cross_bc[path::kMax], cross_dst[path::kMax];
+    char plain1[path::kMax], plain2[path::kMax];
+    at("/Applications", appdir); mkdir(appdir, 0755);
+    at("/tmp", tmpdir); mkdir(tmpdir, 0755);
+    at("/Applications/.BC.D_bBaj15", bc);
+    at("/Applications/Electron Framework", dst);
+    const char* want_target = "Versions/Current/Electron Framework";
+    (void)symlink(want_target, bc);
+    int r_sym = path::link_fallback(bc, dst, EACCES);
+    int r_sym_dup = path::link_fallback(bc, dst, EACCES);
+    struct stat lst{};
+    char got_target[path::kMax] = {};
+    ssize_t tlen = readlink(dst, got_target, sizeof got_target - 1);
+    bool ok_mac = (r_sym == 0 && r_sym_dup == EEXIST && lstat(dst, &lst) == 0 &&
+                   S_ISLNK(lst.st_mode) && tlen > 0 && strcmp(got_target, want_target) == 0);
+
+    at("/Applications/.BC.T_123456", bc_reg);
+    at("/Applications/tool", reg_dst);
+    int fd = open(bc_reg, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+      (void)write(fd, "bin", 3);
+      close(fd);
+    }
+    (void)darwin::set_guest_mode(bc_reg, -1, 0755);
+    (void)darwin::set_owner(bc_reg, -1, 501, 20);
+    static constexpr char kGuestAttr[] = "user.com.apple.quarantine";
+    static constexpr char kGuestVal[] = "0081;65a1b2c3;Safari;";
+    const bool xattr_seeded =
+        setxattr(bc_reg, kGuestAttr, kGuestVal, sizeof kGuestVal - 1, 0) == 0;
+    int r_reg = path::link_fallback(bc_reg, reg_dst, EACCES);
+    int r_reg_dup = path::link_fallback(bc_reg, reg_dst, EACCES);
+    // Simulate BOMCopier unlinking the staged source after publication.
+    unlink(bc_reg);
+    struct stat st2{};
+    if (ok_mac) {
+      ok_mac = (r_reg == 0 && r_reg_dup == EEXIST && stat(reg_dst, &st2) == 0);
+      if (ok_mac) {
+        darwin::apply_guest_mode(st2, reg_dst, -1);
+        ok_mac = ((st2.st_mode & 07777) == 0755 && st2.st_uid == 501 && st2.st_gid == 20 && st2.st_size == 3);
+      }
+      if (ok_mac && xattr_seeded) {
+        char got_val[64] = {};
+        ssize_t vlen = getxattr(reg_dst, kGuestAttr, got_val, sizeof got_val);
+        ok_mac = (vlen == static_cast<ssize_t>(sizeof kGuestVal - 1) &&
+                  memcmp(got_val, kGuestVal, sizeof kGuestVal - 1) == 0);
+      }
+    }
+
+    // Non-staged hard link in the same directory must NOT be converted to a copy.
+    at("/Applications/plain", plain1);
+    at("/Applications/plain-link", plain2);
+    fd = open(plain1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "x", 1); close(fd); }
+    int r_plain = path::link_fallback(plain1, plain2, EACCES);
+
+    // Cross-directory ".BC.*" publication must NOT fall back to copying.
+    at("/tmp/.BC.T_cross", cross_bc);
+    at("/Applications/cross-dst", cross_dst);
+    fd = open(cross_bc, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "y", 1); close(fd); }
+    int r_cross = path::link_fallback(cross_bc, cross_dst, EACCES);
+
+    // Multi-link staged regular file (st_nlink > 1) must NOT be copied independently.
+    char bc_shared[path::kMax], bc_shared_alias[path::kMax], bc_shared_dst[path::kMax];
+    at("/Applications/.BC.T_shared", bc_shared);
+    at("/Applications/.BC.T_shared_alias", bc_shared_alias);
+    at("/Applications/shared-dst", bc_shared_dst);
+    fd = open(bc_shared, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "z", 1); close(fd); }
+    int r_shared = EACCES;
+    if (link(bc_shared, bc_shared_alias) == 0) {
+      r_shared = path::link_fallback(bc_shared, bc_shared_dst, EACCES);
+    }
+
+    char outside[path::kMax];
+    snprintf(outside, sizeof outside, "%s-outside", root);
+    ok_mac = ok_mac && r_plain == EACCES && r_cross == EACCES && r_shared == EACCES &&
+             (path::link_fallback(bc, outside, EACCES) == EACCES);
+    darwin::g_macos_ssv = false;
+    if (!ok_mac) {
+      fprintf(stderr,
+              "FAIL macOS link_fallback (r_sym=%d r_sym_dup=%d r_reg=%d r_reg_dup=%d r_plain=%d r_cross=%d r_shared=%d)\n",
+              r_sym, r_sym_dup, r_reg, r_reg_dup, r_plain, r_cross, r_shared);
+      ++failures;
+    } else {
+      printf("ok macOS link_fallback\n");
+    }
+    unlink(bc_shared_dst); unlink(bc_shared_alias); unlink(bc_shared);
+    unlink(cross_dst); unlink(cross_bc);
+    unlink(plain2); unlink(plain1);
+    unlink(reg_dst); unlink(bc_reg);
+    unlink(dst); unlink(bc);
+    rmdir(tmpdir); rmdir(appdir);
   }
 
   {

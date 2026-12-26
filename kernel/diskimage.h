@@ -34,8 +34,11 @@
 // image attaches it, and then it becomes a shell that announces the volume and opens it.
 // hdiutil info lists the images attached. Encrypted images are refused with a message.
 #pragma once
+#include <cctype>
 #include <cstddef>
 #include <cstring>
+#include <string>
+#include <string_view>
 
 namespace idroid::diskimage {
 
@@ -60,11 +63,38 @@ inline constexpr char kDetachPrefix[] = ".idroid-detach-";
 inline constexpr char kMarkAttr[] = "user.idroid.volume";
 inline constexpr size_t kTokenBytes = 16;
 
+inline bool is_image_path(std::string_view p) {
+  if (size_t b = p.find(".sparsebundle"); b != std::string_view::npos &&
+      (b + 13 == p.size() || p[b + 13] == '/'))
+    return true;
+  size_t dot = p.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  size_t slash = p.rfind('/');
+  if (slash != std::string_view::npos && dot < slash) return false;
+  std::string ext(p.substr(dot + 1));
+  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return ext == "dmg" || ext == "cdr" || ext == "iso" || ext == "img" || ext == "toast" || ext == "udif" ||
+         ext == "sparseimage" || ext == "sparsebundle";
+}
+
 // Whether a guest path is one of those folders or in one.
 inline bool in_hidden_folder(const char* guest) {
-  if (strncmp(guest, "/Volumes/", 9) != 0) return false;
-  return strncmp(guest + 9, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
-         strncmp(guest + 9, kDetachPrefix, sizeof kDetachPrefix - 1) == 0;
+  if (strncmp(guest, "/Volumes/", 9) == 0) {
+    return strncmp(guest + 9, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
+           strncmp(guest + 9, kDetachPrefix, sizeof kDetachPrefix - 1) == 0;
+  }
+  if (strncmp(guest, "/Library/Developer/CoreSimulator/", 33) == 0) {
+    const char* rest = guest + 33;
+    for (const char* p = rest; *p;) {
+      if (strncmp(p, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
+          strncmp(p, kDetachPrefix, sizeof kDetachPrefix - 1) == 0)
+        return true;
+      const char* slash = strchr(p, '/');
+      if (!slash) break;
+      p = slash + 1;
+    }
+  }
+  return false;
 }
 
 // The f_mntfromname of the volume named `name` (UTF-8), into out (cap bytes, cap > 0):
@@ -121,10 +151,11 @@ inline void mount_source(const char* name, char* out, size_t cap) {
 extern const char* g_fwprep;
 
 // Attaches the image at guest path `image`. `mount_point`: where (a guest path), or null for
-// /Volumes/NAME. 0 and the mount point in `on` (an image attached already gives its
-// volume's), or a Darwin errno and a message in `error`.
+// /Volumes/NAME. `from_override`: explicit f_mntfromname (e.g. /dev/disk16s1s1 for mount_apfs).
+// 0 and the mount point in `on` (an image attached already gives its volume's), or a Darwin
+// errno and a message in `error`.
 int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
-           size_t error_cap);
+           size_t error_cap, const char* from_override = nullptr, std::string* vol_name_out = nullptr);
 
 // Detaches the volume mounted at guest path `on`: 0 or a Darwin errno (EBUSY while a process
 // has one of its files open or mapped, unless forced).
@@ -134,7 +165,10 @@ int detach(const char* on, bool force);
 // the replacement image has loaded and a START_SUSPENDED child has resumed.
 struct ExecRequest {
   const char *verb = nullptr, *target = nullptr, *mount_point = nullptr, *mount_root = nullptr;
+  const char* dev_path = nullptr;
   bool attaching = false, plist = false, quiet = false, browse = true, force = false;
+  bool mount_apfs = false;
+  int disk_slot = -1;
 };
 bool plan_exec(const char* path, const char* const* argv, ExecRequest& request);
 char** run_exec(const ExecRequest& request);  // argv for /bin/sh to print the result

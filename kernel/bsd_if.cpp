@@ -207,11 +207,33 @@ void interface_stats(uint8_t* data, bool wide, bool loopback) {
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
+  const auto link = wifi::carplay_link();
   const uint8_t* en0_mac = device_id::mac_wifi();
   const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
 
   std::vector<uint8_t> out;
   out.reserve(512);
+  auto append_ipv4_addr = [&](uint16_t index, uint32_t ip_be, uint32_t mask_be, bool has_brd) {
+    // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
+    // configd reads the destination on loopback as well as the broadcast
+    // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
+    constexpr size_t amsg_len = 20 + 3 * 16;
+    size_t abase = out.size();
+    out.resize(abase + amsg_len, 0);
+    uint8_t* a = out.data() + abase;
+    uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+    memcpy(a + 0, &alen16, 2);
+    a[2] = 5;     // RTM_VERSION
+    a[3] = 0x0c;  // RTM_NEWADDR
+    int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
+    memcpy(a + 4, &aaddrs, 4);
+    int32_t aflags = 0;
+    memcpy(a + 8, &aflags, 4);
+    memcpy(a + 12, &index, 2);
+    put_sin(a + 20, mask_be);
+    put_sin(a + 36, ip_be);
+    put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+  };
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
                        uint32_t ip_be, uint32_t mask_be, bool has_brd) {
@@ -252,26 +274,19 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     memcpy(sdl + 8, ifname, nlen);
     if (mac && mac_len) memcpy(sdl + 8 + nlen, mac, mac_len);
 
-    if (has_ipv4 && (af == 0 || af == 2)) {  // AF_UNSPEC or AF_INET
-      // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
-      // configd reads the destination on loopback as well as the broadcast
-      // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
-      constexpr size_t amsg_len = 20 + 3 * 16;
-      size_t abase = out.size();
-      out.resize(abase + amsg_len, 0);
-      uint8_t* a = out.data() + abase;
-      uint16_t alen16 = static_cast<uint16_t>(amsg_len);
-      memcpy(a + 0, &alen16, 2);
-      a[2] = 5;     // RTM_VERSION
-      a[3] = 0x0c;  // RTM_NEWADDR
-      int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
-      memcpy(a + 4, &aaddrs, 4);
-      int32_t aflags = 0;
-      memcpy(a + 8, &aflags, 4);
-      memcpy(a + 12, &index, 2);
-      put_sin(a + 20, mask_be);
-      put_sin(a + 36, ip_be);
-      put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+    if (af == 0 || af == 2) {  // AF_UNSPEC or AF_INET
+      // When a scoped Wireless CarPlay Wi-Fi link is active beside cellular, expose its
+      // IPv4 address on en0 first so CoreUtils SocketGetInterfaceInfo matches sockets bound
+      // to wlan0, while preserving the default route's address for cellular sockets.
+      if (index == kEn0Index && link) {
+        append_ipv4_addr(index, link.local, link.mask, link.mask != UINT32_MAX);
+        // Keep mDNSResponder advertising only the CarPlay Wi-Fi address on en0 so
+        // head units resolving _carplay-ctrl._tcp never receive a cellular IP.
+        if (has_ipv4 && ip_be != link.local && !link.mdns_responder)
+          append_ipv4_addr(index, ip_be, mask_be, has_brd);
+      } else if (has_ipv4) {
+        append_ipv4_addr(index, ip_be, mask_be, has_brd);
+      }
     }
     // en0's IPv6 addresses are the host interface's: guest sockets use them as their
     // source, and callers look a socket's local address up here (CoreUtils'
@@ -407,21 +422,187 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   return Sys::fail(d::ENOENT_);
 }
 
-// configd listens for its own route acknowledgements. As the actual route belongs
-// to Android, requests don't change it. Return an error if no reply could be queued.
-Sys net_route_write(int fd, uint64_t buf, size_t len) {
-  if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
-  std::vector<uint8_t> packet(len);
-  if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
+// Darwin sockaddr_dl (20 bytes, 4-byte aligned) for lo0 or en0.
+void put_sdl(uint8_t* dst, uint16_t index) {
+  memset(dst, 0, 20);
+  const char* name = (index == 1) ? "lo0" : "en0";
+  dst[0] = 20;
+  dst[1] = 18;  // AF_LINK
+  memcpy(dst + 2, &index, 2);
+  dst[4] = (index == 1) ? 0x18 : 0x06;  // IFT_LOOP / IFT_ETHER
+  dst[5] = 3;
+  memcpy(dst + 8, name, 3);
+}
+
+// configd listens for its own route acknowledgements, while Simulator's Network.framework
+// (nw_route_get_ifindex) sends RTM_GET_SILENT (0x11) and expects an RTM_GET (0x04) reply
+// carrying RTA_IFP with sockaddr_dl.sdl_index.
+Sys net_route_write_buf(int fd, const void* buf, size_t len) {
+  if (!buf || len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
+  const uint8_t* raw = static_cast<const uint8_t*>(buf);
+  std::vector<uint8_t> packet(raw, raw + len);
   uint16_t size;
   memcpy(&size, packet.data(), 2);
   if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
+
+  const uint8_t rtm_type = packet[3];
+  if (rtm_type == 0x04 || rtm_type == 0x11) {  // RTM_GET / RTM_GET_SILENT
+    uint16_t rtm_index = 0;
+    int32_t rtm_flags = 0, rtm_addrs = 0, rtm_seq = 0;
+    memcpy(&rtm_index, packet.data() + 4, 2);
+    memcpy(&rtm_flags, packet.data() + 8, 4);
+    memcpy(&rtm_addrs, packet.data() + 12, 4);
+    memcpy(&rtm_seq, packet.data() + 20, 4);
+    if ((rtm_addrs & 0x1) == 0 || len < 94) return Sys::fail(d::EINVAL_);
+
+    const uint8_t sa_len = packet[92];
+    const uint8_t sa_family = packet[93];
+    const NetIfInfo info = net_if_info();
+    const bool scoped = (rtm_flags & 0x01000000) != 0 && rtm_index != 0;  // RTF_IFSCOPE
+    static constexpr uint8_t kLo6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint16_t out_idx = 0;
+    uint8_t chosen_v6[16] = {};
+
+    if (sa_family == 2) {  // AF_INET
+      if (sa_len < 8 || 92u + 8u > len) return Sys::fail(d::EINVAL_);
+      uint32_t dst_ip = 0;
+      memcpy(&dst_ip, packet.data() + 96, 4);
+      const bool is_lo = (packet[96] == 127);
+      if (scoped) {
+        if (rtm_index == 1) out_idx = 1;
+        else if (rtm_index == kEn0Index && info.addr != 0) out_idx = kEn0Index;
+        else return Sys::fail(d::ESRCH_);
+      } else {
+        if (is_lo) out_idx = 1;
+        else if (info.addr != 0 &&
+                 (info.has_default ||
+                  (info.mask != 0 && (dst_ip & info.mask) == (info.addr & info.mask))))
+          out_idx = kEn0Index;
+        else
+          return Sys::fail(d::ESRCH_);
+      }
+    } else if (sa_family == 30) {  // AF_INET6
+      if (sa_len < 24 || 92u + 24u > len) return Sys::fail(d::EINVAL_);
+      const uint8_t* dst6 = packet.data() + 100;
+      const bool is_lo6 = (memcmp(dst6, kLo6, 16) == 0);
+      const bool is_ll6 = (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80);
+      auto is_v6_ll = [](const uint8_t a[16]) { return a[0] == 0xfe && (a[1] & 0xc0) == 0x80; };
+      if (scoped) {
+        if (rtm_index == 1) {
+          out_idx = 1;
+        } else if (rtm_index == kEn0Index) {
+          const auto v6s = en0_ipv6();
+          if (v6s.empty()) return Sys::fail(d::ESRCH_);
+          const In6Addr* pick = &v6s.front();
+          for (const auto& a : v6s) {
+            if (!is_v6_ll(a.addr)) { pick = &a; break; }
+          }
+          memcpy(chosen_v6, pick->addr, 16);
+          out_idx = kEn0Index;
+        } else {
+          return Sys::fail(d::ESRCH_);
+        }
+      } else if (is_lo6) {
+        out_idx = 1;
+      } else {
+        const auto v6s = en0_ipv6();
+        const In6Addr* pick = nullptr;
+        for (const auto& a : v6s) {
+          if (is_ll6) {
+            if (is_v6_ll(a.addr)) { pick = &a; break; }
+            if (!pick) pick = &a;
+          } else if (!is_v6_ll(a.addr)) {
+            pick = &a;
+            break;
+          }
+        }
+        if (!pick) return Sys::fail(d::ESRCH_);
+        memcpy(chosen_v6, pick->addr, 16);
+        out_idx = kEn0Index;
+      }
+    } else {
+      return Sys::fail(d::ESRCH_);
+    }
+
+    const bool use_gw = (sa_family == 2 && out_idx == kEn0Index && info.gateway != 0);
+    const int32_t out_flags =
+        0x1 | 0x40 | 0x800 | (use_gw ? 0x2 : 0) | (scoped ? 0x01000000 : 0);
+    const bool want_ifa = (rtm_addrs & 0x20) != 0;
+    const int32_t out_addrs = 0x1 | 0x2 | 0x4 | 0x10 | (want_ifa ? 0x20 : 0);
+    const int32_t pid = proc::self_pid();
+
+    const size_t dst_sz = (sa_family == 2) ? 16 : 28;
+    const size_t gw_sz = use_gw ? 16 : 20;
+    const size_t mask_sz = (sa_family == 2) ? 16 : 28;
+    const size_t ifp_sz = 20;
+    const size_t ifa_sz = want_ifa ? ((sa_family == 2) ? 16 : 28) : 0;
+    std::vector<uint8_t> reply(92 + dst_sz + gw_sz + mask_sz + ifp_sz + ifa_sz, 0);
+    uint8_t* m = reply.data();
+    const uint16_t msglen = static_cast<uint16_t>(reply.size());
+    memcpy(m + 0, &msglen, 2);
+    m[2] = 5;     // RTM_VERSION
+    m[3] = 0x04;  // RTM_GET
+    memcpy(m + 4, &out_idx, 2);
+    memcpy(m + 8, &out_flags, 4);
+    memcpy(m + 12, &out_addrs, 4);
+    memcpy(m + 16, &pid, 4);
+    memcpy(m + 20, &rtm_seq, 4);
+
+    size_t cursor = 92;
+    if (sa_family == 2) {
+      put_sin(m + cursor, out_idx == 1 ? htonl(0x7f000000u) : 0u);
+    } else {
+      static constexpr uint8_t kZero6[16] = {};
+      put_sin6(m + cursor, out_idx == 1 ? kLo6 : kZero6, 0);
+    }
+    cursor += dst_sz;
+
+    if (use_gw) put_sin(m + cursor, info.gateway);
+    else put_sdl(m + cursor, out_idx);
+    cursor += gw_sz;
+
+    if (sa_family == 2) {
+      put_sin(m + cursor, out_idx == 1 ? htonl(0xff000000u) : 0u);
+    } else {
+      static constexpr uint8_t kZero6[16] = {};
+      uint8_t all_ff[16];
+      memset(all_ff, 0xff, sizeof all_ff);
+      put_sin6(m + cursor, out_idx == 1 ? all_ff : kZero6, 0);
+    }
+    cursor += mask_sz;
+
+    put_sdl(m + cursor, out_idx);
+    cursor += ifp_sz;
+
+    if (want_ifa) {
+      if (sa_family == 2) {
+        put_sin(m + cursor, out_idx == 1 ? htonl(0x7f000001u) : info.addr);
+      } else {
+        const uint32_t scope =
+            (out_idx == kEn0Index && chosen_v6[0] == 0xfe && (chosen_v6[1] & 0xc0) == 0x80)
+                ? kEn0Index
+                : 0;
+        put_sin6(m + cursor, out_idx == 1 ? kLo6 : chosen_v6, scope);
+      }
+    }
+
+    ssize_t n = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
+  }
+
   packet[8] |= 0x40;  // RTF_DONE
   int32_t pid = proc::self_pid();
   memcpy(packet.data() + 16, &pid, 4);
   memset(packet.data() + 24, 0, 4);
   ssize_t n = send(fd, packet.data(), len, MSG_DONTWAIT | MSG_NOSIGNAL);
   return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(n);
+}
+
+Sys net_route_write(int fd, uint64_t buf, size_t len) {
+  if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
+  std::vector<uint8_t> packet(len);
+  if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
+  return net_route_write_buf(fd, packet.data(), len);
 }
 
 // SIOCGIFCONF on Darwin arm64 uses 4-byte packing, including the user pointer.
@@ -431,12 +612,23 @@ Sys interface_list(uint64_t arg) {
   if (!copy_in(&conf, arg, sizeof conf)) return Sys::fail(d::EFAULT_);
   if (conf.size < 0) return Sys::fail(d::EINVAL_);
   NetIfInfo en = net_if_info();
-  uint8_t entries[2][32] = {};
-  memcpy(entries[0], "lo0", 3);
-  put_sin(entries[0] + 16, htonl(0x7f000001));
-  memcpy(entries[1], "en0", 3);
-  put_sin(entries[1] + 16, en.addr);
-  int32_t len = en.addr ? 64 : 32;
+  const auto link = wifi::carplay_link();
+  uint8_t entries[3][32] = {};
+  int count = 0;
+  memcpy(entries[count], "lo0", 3);
+  put_sin(entries[count] + 16, htonl(0x7f000001));
+  count++;
+  if (link) {
+    memcpy(entries[count], "en0", 3);
+    put_sin(entries[count] + 16, link.local);
+    count++;
+  }
+  if (en.addr && en.addr != link.local && !link.mdns_responder) {
+    memcpy(entries[count], "en0", 3);
+    put_sin(entries[count] + 16, en.addr);
+    count++;
+  }
+  int32_t len = count * 32;
   if (conf.buf) {
     len = std::min(len, conf.size / 32 * 32);
     if (len && !copy_out(conf.buf, entries, len)) return Sys::fail(d::EFAULT_);
@@ -577,6 +769,10 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
       NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0} : net_if_info();
+      if (auto link = wifi::carplay_link(); !lo && link) {
+        info.addr = link.local;
+        info.mask = link.mask;
+      }
       if (!info.addr || (lo && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
@@ -592,9 +788,9 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     case 0xc020695bu:  // SIOCGIFCAP
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
-    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc020698au: return answer(lo || net_if_info().addr || wifi::carplay_link() ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
-    case 0xc02069a0u: return answer(uint32_t{!lo && network_route().expensive()});  // SIOCGIFEXPENSIVE
+    case 0xc02069a0u: return answer(uint32_t{!lo && !wifi::carplay_link() && network_route().expensive()});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
       uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
@@ -602,7 +798,11 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : network_route().functional_type());  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: {  // SIOCGIFFUNCTIONALTYPE
+      if (lo) return answer(1u);
+      if (wifi::carplay_link()) return answer(3u);  // IFRTYPE_FUNCTIONAL_WIFI_INFRA
+      return answer(network_route().functional_type());
+    }
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
@@ -613,12 +813,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       const auto route = network_route();
-      const int32_t media = route.media(wifi::enabled());
+      const auto link = wifi::carplay_link();
+      const int32_t media = (link || wifi::control_plane()) ? 0x80 : route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = route.addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = link || route.addr != 0 || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

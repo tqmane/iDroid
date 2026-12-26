@@ -20,6 +20,7 @@ add_executable(ikernel
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/diskimage.cpp
+  kernel/fairplay.cpp
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
@@ -42,10 +43,12 @@ add_executable(ikernel
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
   kernel/sysv_sem.cpp
+  kernel/sysv_shm.cpp
   kernel/bsd_net.cpp
   kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
   kernel/fileport.cpp
+  kernel/fsevents.cpp
   kernel/codesign.cpp
   kernel/mach.cpp
   kernel/mig.cpp
@@ -61,6 +64,7 @@ add_executable(ikernel
   kernel/iokit.cpp
   kernel/sep.cpp
   kernel/battery.cpp
+  kernel/cellular.cpp
   kernel/bluetooth.cpp
   kernel/bluetooth_audio.cpp
   kernel/sensors.cpp
@@ -72,3 +76,8 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+if(ANDROID)
+  target_link_options(ikernel PRIVATE
+    -Wl,--wrap=_Z18bionic_trace_beginPKc
+    -Wl,--wrap=_Z16bionic_trace_endv)
+endif()

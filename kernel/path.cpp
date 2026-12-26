@@ -5,13 +5,19 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <mutex>
 #include <fcntl.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 #include <string>
 #include <string_view>
+#include <vector>
 #include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <cstdlib>
+#include <vector>
 
 #include <cstring>
 #include <memory>
@@ -20,6 +26,7 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "open_guard.h"
 
 namespace idroid::path {
 namespace {
@@ -215,6 +222,9 @@ bool is_android_mount(const char* guest) {
   return match_android_mount(guest, &rest) && rest[0] == 0;
 }
 
+bool (*g_volume_to_host)(const char* guest, char* host) = nullptr;
+bool (*g_volume_host_to_guest)(const char* host, char* guest) = nullptr;
+
 bool to_host(const char* guest, char* host) {
   const char* rest = nullptr;
   if (match_android_mount(guest, &rest)) {
@@ -224,6 +234,7 @@ bool to_host(const char* guest, char* host) {
     memcpy(host + g_android_storage_len, rest, rlen + 1);
     return true;
   }
+  if (g_volume_to_host && g_volume_to_host(guest, host)) return true;
   size_t n = strlen(guest);
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
@@ -233,6 +244,7 @@ bool to_host(const char* guest, char* host) {
 
 bool host_to_guest(const char* host_path, char* guest_out) {
   if (!host_path || !guest_out) return false;
+  if (g_volume_host_to_guest && g_volume_host_to_guest(host_path, guest_out)) return true;
   if (g_root_len && strncmp(host_path, g_root, g_root_len) == 0 &&
       (host_path[g_root_len] == 0 || host_path[g_root_len] == '/')) {
     strcpy(guest_out, host_path[g_root_len] ? host_path + g_root_len : "/");
@@ -257,17 +269,6 @@ const char* shm_dir() { return g_shm; }
 const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 const char* process_cwd() { return g_cwd; }
 
-int chdir(const char* guest, bool thread) {
-  char host[kMax], resolved[kMax];
-  if (int e = resolve(guest, true, host, resolved)) return e;
-  struct stat st;
-  if (stat(host, &st) != 0) return darwin::err(errno);
-  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  if (thread) t_cwd = resolved;
-  else strcpy(g_cwd, resolved);
-  return 0;
-}
-
 void thread_cwd_clear() { t_cwd.clear(); }
 
 void fork_child() {
@@ -275,6 +276,44 @@ void fork_child() {
   if (t_cwd.empty()) return;
   strcpy(g_cwd, t_cwd.c_str());
   t_cwd.clear();
+}
+
+// Use only on hosts known to allow openat2 (some Android syscall filters
+// predate it). Check the entire spelling on every lookup. In particular, no
+// cached assumption about a writable directory survives a rename or symlink
+// replacement. Resolving symlinks still requires the guest-root rules below.
+static bool direct_lookup(const char* path, size_t n, bool follow_last, char* host,
+                          struct stat* st_out, bool* have_st) {
+#if defined(SYS_openat2) && defined(RESOLVE_NO_SYMLINKS)
+  if (!darwin::g_macos_ssv || path[0] != '/' || n < 10 || path[n - 1] == '/') return false;
+  if (strncmp(path, "/Users/", 7) && strncmp(path, "/Applications/", 14) &&
+      strncmp(path, "/Library/", 9) && strncmp(path, "/private/var/", 13)) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (path[i] == 0) return false;
+    if (path[i] != '/') continue;
+    const char* s = path + i + 1;
+    if (*s == '/' || (*s == '.' && (!s[1] || s[1] == '/' ||
+        (s[1] == '.' && (!s[2] || s[2] == '/'))))) return false;
+  }
+  if (!to_host(path, host)) return false;
+  struct open_how how{};
+  how.flags = O_PATH | O_CLOEXEC;
+  // O_PATH | O_NOFOLLOW may pin a final symlink itself, never its target.
+  if (!follow_last) how.flags |= O_NOFOLLOW;
+  how.resolve = RESOLVE_NO_SYMLINKS;
+  // change_fd and fork may neither replace nor inherit the temporary
+  // descriptor. Never wait here: the caller can already hold a lock that
+  // fork takes after the open guard. The walker needs no descriptor.
+  std::unique_lock guard(trap::g_open_lock, std::try_to_lock);
+  if (!guard || trap::g_execing) return false;
+  int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, host, &how, sizeof how));
+  if (fd < 0) return false;
+  if (follow_last && st_out && have_st) *have_st = fstat(fd, st_out) == 0;
+  close(fd);
+  return true;
+#else
+  return false;
+#endif
 }
 
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
@@ -287,7 +326,15 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
-  memcpy(pending, guest, plen + 1);
+  memcpy(pending, guest, plen);
+  pending[plen] = 0;
+  if (g_direct_lookup && !no_link_anywhere &&
+      direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
+    if (guest_out) memcpy(guest_out, pending, plen + 1);
+    memcpy(host_out, tmp, strlen(tmp) + 1);
+    ILOG(kPath, "path %s -> %s", pending, host_out);
+    return 0;
+  }
   // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
   // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
   // (including the final component when follow_last is true), while calls that do not
@@ -344,7 +391,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       uint8_t ckind = 0;
       size_t clen = 0;
       if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
-        if (ckind == 1 && !last) continue;
+        if (ckind == 1 && (!last || !st_out)) continue;
         if (ckind == 2) {
           ln = static_cast<ssize_t>(clen);
           goto follow_link;
@@ -353,9 +400,43 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0) continue;
+    if (lstat(tmp, &st) != 0) {
+      // Once an intermediate component does not exist (ENOENT), none of its
+      // descendants can be symlinks. Append the remaining normalized components
+      // without issuing redundant lstat() calls unless "." or ".." appears,
+      // which keeps existing traversal semantics intact.
+      if (!last && errno == ENOENT) {
+        size_t rp = pos;
+        bool has_dot = false;
+        while (pending[rp]) {
+          while (pending[rp] == '/') ++rp;
+          if (!pending[rp]) break;
+          size_t re = rp;
+          while (pending[re] && pending[re] != '/') ++re;
+          size_t rn = re - rp;
+          if ((rn == 1 && pending[rp] == '.') ||
+              (rn == 2 && pending[rp] == '.' && pending[rp + 1] == '.')) {
+            has_dot = true;
+            break;
+          }
+          rp = re;
+        }
+        if (!has_dot) {
+          while (pending[pos]) {
+            while (pending[pos] == '/') ++pos;
+            if (!pending[pos]) break;
+            size_t re = pos;
+            while (pending[re] && pending[re] != '/') ++re;
+            if (!append(out, &olen, pending + pos, re - pos)) return darwin::ENAMETOOLONG_;
+            pos = re;
+          }
+          break;
+        }
+      }
+      continue;
+    }
     if (!S_ISLNK(st.st_mode)) {
-      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (cacheable && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;
@@ -409,6 +490,53 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
+}
+
+int fd_guest_path(int fd, char* out, char* sealed_host) {
+  char proc[64], host[kMax];
+  format_proc_self_fd(proc, sizeof proc, fd);
+  ssize_t n = readlink(proc, host, sizeof host);
+  if (n <= 0) return darwin::EBADF_;
+  if (n == sizeof host) return darwin::ENAMETOOLONG_;
+  host[n] = 0;
+  const bool rooted = host_to_guest(host, out);
+  if (!rooted) strcpy(out, host);
+  if (sealed_host) {
+    // The kernel's path to an open directory is already canonical. Keep
+    // mutable paths, virtual devices and unlinked directories on the walk.
+    if (rooted && darwin::is_macos_sealed_guest_path(out) &&
+        is_cacheable_system_prefix(out, strlen(out)) && !std::string_view(host).ends_with(" (deleted)"))
+      memcpy(sealed_host, host, n + 1);
+    else
+      sealed_host[0] = 0;
+  }
+  return 0;
+}
+
+static int set_cwd(const char* resolved, const struct stat& st, bool thread) {
+  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+  if (thread) t_cwd = resolved;
+  else strcpy(g_cwd, resolved);
+  return 0;
+}
+
+int chdir_fd(int fd, bool thread) {
+  char guest[kMax], sealed[kMax];
+  if (int e = fd_guest_path(fd, guest, sealed)) return e;
+  if (!sealed[0]) return chdir(guest, thread);
+  struct stat st;
+  // The caller can replace fd after the path read. Check that same sealed path.
+  if (stat(sealed, &st) != 0) return darwin::err(errno);
+  return set_cwd(guest, st, thread);
+}
+
+int chdir(const char* guest, bool thread) {
+  char host[kMax], resolved[kMax];
+  struct stat st;
+  bool have_st;
+  if (int e = resolve_impl(guest, true, host, resolved, nullptr, false, &st, &have_st)) return e;
+  if (!have_st && stat(host, &st) != 0) return darwin::err(errno);
+  return set_cwd(resolved, st, thread);
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
@@ -472,7 +600,9 @@ int publish_blob(int fd, const char* src, const char* dst) {
   return error;
 }
 
-}  // namespace
+bool in_guest_root(const char* p) {
+  return g_root_len && strncmp(p, g_root, g_root_len) == 0 && p[g_root_len] == '/';
+}
 
 bool has_guest_prefix(const char* rel, const char* prefix) {
   const size_t n = strlen(prefix);
@@ -490,16 +620,177 @@ bool guest_writable_link_path(const char* p) {
          has_guest_prefix(rel, "/Users");
 }
 
-// Android SELinux denies file:link on app_data_file (EACCES), which breaks both iOS app container
-// hard links (e.g. LoiLoNote School linking <UUID>.lnfragment into files/) and dpkg's status-old /
-// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
-// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_guest_link(const char* src, const char* dst) {
-  struct stat dst_st;
-  if (lstat(dst, &dst_st) == 0) return EEXIST;
+bool jb_rootless_path(const char* p) {
+  if (!in_guest_root(p)) return false;
+  const char* rel = p + g_root_len;
+  return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
+}
+
+bool is_hex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+bool is_uuid_suffix(std::string_view s) {
+  if (s.size() != 36) return false;
+  for (size_t i = 0; i < 36; ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-') return false;
+    } else if (!is_hex(s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Matches target-derived sibling temp filenames used for atomic no-clobber publication
+// (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, `.<dst>.<suffix>.tmp`, or `<dst>.<uuid>` -> `<dst>`).
+bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_name) {
+  if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
+  if (!dst_name.ends_with(".tmp") && src_name.ends_with(".tmp")) {
+    std::string_view stem = src_name.substr(0, src_name.size() - 4);
+    auto matches = [&](std::string_view candidate) {
+      if (candidate == dst_name) return true;
+      if (candidate.size() <= dst_name.size() + 1) return false;
+      if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
+      std::string_view suffix = candidate.substr(dst_name.size() + 1);
+      return !suffix.empty() && suffix.front() != '.' && suffix.back() != '.';
+    };
+    if (matches(stem)) return true;
+    return dst_name.front() != '.' && stem.starts_with('.') && matches(stem.substr(1));
+  }
+  // Same-directory `<dst>.<uuid>` atomic publication (e.g. ChatGPT Local Work executor).
+  if (src_name.size() == dst_name.size() + 1 + 36 &&
+      src_name.starts_with(dst_name) &&
+      src_name[dst_name.size()] == '.' &&
+      is_uuid_suffix(src_name.substr(dst_name.size() + 1))) {
+    return true;
+  }
+  return false;
+}
+
+bool staged_tmp_publish_link(const char* src, const char* dst) {
+  if (!in_guest_root(src) || !in_guest_root(dst)) return false;
+  if (webkit_cache_dir(src + g_root_len)) return false;
+  const char* src_slash = strrchr(src, '/');
+  const char* dst_slash = strrchr(dst, '/');
+  if (!src_slash || !dst_slash) return false;
+  const size_t dir_len = static_cast<size_t>(src_slash - src);
+  if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
+    return false;
+  return target_derived_tmp_name(src_slash + 1, dst_slash + 1);
+}
+
+// On macOS, BOMCopier (installd / ditto) stages framework symlinks (.BC.D_*) and payload
+// files (.BC.T_*) under a temporary ".BC.*" name in the destination directory and publishes
+// them with linkat(2) followed by unlink(2), which Android SELinux denies with EACCES.
+bool macos_bomcopier_link(const char* src, const char* dst) {
+  if (!darwin::g_macos_ssv || !in_guest_root(src) || !in_guest_root(dst)) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
+  const char* src_slash = strrchr(src, '/');
+  const char* dst_slash = strrchr(dst, '/');
+  if (!src_slash || !dst_slash) return false;
+  const size_t dir_len = static_cast<size_t>(src_slash - src);
+  if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
+    return false;
+  return strncmp(src_slash + 1, ".BC.", 4) == 0;
+}
+
+int darwin_to_linux_errno(int de) {
+  if (de >= 1 && de <= 34 && de != darwin::EDEADLK_) return de;
+  switch (de) {
+    case darwin::EDEADLK_: return EDEADLK;
+    case darwin::EAGAIN_: return EAGAIN;
+    case darwin::ENOTSUP_:
+    case darwin::EOPNOTSUPP_: return EOPNOTSUPP;
+    case darwin::ELOOP_: return ELOOP;
+    case darwin::ENAMETOOLONG_: return ENAMETOOLONG;
+    case 69: return EDQUOT;
+    case 70: return ESTALE;
+    case darwin::EOVERFLOW_: return EOVERFLOW;
+    case darwin::ENOATTR_: return ENODATA;
+    default: return EIO;
+  }
+}
+
+// Copies guest-visible `user.*` xattrs (excluding internal `user.idroid.*`
+// bookkeeping) directly across the opened descriptors so staged publication
+// never drops attributes such as quarantine metadata or resource forks.
+int copy_guest_xattrs(int in, int out) {
+  std::vector<char> names;
+  ssize_t list_len = 0;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    ssize_t need = flistxattr(in, nullptr, 0);
+    if (need < 0) return (errno == ENOTSUP || errno == EOPNOTSUPP) ? 0 : errno;
+    if (need == 0) return 0;
+    names.resize(static_cast<size_t>(need));
+    list_len = flistxattr(in, names.data(), names.size());
+    if (list_len >= 0) break;
+    if (errno != ERANGE) return errno;
+  }
+  if (list_len < 0) return ERANGE;
+
+  std::vector<char> value;
+  for (ssize_t i = 0; i < list_len;) {
+    const char* key = names.data() + i;
+    const size_t avail = static_cast<size_t>(list_len - i);
+    const size_t key_len = strnlen(key, avail);
+    if (key_len == avail) break;
+    i += static_cast<ssize_t>(key_len) + 1;
+    if (key_len < 5 || strncmp(key, "user.", 5) != 0 ||
+        (key_len >= 12 && strncmp(key, "user.idroid.", 12) == 0)) {
+      continue;
+    }
+    ssize_t val_len = -1;
+    bool missing = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      ssize_t need = fgetxattr(in, key, nullptr, 0);
+      if (need < 0) {
+        if (errno == ENODATA) {
+          missing = true;
+          break;
+        }
+        return errno;
+      }
+      if (need == 0) {
+        val_len = 0;
+        break;
+      }
+      value.resize(static_cast<size_t>(need));
+      val_len = fgetxattr(in, key, value.data(), value.size());
+      if (val_len >= 0) break;
+      if (errno == ENODATA) {
+        missing = true;
+        break;
+      }
+      if (errno != ERANGE) return errno;
+    }
+    if (missing) continue;
+    if (val_len < 0) return ERANGE;
+    const void* data = val_len > 0 ? value.data() : "";
+    if (fsetxattr(out, key, data, static_cast<size_t>(val_len), 0) != 0) return errno;
+  }
+  return 0;
+}
+
+// Android SELinux denies file:link / lnk_file:link on app_data_file (EACCES), which breaks
+// dpkg's status-old and .dpkg-tmp backup hard links under /private/var/jb, same-directory
+// staged `.tmp` atomic publication, macOS BOMCopier `.BC.*` symlink/file publication, and
+// iOS app container hard links under writable guest directories.
+// Materialize an atomic sibling copy (or symlink) with preserved guest metadata/xattrs
+// and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool single_link_only,
+                   int fallback_error) {
   struct stat st;
   if (lstat(src, &st) != 0) return errno;
-  if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) return EPERM;
+  if (S_ISLNK(st.st_mode)) {
+    if (!allow_symlink) return fallback_error;
+  } else if (!S_ISREG(st.st_mode)) {
+    return (allow_symlink || S_ISDIR(st.st_mode)) ? EPERM : fallback_error;
+  } else if (single_link_only && st.st_nlink != 1) {
+    return fallback_error;
+  }
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) == 0) return EEXIST;
 
   static std::atomic<uint64_t> seq{0};
   const char* slash = strrchr(dst, '/');
@@ -516,6 +807,8 @@ int copy_guest_link(const char* src, const char* dst) {
     if (len < 0) return errno;
     target[len] = '\0';
     if (symlink(target, tmp.c_str()) != 0) return errno;
+    struct timespec ts[2] = {st.st_atim, st.st_mtim};
+    (void)utimensat(AT_FDCWD, tmp.c_str(), ts, AT_SYMLINK_NOFOLLOW);
     if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
       int e = errno;
       unlink(tmp.c_str());
@@ -524,20 +817,35 @@ int copy_guest_link(const char* src, const char* dst) {
     return 0;
   }
 
-  darwin::apply_guest_mode(st, src, -1, false);
-  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (in < 0) return errno;
+  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (in < 0) return (!allow_symlink && errno == ELOOP) ? fallback_error : errno;
+  if (fstat(in, &st) != 0) {
+    int e = errno;
+    close(in);
+    return e;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(in);
+    return (allow_symlink || S_ISDIR(st.st_mode)) ? EPERM : fallback_error;
+  }
+  if (single_link_only && st.st_nlink != 1) {
+    close(in);
+    return fallback_error;
+  }
+  darwin::apply_guest_mode(st, src, in, false);
   int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (out < 0) {
     int e = errno;
     close(in);
     return e;
   }
+  // Ensure owner rw even under a restrictive umask (e.g. 0222), since Linux requires
+  // owner write permission on the inode to write user.* extended attributes.
+  int copy_err = fchmod(out, 0600) != 0 ? errno : 0;
   constexpr size_t kLinkCopyBufSize = 65536;
   std::unique_ptr<char[]> buf_holder(new char[kLinkCopyBufSize]);
   char* buf = buf_holder.get();
-  int copy_err = 0;
-  for (;;) {
+  while (!copy_err) {
     ssize_t n = read(in, buf, kLinkCopyBufSize);
     if (n < 0) {
       if (errno == EINTR) continue;
@@ -556,11 +864,47 @@ int copy_guest_link(const char* src, const char* dst) {
     }
     if (copy_err) break;
   }
-  close(in);
+  if (!copy_err) copy_err = copy_guest_xattrs(in, out);
   if (!copy_err) {
-    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
-    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
+    int64_t cr_sec = st.st_ctim.tv_sec, cr_nsec = st.st_ctim.tv_nsec;
+    (void)darwin::get_guest_crtime(src, in, false, &cr_sec, &cr_nsec);
+    if (int de = darwin::set_guest_crtime(tmp.c_str(), out, cr_sec, cr_nsec, false))
+      copy_err = darwin_to_linux_errno(de);
   }
+  if (!copy_err) {
+    uint32_t flags = 0;
+    int de = darwin::read_guest_flags(src, in, false, &flags, nullptr);
+    if (de == 0) {
+      if (darwin::g_macos_ssv) flags &= ~darwin::UF_TRACKED_;
+      if (flags) {
+        if (int sde = darwin::set_guest_flags(tmp.c_str(), out, flags, false))
+          copy_err = darwin_to_linux_errno(sde);
+      }
+    } else if (de != darwin::ENOTSUP_ && de != darwin::EOPNOTSUPP_) {
+      copy_err = darwin_to_linux_errno(de);
+    }
+  }
+  if (!copy_err) {
+    if (int de = darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true))
+      copy_err = darwin_to_linux_errno(de);
+  }
+  if (!copy_err) {
+    const uint32_t perms = st.st_mode & 07777;
+    if (int de = darwin::set_guest_mode(tmp.c_str(), out, perms, false)) {
+      copy_err = darwin_to_linux_errno(de);
+    } else if (((perms & 0777) | 0600) != perms) {
+      uint16_t v = static_cast<uint16_t>(perms);
+      if (fsetxattr(out, darwin::kModeAttr, &v, sizeof v, 0) != 0 &&
+          errno != ENOTSUP && errno != EOPNOTSUPP) {
+        copy_err = errno;
+      }
+    }
+  }
+  if (!copy_err) {
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    if (futimens(out, times) != 0) copy_err = errno;
+  }
+  close(in);
   if (close(out) != 0 && !copy_err) copy_err = errno;
   if (copy_err) {
     unlink(tmp.c_str());
@@ -574,9 +918,19 @@ int copy_guest_link(const char* src, const char* dst) {
   return 0;
 }
 
+bool same_cache_blob_alias(const char* name, const char* body, const char* backing) {
+  const size_t prefix = static_cast<size_t>(backing - body);
+  if (strncmp(body, name, prefix) != 0) return false;
+  const char* tail = name + prefix;
+  if (strncmp(tail, "/Blobs/", 7) == 0) return strchr(tail + 7, '/') == nullptr;
+  return strncmp(tail, "/Records/", 9) == 0 && std::string_view(tail).ends_with("-blob");
+}
+
+}  // namespace
+
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (!in_guest_root(src) || !in_guest_root(dst)) return error;
   if (network_cache_link(src, dst)) {
     struct stat st;
     if (!lstat(dst, &st)) return EEXIST;
@@ -586,10 +940,51 @@ int link_fallback(const char* src, const char* dst, int error) {
     close(fd);
     return error;
   }
+  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);
+  }
+  if (staged_tmp_publish_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
+  }
+  if (macos_bomcopier_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/true, error);
+  }
   if (guest_writable_link_path(src) && guest_writable_link_path(dst)) {
-    return copy_guest_link(src, dst);
+    return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);
   }
   return error;
+}
+
+bool blob_alias(const char* name, char* body) {
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' || !webkit_cache_dir(name + g_root_len))
+    return false;
+  // The link's own target, in one of the two forms publish_blob writes: the hash's
+  // ".idroid/INODE" beside it in Blobs, or a record's guest path to that file. A guest's link
+  // that only leads through one of them is the guest's, and stays a link.
+  char target[kMax];
+  const ssize_t n = readlink(name, target, sizeof target - 1);
+  if (n <= 0) return false;
+  target[n] = 0;
+  const char* slash = strrchr(name, '/');
+  int len;
+  if (!strncmp(target, ".idroid/", 8)) {
+    if (slash - name < 6 || strncmp(slash - 6, "/Blobs", 6)) return false;
+    len = snprintf(body, kMax, "%.*s/%s", static_cast<int>(slash - name), name, target);
+  } else if (target[0] == '/') {
+    len = snprintf(body, kMax, "%s%s", g_root, target);
+  } else {
+    return false;
+  }
+  if (len < 0 || static_cast<size_t>(len) >= kMax) return false;
+  // The body is in the same cache's Blobs/.idroid, named by its inode, and counts its links.
+  const char* backing = strstr(body, "/Blobs/.idroid/");
+  if (!backing || !same_cache_blob_alias(name, body, backing)) return false;
+  const char* inode = backing + strlen("/Blobs/.idroid/");
+  if (!*inode || strspn(inode, "0123456789") != strlen(inode)) return false;
+  struct stat st;
+  uint32_t links;
+  return !lstat(body, &st) && S_ISREG(st.st_mode) &&
+         lgetxattr(body, darwin::kBlobLinks, &links, sizeof links) == sizeof links;
 }
 
 int unlink_file(const char* name) {
@@ -600,7 +995,7 @@ int unlink_file(const char* name) {
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);
   const char* backing = strstr(body, "/Blobs/.idroid/");
-  if (!backing || strncmp(body, name, backing - body)) return unlink(name);
+  if (!backing || !same_cache_blob_alias(name, body, backing)) return unlink(name);
   int fd = open(body, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return errno == ENOENT ? unlink(name) : -1;
   uint32_t links;

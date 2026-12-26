@@ -19,18 +19,19 @@ import java.nio.ByteOrder;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    private static final int FRAME = 0x42464449;  // 'IDFB'
+    static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
-    private static final int KEY = 0x594B4449;    // 'IDKY'
+    static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int KEYBOARD = 0x424B4449; // 'IDKB'
     private static final int KEYBOARD_KEY = 0x4b4b4449; // 'IDKK'
     private static final int KEYBOARD_LEDS = 0x4C4B4449; // 'IDKL'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
-    private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
-    private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
+    static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
+    private static final int LOCATION_SENSOR = 8;
     private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
     private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
@@ -51,14 +52,15 @@ final class PanelLink {
     private static final int GAMEPAD_TOUCH = 0x54474449;  // 'IDGT'
     private static final int GAMEPAD_COLOR = 0x43474449;  // 'IDGC'
     private static final int GAMEPAD_ENABLE = 0x45474449; // 'IDGE'
-    volatile int panelOrientation = 1;
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, MOVE_BATCH = 4;
     static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2,
             PHASE_ENDED = 4, PHASE_CANCELLED = 8;
     private static final int WHEEL_SCROLL = 0, WHEEL_SCALE = 1;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
-            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6,
+            /** The Apple Pencil's double-tap, at no contact. */
+            STYLUS_PENCIL_TAP = 7;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
             STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     static final int POINTER_ABSOLUTE = 1;
@@ -207,9 +209,16 @@ final class PanelLink {
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
     void resyncOrientation() {
-        MotionSensors ms;
-        synchronized (this) { ms = sensors; }
-        if (ms != null) ms.resyncOrientation();
+        resyncOrientation(null);
+    }
+
+    void resyncOrientation(Runnable afterDispatch) {
+        MotionSensors ms = sensors;
+        if (ms != null) {
+            ms.resyncOrientation(afterDispatch);
+        } else if (afterDispatch != null) {
+            afterDispatch.run();
+        }
     }
 
 
@@ -221,7 +230,6 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
-        if (sensor == MotionSensors.ORIENTATION && x >= 1 && x <= 4) panelOrientation = (int) x;
         if (!running || socket == null) return;
         if (outbox.isEmpty()) notifyAll();
         outbox.reading(nanos, sensor, x, y, z);
@@ -264,12 +272,37 @@ final class PanelLink {
         packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
     }
 
+    void consumerChord(int... changes) {
+        send(chord(PAGE_CONSUMER, changes));
+    }
+
+    private static ByteBuffer chord(int page, int[] changes) {
+        ByteBuffer packet = ByteBuffer.allocate(changes.length * 20).order(ByteOrder.LITTLE_ENDIAN);
+        for (int k : changes)
+            packet.putInt(KEY).putInt(page).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+        return packet;
+    }
+
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
+        send(keys(page, first, firstDown, second, secondDown));
+    }
+
+    private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
         pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
         pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
-        send(pair);
+        return pair;
+    }
+
+    /**
+     * Presses a consumer key where no panel is on the screen, on a connection of its own: one kept
+     * open would be sent every picture. The server reads what was sent before it sees the end.
+     */
+    static void tap(File path, int usage) throws IOException {
+        try (HostSocket s = HostSocket.connect(path)) {
+            s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
+        }
     }
 
     void tapReturn() {
@@ -286,10 +319,7 @@ final class PanelLink {
         if (outgoing.size() == 0) notifyAll();
         for (int i = 0; i < text.length(); i++) {
             int[] keys = MacKeyMap.textKeys(text.charAt(i));
-            ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
-            for (int k : keys)
-                packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
-            outgoing.text(packet.array(), keys[0] == MacKeyMap.HID_LALT);
+            outgoing.text(chord(PAGE_KEYBOARD, keys).array(), keys[0] == MacKeyMap.HID_LALT);
         }
         return true;
     }
@@ -497,6 +527,7 @@ final class PanelLink {
                 sensors.seedHostOrientation();
                 keyboard.connected();
                 gamepad.connected(this);
+                LocationLink.attach(context, this);
                 listener.onConnection(this, connection);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -530,7 +561,8 @@ final class PanelLink {
                     } else if (magic == GAMEPAD_MOTOR) {
                         gamepad.vibrate(this, c, a, b);
                     } else if (magic == SENSOR_RATE) {
-                        sensors.rate(a, b);
+                        if (a == LOCATION_SENSOR) LocationLink.setDemanded(context, this, b != 0);
+                        else sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         readFrame(in, a, b);
                     } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
@@ -568,6 +600,7 @@ final class PanelLink {
             } finally {
                 releaseFrameBuffer();
                 sensors.off();
+                LocationLink.setDemanded(context, this, false);
                 synchronized (this) {
                     socket = null;
                     output = null;

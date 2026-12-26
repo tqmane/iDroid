@@ -22,10 +22,12 @@
 #include "darwin.h"
 #include "log.h"
 #include "signals.h"
+#include "trap.h"
 #include "vm.h"
 #include "ipc.h"
 #include "lock.h"
 #include "kevent.h"
+#include "shm.h"
 
 
 namespace idroid::threads {
@@ -73,9 +75,12 @@ void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
   __atomic_store_n(&th->nice_lock, 0, __ATOMIC_RELEASE);
 }
 
+void qos_nice_reset_state(uint32_t state) {
+  update_thread_nice(self_thread(), self_tid(), [state](uint32_t) { return state; });
+}
+
 void qos_nice_reset_worker(uint32_t qos) {
-  update_thread_nice(self_thread(), self_tid(),
-                     [qos](uint32_t) { return qos_nice::pack_state(qos, false, false); });
+  qos_nice_reset_state(qos_nice::pack_state(qos, false, false));
 }
 }  // namespace
 
@@ -91,17 +96,18 @@ void qos_nice_init() {
   g_base_nice = base;
   g_min_nice = min_nice;
   g_nice_usable = g_qos_nice && min_nice <= base;
+  if (g_nice_usable) g_nice_reset_new_thread = [] { qos_nice_reset_self(); };
   if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
 }
 
-void qos_nice_reset_self() {
+void qos_nice_reset_self(uint32_t initial_qos) {
   t_nice = INT32_MIN;
-  t_qos_state = 0;
+  t_qos_state = qos_nice::pack_state(initial_qos, false, false);
   ThreadHost* th = self_thread();
-  if (th) { th->qos_policy_state = 0; th->nice_delta = INT32_MIN; th->nice_lock = 0; }
-  apply_nice_tid(self_tid(), th ? &th->nice_delta : &t_nice, 0);
+  if (th) { th->qos_policy_state = t_qos_state; th->nice_delta = INT32_MIN; th->nice_lock = 0; }
+  apply_nice_tid(self_tid(), th ? &th->nice_delta : &t_nice, qos_nice::effective_nice_delta(t_qos_state));
 }
 
 void qos_nice_set_self(qos_nice::SetSelfAction act) {
@@ -140,19 +146,54 @@ struct Start {
   uint64_t port_key = 0;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
-  uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
-  uint32_t initial_qos = 0;   // PTHREAD_START_QOSCLASS (0: reset to process base nice)
+  uint32_t sigmask = 0;               // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t initial_policy_state = 0;  // packed qos_nice state (PTHREAD_START_{SETSCHED,QOSCLASS})
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
   GuestState state{};
 };
 void park_until_request(Worker* w);
+GuestRegs wq_idle_regs(const Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
 // A workqueue creator can return before the new thread enters the live table.
 std::atomic<int> g_starting_workers{0};
+
+// XNU writes the thread's port into its TSD slot along with the TSD base. bsdthread_create has
+// found the slot writable, so this fails only where the program took the memory away since: the
+// thread then faults on it in its own code.
+void store_thread_port(uint64_t tsd, uint32_t port) {
+  if (!trap::copy_out(tsd + g_reg.mach_thread_self_offset, &port, sizeof port))
+    logf("ikernel: thread port %#x: no memory at its TSD %#llx", port, (unsigned long long)tsd);
+}
+
+void fill_startup_regs(ThreadHost* th, const GuestRegs& r) {
+  memset(&th->fast_uc, 0, sizeof th->fast_uc);
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  auto& m = th->fast_uc.uc_mcontext;
+  for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
+  m.regs[18] = r.x18;
+  m.sp = r.sp;
+  m.pc = r.pc;
+}
+
+void fill_startup_state(ThreadHost* th, const GuestState& st) {
+  memset(&th->fast_uc, 0, sizeof th->fast_uc);
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  auto& m = th->fast_uc.uc_mcontext;
+  for (int i = 0; i < 29; ++i) m.regs[i] = st.x[i];
+  m.regs[29] = st.fp;
+  m.regs[30] = st.lr;
+  m.sp = st.sp;
+  m.pc = st.pc;
+  m.pstate = st.cpsr;
+}
 
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
@@ -161,10 +202,27 @@ void* host_thread_main(void* arg) {
   if (s.worker) --g_starting_workers;
   guest_signals_set_mask(th, s.sigmask);
   th->pthread_made = !s.whole_state;
-  // Reset any creator-inherited niceness (-4/-6/+6) before publishing the thread port so a
+  // Reset any creator-inherited niceness (-4/-5/-6/+6) before publishing the thread port so a
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
   // workqueue worker sets niceness as it takes its work.
-  if (!s.worker) qos_nice_apply(s.initial_qos);
+  if (!s.worker) qos_nice_reset_state(s.initial_policy_state);
+  // Populate an immutable initial register frame and mark the thread in a kernel startup
+  // call before exposing its port in g_live, so peer thread_suspend / thread_get_state
+  // succeed immediately if this thread parks before entering guest code (e.g. an unentered
+  // workqueue worker in park_until_request, PTHREAD_START_SUSPENDED, or wait_task_hold).
+  if (s.whole_state) {
+    s.state.x[18] = 0;
+    th->tsd = 0;
+    fill_startup_state(th, s.state);
+  } else if (s.worker) {
+    GuestRegs idle = wq_idle_regs(s.worker);
+    th->tsd = idle.x18;
+    fill_startup_regs(th, idle);
+  } else {
+    th->tsd = s.regs.x18;
+    fill_startup_regs(th, s.regs);
+  }
+  thread_startup_enter(th);
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -183,25 +241,30 @@ void* host_thread_main(void* arg) {
   if (s.whole_state) {
     // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
     // leaves 0 for a thread thread_create_running makes.
-    s.state.x[18] = 0;
-    th->tsd = 0;
     if (s.ready) sem_post(s.ready);
+    wait_task_hold();
+    thread_startup_leave(th);
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
-  // XNU writes the thread's port into its TSD slot along with the TSD base.
-  *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
+  store_thread_port(s.regs.x18, th->thread_port);
   // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
   // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) {
+    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  }
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
+  if (hold) thread_mark_started(th);
+  wait_task_hold();
+  thread_startup_leave(th);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -219,7 +282,7 @@ struct Worker {
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
-  std::atomic<int> wake{0};
+  std::atomic<uint32_t> wake{0};
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
@@ -464,7 +527,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     create_err = EAGAIN;
   } else {
     ++g_starting_workers;
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = create_guest_thread(&t, &attr, host_thread_main, s);
     if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
@@ -541,9 +604,12 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
+  // A request often follows soon after the last (a workloop's next message): watched for, it
+  // costs start_worker no wake of this thread on another CPU.
   while (!w->wake.load(std::memory_order_acquire)) {
     end_if_terminating();
-    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr))
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
   }
   t_constrained_worker = w->constrained;
 }
@@ -589,6 +655,18 @@ struct BlockingHookInit {
   }
 } g_blocking_hook_init;
 
+GuestRegs wq_idle_regs(const Worker* w) {
+  const uint64_t self = w->stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
+  GuestRegs r{};
+  r.pc = g_reg.wqthread;
+  r.x[0] = self;
+  r.x[1] = w->port;
+  r.x[2] = w->stack_base + vm::kPage;
+  r.sp = self & ~15ull;
+  r.x18 = self + g_reg.tsd_offset;
+  return r;
+}
+
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   t_constrained_worker = w->constrained;
   if (!flags) flags = w->req.upcall_flags;
@@ -603,7 +681,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.sp = r.sp;
   m.pc = r.pc;
   c.th->tsd = r.x18;
-  *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
+  store_thread_port(r.x18, c.th->thread_port);
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
@@ -614,6 +692,9 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   Worker* w = t_worker;
   if (!w || !c.th) return false;
   sync_worker_port(c.th, w);
+  // XNU clears the adopted thread voucher on every workqueue return/park so a
+  // persona voucher adopted for one work item never leaks onto the next recycled item.
+  ipc::thread_set_voucher_by_key(w->port_key, 0);
   GuestRegs r;
   if (workloop) {
     // Same workloop again if it still has work (its changes applied first).
@@ -761,7 +842,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_guest_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;
@@ -777,9 +858,9 @@ int start(Start* s) {
 }
 }  // namespace
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qos) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_policy_state) {
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
-  s->initial_qos = initial_qos;
+  s->initial_policy_state = initial_policy_state;
   s->suspended = suspended;
   return start(s);
 }
@@ -796,12 +877,17 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
-  const uint32_t init_qos = (!(flags & qos_nice::kPthreadStartSetSched) &&
-                             (flags & qos_nice::kPthreadStartQosClass))
-                                ? qos_nice::decode_pthread_priority(flags & qos_nice::kPthreadStartQosMask).qos
-                                : 0u;
+  const uint32_t init_state = qos_nice::decode_bsdthread_create_state(flags);
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
+  const uint64_t tsd_base = a[3] + g_reg.tsd_offset;
+  const uint64_t port_slot = tsd_base + g_reg.mach_thread_self_offset;
+  uint64_t sig = 0;
+  uint32_t saved_port = 0;
+  if (!a[3] || !trap::copy_in(&sig, a[3], sizeof sig) ||
+      !trap::copy_in(&saved_port, port_slot, sizeof saved_port) ||
+      !trap::copy_out(port_slot, &saved_port, sizeof saved_port))
+    return trap::Sys::fail(darwin::EFAULT_);
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
@@ -812,10 +898,10 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x[4] = a[2];  // stack
   r.x[5] = flags;
   r.sp = a[2];
-  r.x18 = a[3] + g_reg.tsd_offset;
+  r.x18 = tsd_base;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
-       (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port, suspended, init_qos)) {
+       (unsigned long long)a[3], (unsigned long long)sig, flags);
+  if (int err = spawn(r, port, suspended, init_state)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));
@@ -827,11 +913,17 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
-  // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
-  // released, as XNU does here.
+  // Destroy the dying thread's actual kThread port by its stable key so its adopted
+  // voucher and port are released even if the guest dropped its original send-right name,
+  // while releasing the libpthread-supplied name a[2] separately as XNU does.
+  uint64_t own_key = c.th ? __atomic_load_n(&c.th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+  if (!own_key && c.th && c.th->thread_port)
+    own_key = ipc::kobject_key(c.th->thread_port, mig::Kobj::kThread);
+  if (own_key) ipc::kobject_destroy_key(own_key);
   if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
+    const uint32_t kthport = static_cast<uint32_t>(a[2]);
+    if (!own_key) ipc::kobject_destroy(kthport);
+    ipc::port_deallocate(kthport);
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into

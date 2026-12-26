@@ -13,6 +13,7 @@ language, and puts in what every page shares:
   <!--#nav-->     site/_partials/nav.html
   <!--#footer-->  site/_partials/footer.html
   <!--#crumbs-->  the way back to the home page
+  <!--#docs-->    site/_partials/docs.html, the guides' own menu, with this page marked in it
 
 and the structured data a page's content gives: its WebPage, its breadcrumbs, and an FAQPage
 of its <details> questions, in its language. {{version}} and the like are the latest
@@ -50,6 +51,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "site"
 BASE = "https://idroid.run"
+ADSENSE = "pub-2610070972052494"  # the AdSense account whose ads the site shows
 REPO = "tiann/iDroid"
 
 LANGS = ("en", "zh")
@@ -58,11 +60,12 @@ HTML_LANG = {"en": "en", "zh": "zh-Hans"}
 OG_LOCALE = {"en": "en_US", "zh": "zh_CN"}
 OG_IMAGE = {"en": "/og.jpg", "zh": "/og-zh.jpg"}
 OG_ALT = {
-    "en": "iDroid: Run iOS on Android. Open an app, you're in iOS. No flashing, no root, no emulation, open source.",
-    "zh": "iDroid：在安卓上运行 iOS。打开 App，就是 iOS。不刷机、不 root、没有模拟器、开源。",
+    "en": "iDroid: Run iOS on Android, and iPadOS, macOS, watchOS and tvOS too. No flashing, no root, no emulation, open source.",
+    "zh": "iDroid：在安卓上运行 iOS，还有 iPadOS、macOS、watchOS 和 tvOS。不刷机、不 root、没有模拟器、开源。",
 }
 HOME = {"en": "Home", "zh": "首页"}
 RELEASES = {"en": "Releases", "zh": "版本"}
+DOCS = {"en": "Guides", "zh": "使用指南"}
 MARK = ".build-site"  # in an output directory: this script made it, and may clear it
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December")
@@ -80,18 +83,18 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 
 
 def lang_of(attrs):
-    m = re.search(r'\bclass="([^"]*)"', attrs)
+    m = re.search(r"(?:^|\s)class=(?:\"([^\"]*)\"|'([^']*)')", attrs)
     if not m:
         return None
-    classes = m.group(1).split()
+    classes = (m.group(1) if m.group(1) is not None else m.group(2)).split()
     return "en" if "en" in classes else "zh" if "zh" in classes else None
 
 
 def raw_end(text, name, start):
-    end = text.lower().find("</" + name, start)
-    if end < 0:
+    end = re.compile(rf"</{name}(?=[\t\n\f\r />])[^>]*>", re.I | re.ASCII).search(text, start)
+    if not end:
         fail(f"<{name}> without its end")
-    return text.index(">", end) + 1
+    return end.end()
 
 
 def only(text, lang):
@@ -116,7 +119,10 @@ def only(text, lang):
                 if not n:
                     fail(f"<{name}> at {text[:m.start()].count(chr(10)) + 1} without its end")
                 end = n.end()
-                if n.group(2) and n.group(2).lower() == name:
+                tag = n.group(2).lower() if n.group(2) else ""
+                if not n.group(1) and tag in RAW:
+                    end = raw_end(text, tag, end)
+                elif tag == name:
                     depth += -1 if n.group(1) else 1
         else:
             pos = m.end()
@@ -226,6 +232,10 @@ def head(page, lang, title, description):
         '<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">',
         '<link rel="alternate" type="text/plain" href="https://idroid.run/llms.txt" title="iDroid for language models (llms.txt)">',
     ]
+    # Google AdSense, on every page: where ads go is set in AdSense (Auto ads), and so is the
+    # consent message. The account is one of the sellers in site/ads.txt.
+    h.append('<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js'
+             f'?client=ca-{ADSENSE}" crossorigin="anonymous"></script>')
     if both:
         # A reader of Chinese comes to the Chinese page: by the language they chose here before,
         # else by the browser's. Only the English page moves a reader by the browser's language,
@@ -283,7 +293,8 @@ PARTIALS = {}
 
 def render(source, lang, page, context, zh_paths):
     t = (source.replace("<!--#nav-->", PARTIALS["nav"]).replace("<!--#footer-->", PARTIALS["footer"])
-         .replace("<!--#crumbs-->", crumbs_html(page, lang)))
+         .replace("<!--#crumbs-->", crumbs_html(page, lang))
+         .replace("<!--#docs-->", PARTIALS["docs"].replace(f'href="{page["path"]}"', f'href="{page["path"]}" aria-current="page"')))
     other = OTHER[lang]
     values = dict(context)
     if other in page["langs"]:
@@ -372,7 +383,7 @@ def releases(raw):
                     "published": r["published_at"], "page": r["html_url"], "apk": apk,
                     "notes": {"en": tidy(en), "zh": tidy(zh) if zh else None}})
     out.sort(key=lambda r: r["published"], reverse=True)
-    if not out or not out[0]["apk"]:
+    if not any(r["apk"] for r in out):
         fail("no release with an APK")
     return out
 
@@ -485,12 +496,25 @@ def main():
     ap.add_argument("--save-releases", help="write GitHub's releases to this file")
     args = ap.parse_args()
     out = output(args.out)
+    for flag, path in (("--releases", args.releases), ("--save-releases", args.save_releases)):
+        if path and Path(path).resolve().is_relative_to(out):
+            fail(f"{flag} {path} must be outside --out {out}")
 
-    raw = json.loads(Path(args.releases).read_text()) if args.releases else fetch_releases()
+    if args.releases:
+        try:
+            raw = json.loads(Path(args.releases).read_bytes())
+        except OSError as error:
+            fail(f"--releases {args.releases}: {error.strerror or error}")
+        except ValueError as error:
+            fail(f"--releases {args.releases}: not JSON: {error}")
+    else:
+        raw = fetch_releases()
     if args.save_releases:
         Path(args.save_releases).write_text(json.dumps(raw))
     rels = releases(raw)
-    latest = rels[0]
+    # A release published before its APK is attached has no APK yet: /download/ offers the newest
+    # release that has one, and the notes index still lists every release.
+    latest = next(r for r in rels if r["apk"])
     apk = latest["apk"]
     digest = apk.get("digest") or ""
     context = {
@@ -505,7 +529,7 @@ def main():
         "apk_sha256": digest[7:] if digest.startswith("sha256:") else sha256_of(apk["browser_download_url"]),
     }
 
-    for name in ("nav", "footer"):
+    for name in ("nav", "footer", "docs"):
         PARTIALS[name] = (SRC / "_partials" / f"{name}.html").read_text(encoding="utf-8")
     shared = [SRC / "_partials", SRC / "site.css", Path(__file__)]
 
@@ -521,6 +545,8 @@ def main():
         if path != "/":
             h1 = re.search(r"<h1[^>]*>(.*?)</h1>", source, re.S).group(1)
             crumbs = [(HOME, "/"), ({lang: text_of(only(h1, lang)) for lang in LANGS}, path)]
+            if path.startswith("/docs/") and path != "/docs/":
+                crumbs.insert(1, (DOCS, "/docs/"))
         modified = git_date(f, *shared)
         if path == "/download/":
             modified = max(modified, latest["date"])
@@ -528,7 +554,7 @@ def main():
                       {lang: source for lang in LANGS}))
     index = releases_index_source(rels)
     pages.append(({"path": "/releases/", "langs": LANGS, "crumbs": [(HOME, "/"), (RELEASES, "/releases/")],
-                   "modified": max(latest["date"], git_date(Path(__file__), *shared))},
+                   "modified": max(rels[0]["date"], git_date(Path(__file__), *shared))},
                   {lang: index for lang in LANGS}))
     for r in rels:
         # The download and release index link here even when the release has no notes.
@@ -581,8 +607,11 @@ def check(out):
             if left in t:
                 bad.append(f"{where}: {left!r} left")
         body = re.sub(r"<(script|style)\b.*?</\1>", "", t, flags=re.S | re.I)
-        if re.search(r'class="(?:[^"]* )?' + OTHER[lang] + r'(?: [^"]*)?"', body):
+        if (re.search(r'(?:^|\s)class="(?:[^"]* )?' + OTHER[lang] + r'(?: [^"]*)?"', body)
+                or re.search(r"(?:^|\s)class='(?:[^']* )?" + OTHER[lang] + r"(?: [^']*)?'", body)):
             bad.append(f"{where}: an element of the other language")
+        if f"adsbygoogle.js?client=ca-{ADSENSE}" not in t:
+            bad.append(f"{where}: no AdSense script")
         for ld in re.findall(r'<script type="application/ld\+json">(.*?)</script>', t, re.S):
             try:
                 json.loads(ld)
@@ -595,6 +624,9 @@ def check(out):
             target = out / link.lstrip("/")
             if not (target / "index.html" if link.endswith("/") else target).is_file():
                 bad.append(f"{where}: {link} is not on the site")
+    ads = out / "ads.txt"
+    if not re.search(rf"^google\.com, {ADSENSE}, DIRECT,", ads.read_text() if ads.is_file() else "", re.M):
+        bad.append(f"/ads.txt: {ADSENSE} is not a seller")
     if bad:
         fail("\n  " + "\n  ".join(bad))
 

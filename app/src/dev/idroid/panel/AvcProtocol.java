@@ -17,6 +17,14 @@ final class AvcProtocol {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
+    /** Clamps a requested encoder bitrate into a codec's advertised [min, max] range. */
+    static int clampBitrate(int requested, int min, int max) {
+        if (max <= 0 || min > max) return requested;
+        if (requested < min) return min;
+        if (requested > max) return max;
+        return requested;
+    }
+
     static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);
@@ -159,6 +167,43 @@ final class AvcProtocol {
         if (b.length < 4 || (b[0] & 255) != 0x81 || (b[1] & 0xe0) != 0 || (b[2] & 0x3c) != 0x0c)
             throw new IOException("Unsupported av1C");
         return (b[2] & 0x40) != 0;
+    }
+
+    // Camera mode 8 accepts exactly one SPS/PPS pair. Only a missing or
+    // empty csd-1 lets the PPS follow the SPS in csd-0. Consume duplicates
+    // of the codec buffers so their positions, limits and byte order stay intact.
+    static byte[][] encoderParameterSets(ByteBuffer csd0, ByteBuffer csd1) throws IOException {
+        if (csd0 == null) throw new IOException("Missing AVC configuration");
+        ByteBuffer first = csd0.duplicate();
+        ByteBuffer second = csd1 == null || !csd1.hasRemaining() ? first : csd1.duplicate();
+        byte[] sps = readEncoderParameter(first, 7);
+        byte[] pps = readEncoderParameter(second, 8);
+        if (first.hasRemaining() || second.hasRemaining()) throw new IOException("Extra AVC parameter set");
+        return new byte[][]{sps, pps};
+    }
+
+    // H.264 Annex B: start codes and trailing zero bytes are outside each NAL.
+    private static byte[] readEncoderParameter(ByteBuffer data, int type) throws IOException {
+        int pos = data.position(), end = data.limit();
+        while (pos < end && data.get(pos) == 0) ++pos;
+        if (pos - data.position() < 2 || pos == end || data.get(pos) != 1)
+            throw new IOException("Expected Annex B parameter set");
+        int start = ++pos, zeros = 0;
+        while (pos < end) {
+            byte b = data.get(pos);
+            if (b == 1 && zeros >= 2) break;
+            zeros = b == 0 ? zeros + 1 : 0;
+            ++pos;
+        }
+        int size = pos - zeros - start;
+        if (size < 2 || size > 65535) throw new IOException("Bad AVC parameter size");
+        int header = data.get(start) & 255;
+        if ((header & 0x9f) != type || (header & 0x60) == 0) throw new IOException("Unexpected AVC parameter set");
+        byte[] result = new byte[size];
+        data.position(start);
+        data.get(result);
+        if (pos == end) data.position(end);  // discard trailing padding at the end of the buffer
+        return result;
     }
 
     // Only the parameter sets arrive without Annex B start codes.
@@ -387,6 +432,20 @@ final class AvcProtocol {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
         if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
         return (int) (pts / 1000);
+    }
+
+    static int carPlayBitrate(int w, int h) {
+        long target = (long) w * h * 4L;
+        if (target < 2_500_000L) return 2_500_000;
+        if (target > 5_500_000L) return 5_500_000;
+        return (int) target;
+    }
+
+    static long nextCarPlayPtsUs(long lastPtsUs, long elapsedUs) {
+        long delta = elapsedUs;
+        if (delta < 1_000L) delta = 1_000L;
+        else if (delta > 250_000L) delta = 250_000L;
+        return lastPtsUs + delta;
     }
 
     void checkReply(boolean outputEos, boolean decodeOrder) throws IOException {

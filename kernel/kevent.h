@@ -4,6 +4,7 @@
 // descriptors (through a host epoll), on plain kqueues and on the process's workqueue
 // kqueue, whose events are delivered to workqueue threads (WQ_FLAG_THREAD_KEVENT).
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 #include "trap.h"
@@ -14,6 +15,8 @@ constexpr int kMaxKqs = 4096;
 
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
+// Materialize eventfd readiness for a kqueue fd (or dup alias) before host poll/select.
+void prepare_poll_fd(int fd);
 bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
@@ -84,5 +87,16 @@ bool workq_pending(bool manager);
 
 // Logs this process's last delivered events and recent changes (for crash reports).
 void dump_recent();
+
+// Darwin <sys/mount.h> VQ_* bits delivered by EVFILT_FS.
+constexpr uint32_t VQ_MOUNT = 0x0008, VQ_UNMOUNT = 0x0010, VQ_UPDATE = 0x0100;
+struct FsEvents {
+  std::atomic<uint32_t> seq;
+  std::atomic<uint32_t> mounts;
+  std::atomic<uint32_t> unmounts;
+  std::atomic<uint32_t> updates;
+};
+void set_fs_events(FsEvents* events);
+void post_fs_event(uint32_t flags);
 
 }  // namespace idroid::kevent

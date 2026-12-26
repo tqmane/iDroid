@@ -5,6 +5,7 @@
     <string name="status_first_boot">Đang khởi động iOS lần đầu tiên</string>
     <string name="status_first_boot_detail">Việc này mất khoảng một phút. Các lần sau sẽ nhanh hơn.</string>
     <string name="status_failed">iOS không thể khởi động</string>
+    <string name="status_stopped">iOS đã dừng</string>
     <string name="status_failed_detail">Nhật ký nằm tại files/ikernel.log</string>
 
     <!-- Hướng dẫn lần đầu (SetupActivity). -->
@@ -66,10 +67,16 @@
     <string name="phantom_off">Đã gỡ giới hạn</string>
     <string name="phantom_adb_confirmed">Đã gỡ bằng ADB (bạn đã xác nhận)</string>
     <string name="phantom_on">Chưa xác minh giới hạn</string>
-    <string name="phantom_adb_verify">Đã chạy ADB rồi? Hãy kiểm tra giới hạn bên dưới. Nếu hiện max_phantom_processes=2147483647, chạm “%1$s” bên dưới dù cảnh báo vẫn còn. Nếu chưa, hãy làm theo các bước để gỡ giới hạn.</string>
+    <string name="phantom_adb_verify">Đã chạy ADB rồi? Hãy kiểm tra giới hạn bằng lệnh bên dưới. Nếu hiện max_phantom_processes=2147483647, chạm “%1$s” dù cảnh báo vẫn còn.</string>
     <string name="phantom_not_needed">Phiên bản Android này không có giới hạn đó.</string>
-    <string name="phantom_how_settings">Bật <b>Tắt giới hạn tiến trình con</b> trong Tùy chọn nhà phát triển rồi quay lại.</string>
-    <string name="phantom_how_devoptions">Tùy chọn nhà phát triển đang ẩn. Mở <b>Giới thiệu điện thoại</b> và chạm <b>Số bản dựng</b> (trên một số máy là phiên bản hệ điều hành) 7 lần rồi quay lại.</string>
+    <string name="phantom_steps">Hai bước trong phần cài đặt của Android sẽ gỡ giới hạn mà không cần máy tính. Chỉ riêng bước đầu tiên là chưa đủ.</string>
+    <string name="phantom_step1">Bước 1 / 2: hiện Tùy chọn nhà phát triển</string>
+    <string name="phantom_step2">Bước 2 / 2: bật công tắc</string>
+    <string name="phantom_step_next">Làm ngay</string>
+    <string name="phantom_step_done">Đã xong</string>
+    <string name="phantom_other_way">Không có công tắc này hoặc đã làm từ máy tính rồi?</string>
+    <string name="phantom_how_settings">Chạm nút bên dưới. Kéo xuống gần cuối danh sách, bật <b>Tắt các mục hạn chế đối với tiến trình con</b> rồi quay lại đây.</string>
+    <string name="phantom_how_devoptions">Chạm nút bên dưới. Trong <b>Giới thiệu điện thoại</b>, tìm <b>Số bản dựng</b> (thường ở dưới cùng, trên Samsung nằm trong Thông tin phần mềm, trên một số máy là phiên bản hệ điều hành) và chạm 7 lần. Android có thể yêu cầu mã PIN của bạn. Sau đó quay lại đây cho bước 2.</string>
     <string name="phantom_how_adb">Trên phiên bản Android này chỉ có thể gỡ giới hạn từ máy tính bằng ADB (đã bật Gỡ lỗi USB). Chạy lệnh:</string>
     <string name="phantom_how_adb_fallback">Nếu điện thoại không có công tắc này, hãy gỡ giới hạn từ máy tính bằng ADB:</string>
     <string name="phantom_open_devoptions">Mở Tùy chọn nhà phát triển</string>
@@ -166,7 +173,7 @@
     <string name="share_failed">Không thể tải iDroid Assistant</string>
     <string name="ipa_no_picker">Không có trình chọn tệp khả dụng.</string>
     <string name="ipa_invalid_selection">Không thể đọc mục đã chọn. Hãy chọn tệp IPA cục bộ.</string>
-    <string name="ipa_target">Cài vào iOS</string>
+    <string name="ipa_target">Cài IPA bằng iDroid</string>
     <string name="ipa_not_ipa">Hãy chọn tệp IPA hoặc TIPA: %1$s</string>
     <string name="ipa_not_zip">%1$s không phải tệp IPA (không phải tệp nén ZIP).</string>
     <string name="ipa_no_payload">%1$s không chứa ứng dụng nào (thiếu thư mục Payload).</string>
@@ -229,6 +236,12 @@
     <string name="settings_status_room">Chừa khoảng vuốt thanh trạng thái Android</string>
     <string name="settings_status_room_on">Chừa một dải nhỏ ở cạnh trên cho Android để giảm việc chạm/vuốt cạnh trên iOS bị Android bắt nhầm</string>
     <string name="settings_status_room_off">Hình ảnh chạm sát cạnh trên; Android có thể bắt nhầm thao tác vuốt/chạm ở đó</string>
+    <string name="settings_bottom_room">Chừa chỗ ở cạnh dưới cho cử chỉ Android</string>
+    <string name="settings_bottom_room_on">Chừa một dải đen ở cạnh dưới cho Android và vẫn ẩn thanh điều hướng. Nhờ vậy, vuốt lên từ mép dưới của iOS không kích hoạt thao tác về màn hình chính Android</string>
+    <string name="settings_bottom_room_off">Hình ảnh phủ đến cạnh dưới. Android có thể nhận thao tác vuốt lên ở đó để về màn hình chính</string>
+    <string name="settings_pin_screen">Ghim màn hình để chặn cử chỉ Android</string>
+    <string name="settings_pin_screen_on">Yêu cầu ghim màn hình Android khi mở iDroid để chặn cử chỉ về màn hình chính, mở danh sách ứng dụng gần đây và kéo bảng thông báo xuống</string>
+    <string name="settings_pin_screen_off">Các cử chỉ hệ thống Android vẫn hoạt động ở cạnh trên và cạnh dưới</string>
     <string name="location_access">Quyền vị trí Android</string>
     <string name="location_allowed">Đã cho phép. Mỗi ứng dụng vẫn cần được cấp quyền bên trong hệ thống khách.</string>
     <string name="location_denied">Đang tắt. Để dùng vị trí trong Bản đồ, mở Quyền → Vị trí và cho phép khi dùng iDroid.</string>
@@ -408,4 +421,22 @@
     <string name="settings_priv_status_shizuku_root">Đang hoạt động (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Đang hoạt động (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Chạm để kết nối hoặc đổi chế độ</string>
+    <string name="homeview_zoom_guest">Gửi cử chỉ hai ngón tay cho HomeView</string>
+    <string name="homeview_zoom_panel">Dùng hai ngón tay để phóng to màn hình HomeView</string>
+    <string name="media_next">Tiếp</string>
+    <string name="media_pause">Tạm dừng</string>
+    <string name="media_play">Phát</string>
+    <string name="media_previous">Trước</string>
+    <string name="phantom_step_skip">Bỏ qua nếu đã hiển thị</string>
+    <string name="settings_background_audio">Phát trong nền</string>
+    <string name="settings_background_audio_detail">iOS tiếp tục phát sau khi bạn rời iDroid hoặc khóa màn hình, có điều khiển trong thông báo và trên tai nghe.</string>
+    <string name="settings_color_style">Màu sắc động</string>
+    <string name="settings_color_style_detail">Dùng màu hình nền (Monet) thay cho màu xanh mặc định</string>
+    <string name="settings_right_edge_home">Vuốt cạnh phải để về Màn hình chính</string>
+    <string name="settings_right_edge_home_off">Cử chỉ vuốt cạnh phải được tách khỏi phím Quay lại Android và gửi vào iOS</string>
+    <string name="settings_right_edge_home_on">Vuốt từ cạnh phải Android sẽ bấm nút Home của iOS thay vì gửi vào iOS</string>
+    <string name="status_failed_phantom">Có thể đã bị giới hạn 32 tiến trình con của Android dừng. Hãy gỡ giới hạn trong Tùy chọn nhà phát triển hoặc bằng ADB.</string>
+    <string name="settings_mac_orientation">Hướng hiển thị</string>
+    <string name="settings_mac_orientation_landscape">Ngang</string>
+    <string name="settings_mac_orientation_portrait">Dọc</string>
 </resources>

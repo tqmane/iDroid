@@ -48,9 +48,17 @@ bool test_signal_pending;
 bool guest_sigchld_autoreap() { return test_autoreap; }
 bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
 bool guest_signal_is_caught(int) { return false; }
+bool guest_signal_deliver_uncaught(int) { return false; }
+namespace iokit {
+std::atomic<int32_t> last_released;
+void release_process(int32_t pid) { last_released = pid; }
+}
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
+}
+namespace identity {
+bool mac() { return false; }
 }
 
 namespace vm {
@@ -70,6 +78,10 @@ int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(vo
   ++thread_attempts;
   if (int err = thread_error.exchange(0)) return err;
   return pthread_create(th, attr, fn, arg);
+}
+extern "C" int idroid_guest_write(void* dst, const void* src, size_t n) {
+  memcpy(dst, src, n);
+  return 0;
 }
 }
 
@@ -118,7 +130,24 @@ extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options)
 
 // These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
 
-namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
+#ifndef IDROID_REAL_IOSURFACE  // surfaceexittest.cpp has the kernel's own
+namespace idroid::iosurface {
+void port_gone(uint32_t) { fatal("unexpected IOSurface"); }
+// Another surface can have the process's from here on: it must have ended on the host.
+void process_gone(int32_t pid) {
+  for (const auto& p : proc::g->procs) {
+    if (p.pid != pid || p.host_pid <= 0) continue;
+    char path[32], stat[256] = {};
+    snprintf(path, sizeof path, "/proc/%d/stat", p.host_pid);
+    FILE* f = fopen(path, "re");
+    if (!f) continue;
+    const char* state = fgets(stat, sizeof stat, f) ? strrchr(stat, ')') : nullptr;
+    if (state && state[2] != 'Z' && state[2] != 'X') fatal("surfaces taken from pid %d, which still runs", pid);
+    fclose(f);
+  }
+}
+}
+#endif
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
 namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
 
@@ -334,6 +363,7 @@ void silent_termination() {
   check(!w.result.err && w.result.v0 == static_cast<uint64_t>(c.pid) && w.status == SIGTERM,
         "wildcard wait returns unreported host signal");
   refs(baseline_refs);
+  check(idroid::iokit::last_released == c.pid, "waiter releases unreported producer by guest PID");
   puts("ok blocked wildcard wait catches silent SIGTERM");
 }
 
@@ -348,6 +378,7 @@ void killed_after_exit_report() {
   host_ended(c);
   p::poll_children();
   check(p::g->procs[c.slot].task_gone, "observer cleans reported-but-killed child");
+  check(idroid::iokit::last_released == c.pid, "observer releases dead producer by guest PID");
   check(p::g->procs[c.slot].status == SIGKILL, "host signal supersedes pre-exit status");
   refs(baseline_refs);
   p::poll_children();
@@ -961,7 +992,12 @@ void dyld_record() {
   next.all_image_info_addr = 0x104002000;
   next.all_image_info_size = 192;
   uint32_t execs = self.execs;
+  using Dirty = p::DirtyState;
+  check(p::dirty_control(1, Dirty::kTrack, Dirty::kTracked).err == 0 &&
+        p::dirty_control(1, Dirty::kSet, 1).err == 0 &&
+        p::dirty_control(1, Dirty::kGet, 0).v0 == (Dirty::kTracked | Dirty::kIsDirty), "dirty before exec");
   p::publish_dyld(next, true);
+  check(p::dirty_control(1, Dirty::kGet, 0).v0 == 0 && !self.dirty.busy(0), "exec forgets dirty tracking");
   check(self.execs == execs + 1 && p::dyld_info_of_pid(1, &addr, &size) &&
         addr == next.all_image_info_addr && size == next.all_image_info_size, "exec replaces prior record");
   check(p::update_dyld_info(0x180003000, 256) && !p::update_dyld_info(0x180004000, 256),
@@ -1390,6 +1426,64 @@ void q1_stray_waitid_errors() {
   finish_rejected(y, "collected on a later pass");
   puts("ok stray collect errors: EINTR retried, other errors keep the record");
 }
+void signal_process_basics() {
+  check(p::signal_process(0, SIGTERM) == d::EINVAL_, "signal_process(0) EINVAL");
+  check(p::signal_process(-1, SIGTERM) == d::EINVAL_, "signal_process(-1) EINVAL");
+  check(p::signal_process(1, 32) == d::EINVAL_, "signal_process bad sig EINVAL");
+  check(p::signal_process(999999, SIGTERM) == d::ESRCH_, "signal_process missing ESRCH");
+  Child c = child(false, false);
+  check(p::signal_process(c.pid, 0) == 0, "signal_process(0 sig) probes live child");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process sends SIGTERM");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  close(c.go);
+  refs(baseline_refs);
+  puts("ok signal_process basics");
+}
+void responsible_pid_basics() {
+  check(p::responsible_pid_of(1) == 1, "self responsible pid defaults to 1");
+  check(p::responsible_pid_of(999999) == 0, "missing pid responsible pid is 0");
+  Child c = child(false, false);
+  check(p::responsible_pid_of(c.pid) == c.pid, "child responsible pid defaults to self");
+  check(p::set_responsible_pid(c.pid, 1), "set child responsible pid to parent");
+  check(p::responsible_pid_of(c.pid) == 1, "child reports parent as responsible pid");
+  check(!p::set_responsible_pid(c.pid, 999999), "missing responsible pid rejected");
+  check(p::responsible_pid_of(c.pid) == 1, "rejected update preserves responsible pid");
+  check(p::set_responsible_pid(c.pid, 0), "reset child responsible pid to self");
+  check(p::responsible_pid_of(c.pid) == c.pid, "reset child reports self");
+  check(p::set_responsible_pid(1, c.pid), "set parent responsible pid to child");
+  check(p::responsible_pid_of(1) == c.pid, "parent reports child as responsible pid");
+  check(p::signal_process(c.pid, SIGTERM) == 0, "signal_process ends child");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM,
+        "child ended on SIGTERM and reaped");
+  check(p::responsible_pid_of(1) == 1, "exited responsible pid falls back to self");
+  check(p::set_responsible_pid(1, 0), "clear parent responsible pid");
+  close(c.go);
+
+  // Inheritance semantics: pid 1 children start independent (0); non-pid-1 children
+  // inherit the parent's effective responsible pid (self when 0, else parent's).
+  check(p::inherited_responsible_pid() == 0, "pid 1 children start independent");
+  Child mid = child(false, false);
+  check(p::inherited_responsible_pid() == 0, "pid 1 still spawns independent");
+  int prev_self = p::g_self;
+  p::g_self = mid.slot;
+  check(p::inherited_responsible_pid() == mid.pid, "non-pid-1 self=0 passes own pid");
+  check(p::set_responsible_pid(mid.pid, 1), "set mid responsible pid to 1");
+  check(p::inherited_responsible_pid() == 1, "non-pid-1 passes explicit responsible pid");
+  check(p::set_responsible_pid(mid.pid, 0), "reset mid responsible pid to 0");
+  p::g_self = prev_self;
+  check(p::signal_process(mid.pid, SIGTERM) == 0, "signal_process ends mid");
+  Sys mwr = wait_guest(mid.pid, 0, &st);
+  check(!mwr.err && static_cast<int32_t>(mwr.v0) == mid.pid, "mid reaped");
+  close(mid.go);
+
+  refs(baseline_refs);
+  puts("ok responsible_pid basics");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1421,7 +1515,11 @@ int main(int argc, char** argv) {
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
-  if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
+  if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
+    dyld_record();
+    signal_process_basics();
+    responsible_pid_basics();
+  }
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {
@@ -1453,4 +1551,5 @@ int main(int argc, char** argv) {
   if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
   if (!strcmp(group, "all") || !strcmp(group, "q1")) q1_late_child(true);
   puts("done");
+  return 0;
 }

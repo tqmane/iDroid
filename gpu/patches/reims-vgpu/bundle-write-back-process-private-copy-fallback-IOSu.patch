@@ -8,15 +8,16 @@ In rgfxIOSurfaceWriteBack(), take CopyWriteLock and call writeBack(&write) for p
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  guest/bundle/src/RgfxIOSurface.mm | 17 +++++++++++++++++
  1 file changed, 17 insertions(+)
 
 diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
-index a9227f0985f50c906e5c8a19e67ebb65599a9ae1..ea50c461dfe58f695bcb29420dd005b4c14699f0 100644
+index 9328cf336801238620375347b5ad7b963f5cbbc9..6740d573b27d939b9e86b787a470e8253d2a6df3 100644
 --- a/guest/bundle/src/RgfxIOSurface.mm
 +++ b/guest/bundle/src/RgfxIOSurface.mm
-@@ -2448,6 +2448,23 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
+@@ -2560,6 +2560,23 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
  			continue;
  		}
  		done.push_back(s);

@@ -25,7 +25,7 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion), u32 microseconds
+//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion, 8 location), u32 microseconds
 //     between the samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and,
 //     for the sensors that are on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
@@ -66,7 +66,7 @@
 //   Apple Pencil stylus pose for the next stylus report: u32 'IDPA', f32 pressure (0..1),
 //     f32 tilt_rad (0..pi/2 from vertical), f32 azimuth_rad (0..2*pi), u32 flags;
 //   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
-//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
+//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel, 7 the Pencil's double-tap), u32 flags (bit 0 in_range, bit 1 touch,
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
@@ -125,6 +125,8 @@
 //   known), f32 horizontal accuracy (m), f32 vertical accuracy, f32 speed (m/s),
 //   f32 course (degrees; each of the last three < 0: not known), i64 when Android made
 //   the fix (ns of CLOCK_BOOTTIME, Location.getElapsedRealtimeNanos).
+// And the phone's SIM cards, for an iPhone's status bar: u32 'IDCL', then cellular::Report
+//   (kernel/cellular.h, 128 bytes).
 // An ikernel that does not know a record's magic ends the connection; the app connects again.
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory
@@ -158,8 +160,9 @@ enum Sensor : int {
   kOrientation = 5,
   kAmbientLight = 6,
   kCompassMotion = 7,
+  kLocation = 8,
 };
-inline constexpr int kSensors = 7;
+inline constexpr int kSensors = 8;
 
 inline constexpr unsigned kKeyboards = 8;
 inline constexpr unsigned kMice = 8;

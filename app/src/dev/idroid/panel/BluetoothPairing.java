@@ -38,17 +38,62 @@ final class BluetoothPairing extends BroadcastReceiver {
     private final Runnable timeout = this::stop;
     private final Runnable start = this::startBond;
     private final Runnable route = this::offer;
+    private final Runnable recheckCar = this::recheckCarInquiry;
     final BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = new BluetoothDiscovery.AudioPeers<>();
     private LocalSocket peer;
     private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
     private BluetoothDevice selected, bonded;
     private long startBy;
-    private boolean focused, offered, resume;
+    private boolean focused, offered, resume, carRecheckPending;
     private BluetoothOutput output;
+    private volatile BluetoothCarPlay carInquiry;
+    private BluetoothCarPlay.Session car;
     private int boot, pending;
 
     BluetoothPairing(Activity activity) {
         this.activity = activity;
+    }
+
+    // Called only for a foreground Classic inquiry following local input.
+    void startCarInquiry(LocalSocket controller) {
+        if (Build.VERSION.SDK_INT < 36 || !focused || !activity.hasWindowFocus()
+                || !Kernel.carPlayBluetooth() || !BluetoothLink.permitted(activity)) {
+            close(controller);
+            return;
+        }
+        stopCarInquiry();
+        carInquiry = new BluetoothCarPlay(activity, controller, this::canAcceptCar);
+        carInquiry.listen();
+    }
+
+    void stopCarInquiry() {
+        carRecheckPending = false;
+        handler.removeCallbacks(recheckCar);
+        if (carInquiry != null) carInquiry.close();
+        carInquiry = null;
+    }
+
+    // Keep the Wireless iAP listener across Android's own visibility and Classic
+    // pairing dialogs for this guest Settings session. onStop() still closes it,
+    // and select() still requires foreground focus plus a fresh local tap.
+    private boolean keepCarInquiry() {
+        return peer != null && !offered && current()
+                && (pending == PERMISSION || pending == DISCOVERABLE
+                    || pending == WAIT_FOCUS || window != null);
+    }
+
+    private boolean canAcceptCar() {
+        return (focused && activity.hasWindowFocus()) || keepCarInquiry();
+    }
+
+    private void recheckCarInquiry() {
+        carRecheckPending = false;
+        if (!focused && !keepCarInquiry()) stopCarInquiry();
+    }
+
+    BluetoothCarPlay.Candidate carCandidate() {
+        BluetoothCarPlay inquiry = carInquiry;
+        return inquiry == null ? null : inquiry.candidate();
     }
 
     private boolean open() throws ErrnoException {
@@ -64,22 +109,42 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     void select(LocalSocket socket, byte[] request, long requestedAt) {
-        if (Build.VERSION.SDK_INT < 37 || !audio.recent(request, requestedAt)
+        if (!audio.recent(request, requestedAt)
                 || pending != 0 || !focused || selected != null || offered) {
+            close(socket);
+            return;
+        }
+        boolean routed = audio.routed(request, requestedAt);
+        BluetoothCarPlay.Session incoming = null;
+        try {
+            if (carInquiry != null && activity.hasWindowFocus()
+                    && SystemClock.elapsedRealtime() - requestedAt <= 1500)
+                incoming = carInquiry.take(audio, request, requestedAt);
+        } catch (RuntimeException unavailable) {
+            stopCarInquiry();
+        }
+        if (Build.VERSION.SDK_INT < 37 && incoming == null) {
             close(socket);
             return;
         }
         // The guest closed any unused visibility offer before paging.
         // A bond initiated here must never trigger an incoming guest prompt.
         stop();
+        stopCarInquiry();
+        car = incoming;
         peer = socket;
-        boolean routed = audio.routed(request, requestedAt);
         selected = audio.take(request, requestedAt);
         audio.clear();
         boot = Kernel.generation();
         startBy = requestedAt + 1500;
         try {
             watch();
+            if (car != null) {
+                selected = bonded = car.peer;
+                listen(10);
+                offer();
+                return;
+            }
             if (selected != null) {
                 startBond();
                 return;
@@ -141,7 +206,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     // Take ownership of the nonblocking visibility socket. The guest closes
     // it on page exit, reset or power off, even while a system dialog is up.
     void request(LocalSocket socket) {
-        if (peer != null || pending != 0 || !focused) {
+        if (peer != null || pending != 0 || !focused || (carInquiry != null && carInquiry.waitingForSelection())) {
             close(socket);
             return;
         }
@@ -229,14 +294,20 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     void focus(boolean foreground) {
         focused = foreground;
-        if (!foreground) {
+        if (foreground) {
+            carRecheckPending = false;
+            handler.removeCallbacks(recheckCar);
+        } else {
+            if (!keepCarInquiry() && !(carRecheckPending && current())) stopCarInquiry();
             audio.input(0);
             handler.removeCallbacks(route);
-            stopOutput();
         }
+        if (output != null && !output.focus(foreground)) stopOutput();
         if (peer == null) return;
-        if (!current() || (offered && !foreground)) stop();
-        else if (foreground && pending == WAIT_FOCUS) prompt(false);
+        if (!current() || (offered && !foreground)) {
+            stop();
+            stopCarInquiry();
+        } else if (foreground && pending == WAIT_FOCUS) prompt(false);
         else if (foreground && bonded != null) offer();
     }
 
@@ -294,6 +365,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         if (!focused || !activity.hasWindowFocus() || !current() || window == null
                 || window.remaining(SystemClock.elapsedRealtime()) == 0
                 || bonded == null || bonded.getBondState() != BluetoothDevice.BOND_BONDED) return false;
+        if (car != null) return car.peer.equals(bonded) && Kernel.carPlayBluetooth() && car.keySize() >= 0;
         if (Build.VERSION.SDK_INT >= 37)
             return bonded.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) != null;
         // Older releases have no transport-specific bond query. For a
@@ -307,7 +379,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         try {
             if (valid()) {
                 // Android can announce BOND_BONDED before selecting A2DP.
-                if (selected != null && BluetoothOutput.keySize(activity, bonded) == 0) {
+                if (selected != null && car == null && BluetoothOutput.keySize(activity, bonded) == 0) {
                     if (!resume && SystemClock.elapsedRealtime() < startBy && open()) {
                         handler.postDelayed(route, 200);
                         return;
@@ -316,6 +388,10 @@ final class BluetoothPairing extends BroadcastReceiver {
                     return;
                 }
                 BluetoothClass cls = bonded.getBluetoothClass();
+                if (car != null && Os.write(peer.getFileDescriptor(), new byte[]{'S'}, 0, 1) != 1) {
+                    stop();
+                    return;
+                }
                 byte[] record = resume ? new byte[]{'R'} : cls == null ? null : BluetoothDiscovery.bond(
                         MacAddress.fromString(bonded.getAddress()).toByteArray(),
                         BluetoothInquiry.deviceClass(cls), bonded.getName());
@@ -340,9 +416,11 @@ final class BluetoothPairing extends BroadcastReceiver {
                 if (selected == null) {
                     Os.write(fd, new byte[]{'Y'}, 0, 1);
                 } else {
-                    int size = BluetoothOutput.keySize(activity, bonded);
-                    if (size != 0 && Os.write(fd, new byte[]{'A', (byte) size}, 0, 2) == 2) {
-                        BluetoothOutput sink = new BluetoothOutput(activity, bonded, peer);
+                    int size = car == null ? BluetoothOutput.keySize(activity, bonded) : car.keySize();
+                    byte[] verified = {(byte) (car == null ? 'A' : 'S'), (byte) size};
+                    if ((car == null ? size > 0 : size >= 0) && Os.write(fd, verified, 0, 2) == 2) {
+                        BluetoothOutput sink = new BluetoothOutput(activity, bonded, peer, car);
+                        car = null; // ownership passes to the output worker
                         LocalSocket owned = peer;
                         detach();
                         output = sink;
@@ -367,10 +445,20 @@ final class BluetoothPairing extends BroadcastReceiver {
     void stop() {
         if (pending == WAIT_FOCUS) pending = 0;
         stopOutput();
+        if (car != null) car.close();
+        car = null;
         if (peer == null) return;
         LocalSocket socket = peer;
         detach();
         close(socket);
+        if (!focused && carInquiry != null && !keepCarInquiry()) {
+            if (!current()) stopCarInquiry();
+            else {
+                carRecheckPending = true;
+                handler.removeCallbacks(recheckCar);
+                handler.postDelayed(recheckCar, 500);
+            }
+        }
     }
 
     private void detach() {

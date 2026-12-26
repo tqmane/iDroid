@@ -1065,6 +1065,48 @@ int main() {
     std::filesystem::remove_all(scratch_dir, ec);
   }
 
+  // 12. Legacy vSEP ref-key fallback filter (is_vsep_ref_key_decrypt_request)
+  {
+    const std::vector<uint8_t> vsep_kid(16, 0x22);
+    const std::vector<uint8_t> vsep_wk(60, 0x55);
+    const auto vsep_inner = make_dict({
+        {"bc", der_num(10)},
+        {"kt", der_num(1)},
+        {"kv", der_num(1)},
+        {"kid", der_data(vsep_kid)},
+        {"wk", der_data(vsep_wk)},
+    });
+    const auto vsep_rk = make_dict({{"rk", vsep_inner}});
+    const auto vsep_dec = make_dict({{"o", der_str("od")}, {"rk", vsep_rk}, {"d", der_data(symkey)}});
+    check(ref_key_method(0, vsep_dec.data(), vsep_dec.size(), out) == kReturnDecodeError &&
+              is_vsep_ref_key_decrypt_request(vsep_dec.data(), vsep_dec.size()),
+          "legacy vSEP ref-key decrypt request is eligible for vSEP fallback");
+
+    const auto vsep_akpu = make_dict({{"rk", make_dict({
+        {"bc", der_num(kKeyClassAkpu)}, {"kt", der_num(1)}, {"kv", der_num(1)},
+        {"kid", der_data(vsep_kid)}, {"wk", der_data(vsep_wk)},
+    })}});
+    const auto vsep_akpu_dec = make_dict({{"o", der_str("od")}, {"rk", vsep_akpu}, {"d", der_data(symkey)}});
+    check(!is_vsep_ref_key_decrypt_request(vsep_akpu_dec.data(), vsep_akpu_dec.size()),
+          "legacy vSEP ref-key fallback still refuses key_class_akpu");
+
+    const auto vsep_cup = make_dict({{"rk", make_dict({
+        {"bc", der_num(10)}, {"kt", der_num(1)}, {"kv", der_num(1)},
+        {"kid", der_data(vsep_kid)}, {"wk", der_data(vsep_wk)},
+        {"ed", der_data(make_ed_with_acl(cup_acl))},
+    })}});
+    const auto vsep_cup_dec = make_dict({{"o", der_str("od")}, {"rk", vsep_cup}, {"d", der_data(symkey)}});
+    check(!is_vsep_ref_key_decrypt_request(vsep_cup_dec.data(), vsep_cup_dec.size()),
+          "legacy vSEP ref-key fallback still refuses passcode ACL");
+
+    const auto vsep_odel = make_dict({{"o", der_str("odel")}, {"rk", vsep_rk}});
+    check(!is_vsep_ref_key_decrypt_request(vsep_odel.data(), vsep_odel.size()),
+          "legacy vSEP ref-key fallback only allows od/ouw, not odel");
+
+    check(!is_vsep_ref_key_decrypt_request(bad_blob_dec.data(), bad_blob_dec.size()),
+          "tampered AKS IDRK blob is never routed to vSEP fallback");
+  }
+
   if (failures) {
     fprintf(stderr, "akstest: %d failed\n", failures);
     return 1;

@@ -25,6 +25,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-ar
   guest/maps/MapSnapshot.m -o "$O/idroid-map-snapshot.dylib"
 codesign -f -s - "$O/idroid-map-snapshot.dylib"
 
+# The AirDrop window's adapter, which hands what is shared to Android's Quick Share.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall \
+  -dynamiclib -install_name /usr/libexec/idroid-airdrop.dylib -framework Foundation -framework UIKit \
+  -framework CoreGraphics -framework UniformTypeIdentifiers guest/airdrop/AirDrop.m -o "$O/idroid-airdrop.dylib"
+codesign -f -s - "$O/idroid-airdrop.dylib"
+
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"
 mkdir -p "$ext"
@@ -65,8 +71,16 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-ar
   -framework UIKit -framework CoreMotion guest/panel/Motion.m -o "$O/idroid-sensors.dylib"
 codesign -f -s - "$O/idroid-sensors.dylib"
 
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
+  -dynamiclib -install_name /usr/libexec/idroid-status-bar.dylib -framework Foundation \
+  guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m -o "$O/idroid-status-bar.dylib"
+codesign -f -s - "$O/idroid-status-bar.dylib"
+
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
   guest/panel/mac-input.c -o "$O/idroid-mac-input"
 codesign -f -s - "$O/idroid-mac-input"
+
+# Stage both stopwatch libraries with the other app adapters for the APK job.
+scripts/build-stopwatch.sh

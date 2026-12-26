@@ -196,16 +196,29 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
-        if (Build.VERSION.SDK_INT >= 34 || activity.hasPhysicalKeyboard()) {
-            LinearLayout extras = row(box);
-            if (Build.VERSION.SDK_INT >= 34)
-                button(extras, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
-            if (activity.hasPhysicalKeyboard())
-                button(extras, R.drawable.nav_keyboard, R.string.nav_keyboard_toggle, activity::toggleSoftwareKeyboard);
+        LinearLayout extras = row(box);
+        if (Build.VERSION.SDK_INT >= 34)
+            button(extras, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+        if (activity.hasPhysicalKeyboard())
+            button(extras, R.drawable.nav_keyboard, R.string.nav_keyboard_toggle, activity::toggleSoftwareKeyboard);
+        boolean pinned = activity.isScreenPinned();
+        ImageButton pin = button(extras, R.drawable.nav_pin,
+                pinned ? R.string.nav_unpin : R.string.nav_pin, activity::toggleScreenPin);
+        if (pinned) pin.setColorFilter(activity.getColor(R.color.accent));
+        if (WatchActivity.available(activity)) {
+            LinearLayout companion = row(box);
+            button(companion, R.drawable.nav_watch, R.string.companion_open, () -> {
+                activity.unpinIfPinned();
+                activity.startActivity(new Intent(activity, WatchActivity.class));
+            });
+            button(companion, R.drawable.nav_remote, R.string.companion_remote,
+                    () -> CompanionRemote.show(activity, Device.WATCH));
         }
         LinearLayout bottom = row(box);
-        button(bottom, R.drawable.nav_switch, R.string.nav_switch,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        button(bottom, R.drawable.nav_switch, R.string.nav_switch, () -> {
+            activity.unpinIfPinned();
+            activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        });
         bottom.addView(new HoldPower(), cell());
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);
@@ -240,7 +253,8 @@ final class GuestQuickActions {
             if (since == 0 || !isShown()) return;
             cancel();
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            restart();
+            if (Kernel.companionRunning(activity)) confirm(true);
+            else restart();
         };
 
         HoldPower() {
@@ -254,10 +268,14 @@ final class GuestQuickActions {
             setImageResource(R.drawable.nav_restart);
             setColorFilter(activity.getColor(R.color.quick_power_icon));
             // Keyboard and accessibility users confirm in a dialog instead of holding the screen.
-            setOnClickListener(v -> Dialogs.danger(Dialogs.builder(activity)
-                    .setMessage(R.string.nav_confirm_restart)
+            setOnClickListener(v -> confirm(Kernel.companionRunning(activity)));
+        }
+
+        private void confirm(boolean both) {
+            Dialogs.danger(Dialogs.builder(activity)
+                    .setMessage(both ? R.string.companion_restart : R.string.nav_confirm_restart)
                     .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show()));
+                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show());
         }
 
         private void cancel() {

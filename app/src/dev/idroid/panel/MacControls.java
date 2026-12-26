@@ -13,10 +13,13 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -62,6 +65,8 @@ final class MacControls extends FrameLayout {
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    static final String PREF_CMD_KEY_MAP = "cmd-key-map";
+    static final String PREF_LAST_CMD_KEY_MAP = "last-cmd-key-map";
     static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
     static final String PREF_TOP_HANDLE = "mac_top_handle";
     private static final long AUTO_CLOSE_MS = 180;
@@ -80,7 +85,9 @@ final class MacControls extends FrameLayout {
                     updateOverlayVisibility();
                 }
             };
+    private static final long EXTERNAL_BLACKOUT_MS = 15_000L;
     private final InputSink inputSink;
+    private final View blackoutView;
     private final View topHandle;
     private final View keyBar;
     private final HorizontalScrollView shortcuts;
@@ -91,17 +98,23 @@ final class MacControls extends FrameLayout {
     private MacInputSource inputSource;
     private boolean unicode;
     private final SparseArray<TextView> latched = new SparseArray<>(4);
-    private boolean swapAltCmd;
-    private boolean showKeyboardButton, showTopHandle, externalDisplayActive;
+    private int cmdKeyMap;
+    private boolean showKeyboardButton, showTopHandle, externalDisplayAvailable, externalDisplayActive;
     private boolean barOpen, keyboardOpen, imeVisible;
+    private boolean blackedOut, phoneTouchActive, wakingFromBlackout;
     private int topInset;
-    private final java.util.BitSet pressedKeys = new java.util.BitSet();
+    private final MacKeyMap.HeldKeys pressedKeys = new MacKeyMap.HeldKeys();
+    private final SparseIntArray heldPhysical = new SparseIntArray();
+    /** The device of KeyboardCapture's keys in pressedKeys: no InputDevice has this id. */
+    private static final int RAW_KEYBOARD = Integer.MIN_VALUE;
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
+    private java.util.function.Consumer<Boolean> onKeyboardOpenChange;
     private final Runnable autoCloseBar = () -> {
         if (barOpen && !keyboardOpen) setBarOpen(false);
     };
+    private final Runnable enterBlackout = () -> setBlackout(true);
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard) {
         super(context);
@@ -109,12 +122,21 @@ final class MacControls extends FrameLayout {
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
         this.showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         this.showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
-        this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        this.cmdKeyMap = MacDesktopPrefs.cmdKeyMap(context);
         this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
+
+        // Pure #000000 OLED-off cover shown after idle while macOS renders on an external display.
+        // Non-clickable and non-focusable so touches still reach PanelView's trackpad.
+        blackoutView = new View(context);
+        blackoutView.setBackgroundColor(Color.BLACK);
+        blackoutView.setClickable(false);
+        blackoutView.setFocusable(false);
+        blackoutView.setAlpha(0f);
+        blackoutView.setVisibility(GONE);
+        addView(blackoutView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         // Minimal notch-style pull-down tab at top-center (empty center of macOS menu bar).
         FrameLayout handleZone = new FrameLayout(context);
@@ -243,8 +265,17 @@ final class MacControls extends FrameLayout {
             tapHid(HID_SPACE, false);
             if (press) sendHid(HID_LGUI, false);
         }));
-        swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
-        styleChip(swapAltCmdBtn, swapAltCmd);
+        swapAltCmdBtn = keyChip("⌘", v -> toggleSwapAltCmd());
+        styleChip(swapAltCmdBtn, cmdKeyMap != MacKeyMap.CMD_MAP_STANDARD);
+        updateCmdMapChip();
+        if (context instanceof Activity) swapAltCmdBtn.setOnLongClickListener(v -> {
+            chooseCmdKeyMap(new Ui((Activity) context), context, () -> {
+                releaseRemappableModifiers();
+                cmdKeyMap = MacDesktopPrefs.cmdKeyMap(getContext());
+                updateCmdMapChip();
+            });
+            return true;
+        });
         bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
@@ -320,22 +351,34 @@ final class MacControls extends FrameLayout {
     }
 
     void setExternalDisplay(boolean available, boolean active, String label) {
+        boolean wasActive = externalDisplayActive;
+        externalDisplayAvailable = available;
         externalDisplayActive = available && active;
         updateTrackpadChip();
-        if (!available) {
-            externalBtn.setVisibility(GONE);
-            return;
+        if (available) {
+            if (active) {
+                externalBtn.setText(label != null && !label.isEmpty() ? label : "External");
+                externalBtn.setTextColor(0xFFF5F5F7);
+                externalBtn.setBackground(pill(0x991C1C1E, dp(18)));
+            } else {
+                externalBtn.setText("Use external");
+                externalBtn.setTextColor(0xFFAEAEB2);
+                externalBtn.setBackground(pill(0x992C2C2E, dp(18)));
+            }
         }
-        externalBtn.setVisibility(VISIBLE);
-        if (active) {
-            externalBtn.setText(label != null && !label.isEmpty() ? label : "External");
-            externalBtn.setTextColor(0xFFF5F5F7);
-            externalBtn.setBackground(pill(0x991C1C1E, dp(18)));
+        if (externalDisplayActive) {
+            if (!wasActive) scheduleBlackout();
         } else {
-            externalBtn.setText("Use external");
-            externalBtn.setTextColor(0xFFAEAEB2);
-            externalBtn.setBackground(pill(0x992C2C2E, dp(18)));
+            phoneTouchActive = false;
+            wakingFromBlackout = false;
+            removeCallbacks(enterBlackout);
+            setBlackout(false);
         }
+        updateOverlayVisibility();
+    }
+
+    boolean isBlackedOut() {
+        return blackedOut;
     }
 
     boolean isBarOpen() {
@@ -350,6 +393,10 @@ final class MacControls extends FrameLayout {
         onBarChange = listener;
     }
 
+    void setOnKeyboardOpenChange(java.util.function.Consumer<Boolean> listener) {
+        onKeyboardOpenChange = listener;
+    }
+
     void setBarOpen(boolean open) {
         removeCallbacks(autoCloseBar);
         if (!open) {
@@ -358,6 +405,8 @@ final class MacControls extends FrameLayout {
         }
         boolean wasOpen = isBarOpen();
         barOpen = true;
+        removeCallbacks(enterBlackout);
+        setBlackout(false);
         keyBar.setVisibility(VISIBLE);
         updateOverlayVisibility();
         if (!wasOpen && onBarChange != null) onBarChange.run();
@@ -375,6 +424,7 @@ final class MacControls extends FrameLayout {
         keyBar.setVisibility(GONE);
         releaseLatchedModifiers();
         updateOverlayVisibility();
+        scheduleBlackout();
         if (wasOpen && onBarChange != null) onBarChange.run();
     }
 
@@ -383,17 +433,28 @@ final class MacControls extends FrameLayout {
         keyboardOpen = open;
         if (!open) finishUnicode();
         barOpen = open;
+        if (open) {
+            removeCallbacks(enterBlackout);
+            setBlackout(false);
+        }
         keyBar.setVisibility(open ? VISIBLE : GONE);
         styleChip(barKeyboardBtn, open);
         updateOverlayVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
+            inputSink.setFocusable(true);
+            inputSink.setFocusableInTouchMode(true);
+            if (onKeyboardOpenChange != null) onKeyboardOpenChange.accept(true);
             inputSink.requestFocus();
             if (imm != null) imm.showSoftInput(inputSink, InputMethodManager.SHOW_IMPLICIT);
         } else {
             releaseLatchedModifiers();
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
+            inputSink.setFocusable(false);
+            inputSink.setFocusableInTouchMode(false);
+            if (onKeyboardOpenChange != null) onKeyboardOpenChange.accept(false);
+            scheduleBlackout();
         }
         if (onBarChange != null) onBarChange.run();
     }
@@ -463,9 +524,26 @@ final class MacControls extends FrameLayout {
     void releaseAllKeys() {
         stopUnicode();
         releaseLatchedModifiers();
-        for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1))
-            sendHid(key, false);
-        pressedKeys.clear();
+        for (int i = 0; i < heldPhysical.size(); i++) {
+            int full = heldPhysical.valueAt(i);
+            if (MacKeyMap.usagePage(full) != MacKeyMap.PAGE_KEYBOARD) {
+                sendHidFull(full, false);
+            }
+        }
+        heldPhysical.clear();
+        releasePhysicalKeys(pressedKeys.clear());
+    }
+
+    void inputDeviceRemoved(int deviceId) {
+        java.util.BitSet released = pressedKeys.removeDevice(deviceId);
+        releasePhysicalKeys(released);
+        if (MacKeyMap.HeldKeys.consumesLatch(released)) releaseLatchedModifiers();
+    }
+
+    private void releasePhysicalKeys(java.util.BitSet released) {
+        for (int key = released.nextSetBit(0); key >= 0; key = released.nextSetBit(key + 1))
+            if (latched.get(key) == null) sendHid(key, false);
+        updateShortcuts();
     }
 
     @Override
@@ -476,13 +554,50 @@ final class MacControls extends FrameLayout {
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         updateTrackpadChip();
         updateOverlayVisibility();
+        scheduleBlackout();
         requestApplyInsets();
+    }
+
+    /** Called from MainActivity.dispatchTouchEvent so UP/CANCEL are always observed even when PanelView consumes the gesture. */
+    boolean onPhoneTouchBeforeDispatch(MotionEvent ev) {
+        if (!externalDisplayActive || !ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            phoneTouchActive = true;
+            removeCallbacks(enterBlackout);
+            if (blackedOut) {
+                wakingFromBlackout = true;
+                return true;
+            }
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            phoneTouchActive = false;
+            if (wakingFromBlackout) {
+                wakingFromBlackout = false;
+                updateOverlayVisibility();
+            }
+            scheduleBlackout();
+        }
+        return false;
+    }
+
+    void wakeFromBlackout() {
+        setBlackout(false);
     }
 
     @Override
     public void onVisibilityAggregated(boolean visible) {
         super.onVisibilityAggregated(visible);
-        if (visible) requestApplyInsets();
+        if (visible) {
+            requestApplyInsets();
+            scheduleBlackout();
+        } else {
+            phoneTouchActive = false;
+            wakingFromBlackout = false;
+            removeCallbacks(enterBlackout);
+            setBlackout(false);
+        }
     }
 
     @Override
@@ -526,16 +641,19 @@ final class MacControls extends FrameLayout {
         releaseAllKeys();
         panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefChanged);
         removeCallbacks(autoCloseBar);
+        phoneTouchActive = false;
+        wakingFromBlackout = false;
+        removeCallbacks(enterBlackout);
+        setBlackout(false);
         super.onDetachedFromWindow();
     }
 
     void reloadPrefs() {
-        swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        cmdKeyMap = MacDesktopPrefs.cmdKeyMap(getContext());
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
-        styleChip(swapAltCmdBtn, swapAltCmd);
+        updateCmdMapChip();
         updateTrackpadChip();
         updateOverlayVisibility();
     }
@@ -547,11 +665,43 @@ final class MacControls extends FrameLayout {
         updateOverlayVisibility();
     }
 
+    private void scheduleBlackout() {
+        removeCallbacks(enterBlackout);
+        if (externalDisplayActive && !barOpen && !keyboardOpen && !phoneTouchActive && isAttachedToWindow()) {
+            postDelayed(enterBlackout, EXTERNAL_BLACKOUT_MS);
+        }
+    }
+
+    private void setBlackout(boolean active) {
+        if (active && (!externalDisplayActive || barOpen || keyboardOpen || phoneTouchActive)) active = false;
+        if (blackedOut == active) return;
+        blackedOut = active;
+        blackoutView.animate().cancel();
+        if (active) {
+            blackoutView.setVisibility(VISIBLE);
+            blackoutView.animate().alpha(1f).setDuration(350).start();
+        } else {
+            blackoutView.animate().alpha(0f).setDuration(150)
+                    .withEndAction(() -> {
+                        if (!blackedOut) blackoutView.setVisibility(GONE);
+                    }).start();
+        }
+        updateOverlayVisibility();
+        if (getContext() instanceof Activity) {
+            WindowBrightness.setBlackout((Activity) getContext(), active);
+        }
+        if (onBarChange != null) onBarChange.run();
+    }
+
     private void updateOverlayVisibility() {
         boolean desktopHidden = hideOverlay && hardwareKeyboard;
         boolean open = barOpen || keyboardOpen;
-        topHandle.setVisibility(open || desktopHidden || !showTopHandle ? GONE : VISIBLE);
-        toggleBtn.setVisibility(open || desktopHidden || !showKeyboardButton ? GONE : VISIBLE);
+        boolean controlsHidden = blackedOut || wakingFromBlackout;
+        topHandle.setVisibility(controlsHidden || open || !showTopHandle ? GONE : VISIBLE);
+        toggleBtn.setVisibility(controlsHidden || open || desktopHidden || !showKeyboardButton ? GONE : VISIBLE);
+        if (externalBtn != null) {
+            externalBtn.setVisibility(controlsHidden || !externalDisplayAvailable ? GONE : VISIBLE);
+        }
     }
 
     private void toggleTrackpadMode() {
@@ -582,11 +732,57 @@ final class MacControls extends FrameLayout {
         trackpadBtn.setTooltipText(desc);
     }
 
+    /** A key KeyboardCapture read below Android: a Linux key code, laid out by macOS alone. */
+    void handleRawKey(int linuxCode, boolean down) {
+        if (MacKeyMap.isMacScreenshotShortcutKey(0, linuxCode)) {
+            if (down) sendScreenshotShortcut();
+            return;
+        }
+        int key = Keyboard.usage(0, linuxCode);
+        int page = key >>> 16, usage = key & 0xFFFF;
+        if (usage == 0) {
+            page = PanelLink.PAGE_KEYBOARD;
+            usage = MacKeyMap.scanCodeToHid(linuxCode);
+            if (usage == 0) return;
+        }
+        if (page == PanelLink.PAGE_KEYBOARD) {
+            keyboardUsage(RAW_KEYBOARD, usage, down);
+        } else if (page == PanelLink.PAGE_CONSUMER) {
+            PanelLink link = linkSupplier.get();
+            if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
+        }
+    }
+
+    private void keyboardUsage(int deviceId, int usage, boolean down) {
+        usage = MacKeyMap.usageCode(
+                MacKeyMap.applyCmdKeyMapping((MacKeyMap.PAGE_KEYBOARD << 16) | usage, cmdKeyMap));
+        boolean mod = MacKeyMap.isModifier(usage);
+        if (down) {
+            boolean repeat = pressedKeys.pressedBy(deviceId, usage);
+            if (mod && repeat) return;
+            if (!pressedKeys.press(deviceId, usage) && !repeat) return;
+        } else if (!pressedKeys.release(deviceId, usage)) {
+            return;
+        }
+        if (latched.get(usage) == null) sendHid(usage, down);
+        if (mod) updateShortcuts();
+        if (!down && !mod) releaseLatchedModifiers();
+    }
+
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
     boolean handleKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
+        int scan = e.getScanCode();
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
-                || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_HOME) {
+                || code == KeyEvent.KEYCODE_HOME) {
+            return false;
+        }
+        boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
+        // Only treat KEYCODE_BACK as Escape when it originates from a physical Escape / keyboard
+        // AC Back scan code (1 = KEY_ESC, 158 = KEY_BACK on tablet keyboards); navigation bar /
+        // gesture Back (scan 0) and mouse Back (0x116) keep their Android behavior.
+        if (code == KeyEvent.KEYCODE_BACK && (soft || !MacKeyMap.isMacBackEscapeScanCode(scan))) {
             return false;
         }
         int action = e.getAction();
@@ -600,24 +796,70 @@ final class MacControls extends FrameLayout {
         }
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         boolean down = action == KeyEvent.ACTION_DOWN;
-        int usage = MacKeyMap.androidKeyCodeToHid(code);
-        if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
-        if (usage != 0) {
-            if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
-            boolean mod = MacKeyMap.isModifier(usage);
-            if (mod && pressedKeys.get(usage) == down) return true;
-            pressedKeys.set(usage, down);
-            if (latched.get(usage) == null) sendHid(usage, down);
-            if (mod) updateShortcuts();
-            if (!down && !mod) releaseLatchedModifiers();
+        if (!soft && MacKeyMap.isMacScreenshotShortcutKey(code, scan)) {
+            if (down && e.getRepeatCount() == 0) {
+                sendScreenshotShortcut();
+            }
             return true;
         }
+        int physical = scan != 0 ? scan : ~code;
+        int deviceId = e.getDeviceId();
         if (down) {
+            if (e.getRepeatCount() > 0 && heldPhysical.indexOfKey(physical) >= 0) {
+                return true;  // macOS performs key repeat natively
+            }
+            int full = MacKeyMap.hidUsage(code, scan);
+            if (full != 0) {
+                full = MacKeyMap.applyCmdKeyMapping(full, cmdKeyMap);
+                int page = MacKeyMap.usagePage(full);
+                int usage = MacKeyMap.usageCode(full);
+                boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
+                boolean mod = isKbd && MacKeyMap.isModifier(usage);
+                if (soft && isKbd && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
+                if (soft && isKbd && !mod) {
+                    tapHid(usage, e.isShiftPressed());
+                    return true;
+                }
+                if (isKbd) {
+                    boolean repeat = pressedKeys.pressedBy(deviceId, usage);
+                    if (mod && repeat) return true;
+                    if (!pressedKeys.press(deviceId, usage) && !repeat) return true;
+                    heldPhysical.put(physical, full);
+                    if (latched.get(usage) == null) sendHidFull(full, true);
+                    if (mod) updateShortcuts();
+                } else {
+                    heldPhysical.put(physical, full);
+                    sendHidFull(full, true);
+                }
+                return true;
+            }
             int ch = e.getUnicodeChar();
             if (ch >= 0x20 && ch <= 0x7E) {
                 typeChar((char) ch);
                 return true;
             }
+            return false;
+        }
+        int held = heldPhysical.get(physical, 0);
+        heldPhysical.delete(physical);
+        int full = held != 0 ? held : MacKeyMap.hidUsage(code, scan);
+        if (held == 0 && full != 0) full = MacKeyMap.applyCmdKeyMapping(full, cmdKeyMap);
+        if (full != 0) {
+            int page = MacKeyMap.usagePage(full);
+            int usage = MacKeyMap.usageCode(full);
+            boolean isKbd = page == MacKeyMap.PAGE_KEYBOARD;
+            boolean mod = isKbd && MacKeyMap.isModifier(usage);
+            if (soft && isKbd && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
+            if (soft && isKbd && !mod) return true;
+            if (isKbd) {
+                if (!pressedKeys.release(deviceId, usage)) return true;
+                if (latched.get(usage) == null) sendHidFull(full, false);
+                if (mod) updateShortcuts();
+                else releaseLatchedModifiers();
+            } else {
+                sendHidFull(full, false);
+            }
+            return true;
         }
         return false;
     }
@@ -642,7 +884,7 @@ final class MacControls extends FrameLayout {
 
     private void updateShortcuts() {
         boolean show = latched.size() == 1 && latched.get(HID_LGUI) != null
-                && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0;
+                && !pressedKeys.hasModifier();
         shortcuts.setVisibility(show ? VISIBLE : GONE);
     }
 
@@ -664,15 +906,84 @@ final class MacControls extends FrameLayout {
     }
 
     private void toggleSwapAltCmd() {
+        releaseRemappableModifiers();
+        int next = cmdKeyMap == MacKeyMap.CMD_MAP_STANDARD
+                ? MacDesktopPrefs.lastNonStandardCmdKeyMap(getContext())
+                : MacKeyMap.CMD_MAP_STANDARD;
+        cmdKeyMap = next;
+        MacDesktopPrefs.setCmdKeyMap(getContext(), next);
+        updateCmdMapChip();
+    }
+
+    private void releaseRemappableModifiers() {
         releaseLatchedModifiers();
-        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
+        for (int i = heldPhysical.size() - 1; i >= 0; i--) {
+            int full = heldPhysical.valueAt(i);
+            if (MacKeyMap.usagePage(full) == MacKeyMap.PAGE_KEYBOARD) {
+                int u = MacKeyMap.usageCode(full);
+                if (u == HID_LCTRL || u == MacKeyMap.HID_RCTRL || u == HID_LALT
+                        || u == HID_LGUI || u == HID_RALT || u == HID_RGUI
+                        || u == MacKeyMap.HID_CAPS_LOCK) {
+                    heldPhysical.removeAt(i);
+                }
+            }
+        }
+        for (int key : new int[]{HID_LCTRL, MacKeyMap.HID_RCTRL, HID_LALT, HID_LGUI,
+                HID_RALT, HID_RGUI, MacKeyMap.HID_CAPS_LOCK}) {
             pressedKeys.clear(key);
             sendHid(key, false);
         }
-        swapAltCmd = !swapAltCmd;
-        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
-        styleChip(swapAltCmdBtn, swapAltCmd);
+    }
+
+    private void updateCmdMapChip() {
+        if (swapAltCmdBtn == null) return;
+        String label;
+        switch (cmdKeyMap) {
+            case MacKeyMap.CMD_MAP_LEFT_ALT: label = "⌥L→⌘"; break;
+            case MacKeyMap.CMD_MAP_SWAP_ALT_CMD: label = "⌥↔⌘"; break;
+            case MacKeyMap.CMD_MAP_CAPS_LOCK: label = "⇪→⌘"; break;
+            case MacKeyMap.CMD_MAP_SWAP_CTRL_CMD: label = "⌃↔⌘"; break;
+            default: label = "⌘=Win"; break;
+        }
+        swapAltCmdBtn.setText(label);
+        styleChip(swapAltCmdBtn, cmdKeyMap != MacKeyMap.CMD_MAP_STANDARD);
+        String desc = getContext().getString(R.string.settings_mac_cmd_key);
+        swapAltCmdBtn.setContentDescription(desc);
+        swapAltCmdBtn.setTooltipText(desc);
+    }
+
+    static int cmdKeyLabelRes(int mode) {
+        switch (mode) {
+            case MacKeyMap.CMD_MAP_STANDARD: return R.string.mac_cmd_key_standard;
+            case MacKeyMap.CMD_MAP_SWAP_ALT_CMD: return R.string.mac_cmd_key_swap_alt;
+            case MacKeyMap.CMD_MAP_CAPS_LOCK: return R.string.mac_cmd_key_caps_lock;
+            case MacKeyMap.CMD_MAP_SWAP_CTRL_CMD: return R.string.mac_cmd_key_swap_ctrl;
+            case MacKeyMap.CMD_MAP_LEFT_ALT:
+            default: return R.string.mac_cmd_key_left_alt;
+        }
+    }
+
+    static void chooseCmdKeyMap(Ui ui, Context context, Runnable onChanged) {
+        int[] modes = {
+                MacKeyMap.CMD_MAP_LEFT_ALT,
+                MacKeyMap.CMD_MAP_SWAP_ALT_CMD,
+                MacKeyMap.CMD_MAP_CAPS_LOCK,
+                MacKeyMap.CMD_MAP_SWAP_CTRL_CMD,
+                MacKeyMap.CMD_MAP_STANDARD
+        };
+        String[] labels = new String[modes.length];
+        int current = MacDesktopPrefs.cmdKeyMap(context);
+        int checked = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = context.getString(cmdKeyLabelRes(modes[i]));
+            if (modes[i] == current) checked = i;
+        }
+        ui.choose(context.getString(R.string.settings_mac_cmd_key), labels, checked, idx -> {
+            if (idx >= 0 && idx < modes.length) {
+                MacDesktopPrefs.setCmdKeyMap(context, modes[idx]);
+                if (onChanged != null) onChanged.run();
+            }
+        });
     }
 
     private void releaseLatchedModifiers() {
@@ -682,6 +993,24 @@ final class MacControls extends FrameLayout {
     private void sendHid(int usage, boolean down) {
         PanelLink link = linkSupplier.get();
         if (link != null && usage != 0) link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
+    }
+
+    private void sendHidFull(int fullUsage, boolean down) {
+        PanelLink link = linkSupplier.get();
+        if (link != null && fullUsage != 0) {
+            link.hidKey(MacKeyMap.usagePage(fullUsage), MacKeyMap.usageCode(fullUsage), down);
+        }
+    }
+
+    private void sendScreenshotShortcut() {
+        boolean pressGui = !pressedKeys.get(HID_LGUI) && latched.get(HID_LGUI) == null;
+        boolean pressShift = !pressedKeys.get(HID_LSHIFT) && latched.get(HID_LSHIFT) == null;
+        if (pressGui) sendHid(HID_LGUI, true);
+        if (pressShift) sendHid(HID_LSHIFT, true);
+        sendHid(MacKeyMap.HID_5, true);
+        sendHid(MacKeyMap.HID_5, false);
+        if (pressShift) sendHid(HID_LSHIFT, false);
+        if (pressGui) sendHid(HID_LGUI, false);
     }
 
     private void tapHid(int usage, boolean shift) {
@@ -699,7 +1028,7 @@ final class MacControls extends FrameLayout {
                 Toast.makeText(getContext(), R.string.mac_unicode_unsupported, Toast.LENGTH_LONG).show();
                 return false;
             }
-            if (latched.size() == 0 && pressedKeys.nextSetBit(MacKeyMap.HID_LCTRL) < 0) {
+            if (latched.size() == 0 && !pressedKeys.hasModifier()) {
                 PanelLink link = linkSupplier.get();
                 if (link != null && link.macText(text.toString())) return true;
                 Toast.makeText(getContext(), R.string.mac_unicode_retry, Toast.LENGTH_SHORT).show();
@@ -710,12 +1039,15 @@ final class MacControls extends FrameLayout {
                 return false;
             }
         }
-        for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
+        for (int i = 0; i < text.length(); i++) tapCharKey(MacKeyMap.charKey(text, i));
         return true;
     }
 
     private void typeChar(char c) {
-        int key = MacKeyMap.charKey(c);
+        tapCharKey(MacKeyMap.charKey(c));
+    }
+
+    private void tapCharKey(int key) {
         if (key != 0) tapHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
     }
 
@@ -754,17 +1086,17 @@ final class MacControls extends FrameLayout {
 
     /** Hidden focusable view receiving Android IME text commits and forwarding them to macOS. */
     private final class InputSink extends View {
-        private InputConnection current;
-
         InputSink(Context context) {
             super(context);
-            setFocusable(true);
-            setFocusableInTouchMode(true);
+            // Stay non-focusable until the soft keyboard is explicitly opened so Android's
+            // IME never attaches to a physical keyboard session or holds the navigation bar open.
+            setFocusable(false);
+            setFocusableInTouchMode(false);
         }
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return keyboardOpen;
         }
 
         @Override
@@ -778,21 +1110,20 @@ final class MacControls extends FrameLayout {
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (!keyboardOpen) return null;
             boolean composing = unicode;
-            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT :
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            // TYPE_NULL requests direct key/commit input without password variations:
+            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD triggers OEM secure/safe keyboards
+            // (e.g. ColorOS) and blocks third-party IMEs such as Gboard.
+            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT : InputType.TYPE_NULL;
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-            return current = new BaseInputConnection(this, composing) {
+            // Only the connection the IME is served by gets its calls: typing is not tied to the
+            // last one made here, which once left the soft keyboard typing nothing into macOS
+            // (its open chip lit, key events still going through).
+            return new BaseInputConnection(this, composing) {
                 private boolean active() {
-                    return current == this && composing == unicode && keyboardOpen;
-                }
-
-                @Override
-                public void closeConnection() {
-                    if (current == this) current = null;
-                    super.closeConnection();
+                    return composing == unicode && keyboardOpen;
                 }
 
                 @Override

@@ -13,6 +13,8 @@ import (
 	"flag"
 	"fmt"
 	"hash/fnv"
+	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -34,7 +36,36 @@ func isMacTree(dt *dtNode) bool {
 func macVolumeUUID(bsd string) string {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte("macos-" + bsd))
-	return fmt.Sprintf("DAC0%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
+	sum := h.Sum32()
+	return fmt.Sprintf("DAC0%04X-0000-4000-8000-%012X", sum>>16, sum&0xFFFF)
+}
+
+// macTrackpadService builds the built-in pointer HID service for macOS so hidd's
+// IOHIDPointerScrollFilter binds System Settings -> Trackpad -> Tracking speed
+// (HIDTrackpadAcceleration) and trackpad scroll scaling to it.
+func macTrackpadService(id *ids) *regNode {
+	element := func(page, usage uint64, relative bool) value {
+		return vDict{{"UsagePage", vNum(page)}, {"Usage", vNum(usage)}, {"IsRelative", vBool(relative)}}
+	}
+	pointer := vArray{element(1, 0x30, true), element(1, 0x31, true)} // X, Y
+	for button := uint64(1); button <= 5; button++ {
+		pointer = append(pointer, element(9, button, false))
+	}
+	scroll := vArray{element(1, 0x38, true), element(0x0C, 0x238, true)}
+	return hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, vDict{
+		{"DeviceUsagePairs", vArray{
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(2)}},
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}}}},
+		{"RelativePointer", vDict{{"Elements", pointer}}},
+		{"Scroll", vDict{{"Elements", scroll}}},
+		{"SupportedHIDEventMask", vNum(1<<17 | 1<<6)}, // pointer and scroll
+		{"HIDPointerButtonCount", vU32(5)},
+		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
+		// IOHIDEventService's default resolutions in 16.16 fixed point.
+		{"HIDPointerResolution", vU32(400 << 16)},
+		{"HIDScrollResolution", vU32(9 << 16)},
+	})
 }
 
 // buildMacRegistry builds the IOKit registry for an Apple Silicon Mac firmware.
@@ -115,6 +146,12 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 				}
 				continue
 			}
+			if len(p.value) > 0 && isAllZero(p.value) {
+				if f, ok := macFills[p.name]; ok {
+					props.set(p.name, vData(f))
+					continue
+				}
+			}
 			props.set(p.name, vData(p.value))
 		}
 		name := "device-tree"
@@ -189,31 +226,48 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		// LiveFS, FSKit's file systems in the kernel: fskitd hands it its port at start and
+		// quits without it, and StorageKit (diskutil, Settings' Storage) waits on fskitd.
+		service("com_apple_filesystems_lifs", "com_apple_filesystems_lifs", base, nil, id),
 		batteryService(id),
 	}
 
 	// APFS storage hierarchy for macOS (System sealed + Data RW + Preboot + VM + iSC).
 	media := []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"}
 	const apfsContent = "41504653-0000-11AA-AA11-00306543ECAC"
+	const apfsContainerContent = "EF57347C-0000-11AA-AA11-00306543ECAC"
 	roleValues := map[string]uint64{
 		"System": 0x1, "User": 0x2, "Recovery": 0x4, "VM": 0x8, "Preboot": 0x10,
 		"Installer": 0x20, "Data": 0x40, "Update": 0xC0, "xART": 0x100, "Hardware": 0x140,
 	}
-	volume := func(bsd, role, name string, writable, sealed bool, snapshot string) *regNode {
-		parts := strings.Split(bsd, "s")
-		minor, _ := strconv.Atoi(parts[len(parts)-1])
+	// Each volume its own device number: disk1s1 is 1,4 and the next volumes count on from there.
+	// uuidKey is the name a volume had before the APFS disks were synthesized (disk0s1s1): its
+	// UUID stays the one the Data volume was made with.
+	// System and Data share VolGroupUUID so macOS volume-group lookups (e.g. Install.framework's
+	// IFDiskManager) map firmlinked Data paths (/Applications, /Library) back to "/".
+	bootVolGroupUUID := macVolumeUUID("disk0s1s1")
+	nextMinor := uint64(4)
+	volume := func(bsd, uuidKey, role, name string, writable, sealed bool, snapshot string) *regNode {
+		minor := nextMinor
+		nextMinor++
+		var unit uint64
+		fmt.Sscanf(bsd, "disk%d", &unit)
 		sealedStr := "No"
 		if sealed {
 			sealedStr = "Yes"
 		}
 		props := vDict{
 			{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(uint64(minor + 3))},
-			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(bsd))},
-			{"Content", vStr(apfsContent)}, {"Writable", vBool(writable)}, {"Sealed", vStr(sealedStr)},
+			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(minor)}, {"BSD Unit", vNum(unit)},
+			{"Role", strs(role)}, {"FullName", vStr(name)}, {"UUID", vStr(macVolumeUUID(uuidKey))},
+			{"Content", vStr(apfsContent)}, {"Content Hint", vStr(apfsContent)}, {"Writable", vBool(writable)},
+			{"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
+		}
+		if role == "System" || role == "Data" {
+			props = append(props, kv{"VolGroupUUID", vStr(bootVolGroupUUID)})
 		}
 		var kids []*regNode
 		if snapshot != "" {
@@ -236,17 +290,16 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		chain:  []string{"AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
 		planes: 1, id: id.take(),
 		props: vDict{
-			{"BSD Name", vStr("disk0s1")},
-			{"Content", vStr("EF57347C-0000-11AA-AA11-00306543ECAC")},
+			{"Content", vStr(apfsContainerContent)},
 			{"UUID", vStr("DAC00000-0000-4000-8000-0000000000C0")},
 		},
 		children: []*regNode{
-			volume("disk0s1s1", "System", "Macintosh HD", false, true, "com.apple.os.update-0000000000000000"),
-			volume("disk0s1s2", "Data", "Data", true, false, ""),
-			volume("disk0s1s3", "Preboot", "Preboot", true, false, ""),
-			volume("disk0s1s4", "VM", "VM", true, false, ""),
-			volume("disk0s1s5", "Recovery", "Recovery", true, false, ""),
-			volume("disk0s1s6", "Update", "Update", true, false, ""),
+			volume("disk1s1", "disk0s1s1", "System", "Macintosh HD", false, true, ""),
+			volume("disk1s2", "disk0s1s2", "Data", "Data", true, false, ""),
+			volume("disk1s3", "disk0s1s3", "Preboot", "Preboot", true, false, ""),
+			volume("disk1s4", "disk0s1s4", "VM", "VM", true, false, ""),
+			volume("disk1s5", "disk0s1s5", "Recovery", "Recovery", true, false, ""),
+			volume("disk1s6", "disk0s1s6", "Update", "Update", true, false, ""),
 		},
 	}
 	const iscGUID = "69646961-6700-11AA-AA11-00306543ECAC"
@@ -255,22 +308,52 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		chain:  []string{"AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
 		planes: 1, id: id.take(),
 		props: vDict{
-			{"BSD Name", vStr("disk0s2")},
-			{"Content", vStr("EF57347C-0000-11AA-AA11-00306543ECAC")},
+			{"Content", vStr(apfsContainerContent)},
 			{"UUID", vStr("DAC00000-0000-4000-8000-0000000000C1")},
 		},
 		children: []*regNode{
-			volume("disk0s2s1", "Preboot", "iSCPreboot", true, false, ""),
-			volume("disk0s2s2", "xART", "xART", true, false, ""),
-			volume("disk0s2s3", "Hardware", "Hardware", true, false, ""),
+			volume("disk2s1", "disk0s2s1", "Preboot", "iSCPreboot", true, false, ""),
+			volume("disk2s2", "disk0s2s2", "xART", "xART", true, false, ""),
+			volume("disk2s3", "disk0s2s3", "Hardware", "Hardware", true, false, ""),
 		},
+	}
+	// As on a Mac, an APFS partition holds a container scheme, and the scheme a synthesized whole
+	// disk (diskN, AppleAPFSMedia) with the container and its volumes (diskNsM) under it.
+	// StorageKit finds a container's physical stores as the IOMedia parents of the scheme
+	// above its disk; without them storagekitd retries every 100 ms for ever.
+	apfsDisk := func(unit, size uint64, c *regNode) *regNode {
+		minor := nextMinor
+		nextMinor++
+		return &regNode{
+			name: "AppleAPFSContainerScheme", class: "AppleAPFSContainerScheme",
+			chain:  []string{"AppleAPFSContainerScheme", "IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+			planes: 1, id: id.take(),
+			children: []*regNode{{
+				name: "AppleAPFSMedia", class: "AppleAPFSMedia", chain: cat(media, "AppleAPFSMedia"),
+				planes: 1, id: id.take(),
+				props: vDict{
+					{"BSD Name", vStr(fmt.Sprintf("disk%d", unit))}, {"Whole", vBool(true)}, {"Leaf", vBool(false)},
+					{"Content", vStr(apfsContainerContent)}, {"Content Hint", vStr(apfsContainerContent)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(minor)}, {"BSD Unit", vNum(unit)},
+					{"Size", vNum(size)}, {"Preferred Block Size", vNum(4096)}, {"Writable", vBool(true)},
+					{"Removable", vBool(false)}, {"Ejectable", vBool(false)}, {"Open", vBool(true)},
+				},
+				children: []*regNode{c},
+			}},
+		}
 	}
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
 			{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
 			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
-			{"Content", vStr("GUID_partition_scheme")},
+			{"Content", vStr("GUID_partition_scheme")}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
+			{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+			// DiskArbitration takes a disk's icon from the media or the drivers above it.
+			{"IOMediaIcon", vDict{
+				{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},
+				{"IOBundleResourceFile", vStr("Internal.icns")},
+			}},
 		},
 		children: []*regNode{
 			{
@@ -280,9 +363,10 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"Content Hint", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)},
+					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
+					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
-				children: []*regNode{container},
+				children: []*regNode{apfsDisk(1, 128<<30, container)},
 			},
 			{
 				name: "iSCContainer", class: "IOMedia", chain: media, planes: 1, id: id.take(),
@@ -291,18 +375,35 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content", vStr(iscGUID)},
 					{"Content Hint", vStr(iscGUID)},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
-					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)},
+					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
+					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
-				children: []*regNode{iscContainer},
+				children: []*regNode{apfsDisk(2, 512<<20, iscContainer)},
 			},
 		},
 	}
-	services = append(services, physical)
+	blkDev := &regNode{
+		name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(),
+		props: vDict{
+			{"IOMediaIcon", vDict{
+				{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},
+				{"IOBundleResourceFile", vStr("Internal.icns")},
+			}},
+			{"Protocol Characteristics", vDict{
+				{"Physical Interconnect", vStr("Apple Fabric")},
+				{"Physical Interconnect Location", vStr("Internal")},
+			}},
+		},
+		children: []*regNode{physical},
+	}
+	services = append(services, blkDev)
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,
 		hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, nil),
-		hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, nil),
+		macTrackpadService(id),
 		hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil),
 		hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
 			vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID)}}),
@@ -539,6 +640,34 @@ func copyTreeIfMissing(src, dst string) error {
 	})
 }
 
+// "Click wallpaper to reveal desktop": a click on the wallpaper slides every window off the
+// bottom of the screen. On a touch screen a tap beside a window does it, and the windows look
+// gone (Safari "opening below the screen"). Off unless the user has chosen (Desktop & Dock).
+// WindowManager writes its plist itself, so the key goes into the one there, at every boot
+// (cfprefsd reads it at login).
+func refreshMacClickToShowDesktop(root string) error {
+	path := filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.WindowManager.plist")
+	const key = "EnableStandardClickToShowDesktop"
+	if raw, err := os.ReadFile(path); err == nil {
+		prefs := map[string]any{}
+		if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+			return err
+		}
+		if _, ok := prefs[key]; ok {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
+		return nil // no user yet
+	}
+	if err := mergePlist(path, map[string]any{key: false}); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
 func writePlistIfMissing(path string, v any) error {
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -593,13 +722,22 @@ var macCoreDaemons = map[string]bool{
 // Keep softwareupdated on demand as well. With only mobile.softwareupdated,
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
-// Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// Telemetry (analyticsd, SubmitDiagInfo) stays cut: the pane does not wait for it.
+// com.apple.replayd stays on demand so ScreenCaptureKit / screencapture / Cmd+Shift+5 work.
 // com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
 // for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
 // With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
 // a context, so the password it is given is never verified and the sheet only shakes
 // (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
+// com.apple.mobileassetd is also kept on demand: Xcode Simulator and Predictive Code
+// Completion downloads look up com.apple.mobileassetd.v2 and com.apple.mobileasset.autoasset.
+// com.apple.dasd is also kept on demand: nsurlsessiond, mobileassetd, modelcatalogd, and
+// appstored look up com.apple.duetactivityscheduler, and background transfers time out
+// after 900 s without a scheduler start callback.
+// com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
+// download folder of an update, and with the job cut every download (the Command Line
+// Tools that xcode-select and Homebrew install) fails as "could not be verified".
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -610,13 +748,10 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.cloudd":                           true,
-	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
 	"com.apple.spotlightknowledged":              true,
@@ -651,6 +786,9 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
 	"com.apple.fairplaydeviceidentityd":          true,
+	// Without hardware SEP/OIC activation data, mobileactivationd hits an unconditional
+	// SIGTRAP ("Failed to retrieve OIC: 2") on every on-demand launch, causing crash loops.
+	"com.apple.mobileactivationd":                true,
 	"com.apple.usbmuxd":                          true,
 	"com.apple.AirPlayXPCHelper":                 true,
 	"com.apple.GameController.gamecontrollerd":   true,
@@ -670,7 +808,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
 	"com.apple.ospredictiond":                    true,
@@ -727,13 +864,9 @@ var macCoreAgents = map[string]bool{
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
 // crash-loop in the guest even when poked on demand.
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
-// macCoreAgents above.
+// macCoreAgents above. Photos uses photolibraryd to open and create its library,
+// and its widget uses photoanalysisd. Keep their Mach services on demand.
 var macDisabledAgents = map[string]bool{
-	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
-	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
-	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
-	// Finder reveal. Keep this Mac-only until its sandbox is supported.
-	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -747,8 +880,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SoftwareUpdateNotificationManager":            true,
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
-	"com.apple.cloudd":                                       true,
-	"com.apple.bird":                                         true,
 	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
@@ -766,14 +897,10 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.knowledge-agent":                              true,
 	"com.apple.mediaanalysisd":                               true,
-	"com.apple.photolibraryd":                                true,
 	"com.apple.askpermissiond":                               true,
 	"com.apple.AskPermissionUI":                              true,
 	"com.apple.assistant_cdmd":                               true,
@@ -797,10 +924,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":             true,
 	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
-	"com.apple.replayd":                                      true,
-	"com.apple.syncdefaultsd":                                true,
 	"com.apple.sociallayerd":                                 true,
-	"com.apple.SecureBackupDaemon":                           true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
 	"com.apple.ManagedSettingsAgent":                         true,
@@ -825,7 +949,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-15\n"
+const macLaunchdPruneVersion = "mac-25\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -834,9 +958,106 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-15+app\n"
+		return "mac-25+app\n"
 	}
 	return macLaunchdPruneVersion
+}
+
+const simLaunchdPruneVersion = "sim-5\n"
+
+// Simulator-only core daemons kept verbatim alongside launchdCoreKeepLabels and
+// launchdEagerLabels so launchd_sim, SpringBoard, and CoreDevice bring up the display
+// and audio path without stripping their original startup triggers.
+var simExtraCoreLabels = map[string]bool{
+	"com.apple.configd_sim":                  true,
+	"com.apple.iokitsimd":                    true,
+	"com.apple.ids_simd":                     true,
+	"com.apple.installcoordinationd":         true,
+	"com.apple.PosterBoard":                  true,
+	"com.apple.testmanagerd":                 true,
+	"com.apple.coredevice.dtdeviceinfod":     true,
+	"com.apple.coredevice.dtuhidd":           true,
+	"com.apple.audio.systemsoundserver-simd": true,
+}
+
+func isSimCoreLabel(label string) bool {
+	return launchdCoreKeepLabels[label] || launchdEagerLabels[label] || simExtraCoreLabels[label]
+}
+
+// Crash-looping, Watch companion, Apple Intelligence / Siri speech / model catalog,
+// Fitness / Sleep, and ad / telemetry daemons deleted from CoreSimulator runtimes.
+// Daemons whose clients look up core MachServices during boot (such as biomed, siriactionsd,
+// mediaanalysisd*, photoanalysisd, corespotlightservice, cloudd, passd, and amsaccountsd)
+// stay in the cache as on-demand jobs with auto-start keys stripped instead of being removed.
+var simDisabledDaemons = map[string]bool{
+	"com.apple.fileindexerd":                  true,
+	"com.apple.gamed":                         true,
+	"com.apple.spotlightknowledged":           true,
+	"com.apple.spotlightknowledged.updater":   true,
+	"com.apple.mlhostd":                       true,
+	"com.apple.wcd":                           true,
+	"com.apple.replicatord":                   true,
+	"com.apple.pairedsyncd":                   true,
+	"com.apple.bulletindistributord":          true,
+	"com.apple.nanoprefsyncd.2":               true,
+	"com.apple.brook.brookcompaniond":         true,
+	"com.apple.companionappd":                 true,
+	"com.apple.addressbooksyncd":              true,
+	"com.apple.appconduitd":                   true,
+	"com.apple.eventkitsyncd":                 true,
+	"com.apple.NPKCompanionAgent":             true,
+	"com.apple.analyticsd":                    true,
+	"com.apple.privacyaccountingd":            true,
+	"com.apple.batteryintelligenced":          true,
+	"com.apple.powerexperienced":              true,
+	"com.apple.symptomsd":                     true,
+	"com.apple.symptomsd-diag":                true,
+	"com.apple.symptomsd-darwin":              true,
+	"com.apple.symptomsd.distributed":         true,
+	"com.apple.symptomsd.helper":              true,
+	"com.apple.aps.tcpdump.en0":               true,
+	"com.apple.aps.tcpdump.pdp_ip0":           true,
+	"com.apple.locate":                        true,
+	// Keep com.apple.nanoregistryd and com.apple.nanoregistrylaunchd on-demand:
+	// removing them makes Simulator donotdisturbd self-deadlock inside NanoRegistry
+	// during startup (issue #43), cascading into PosterBoard -> iconservicesagent ->
+	// SpringBoard main-thread hang (black wallpaper, blank icons, frozen display).
+	"com.apple.nanobackupd":                   true,
+	"com.apple.nanotimekitcompaniond":         true,
+	"com.apple.nanoappregistryd":              true,
+	"com.apple.nanomapscd":                    true,
+	"com.apple.nanosystemsettingsd":           true,
+	"com.apple.modelcatalogd":                 true,
+	"com.apple.ModelCatalogAgent":             true,
+	"com.apple.modelmanagerd":                 true,
+	"com.apple.intelligenceplatformd":         true,
+	"com.apple.intelligencecontextd":          true,
+	"com.apple.intelligenceflowd":             true,
+	"com.apple.intelligencetasksd":            true,
+	"com.apple.GenerativeFunctions.agentstored": true,
+	// Keep com.apple.generativeexperiencesd, com.apple.corespeechd, com.apple.sirittsd,
+	// and com.apple.homed on-demand to match launchdReenabledLabels (tools/fwprep/launchd.go)
+	// and prevent XPC lookup retry loops from Settings / SpringBoard / apps.
+	"com.apple.speechmaintenanced":            true,
+	"com.apple.siriinferenced":                true,
+	"com.apple.siriknowledged":                true,
+	"com.apple.activityawardsd":               true,
+	"com.apple.activitysharingd":              true,
+	"com.apple.fitnesscoachingd":              true,
+	"com.apple.fitnessintelligenced":          true,
+	"com.apple.fitcore":                       true,
+	"com.apple.fitcore.session":               true,
+	// Keep com.apple.sleepd as an on-demand job: deleting it causes mobiletimerd
+	// and SpringBoard (Sleep.framework) to spin-retry com.apple.sleepd.sleepserver,
+	// flooding HighVolume diagnostics (>60 MB/min).
+	"com.apple.ap.adprivacyd":                 true,
+	"com.apple.ap.promotedcontentd":           true,
+	"com.apple.triald":                        true,
+	"com.apple.parsec-fbf":                    true,
+	"com.apple.parsecd":                       true,
+	"com.apple.suggestd":                      true,
+	"com.apple.carkitd":                       true,
+	"com.apple.homeeventsd":                   true,
 }
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
@@ -854,16 +1075,159 @@ func enableMacMenuBarHost(root string) error {
 	})
 }
 
+// repairMacAssetsV2PermissionsAndUAF fixes 0700/0600 modes left behind when launchd
+// inherited Android Zygote's 0077 umask, and resets UAFAssetSubscriptions.db (plus
+// modelcatalog's tokenStore) when no UnifiedAssetFramework entry was ever configured
+// in AutoSetConfigurations (leaving CHECK_ATOMIC stuck on AutoAsset error 6551).
+func repairMacAssetsV2PermissionsAndUAF(root string) error {
+	assetsDir := filepath.Join(root, "System/Library/AssetsV2")
+	entries, err := os.ReadDir(assetsDir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "com_apple_MobileAsset_") && name != "locks" {
+			continue
+		}
+		target := filepath.Join(assetsDir, name)
+		err := filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if os.IsNotExist(walkErr) {
+					return nil
+				}
+				return walkErr
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			mode := info.Mode().Perm()
+			if d.IsDir() {
+				if (mode & 0o055) != 0o055 {
+					if err := os.Chmod(p, mode|0o755); err != nil && !os.IsNotExist(err) {
+						return err
+					}
+				}
+			} else if d.Type().IsRegular() {
+				if (mode & 0o044) != 0o044 {
+					if err := os.Chmod(p, mode|0o644); err != nil && !os.IsNotExist(err) {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, rel := range []string{
+		"private/var/db/assetsubscriptiond",
+		"private/var/db/com.apple.modelcatalog",
+	} {
+		dir := filepath.Join(root, rel)
+		info, err := os.Stat(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if info.IsDir() {
+			mode := info.Mode().Perm()
+			if (mode & 0o055) != 0o055 {
+				if err := os.Chmod(dir, mode|0o755); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	uafDB := filepath.Join(root, "private/var/db/assetsubscriptiond/UAFAssetSubscriptions.db")
+	if _, err := os.Stat(uafDB); err == nil {
+		cfgDir := filepath.Join(root, "System/Library/AssetsV2/persisted/AutoSetConfigurations")
+		hasUAF := false
+		cfgEntries, err := os.ReadDir(cfgDir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, e := range cfgEntries {
+			if strings.Contains(e.Name(), "UnifiedAssetFramework") {
+				hasUAF = true
+				break
+			}
+		}
+		if !hasUAF {
+			for _, p := range []string{uafDB, uafDB + "-wal", uafDB + "-shm"} {
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+			tokenStore := filepath.Join(root, "private/var/db/com.apple.modelcatalog/tokenStore")
+			if err := os.RemoveAll(tokenStore); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// removeAndSyncDir unlinks path and fsyncs its parent directory so the removal
+// reaches disk before subsequent mutations run.
+func removeAndSyncDir(path string) error {
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
 func applyMacLaunchdPruning(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
+	// Invalidate any existing stamp durably before modifying or removing live job
+	// directories: an interruption mid-rebuild must not leave a current stamp over
+	// missing or partially restored plists.
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if err := removeAndSyncDir(stampPath); err != nil {
+		return err
+	}
 	if err := enableMacMenuBarHost(root); err != nil {
 		return err
 	}
+	// Restore AssetCacheLocatorService.xpc before pruneMacLaunchd checks job binaries on disk,
+	// so upgrading from mac-14 keeps both its LaunchDaemon and LaunchAgent entries.
+	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
+		return err
+	}
+	if err := pruneCachedSimulatorRuntimes(root); err != nil {
 		return err
 	}
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
@@ -872,13 +1236,16 @@ func applyMacLaunchdPruning(root string) error {
 	if err := consolidateMacXPCInfoPlists(root); err != nil {
 		return err
 	}
-	if err := restoreMacAssetCacheLocatorXPC(root); err != nil {
-		return err
-	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
-	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if err := repairMacAssetsV2PermissionsAndUAF(root); err != nil {
+		return err
+	}
+	// The job files above are plain writes: flush them before the stamp, or a phone that
+	// restarts on its own right after leaves them zero-filled under a current stamp, and
+	// launchd starts nothing past the boot tasks.
+	syscall.Sync()
 	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneStamp(root))); err != nil {
 		return err
 	}
@@ -1043,10 +1410,39 @@ func refreshMacLaunchd(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneStamp(root) {
-		return nil
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneStamp(root) &&
+		!macLaunchJobLost(root) {
+		return pruneCachedSimulatorRuntimes(root)
 	}
 	return applyMacLaunchdPruning(root)
+}
+
+// macLaunchJobLost reports a regular .plist job file that is empty or starts with zeros:
+// written by an fwprep that did not flush them before a crash. Pruning again makes them
+// anew from the .orig copies.
+func macLaunchJobLost(root string) bool {
+	for _, rel := range []string{
+		"System/Library/LaunchDaemons", "System/Library/LaunchAgents",
+		"Library/Apple/System/Library/LaunchDaemons", "Library/Apple/System/Library/LaunchAgents",
+	} {
+		entries, _ := os.ReadDir(filepath.Join(root, rel))
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".plist") {
+				continue
+			}
+			f, err := os.Open(filepath.Join(root, rel, e.Name()))
+			if err != nil {
+				continue
+			}
+			head := make([]byte, 8)
+			n, err := f.Read(head)
+			f.Close()
+			if (n == 0 && err == io.EOF) || (n > 0 && bytes.Count(head[:n], []byte{0}) == n) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 const macInputJobKey = "/System/Library/LaunchAgents/dev.idroid.mac-input.plist"
@@ -1239,10 +1635,6 @@ func pruneMacLaunchd(root string) error {
 			label, _ := job["Label"].(string)
 			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
 			isAgent := strings.HasPrefix(key, "/System/Library/LaunchAgents/")
-			// Preserve the firmware's activation daemon definition verbatim.
-			if label == "com.apple.mobileactivationd" {
-				continue
-			}
 			prog := macJobProgram(job)
 			if isAgent {
 				if macDisabledAgents[label] || macDisabledAgents[baseLabel] {
@@ -1331,14 +1723,6 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			base := filepath.Base(key)
-			if base == "com.apple.mobileactivationd.plist" {
-				if origBytes, err := os.ReadFile(filepath.Join(ldOrig, base)); err == nil {
-					if err := os.WriteFile(filepath.Join(ldDir, base), origBytes, 0o444); err != nil {
-						return err
-					}
-					continue
-				}
-			}
 			b, err := plist.Marshal(rawJob, plist.XMLFormat)
 			if err != nil {
 				continue
@@ -1361,6 +1745,168 @@ func pruneMacLaunchd(root string) error {
 	return nil
 }
 
+// pruneSimulatorRuntime applies 3-tier pruning to a CoreSimulator RuntimeRoot's launchd
+// cache and LaunchDaemons directory: disabled daemons are deleted, core daemons stay
+// verbatim, and all other daemons keep their MachServices for on-demand launch with
+// auto-start keys stripped.
+func pruneSimulatorRuntime(runtimeRoot string) error {
+	cachePath := filepath.Join(runtimeRoot, "System/Library/xpc/launchd.plist")
+	if _, err := os.Stat(cachePath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	stampPath := filepath.Join(runtimeRoot, "System/Library/xpc/.sim-launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == simLaunchdPruneVersion {
+		return nil
+	}
+	origPath := cachePath + ".orig"
+	if _, err := os.Stat(origPath); os.IsNotExist(err) {
+		raw, err := os.ReadFile(cachePath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(origPath, raw, 0o644); err != nil {
+			return err
+		}
+	}
+	raw, err := os.ReadFile(origPath)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	stripAutoStart := func(job map[string]any) {
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+	}
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+		for key, rawJob := range lds {
+			baseLabel := strings.TrimSuffix(filepath.Base(key), ".plist")
+			label := ""
+			job, isMap := rawJob.(map[string]any)
+			if isMap {
+				label, _ = job["Label"].(string)
+			}
+			if simDisabledDaemons[label] || simDisabledDaemons[baseLabel] {
+				delete(lds, key)
+				continue
+			}
+			if isSimCoreLabel(label) || isSimCoreLabel(baseLabel) {
+				continue
+			}
+			if isMap {
+				stripAutoStart(job)
+			}
+		}
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(runtimeRoot, "System/Library/LaunchDaemons")
+	ldOrig := ldDir + ".orig"
+	if _, err := os.Stat(ldOrig); os.IsNotExist(err) {
+		if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+			if err := os.Rename(ldDir, ldOrig); err != nil {
+				return err
+			}
+		}
+	}
+	if entries, err := os.ReadDir(ldOrig); err == nil {
+		if err := os.RemoveAll(ldDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(ldDir, 0o755); err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			baseLabel := strings.TrimSuffix(name, ".plist")
+			if simDisabledDaemons[baseLabel] {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(ldOrig, name))
+			if err != nil {
+				return err
+			}
+			outBytes := b
+			var job map[string]any
+			if _, err := plist.Unmarshal(b, &job); err == nil && job != nil {
+				label, _ := job["Label"].(string)
+				if simDisabledDaemons[label] {
+					continue
+				}
+				if !isSimCoreLabel(label) && !isSimCoreLabel(baseLabel) {
+					stripAutoStart(job)
+					if marshaled, merr := plist.Marshal(job, plist.XMLFormat); merr == nil {
+						outBytes = marshaled
+					}
+				}
+			}
+			perm := os.FileMode(0o444)
+			if info, err := e.Info(); err == nil {
+				perm = info.Mode().Perm()
+			}
+			if err := os.WriteFile(filepath.Join(ldDir, name), outBytes, perm); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	syscall.Sync()
+	if err := writeFileAtomic(stampPath, []byte(simLaunchdPruneVersion)); err != nil {
+		return err
+	}
+	return os.Chmod(stampPath, 0o444)
+}
+
+func pruneSimulatorVolume(volRoot string) error {
+	matches, err := filepath.Glob(filepath.Join(volRoot, "Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		return err
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneCachedSimulatorRuntimes(macRoot string) error {
+	cacheDir := filepath.Join(macRoot, "Library/Developer/CoreSimulator/.idroid-cache")
+	if _, err := os.Stat(cacheDir); os.IsNotExist(err) {
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot"))
+	if err != nil {
+		return err
+	}
+	for _, rt := range matches {
+		if err := pruneSimulatorRuntime(rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // pruneMacLaunchDir backs up relDir to relDir.orig on first run and rewrites it
 // without disabled jobs and without auto-start keys on non-core jobs.
 func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool) error {
@@ -1371,11 +1917,20 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			if reabsorbDisabled {
 				// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
 				dis := dir + ".disabled"
-				if disEntries, derr := os.ReadDir(dis); derr == nil {
-					for _, e := range disEntries {
-						_ = os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name()))
+				entries, err := os.ReadDir(dis)
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				if err == nil {
+					// Leave unmoved jobs for a retry before taking the .orig snapshot.
+					for _, e := range entries {
+						if err := os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name())); err != nil {
+							return err
+						}
 					}
-					_ = os.RemoveAll(dis)
+					if err := os.Remove(dis); err != nil {
+						return err
+					}
 				}
 			}
 			if err := os.Rename(dir, orig); err != nil {
@@ -1488,6 +2043,7 @@ const (
 	macDockAppsStamp         = "System/Library/Caches/idroid/dock-apps.version"
 	macDockSafariStamp       = "System/Library/Caches/idroid/dock-safari.version"
 	macDockToolsStamp        = "System/Library/Caches/idroid/dock-tools.version"
+	macSafariAppURL          = "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"
 )
 
 func plistInt(v any) (int, bool) {
@@ -2006,6 +2562,12 @@ func ensureMacApplicationsLinks(root string) error {
 		}
 		return nil
 	}
+	// Ensure /Applications is root:admin 0775 so admin users (darwin) can install apps.
+	appsDir := filepath.Join(root, "Applications")
+	if err := os.MkdirAll(appsDir, 0o775); err == nil {
+		_ = os.Chmod(appsDir, 0o775)
+		clearGuestModeXattr(appsDir)
+	}
 	if err := linkBundledApps("System/Applications", "Applications", "../System/Applications"); err != nil {
 		return err
 	}
@@ -2086,13 +2648,29 @@ func refreshMacDockDefaults(root string) error {
 	}
 	safariStamp := filepath.Join(root, macDockSafariStamp)
 	if hasMacAppCryptex(root) {
+		for _, item := range tiles {
+			m, _ := item.(map[string]any)
+			td, _ := m["tile-data"].(map[string]any)
+			fd, _ := td["file-data"].(map[string]any)
+			u, _ := fd["_CFURLString"].(string)
+			trimmed := strings.TrimSuffix(u, "/")
+			if trimmed == "file:///Applications/Safari.app" ||
+				trimmed == "file:///System/Cryptexes/App/System/Applications/Safari.app" {
+				fd["_CFURLString"] = macSafariAppURL
+				td["file-type"] = 41
+				delete(td, "book")
+				delete(td, "file-mod-date")
+				delete(td, "parent-mod-date")
+				changed = true
+			}
+		}
 		if _, serr := os.Stat(safariStamp); os.IsNotExist(serr) {
-			if !hasURL("file:///Applications/Safari.app") && !hasURL("file:///System/Cryptexes/App/System/Applications/Safari.app") {
+			if !hasURL(macSafariAppURL) {
 				insertAt := 0
 				if len(tiles) > 0 && hasURL("file:///System/Applications/Apps.app") {
 					insertAt = 1
 				}
-				safariTile := makeTile(1902, "Safari", "file:///Applications/Safari.app")
+				safariTile := makeTile(1902, "Safari", macSafariAppURL)
 				next := make([]any, 0, len(tiles)+1)
 				next = append(next, tiles[:insertAt]...)
 				next = append(next, safariTile)
@@ -2559,7 +3137,38 @@ func ensureMacFramebufferPrefs(root string) error {
 		}
 		_ = os.Chmod(dst, 0o644)
 	}
-	return nil
+	return ensureMacLinearWindowServerSurfaces(root)
+}
+
+// iDroid normalizes compressed IOSurface formats to linear storage. If
+// WindowServer expects compressed display pages it can reject the returned
+// format and clear a page before each composite. Set the default in the
+// WindowServer domain, which is distinct from the lowercase framebuffer plist.
+func ensureMacLinearWindowServerSurfaces(root string) error {
+	const key = "CAEnableIOSurfaceCompression"
+	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var prefs map[string]any
+		if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+			return fmt.Errorf("decode %s: %w", path, err)
+		}
+		if _, set := prefs[key]; set {
+			return nil
+		}
+		return mergePlist(path, map[string]any{key: false})
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := plist.Marshal(map[string]any{key: false}, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
 }
 
 // macIdentityPanel reads the panel geometry from the root's identity file.
@@ -2775,22 +3384,29 @@ func ensureMacDisplayOverride(root string) error {
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}
-	want, err := plist.Marshal(doc, plist.XMLFormat)
-	if err != nil {
-		return err
+	// Write both 0xA045 (legacy override ID) and 0xA050 (registry DisplayAttributes ProductID)
+	// so CoreDisplay / WindowServer expose the booted panel's modes regardless of which ID matches.
+	for _, pid := range []uint64{0xA045, 0xA050} {
+		doc["DisplayProductID"] = pid
+		want, err := plist.Marshal(doc, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(root, fmt.Sprintf("Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-%x", pid))
+		if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(dst, want); err != nil {
+			return err
+		}
+		if err := os.Chmod(dst, 0o644); err != nil {
+			return err
+		}
 	}
-
-	dst := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
-	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if err := writeFileAtomic(dst, want); err != nil {
-		return err
-	}
-	return os.Chmod(dst, 0o644)
+	return nil
 }
 
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
@@ -2798,7 +3414,19 @@ func ensureMacDisplayOverride(root string) error {
 // read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
 // app can cleanly reinstall or uninstall).
 func sealMacSystemFiles(root string) error {
-	dataPrefix := filepath.Join(root, "System/Volumes/Data")
+	skipDirs := map[string]bool{
+		filepath.Join(root, "System/Volumes/Data"):                                         true,
+		filepath.Join(root, "System/Library/Caches"):                                       true,
+		filepath.Join(root, "System/Library/Assets"):                                       true,
+		filepath.Join(root, "System/Library/PreinstalledAssets"):                           true,
+		filepath.Join(root, "System/Library/AssetsV2"):                                     true,
+		filepath.Join(root, "System/Library/PreinstalledAssetsV2"):                         true,
+		filepath.Join(root, "System/Library/CoreServices/CoreTypes.bundle/Contents/Library"): true,
+		filepath.Join(root, "System/Library/Speech"):                                       true,
+		filepath.Join(root, "usr/local"):                                                   true,
+		filepath.Join(root, "usr/libexec/cups"):                                            true,
+		filepath.Join(root, "usr/share/snmp"):                                              true,
+	}
 	for _, top := range []string{"System", "usr", "bin", "sbin"} {
 		base := filepath.Join(root, top)
 		if _, err := os.Lstat(base); err != nil {
@@ -2808,7 +3436,7 @@ func sealMacSystemFiles(root string) error {
 			if err != nil {
 				return nil
 			}
-			if p == dataPrefix {
+			if skipDirs[p] {
 				return filepath.SkipDir
 			}
 			if d.Type().IsRegular() {
@@ -2852,6 +3480,23 @@ func preferMacLoginJPEG(root string) error {
 		return err
 	}
 	return os.Rename(heic, backup)
+}
+
+// Photos needs a real Pictures directory for its library. Foundation uses
+// ~/.Trash when resolving the home volume's Trash. Prepare both before login
+// and leave existing entries, including links, alone.
+func ensureMacHomeDirectories(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if err := r.Mkdir(filepath.Join("Users", macDefaultUser, name), 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
@@ -2909,6 +3554,9 @@ func prepareMacOSData(root string) error {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			return err
 		}
+	}
+	if err := ensureMacHomeDirectories(root); err != nil {
+		return err
 	}
 	if _, err := ensureDeviceIdentity(root); err != nil {
 		return fmt.Errorf("device identity: %w", err)
@@ -3069,7 +3717,7 @@ func prepareMacOSData(root string) error {
 	}
 	dockApps := [][2]string{
 		{"Apps", "file:///System/Applications/Apps.app"},
-		{"Safari", "file:///Applications/Safari.app"},
+		{"Safari", macSafariAppURL},
 		{"Preview", "file:///System/Applications/Preview.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
@@ -3116,6 +3764,16 @@ func prepareMacOSData(root string) error {
 	for name, v := range map[string]map[string]any{
 		"com.apple.universalaccess.plist": {"reduceTransparency": true},
 		"com.apple.Accessibility.plist":   {"EnhancedBackgroundContrastEnabled": 1},
+		// New Finder windows on the home folder: Recents, the default, is a Spotlight query, and
+		// with mds pruned (macDisabledDaemons) it shows its "Loading..." spinner for ever, which
+		// WindowServer animates at 30 frames a second: on a Galaxy Z Fold 3 it took WindowServer
+		// from about 18% of a core to a whole one. Finder restores the windows it had at logout,
+		// so this keeps only a new user's first window off Recents.
+		"com.apple.finder.plist": {
+			"NewWindowTarget":       "PfHm",
+			"NewWindowTargetIsHome": true,
+			"NewWindowTargetPath":   "file:///Users/darwin/",
+		},
 	} {
 		p := filepath.Join(prefsDir, name)
 		if err := writePlistIfMissing(p, v); err != nil {

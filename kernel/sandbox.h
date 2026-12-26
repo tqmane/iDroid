@@ -5,10 +5,17 @@
 // tests/host/sandboxtest.cpp can unit-test them directly without arm64 trap dependencies.
 #pragma once
 
+#include <regex.h>
+#include <sys/xattr.h>
+
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #include "codesign_parse.h"
 
@@ -362,9 +369,27 @@ inline bool is_protected_keychain_path(const char* canonical_guest_path) {
          path_within(canonical_guest_path, "/private/var/keybags");
 }
 
+// An iOS app sandbox does not expose /Applications (installed app bundles) to a containerized
+// app. Only raw "file-test-existence" probes use this restriction; other file operations keep
+// their existing result-word policy semantics.
+inline bool is_app_sandbox_probe_path(const char* canonical_guest_path) {
+  return canonical_guest_path && strncmp(canonical_guest_path, "/Applications", 13) == 0 &&
+         (canonical_guest_path[13] == '\0' || canonical_guest_path[13] == '/');
+}
+
+// Whether a data vault's storage class (its com.apple.rootless attribute, `len` bytes) is one
+// that caches sandbox profiles: shortcuts_sandbox_profile, the vault of siriactionsd's and
+// BackgroundShortcutRunner's compiled profiles.
+inline bool sandbox_profile_class(const char* storage_class, size_t len) {
+  constexpr char kProfiles[] = "sandbox_profile";
+  constexpr size_t kLen = sizeof kProfiles - 1;
+  return storage_class && len >= kLen && !memcmp(storage_class + len - kLen, kProfiles, kLen);
+}
+
 // Lock-free pre-filter for the syscall hot path: returns false only when `guest_path`
-// cannot normalize to any app Data container or /private/var/{Keychains,keybags}.
-inline bool is_potentially_protected_path(const char* p) {
+// cannot normalize to any app Data container, /private/var/{Keychains,keybags}, or
+// /Applications (the last only for "file-test-existence" probes).
+inline bool is_potentially_protected_path(const char* p, bool test_existence = false) {
   if (!p || p[0] != '/') return false;
   if (p[1] == '/' || strstr(p, "/..") != nullptr) return true;
   if (strncmp(p, "/private/var/mobile/Containers/Data/Application/", 48) == 0) return true;
@@ -373,6 +398,9 @@ inline bool is_potentially_protected_path(const char* p) {
   if (strncmp(p, "/private/var/Keychains", 22) == 0) return true;
   if (strncmp(p, "/private/var/keybags", 20) == 0) return true;
   if (strncmp(p, "/var/", 5) == 0) return true;
+  if (test_existence && strncmp(p, "/Applications", 13) == 0 &&
+      (p[13] == '\0' || p[13] == '/'))
+    return true;
   return false;
 }
 
@@ -435,6 +463,19 @@ class ExtensionTable {
     return -1;
   }
 
+  // Gives an entry that was added without access its access.
+  bool grant(int64_t handle, Access access, const char* canonical_path) {
+    char norm[kMaxPathLen] = {};
+    if (handle <= 0 || !normalize_guest_path(canonical_path, norm, sizeof norm)) return false;
+    for (Entry& e : entries_) {
+      if (!e.active || e.handle != handle) continue;
+      e.access = access;
+      snprintf(e.path, sizeof e.path, "%s", norm);
+      return true;
+    }
+    return false;
+  }
+
   bool release(int64_t handle) {
     if (handle <= 0) return false;
     for (int i = 0; i < kMaxExtensions; ++i) {
@@ -474,19 +515,32 @@ class ExtensionTable {
   size_t count_ = 0;
 };
 
+// A temporary-exception path entitlement opens another app's container to its holder (as on
+// macOS, where NotificationCenter's "/" lets it read the timelines widget extensions keep in their
+// containers' Data/SystemData), but not /private/var/{Keychains,keybags}.
+inline bool exception_grants_allow(const ExtensionTable* grants, const char* canonical_path, bool need_write) {
+  return grants && !is_protected_keychain_path(canonical_path) && grants->allows(canonical_path, need_write);
+}
+
 struct PolicyContext {
   uint32_t euid = 0;
   bool bypass_entitlement = false;
+  bool read_bypass_entitlement = false;
   const char* self_container = nullptr;
   const ExtensionTable* extensions = nullptr;
+  // The paths its executable's App Sandbox temporary-exception entitlements give it
+  // (com.apple.security.temporary-exception.files.absolute-path.read-only/read-write), until exec.
+  const ExtensionTable* grants = nullptr;
 };
 
-// Returns true when `guest_path` is a protected target (another app's Data container or
-// /private/var/{Keychains,keybags}) relative to `self_container`, writing the normalized
-// target path into `norm_out`. Returns false when the path is unrestricted (including
-// own container, AppGroups, SystemGroups, and system paths).
+// Returns true when `guest_path` is a protected target (another app's Data container,
+// /private/var/{Keychains,keybags}, or /Applications for "file-test-existence" probes)
+// relative to `self_container`, writing the normalized target path into `norm_out`.
+// Returns false when the path is unrestricted (including own container, AppGroups,
+// SystemGroups, and system paths).
 inline bool target_requires_extension(const char* self_container, const char* guest_path,
-                                      char* norm_out, size_t norm_cap) {
+                                      char* norm_out, size_t norm_cap,
+                                      bool test_existence = false) {
   char self_root[kMaxPathLen];
   if (!extract_app_container_root(self_container, self_root, sizeof self_root)) return false;
   if (!normalize_guest_path(guest_path, norm_out, norm_cap)) return false;
@@ -495,7 +549,8 @@ inline bool target_requires_extension(const char* self_container, const char* gu
   if (extract_app_container_root(norm_out, target_root, sizeof target_root)) {
     return strcmp(target_root, self_root) != 0;
   }
-  return is_protected_keychain_path(norm_out);
+  return is_protected_keychain_path(norm_out) ||
+         (test_existence && is_app_sandbox_probe_path(norm_out));
 }
 
 // Evaluates whether a containerized non-root process should be denied access to `guest_path`.
@@ -503,12 +558,17 @@ inline bool target_requires_extension(const char* self_container, const char* gu
 // never denied here. Containerized apps may freely access their own container, AppGroups,
 // SystemGroups, and system paths, but are denied direct access to another app's Data container
 // or /private/var/{Keychains,keybags} unless covered by a consumed sandbox extension.
-inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write) {
+// "file-test-existence" probes additionally treat /Applications as restricted.
+inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write,
+                             bool test_existence = false) {
   if (ctx.euid == 0 || ctx.bypass_entitlement) return false;
+  if (!need_write && ctx.read_bypass_entitlement) return false;
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm)) return false;
+  if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm,
+                                 test_existence))
+    return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;
-  return true;
+  return !exception_grants_allow(ctx.grants, norm, need_write);
 }
 
 // Whether a caller is authorized to assign container paths (call 0x42) or issue
@@ -528,11 +588,417 @@ inline bool may_manage_containers(uint32_t euid, bool container_manager_entitlem
   return false;
 }
 
+// Runtime write-only Seatbelt sandbox enforcement for `sandbox-exec` profiles that issue
+// `(deny file-write*)` with explicit path allowlists (such as Homebrew 7.x's extraction
+// isolation). Fixed-size POD state with no heap pointers so it is safe across fork().
+inline constexpr int kMaxWriteRules = 256;
+inline constexpr int kMaxNoSandboxExecs = 16;
+
+enum class WriteRuleKind : uint8_t {
+  kLiteral = 0,
+  kSubpath = 1,
+  kRegex = 2,
+};
+
+struct WriteRule {
+  WriteRuleKind kind = WriteRuleKind::kLiteral;
+  char pattern[kMaxSubjectLen] = {};
+};
+
+class WriteSandbox {
+ public:
+  bool valid = false;
+  bool active = false;
+  int rule_count = 0;
+  int no_sandbox_count = 0;
+  WriteRule rules[kMaxWriteRules]{};
+  char no_sandbox_execs[kMaxNoSandboxExecs][kMaxSubjectLen]{};
+
+  void clear() {
+    valid = false;
+    active = false;
+    rule_count = 0;
+    no_sandbox_count = 0;
+  }
+
+  bool parse_seatbelt_profile(const char* text, size_t len,
+                              const char* const* param_keys = nullptr,
+                              const char* const* param_vals = nullptr,
+                              size_t param_count = 0) {
+    clear();
+    if (!text || len == 0) return false;
+
+    bool saw_deny_write = false;
+    size_t pos = 0;
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) break;
+      if (text[pos] != '(') return fail_clear();
+      ++pos;
+      char head[128];
+      if (!read_token(text, len, pos, head, sizeof head, nullptr, nullptr)) return fail_clear();
+      if (strcmp(head, "import") == 0) return fail_clear();
+
+      if (strcmp(head, "deny") == 0) {
+        char op[128];
+        if (!read_token(text, len, pos, op, sizeof op, nullptr, nullptr)) return fail_clear();
+        skip_ws(text, len, pos);
+        if (strcmp(op, "file-write*") == 0 && pos < len && text[pos] == ')') {
+          saw_deny_write = true;
+        }
+        if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+      } else if (strcmp(head, "allow") == 0) {
+        char op[128];
+        if (!read_token(text, len, pos, op, sizeof op, nullptr, nullptr)) return fail_clear();
+        if (strcmp(op, "file-write*") == 0 || strcmp(op, "file-write-data") == 0 ||
+            strcmp(op, "file-write-create") == 0) {
+          if (!extract_write_rules(text, len, pos, param_keys, param_vals, param_count)) {
+            return fail_clear();
+          }
+        } else if (strcmp(op, "process-exec") == 0) {
+          if (!extract_no_sandbox_exec(text, len, pos, param_keys, param_vals, param_count)) {
+            return fail_clear();
+          }
+        } else {
+          if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+        }
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return fail_clear();
+      }
+    }
+
+    if (!saw_deny_write || rule_count <= 0) return fail_clear();
+    valid = true;
+    return true;
+  }
+
+  bool allows_write(const char* guest_path) const {
+    if (!active) return true;
+    if (!guest_path || guest_path[0] != '/') return false;
+    char norm[kMaxSubjectLen];
+    if (!normalize_guest_path(guest_path, norm, sizeof norm)) return false;
+
+    char alias[kMaxSubjectLen];
+    alias[0] = '\0';
+    auto make_short_alias = [&](const char* from, size_t flen, const char* to) {
+      if (strncmp(norm, from, flen) == 0 && (norm[flen] == '\0' || norm[flen] == '/')) {
+        snprintf(alias, sizeof alias, "%s%s", to, norm + flen);
+      }
+    };
+    make_short_alias("/private/var", 12, "/var");
+    if (!alias[0]) make_short_alias("/private/tmp", 12, "/tmp");
+    if (!alias[0]) make_short_alias("/private/etc", 12, "/etc");
+
+    auto match_one = [](const WriteRule& r, const char* p) -> bool {
+      if (!p || !p[0]) return false;
+      switch (r.kind) {
+        case WriteRuleKind::kLiteral:
+          return strcmp(p, r.pattern) == 0;
+        case WriteRuleKind::kSubpath:
+          return path_within(p, r.pattern);
+        case WriteRuleKind::kRegex: {
+          regex_t re;
+          if (regcomp(&re, r.pattern, REG_EXTENDED | REG_NOSUB) != 0) return false;
+          bool ok = regexec(&re, p, 0, nullptr, 0) == 0;
+          regfree(&re);
+          return ok;
+        }
+      }
+      return false;
+    };
+
+    for (int i = 0; i < rule_count; ++i) {
+      const WriteRule& r = rules[i];
+      if (match_one(r, norm)) return true;
+      if (alias[0] && match_one(r, alias)) return true;
+      if (strcmp(guest_path, norm) != 0 && match_one(r, guest_path)) return true;
+    }
+    return false;
+  }
+
+  bool is_no_sandbox_exec(const char* guest_path) const {
+    if (!active || !guest_path || guest_path[0] != '/') return false;
+    char norm[kMaxSubjectLen];
+    if (!normalize_guest_path(guest_path, norm, sizeof norm)) return false;
+    for (int i = 0; i < no_sandbox_count; ++i) {
+      if (strcmp(no_sandbox_execs[i], norm) == 0 ||
+          strcmp(no_sandbox_execs[i], guest_path) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  bool fail_clear() {
+    clear();
+    return false;
+  }
+
+  static bool is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+  }
+
+  static void skip_ws(const char* text, size_t len, size_t& pos) {
+    while (pos < len) {
+      if (is_ws(text[pos])) {
+        ++pos;
+      } else if (text[pos] == ';') {
+        while (pos < len && text[pos] != '\n') ++pos;
+      } else {
+        break;
+      }
+    }
+  }
+
+  static bool read_quoted(const char* text, size_t len, size_t& pos, bool is_regex,
+                          char* out, size_t cap) {
+    if (pos >= len || text[pos] != '"') return false;
+    ++pos;
+    size_t n = 0;
+    while (pos < len) {
+      char c = text[pos++];
+      if (c == '"') {
+        if (out && cap > 0) out[n] = '\0';
+        return true;
+      }
+      if (c == '\\' && pos < len) {
+        char esc = text[pos++];
+        char ch = esc;
+        if (is_regex) {
+          if (esc == '"' || esc == '\\') {
+            ch = esc;
+          } else {
+            if (out && n + 2 >= cap) return false;
+            if (out) {
+              out[n++] = '\\';
+              out[n++] = esc;
+            }
+            continue;
+          }
+        } else {
+          if (esc == 'n') ch = '\n';
+          else if (esc == 'r') ch = '\r';
+          else if (esc == 't') ch = '\t';
+        }
+        if (out && n + 1 >= cap) return false;
+        if (out) out[n++] = ch;
+      } else {
+        if (out && n + 1 >= cap) return false;
+        if (out) out[n++] = c;
+      }
+    }
+    return false;
+  }
+
+  static bool read_token(const char* text, size_t len, size_t& pos,
+                         char* out, size_t cap, bool* is_regex, bool* is_quoted) {
+    skip_ws(text, len, pos);
+    if (is_regex) *is_regex = false;
+    if (is_quoted) *is_quoted = false;
+    if (pos >= len) return false;
+    if (text[pos] == '#' && pos + 1 < len && text[pos + 1] == '"') {
+      ++pos;
+      if (is_regex) *is_regex = true;
+      if (is_quoted) *is_quoted = true;
+      return read_quoted(text, len, pos, true, out, cap);
+    }
+    if (text[pos] == '"') {
+      if (is_quoted) *is_quoted = true;
+      return read_quoted(text, len, pos, false, out, cap);
+    }
+    if (text[pos] == '(' || text[pos] == ')') return false;
+    size_t n = 0;
+    while (pos < len && !is_ws(text[pos]) && text[pos] != '(' && text[pos] != ')' &&
+           text[pos] != ';') {
+      if (out && n + 1 >= cap) return false;
+      if (out) out[n++] = text[pos];
+      ++pos;
+    }
+    if (out && cap > 0) out[n] = '\0';
+    return n > 0;
+  }
+
+  static bool skip_rest_of_list(const char* text, size_t len, size_t& pos) {
+    int depth = 1;
+    while (pos < len && depth > 0) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      char c = text[pos];
+      if (c == '(') {
+        ++depth;
+        ++pos;
+      } else if (c == ')') {
+        --depth;
+        ++pos;
+      } else if (c == '#' && pos + 1 < len && text[pos + 1] == '"') {
+        ++pos;
+        if (!read_quoted(text, len, pos, true, nullptr, 0)) return false;
+      } else if (c == '"') {
+        if (!read_quoted(text, len, pos, false, nullptr, 0)) return false;
+      } else {
+        ++pos;
+      }
+    }
+    return depth == 0;
+  }
+
+  static const char* lookup_param(const char* key, const char* const* keys,
+                                  const char* const* vals, size_t count) {
+    if (!key || !keys || !vals) return nullptr;
+    for (size_t i = 0; i < count; ++i) {
+      if (keys[i] && strcmp(keys[i], key) == 0) return vals[i];
+    }
+    return nullptr;
+  }
+
+  static bool read_arg_string(const char* text, size_t len, size_t& pos,
+                              const char* const* param_keys,
+                              const char* const* param_vals,
+                              size_t param_count,
+                              char* out, size_t cap, bool* is_regex_out) {
+    skip_ws(text, len, pos);
+    if (is_regex_out) *is_regex_out = false;
+    if (pos >= len) return false;
+    if (text[pos] == '(') {
+      ++pos;
+      char fn[64];
+      if (!read_token(text, len, pos, fn, sizeof fn, nullptr, nullptr)) return false;
+      if (strcmp(fn, "param") != 0) {
+        return skip_rest_of_list(text, len, pos) && false;
+      }
+      char key[128];
+      if (!read_token(text, len, pos, key, sizeof key, nullptr, nullptr)) return false;
+      if (!skip_rest_of_list(text, len, pos)) return false;
+      const char* val = lookup_param(key, param_keys, param_vals, param_count);
+      if (!val || strlen(val) >= cap) return false;
+      snprintf(out, cap, "%s", val);
+      return true;
+    }
+    bool is_regex = false;
+    if (!read_token(text, len, pos, out, cap, &is_regex, nullptr)) return false;
+    if (is_regex_out) *is_regex_out = is_regex;
+    return true;
+  }
+
+  bool add_write_rule(WriteRuleKind kind, const char* pattern) {
+    if (!pattern || !pattern[0]) return true;
+    if (rule_count >= kMaxWriteRules) return false;
+    WriteRule& r = rules[rule_count++];
+    r.kind = kind;
+    if (kind == WriteRuleKind::kLiteral || kind == WriteRuleKind::kSubpath) {
+      char norm[kMaxSubjectLen];
+      if (normalize_guest_path(pattern, norm, sizeof norm)) {
+        snprintf(r.pattern, sizeof r.pattern, "%s", norm);
+        return true;
+      }
+    }
+    snprintf(r.pattern, sizeof r.pattern, "%s", pattern);
+    return true;
+  }
+
+  bool extract_write_rules(const char* text, size_t len, size_t& pos,
+                           const char* const* param_keys,
+                           const char* const* param_vals,
+                           size_t param_count) {
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      if (text[pos] == ')') {
+        ++pos;
+        return true;
+      }
+      if (text[pos] != '(') {
+        char dummy[128];
+        if (!read_token(text, len, pos, dummy, sizeof dummy, nullptr, nullptr)) return false;
+        continue;
+      }
+      ++pos;
+      char kind[128];
+      if (!read_token(text, len, pos, kind, sizeof kind, nullptr, nullptr)) return false;
+      if (strcmp(kind, "require-any") == 0) {
+        if (!extract_write_rules(text, len, pos, param_keys, param_vals, param_count)) return false;
+      } else if (strcmp(kind, "literal") == 0 || strcmp(kind, "subpath") == 0 ||
+                 strcmp(kind, "regex") == 0) {
+        char pat[kMaxSubjectLen];
+        if (!read_arg_string(text, len, pos, param_keys, param_vals, param_count,
+                             pat, sizeof pat, nullptr)) {
+          if (!skip_rest_of_list(text, len, pos)) return false;
+          continue;
+        }
+        if (!skip_rest_of_list(text, len, pos)) return false;
+        WriteRuleKind rk = WriteRuleKind::kLiteral;
+        if (strcmp(kind, "subpath") == 0) rk = WriteRuleKind::kSubpath;
+        else if (strcmp(kind, "regex") == 0) rk = WriteRuleKind::kRegex;
+        if (!add_write_rule(rk, pat)) return false;
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      }
+    }
+  }
+
+  bool extract_no_sandbox_exec(const char* text, size_t len, size_t& pos,
+                               const char* const* param_keys,
+                               const char* const* param_vals,
+                               size_t param_count) {
+    char literal_path[kMaxSubjectLen] = {};
+    bool has_no_sandbox = false;
+    while (true) {
+      skip_ws(text, len, pos);
+      if (pos >= len) return false;
+      if (text[pos] == ')') {
+        ++pos;
+        break;
+      }
+      if (text[pos] != '(') {
+        char dummy[128];
+        if (!read_token(text, len, pos, dummy, sizeof dummy, nullptr, nullptr)) return false;
+        continue;
+      }
+      ++pos;
+      char kind[128];
+      if (!read_token(text, len, pos, kind, sizeof kind, nullptr, nullptr)) return false;
+      if (strcmp(kind, "literal") == 0) {
+        char pat[kMaxSubjectLen];
+        if (read_arg_string(text, len, pos, param_keys, param_vals, param_count,
+                            pat, sizeof pat, nullptr)) {
+          snprintf(literal_path, sizeof literal_path, "%s", pat);
+        }
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      } else if (strcmp(kind, "with") == 0) {
+        char mod[128];
+        while (true) {
+          skip_ws(text, len, pos);
+          if (pos >= len) return false;
+          if (text[pos] == ')') {
+            ++pos;
+            break;
+          }
+          if (!read_token(text, len, pos, mod, sizeof mod, nullptr, nullptr)) return false;
+          if (strcmp(mod, "no-sandbox") == 0) has_no_sandbox = true;
+        }
+      } else {
+        if (!skip_rest_of_list(text, len, pos)) return false;
+      }
+    }
+    if (has_no_sandbox && literal_path[0] && no_sandbox_count < kMaxNoSandboxExecs) {
+      char norm[kMaxSubjectLen];
+      if (normalize_guest_path(literal_path, norm, sizeof norm)) {
+        snprintf(no_sandbox_execs[no_sandbox_count++], kMaxSubjectLen, "%s", norm);
+      } else {
+        snprintf(no_sandbox_execs[no_sandbox_count++], kMaxSubjectLen, "%s", literal_path);
+      }
+    }
+    return true;
+  }
+};
+
 // Kernel runtime entry points (implemented in kernel/sandbox.cpp).
 void init();
 void before_fork();
 void after_fork(bool is_child);
-void on_exec(const char* canonical_exe_path);
+void on_exec(const char* canonical_exe_path, int argc = 0, char* const* argv = nullptr);
+void activate_pending_profile();
 
 enum class CheckResult {
   kAllow,
@@ -541,16 +1007,87 @@ enum class CheckResult {
   kNoSuchProcess,  // target_pid does not exist
 };
 
+// Whether the directory (host_path, or fd when host_path is null) is a vault of sandbox profiles,
+// whoever asks: its storage class, of any length, ends in sandbox_profile.
+inline bool profile_vault(const char* host_path, int fd) {
+  // rootless_set_storage_class takes a class of any length: one that does not fit the usual
+  // buffer is read again whole rather than taken for no class.
+  constexpr char kAttr[] = "user.com.apple.rootless";
+  auto get = [&](void* buf, size_t cap) {
+    return host_path ? getxattr(host_path, kAttr, buf, cap) : fgetxattr(fd, kAttr, buf, cap);
+  };
+  char small[64];
+  ssize_t n = get(small, sizeof small);
+  if (n >= 0 || errno != ERANGE) return n > 0 && sandbox_profile_class(small, static_cast<size_t>(n));
+  for (int tries = 0; tries < 3; ++tries) {  // the class can change between asking its size and reading it
+    const ssize_t size = get(nullptr, 0);
+    if (size <= 0) return false;
+    std::unique_ptr<char[]> big(new (std::nothrow) char[static_cast<size_t>(size)]);
+    if (!big) return false;
+    n = get(big.get(), static_cast<size_t>(size));
+    if (n >= 0) return n > 0 && sandbox_profile_class(big.get(), static_cast<size_t>(n));
+    if (errno != ERANGE) return false;
+  }
+  return false;
+}
+
+// Whether this process is sandboxed and the directory (host_path, or fd when host_path is null)
+// is a vault of sandbox profiles, which no profile opens to its own process. Checked where a
+// directory is opened and where one is listed (a descriptor opened before the profile applied).
+bool profile_vault_denied(const char* host_path, int fd);
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
-CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
+bool fd_denied(int fd, bool need_write);
+// On macOS, paths on the writable Data volume protected by System Integrity Protection
+// (/Library/Apple where XProtect.bundle lives, and /private/var/protected/xprotect where
+// XProtect updates live). Both sandbox_check() queries and actual write syscalls deny
+// mutations here (even for euid == 0) so rootless_check_trusted() and filesystem enforcement
+// share one policy. Authorized Apple rootless updates are not bypassed until signature-checked
+// rootless entitlements exist.
+inline bool is_macos_sip_protected_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  char norm[kMaxSubjectLen];
+  const char* p = normalize_guest_path(guest_path, norm, sizeof norm) ? norm : guest_path;
+  if (strncmp(p, "/System/Volumes/Data", 20) == 0 && (p[20] == '\0' || p[20] == '/'))
+    p = p[20] ? p + 20 : "/";
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(p, s, len) == 0 && (p[len] == '\0' || p[len] == '/');
+  };
+  return pfx("/Library/Apple", 14) || pfx("/private/var/protected/xprotect", 31) ||
+         pfx("/var/protected/xprotect", 23);
+}
+
+inline bool should_deny_macos_sip_write(bool macos_ssv, const char* guest_path, bool need_write) {
+  return macos_ssv && need_write && is_macos_sip_protected_path(guest_path);
+}
+
+// Bit 28 of the extended flags word (args[5]) in __mac_syscall("Sandbox", 2) requests the
+// path's user-approval/TCC category in args[8] (char* buf) with in/out length at args[9]
+// (size_t* len), as used by libsystem_sandbox's sandbox_query_approval_policy_for_path().
+inline constexpr uint64_t kSandboxCheckApprovalPolicyFlag = 0x10000000ull;
+inline constexpr uint64_t kMaxApprovalBufCap = 4096;
+
+inline bool is_approval_policy_query(uint64_t ext_flags, uint64_t buf_ptr, uint64_t len_ptr,
+                                     uint64_t buf_cap) {
+  return (ext_flags & kSandboxCheckApprovalPolicyFlag) != 0 && buf_ptr != 0 && len_ptr != 0 &&
+         buf_cap > 0 && buf_cap <= kMaxApprovalBufCap;
+}
+
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write,
+                               bool test_existence = false);
 bool caller_may_manage_containers();
+// Sandbox call 0x43, which _container_init makes as sandbox_get_container_expected(): the
+// argument holds two pointers to 64-bit answers. Returns 0 or a Darwin errno.
+int container_expected(uint64_t uargs);
 
 // Returns 0 on success or a Darwin errno (EPERM, EINVAL, ENOMEM).
 int issue_extension(const char* ext_class, uint32_t type, const char* subject, uint64_t flags,
                     int32_t target_pid, char* out_tok, size_t out_cap);
 int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
                       char* container_out = nullptr, size_t container_cap = 0);
+// For a consumed container token: the container becomes the process's own if it has none,
+// otherwise the handle becomes an extension for it.
+void assign_container(int64_t handle, const char* path);
 int release_extension(int64_t handle);
 
 }  // namespace idroid::sandbox

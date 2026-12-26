@@ -3,6 +3,7 @@ package dev.idroid.panel;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -10,7 +11,9 @@ import java.io.RandomAccessFile;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
@@ -61,7 +65,9 @@ final class IpaPayload {
 
     /** What the daemon would say about the app in `staging`, or null when it can install it. */
     static String check(File staging) {
+        if (staging == null) return ONE_APP;
         File payload = new File(staging, "Payload");
+        if (!Files.isDirectory(payload.toPath(), LinkOption.NOFOLLOW_LINKS)) return ONE_APP;
         String[] names = payload.list();
         if (names == null) return ONE_APP;
         File app = null;
@@ -71,24 +77,51 @@ final class IpaPayload {
             if (++apps > 1) return ONE_APP;
             app = new File(payload, name);
         }
-        if (apps != 1 || app == null || !app.isDirectory()) return ONE_APP;
-        File plist = new File(app, "Info.plist");
-        if (!plist.isFile() || plist.length() == 0 || plist.length() > MAX_INFO) return BAD_INFO;
-        Map<String, String> info;
-        try {
-            info = read(Files.readAllBytes(plist.toPath()));
-        } catch (IOException | RuntimeException unreadable) {
-            return BAD_INFO;
-        }
+        if (apps != 1 || app == null || !Files.isDirectory(app.toPath(), LinkOption.NOFOLLOW_LINKS)) return ONE_APP;
+        byte[] plistBytes = readBounded(new File(app, "Info.plist").toPath(), MAX_INFO);
+        if (plistBytes == null || plistBytes.length == 0) return BAD_INFO;
+        Map<String, String> info = read(plistBytes);
         if (info == null) return BAD_INFO;
         String bundle = info.get("CFBundleIdentifier"), exe = info.get("CFBundleExecutable");
         if (bundle == null || bundle.isEmpty()) return NO_NAMES;
         // The daemon builds the executable's path from this name: it has to be a name.
-        if (exe == null || exe.isEmpty() || exe.equals(".") || exe.equals("..") || exe.indexOf('/') >= 0)
+        if (exe == null || exe.isEmpty() || exe.equals(".") || exe.equals("..")
+                || exe.indexOf('/') >= 0 || exe.indexOf('\0') >= 0)
             return NO_NAMES;
-        File binary = new File(app, exe);
-        if (!binary.isFile() || binary.length() == 0) return NO_EXECUTABLE;
+        if (!isRegularFileNoFollow(new File(app, exe).toPath())) return NO_EXECUTABLE;
         return null;
+    }
+
+    private static boolean isRegularFileNoFollow(Path path) {
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs.isRegularFile() && attrs.size() > 0;
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** Reads a non-symlink regular file up to {@code maxBytes}, or returns null if rejected or unreadable. */
+    static byte[] readBounded(Path path, long maxBytes) {
+        if (path == null || maxBytes < 0) return null;
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile() || attrs.size() > maxBytes) return null;
+            try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
+                 ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(Math.max(attrs.size(), 64L), 65536L))) {
+                byte[] buf = new byte[8192];
+                long total = 0;
+                for (int n; (n = in.read(buf)) >= 0; ) {
+                    if (n == 0) continue;
+                    total += n;
+                    if (total > maxBytes) return null;
+                    out.write(buf, 0, n);
+                }
+                return out.toByteArray();
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
+        }
     }
 
     /** The top-level dictionary of a property list, in either of the two formats. */
@@ -104,8 +137,15 @@ final class IpaPayload {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setExpandEntityReferences(false);
+            try {
+                factory.setXIncludeAware(false);
+            } catch (UnsupportedOperationException unsupported) {
+                // Parsers differ in XInclude support.
+            }
+            feature(factory, XMLConstants.FEATURE_SECURE_PROCESSING, true);
             feature(factory, "http://xml.org/sax/features/external-general-entities", false);
             feature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
+            feature(factory, "http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
             DocumentBuilder builder = factory.newDocumentBuilder();
             // Every real Info.plist declares Apple's DTD; none needs what it points at.
             builder.setEntityResolver((id, system) -> new InputSource(new ByteArrayInputStream(new byte[0])));
@@ -175,7 +215,7 @@ final class IpaPayload {
         if ((marker & 0xf0) != 0xd0) return null;
         int[] next = new int[1];
         long count = length(data, marker, (int) start + 1, next);
-        if (count < 0 || next[0] < 0 || count > (trailer - next[0]) / refSize / 2) return null;
+        if (count < 0 || next[0] < 0 || next[0] > table || count > (table - next[0]) / refSize / 2) return null;
         int keys = next[0], values = keys + (int) count * refSize;
         Map<String, String> out = new HashMap<>();
         for (int i = 0; i < count; i++) {
@@ -215,10 +255,11 @@ final class IpaPayload {
         if (type != 0x50 && type != 0x60) return null;
         int[] next = new int[1];
         long length = length(data, marker, (int) pos + 1, next);
-        if (length < 0) return null;
-        long bytes = type == 0x60 ? length * 2 : length;
-        if (next[0] < 0 || bytes > table - next[0]) return null;
-        return new String(data, next[0], (int) bytes,
+        if (length < 0 || next[0] < 0 || next[0] > table) return null;
+        long avail = table - next[0];
+        if (type == 0x60 ? length > avail / 2 : length > avail) return null;
+        int bytes = (int) (type == 0x60 ? length * 2 : length);
+        return new String(data, next[0], bytes,
                 type == 0x60 ? StandardCharsets.UTF_16BE : StandardCharsets.US_ASCII);
     }
 
@@ -226,11 +267,12 @@ final class IpaPayload {
     private static long length(byte[] data, int marker, int pos, int[] next) {
         int n = marker & 0x0f;
         if (n != 0x0f) { next[0] = pos; return n; }
-        if (pos >= data.length) return -1;
+        if (pos < 0 || pos >= data.length) return -1;
         int extended = data[pos] & 0xff, power = extended & 0x0f;
         if ((extended & 0xf0) != 0x10 || power > 3) return -1;
         int width = 1 << power;
         long value = unsigned(data, pos + 1, width);
+        if (value < 0) return -1;
         next[0] = pos + 1 + width;
         return value;
     }

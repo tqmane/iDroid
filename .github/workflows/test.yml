@@ -47,9 +47,13 @@ on:
     paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
   workflow_dispatch:
 
+# A newer push to a pull request or a ci/** branch ends its older run. A run on main goes to its
+# end: it is the one whose kept guest programs (guest-kept) every pull request reads, and ended
+# early, often still waiting for a Mac, it keeps none, so each pull request would wait for a Mac
+# to build the same ones. Pushes to main while one runs wait, the newest only.
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -101,7 +105,7 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/test.yml) all "workflow changed" ;;
-              kernel/*|CMakeLists.txt|scripts/build.sh)
+              kernel/*|guest/installer/adhoc_sign.h|CMakeLists.txt|scripts/build.sh)
                 guest=true; bench=true; host=true ;;
               scripts/bench-compare.py)
                 guest=true; bench=true; host_py=true ;;
@@ -117,7 +121,7 @@ jobs:
                 android=true ;;
               tests/host/test_*.py)
                 host_py=true ;;
-              tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
+              tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*|authd/*|scripts/build-authd.sh)
                 host=true ;;
               app/*|tests/android/*|scripts/check-translations.py)
                 android=true ;;
@@ -128,8 +132,23 @@ jobs:
               .github/scripts/*)
                 scripts=true ;;
             esac
+            # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
-              scripts/*.sh|gpu/*.sh) bash32=true ;;
+              app/jni/display.c|\
+              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothPairing.java|\
+              app/src/dev/idroid/panel/BluetoothInquiry.java|app/src/dev/idroid/panel/BluetoothDiscovery.java|\
+              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothRfcomm.java|\
+              app/src/dev/idroid/panel/BluetoothHandoff.java|app/src/dev/idroid/panel/BootWait.java|\
+              app/src/dev/idroid/panel/BootStats.java|app/src/dev/idroid/panel/Kernel.java|\
+              app/src/dev/idroid/panel/CarPlay.java|app/src/dev/idroid/panel/CarPlayRoute.java|\
+              app/src/dev/idroid/panel/LocalSocketInput.java|app/src/dev/idroid/panel/LocationLink.java|\
+              app/src/dev/idroid/panel/Gpu.java|app/src/dev/idroid/panel/NetworkLink.java|app/src/dev/idroid/panel/PanelView.java|\
+              app/src/dev/idroid/panel/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
+              tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
+                host_py=true ;;
+            esac
+            case "$f" in
+              scripts/*.sh|gpu/*.sh|docker/*.sh) bash32=true ;;
             esac
           done <<< "$FILES"
           echo "plan: changed files:"
@@ -164,7 +183,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/r:ro bash:3.2 bash -c '
             status=0
-            for f in $(find /r/scripts /r/gpu -name "*.sh"); do bash -n "$f" || status=1; done
+            for f in $(find /r/scripts /r/gpu /r/docker -name "*.sh"); do bash -n "$f" || status=1; done
             exit $status'
       - name: SurfaceFlinger timestamp tests
         if: needs.plan.outputs.gpu_perf == 'true'
@@ -178,11 +197,19 @@ jobs:
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
-            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
-            tests/host/SileoBootstrapTest.java \
+            app/src/dev/idroid/panel/AudioCatchUp.java tests/android/AudioCatchUpTest.java \
+            app/src/dev/idroid/panel/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
+            app/src/dev/idroid/panel/AlarmPair.java app/tests/AlarmPairTest.java \
+            app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java \
+            app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java \
+            app/src/dev/idroid/panel/RealPath.java \
+            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java app/src/dev/idroid/panel/Pin.java tests/host/PinTest.java \
+            tests/host/SileoBootstrapTest.java tests/android/SileoDownloadTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
+            app/src/dev/idroid/panel/IconCache.java tests/android/IconCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
+            app/src/dev/idroid/panel/PenState.java tests/android/PenStateTest.java \
             app/src/dev/idroid/panel/MacKeyMap.java tests/android/MacKeyMapTest.java \
             tests/host/MacKeyMapCharTest.java \
             app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
@@ -190,19 +217,26 @@ jobs:
             app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
             app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
             app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothSink.java \
-            tests/android/BluetoothSinkTest.java \
+            app/src/dev/idroid/panel/BluetoothRfcomm.java app/src/dev/idroid/panel/BluetoothRfcommClient.java \
+            tests/android/BluetoothSinkTest.java tests/android/BluetoothSbcTest.java tests/android/BluetoothRfcommTest.java \
+            app/src/dev/idroid/panel/CarPlayRoute.java app/src/dev/idroid/panel/BluetoothHandoff.java tests/android/BluetoothHandoffTest.java \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
             app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
             app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/idroid/panel/GamepadRumble.java tests/host/GamepadRumbleTest.java \
+            app/src/dev/idroid/panel/GamepadTouch.java tests/host/GamepadTouchTest.java \
             app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java \
+            app/src/dev/idroid/panel/LocationProviders.java tests/android/LocationProvidersTest.java \
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
             app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
             app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
+            app/src/dev/idroid/panel/RimTouch.java tests/android/RimTouchTest.java \
+            app/src/dev/idroid/panel/TouchSlots.java tests/android/TouchSlotsTest.java \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
             app/src/dev/idroid/panel/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
@@ -213,28 +247,48 @@ jobs:
             app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
             app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
             app/src/dev/idroid/panel/CameraSelection.java tests/android/CameraSelectionTest.java \
+            app/src/dev/idroid/panel/CameraLensGeometry.java tests/android/CameraLensGeometryTest.java \
             app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
+            app/src/dev/idroid/panel/CameraMetering.java tests/android/CameraMeteringTest.java \
+            app/src/dev/idroid/panel/CameraFlash.java tests/android/CameraFlashTest.java \
             app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
             app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
+            app/src/dev/idroid/panel/RichTapWorker.java tests/android/RichTapWorkerTest.java \
             app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
             app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
-            tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java \
+            app/src/dev/idroid/panel/UpdateVersion.java \
+            tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java tests/host/UpdateVersionTest.java \
+            app/src/dev/idroid/panel/ThermalSnapshot.java tests/android/ThermalSnapshotTest.java \
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java \
+            app/src/dev/idroid/panel/PhantomGuide.java tests/android/PhantomGuideTest.java \
             app/src/dev/idroid/panel/TouchpadGestures.java tests/android/TouchpadGesturesTest.java \
-            app/src/dev/idroid/panel/SafeAreaInsets.java tests/android/SafeAreaInsetsTest.java
-          for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+            app/src/dev/idroid/panel/SafeAreaInsets.java tests/android/SafeAreaInsetsTest.java \
+            app/src/dev/idroid/panel/BatteryPrompt.java tests/android/BatteryPromptTest.java \
+            app/src/dev/idroid/panel/LockScreen.java tests/android/LockScreenTest.java \
+            app/src/dev/idroid/panel/CellularMapping.java tests/android/CellularMappingTest.java
+          for cls in SileoBootstrapTest SileoDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+                     AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
-                     BluetoothSinkTest TorchLinkTest FirmwareChunkLogTest \
+                     BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
-                     VolumeKeysTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     GamepadRumbleTest GamepadTouchTest \
+                     InstallJobsTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     VolumeKeysTest RimTouchTest TouchSlotsTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \
-                     CameraSelectionTest \
-                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest \
-                     TouchpadGesturesTest SafeAreaInsetsTest; do
+                     CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
+                     PenStateTest \
+                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
+                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest \
+                     TouchpadGesturesTest SafeAreaInsetsTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest PinTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
+          # Against small stand-ins for Android's classes, which are kept out of the other tests.
+          mkdir -p build/host/airdrop-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/airdrop-classes \
+            $(find tests/host/airdrop-stubs -name '*.java') \
+            app/src/dev/idroid/panel/AirDropProvider.java app/src/dev/idroid/panel/GuestAirDrop.java \
+            tests/host/AirDropProviderTest.java
+          java -cp build/host/airdrop-classes dev.idroid.panel.AirDropProviderTest
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
@@ -287,7 +341,7 @@ jobs:
           esac
           [ "$BASE" != "$(git rev-parse HEAD)" ] || BASE=$(git rev-parse HEAD^)
           echo "base: $(git log -1 --format='%h %s' "$BASE")"
-          TREE=$(git rev-parse "$BASE:kernel" "$BASE:CMakeLists.txt" "$BASE:scripts/build.sh" 2>/dev/null | sha256sum | cut -d' ' -f1)
+          TREE=$(git rev-parse "$BASE:kernel" "$BASE:guest/installer/adhoc_sign.h" "$BASE:CMakeLists.txt" "$BASE:scripts/build.sh" 2>/dev/null | sha256sum | cut -d' ' -f1)
           echo "sha=$BASE" >> "$GITHUB_OUTPUT"
           echo "key=ikernel-base-${NDK_VERSION}-${TREE}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -322,7 +376,7 @@ jobs:
         id: head-key
         if: github.event_name != 'pull_request'
         run: |
-          TREE=$(git rev-parse HEAD:kernel HEAD:CMakeLists.txt HEAD:scripts/build.sh | sha256sum | cut -d' ' -f1)
+          TREE=$(git rev-parse HEAD:kernel HEAD:guest/installer/adhoc_sign.h HEAD:CMakeLists.txt HEAD:scripts/build.sh | sha256sum | cut -d' ' -f1)
           echo "key=ikernel-base-${NDK_VERSION}-${TREE}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: head-cache
@@ -355,6 +409,8 @@ jobs:
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: authd unit tests
+        run: scripts/build-authd.sh test
       - uses: actions/upload-artifact@v7
         with:
           name: host-tests
@@ -414,9 +470,7 @@ jobs:
           grep -m1 -E '^CPU part' /proc/cpuinfo
           file build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/torchtest build/host/iokittest build/host/threadinfotest || true
       - name: Host tests
-        run: |
-          scripts/test-host.sh 2>&1 | tee locktest.log
-          grep -q '^done$' locktest.log
+        run: scripts/test-host.sh
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
@@ -562,6 +616,8 @@ jobs:
           IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           # Host tests already ran in the `local` job.
           time IDROID_PREPARE=skip scripts/test-guest.sh --no-host
+          # The H.264 preset fix is specific to this job's iPhone cache.
+          IDROID_PREPARE=skip scripts/test-guest.sh --no-host avcpreset
       - name: Wallpaper preview and ABI tests
         run: |
           # This job pins the iPhone cache. A missing overlay must fail the test.

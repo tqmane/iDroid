@@ -3,6 +3,7 @@
 // needs the private operations, not a test hook in the production kernel.
 #include <cstdio>
 #include <cstdlib>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 
@@ -12,9 +13,29 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  return pthread_create(t, attr, main, arg);
+}
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
+}  // namespace shm
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace trap { bool icmp_poll_err_is_readable(int) { return false; } }
+namespace trap {
+bool icmp_poll_err_is_readable(int) { return false; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
+  if (!src) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
+  if (!dst) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}
 namespace proc {
 int32_t self_pid() { return 1; }
 void unwatch_exit(ExitWatch*) {}

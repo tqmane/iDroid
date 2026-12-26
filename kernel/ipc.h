@@ -80,6 +80,14 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
 
+// Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
+// thread_{get,set}_mach_voucher, and persona GET/INFO).
+int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
+bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona);
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name);
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target);
+
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
@@ -108,6 +116,8 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to IOKit's main port, the same port for every task.
+uint32_t io_main_port();
 // Includes rights queued in messages, not just names in a task's space.
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
@@ -131,6 +141,7 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_INVALID_VOUCHER = 0x10000005,
   MACH_SEND_INTERRUPTED = 0x10000007,
   MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
@@ -142,6 +153,7 @@ enum : uint32_t {
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -224,6 +236,10 @@ int port_receive_waiters(int task, uint32_t name);
 int port_send_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------
+// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the
+// 68-byte maximum Mach trailer on arm64 (osfmk/mach/message.h).
+inline constexpr uint32_t kMaxSendSize = 48u * 1024 * 1024 - 68;
+
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
 struct MsgArgs {
   uint64_t options;  // mach_msg_option64_t
@@ -232,6 +248,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -255,6 +272,11 @@ bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t s
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 // A nonzero key binds a knote to the original port generation, checked under the IPC lock.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
+// Byte size of the Mach message trailer selected by receive options.
+inline constexpr uint32_t trailer_size(uint64_t options) {
+  constexpr uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
+}
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,

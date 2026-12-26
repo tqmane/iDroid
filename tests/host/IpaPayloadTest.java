@@ -222,6 +222,34 @@ public final class IpaPayloadTest {
             write(new File(dir, "Reader"), "Mach-O");
             check(IpaPayload.BAD_INFO.equals(IpaPayload.check(badOffset)));
 
+            // Valid UTF-16BE bplist00 Info.plist passes check().
+            File utf16Ok = new File(home, "utf16-ok");
+            dir = app(utf16Ok, "Reader.app");
+            write(new File(dir, "Info.plist"), binaryUtf16("com.example.reader", "Reader"));
+            write(new File(dir, "Reader"), "Mach-O");
+            check(IpaPayload.check(utf16Ok) == null);
+
+            // UTF-16BE string length 0x4000_0000_0000_0001 overflows length * 2 to +2 if unchecked.
+            File utf16Overflow = new File(home, "utf16-overflow");
+            dir = app(utf16Overflow, "Reader.app");
+            write(new File(dir, "Info.plist"), binaryUtf16Overflow());
+            write(new File(dir, "Reader"), "Mach-O");
+            check(IpaPayload.BAD_INFO.equals(IpaPayload.check(utf16Overflow)));
+
+            // Dictionary key/value refs spilling past the offset table start (into offsets <= trailer).
+            File dictSpill = new File(home, "dict-spill");
+            dir = app(dictSpill, "Reader.app");
+            write(new File(dir, "Info.plist"), binaryDictSpill());
+            write(new File(dir, "Reader"), "Mach-O");
+            check(IpaPayload.BAD_INFO.equals(IpaPayload.check(dictSpill)));
+
+            // CFBundleExecutable containing NUL must be rejected as NO_NAMES.
+            File nulExe = new File(home, "nul-exe");
+            dir = app(nulExe, "Reader.app");
+            write(new File(dir, "Info.plist"), binary("com.example.reader", "Read\0er"));
+            write(new File(dir, "Reader"), "Mach-O");
+            check(IpaPayload.NO_NAMES.equals(IpaPayload.check(nulExe)));
+
             // No Payload/ at all is the caller's own failure, not this check's.
             File bare = new File(home, "bare");
             check(bare.mkdirs());
@@ -341,6 +369,69 @@ public final class IpaPayloadTest {
             byte[] resolved = Files.readAllBytes(new File(movedApp, "Frameworks/Bar.framework/Bar").toPath());
             check("framework-bin".equals(new String(resolved, StandardCharsets.UTF_8)));
 
+            // check() must not follow symlinks for Payload/, the .app bundle, Info.plist, or the executable.
+            File external = new File(home, "external");
+            File externalApp = new File(external, "Reader.app");
+            check(externalApp.mkdirs());
+            File externalPlist = new File(externalApp, "Info.plist");
+            File externalExe = new File(externalApp, "Reader");
+            write(externalPlist, xml("com.example.reader", "Reader"));
+            write(externalExe, "Mach-O");
+
+            File symPayload = new File(home, "sym-payload");
+            check(symPayload.mkdirs());
+            Files.createSymbolicLink(new File(symPayload, "Payload").toPath(), external.toPath());
+            check(IpaPayload.ONE_APP.equals(IpaPayload.check(symPayload)));
+
+            File symApp = new File(home, "sym-app");
+            check(new File(symApp, "Payload").mkdirs());
+            Files.createSymbolicLink(new File(symApp, "Payload/Reader.app").toPath(), externalApp.toPath());
+            check(IpaPayload.ONE_APP.equals(IpaPayload.check(symApp)));
+
+            File symPlist = new File(home, "sym-plist");
+            File symPlistApp = app(symPlist, "Reader.app");
+            Files.createSymbolicLink(new File(symPlistApp, "Info.plist").toPath(), externalPlist.toPath());
+            write(new File(symPlistApp, "Reader"), "Mach-O");
+            check(IpaPayload.BAD_INFO.equals(IpaPayload.check(symPlist)));
+
+            File symExe = new File(home, "sym-exe");
+            File symExeApp = app(symExe, "Reader.app");
+            write(new File(symExeApp, "Info.plist"), xml("com.example.reader", "Reader"));
+            Files.createSymbolicLink(new File(symExeApp, "Reader").toPath(), externalExe.toPath());
+            check(IpaPayload.NO_EXECUTABLE.equals(IpaPayload.check(symExe)));
+
+            check(IpaPayload.check(null).equals(IpaPayload.ONE_APP));
+            check(IpaPayload.readBounded(externalPlist.toPath(), 16) == null);
+            check(IpaPayload.readBounded(externalExe.toPath(), 6).length == 6);
+            check(IpaPayload.readBounded(new File(symExeApp, "Reader").toPath(), 1024) == null);
+
+            // Standard predefined XML entities still decode; an entity expansion bomb is refused or ignored.
+            File ampAppStaging = new File(home, "amp-xml");
+            File ampApp = app(ampAppStaging, "Reader.app");
+            write(new File(ampApp, "Info.plist"), xml("com.example.a&amp;b", "Reader"));
+            write(new File(ampApp, "Reader"), "Mach-O");
+            check(IpaPayload.check(ampAppStaging) == null);
+
+            File bombStaging = new File(home, "bomb-xml");
+            File bombApp = app(bombStaging, "Reader.app");
+            write(new File(bombApp, "Info.plist"),
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    + "<!DOCTYPE plist [\n"
+                    + "<!ENTITY a \"aaaaaaaaaa\">\n"
+                    + "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">\n"
+                    + "<!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\">\n"
+                    + "<!ENTITY d \"&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;\">\n"
+                    + "<!ENTITY e \"&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;\">\n"
+                    + "<!ENTITY f \"&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;\">\n"
+                    + "]>\n"
+                    + "<plist version=\"1.0\"><dict>"
+                    + "<key>CFBundleIdentifier</key><string>&f;</string>"
+                    + "<key>CFBundleExecutable</key><string>Reader</string>"
+                    + "</dict></plist>\n");
+            write(new File(bombApp, "Reader"), "Mach-O");
+            String bombResult = IpaPayload.check(bombStaging);
+            check(IpaPayload.BAD_INFO.equals(bombResult) || IpaPayload.NO_NAMES.equals(bombResult));
+
             System.out.println("IpaPayloadTest passed: XML and binary Info.plist, truncation, missing app and executable, symlinks");
         } finally {
             delete(home);
@@ -445,6 +536,95 @@ public final class IpaPayloadTest {
 
     private static void put32(ByteArrayOutputStream out, long v) {
         for (int i = 0; i < 4; i++) out.write((int) ((v >>> (i * 8)) & 0xff));
+    }
+
+    private static byte[] binaryUtf16(String bundle, String exe) {
+        ByteArrayOutputStream objects = new ByteArrayOutputStream();
+        java.util.List<Integer> offsets = new java.util.ArrayList<>();
+        offsets.add(objects.size());
+        objects.write(0xd2);  // 2 entries: keys (1, 2), values (3, 4)
+        objects.write(1); objects.write(2); objects.write(3); objects.write(4);
+        offsets.add(objects.size());
+        ascii(objects, "CFBundleIdentifier");
+        offsets.add(objects.size());
+        ascii(objects, "CFBundleExecutable");
+        offsets.add(objects.size());
+        utf16(objects, bundle);
+        offsets.add(objects.size());
+        utf16(objects, exe);
+        byte[] body = objects.toByteArray();
+        int table = 8 + body.length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[]{'b', 'p', 'l', 'i', 's', 't', '0', '0'}, 0, 8);
+        out.write(body, 0, body.length);
+        for (int off : offsets) out.write(off + 8);
+        for (int i = 0; i < 6; i++) out.write(0);
+        out.write(1); out.write(1);
+        put64be(out, offsets.size());
+        put64be(out, 0);
+        put64be(out, table);
+        return out.toByteArray();
+    }
+
+    private static byte[] binaryUtf16Overflow() {
+        ByteArrayOutputStream objs = new ByteArrayOutputStream();
+        java.util.List<Integer> offsets = new java.util.ArrayList<>();
+        offsets.add(objs.size());
+        objs.write(0xd1); objs.write(1); objs.write(2);
+        offsets.add(objs.size());
+        ascii(objs, "CFBundleIdentifier");
+        offsets.add(objs.size());
+        objs.write(0x6f);
+        objs.write(0x13);  // 8-byte int count
+        put64be(objs, 0x4000000000000001L);
+        objs.write(0x00); objs.write('x');
+        byte[] body = objs.toByteArray();
+        int table = 8 + body.length;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[]{'b', 'p', 'l', 'i', 's', 't', '0', '0'}, 0, 8);
+        out.write(body, 0, body.length);
+        for (int off : offsets) out.write(off + 8);
+        for (int i = 0; i < 6; i++) out.write(0);
+        out.write(1); out.write(1);
+        put64be(out, offsets.size());
+        put64be(out, 0);
+        put64be(out, table);
+        return out.toByteArray();
+    }
+
+    private static byte[] binaryDictSpill() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[]{'b', 'p', 'l', 'i', 's', 't', '0', '0'}, 0, 8);
+        // Object 0 at offset 8: dict with 2 entries (needs 4 ref bytes -> offsets 9..12),
+        // but table starts at offset 10 so refs spill into the offset table before trailer.
+        out.write(0xd2);
+        out.write(0);
+        int table = out.size();  // 10
+        out.write(8);            // offset[0] = 8
+        out.write(0);            // pad
+        out.write(0);
+        for (int i = 0; i < 6; i++) out.write(0);
+        out.write(1); out.write(1);
+        put64be(out, 1);
+        put64be(out, 0);
+        put64be(out, table);
+        return out.toByteArray();
+    }
+
+    private static void utf16(ByteArrayOutputStream out, String s) {
+        byte[] data = s.getBytes(StandardCharsets.UTF_16BE);
+        if (s.length() < 15) {
+            out.write(0x60 | s.length());
+        } else {
+            out.write(0x6f);
+            out.write(0x10);
+            out.write(s.length());
+        }
+        out.write(data, 0, data.length);
+    }
+
+    private static void put64be(ByteArrayOutputStream out, long v) {
+        for (int i = 56; i >= 0; i -= 8) out.write((int) ((v >>> i) & 0xff));
     }
 
     private static void put64(ByteArrayOutputStream out, long v) {

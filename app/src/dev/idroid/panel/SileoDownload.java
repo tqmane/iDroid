@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,11 +12,16 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -80,18 +84,21 @@ final class SileoDownload {
     /** What fwprep names: lines of name, size, SHA-256 and URL, tabs between. */
     static List<Item> parse(String listing) throws IOException {
         List<Item> items = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (String line : listing.split("\n")) {
             if (line.isEmpty()) continue;
             String[] f = line.split("\t");
             try {
-                if (f.length != 4 || f[0].isEmpty() || f[0].contains("/") || f[0].startsWith(".")
-                        || f[2].length() != 64 || !f[2].matches("[0-9a-fA-F]{64}")
+                if (f.length != 4 || f[0].isEmpty() || f[0].contains("/") || f[0].contains("\\")
+                        || f[0].startsWith(".") || f[0].indexOf('\0') >= 0 || f[0].indexOf('\r') >= 0
+                        || !seen.add(f[0])
+                        || !f[2].matches("[0-9a-fA-F]{64}")
                         || !f[3].startsWith("https://")) {
                     throw new IOException("unexpected line from fwprep: " + line);
                 }
                 long size = Long.parseLong(f[1]);
                 if (size < 0) throw new IOException("unexpected line from fwprep: " + line);
-                items.add(new Item(f[0], size, f[2], f[3]));
+                items.add(new Item(f[0], size, f[2].toLowerCase(Locale.ROOT), f[3]));
             } catch (NumberFormatException e) {
                 throw new IOException("unexpected line from fwprep: " + line);
             }
@@ -101,11 +108,20 @@ final class SileoDownload {
     }
 
     static List<Item> items(File fwprep) throws IOException {
-        Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "list").start();
+        Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "sileo", "list")).start();
         try (InputStream in = p.getInputStream()) {
             java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
+            int status;
+            try {
+                status = p.waitFor();
+            } catch (InterruptedException e) {
+                p.destroyForcibly();
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted waiting for fwprep sileo list");
+            }
+            if (status != 0) throw new IOException("fwprep sileo list failed (exit " + status + ")");
             return parse(new String(all.toByteArray(), StandardCharsets.UTF_8));
         } finally {
             p.destroy();
@@ -115,24 +131,30 @@ final class SileoDownload {
     static Fetcher https(String userAgent) {
         return url -> {
             HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", userAgent);
-            int code = c.getResponseCode();
-            // A redirect to http is not followed, so what answers is an https server.
-            if (code != 200) {
-                c.disconnect();
-                throw new IOException(new URL(url).getHost() + " answered " + code);
-            }
-            return new FilterInputStream(c.getInputStream()) {
-                @Override public void close() throws IOException {
-                    try {
-                        super.close();
-                    } finally {
-                        c.disconnect();
-                    }
+            boolean handedOff = false;
+            try {
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent", userAgent);
+                int code = c.getResponseCode();
+                // A redirect to http is not followed, so what answers is an https server.
+                if (code != 200) {
+                    throw new IOException(new URL(url).getHost() + " answered " + code);
                 }
-            };
+                InputStream stream = new FilterInputStream(c.getInputStream()) {
+                    @Override public void close() throws IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            c.disconnect();
+                        }
+                    }
+                };
+                handedOff = true;
+                return stream;
+            } finally {
+                if (!handedOff) c.disconnect();
+            }
         };
     }
 
@@ -146,12 +168,18 @@ final class SileoDownload {
         File ready = new File(dir, "ready");
         Files.deleteIfExists(ready.toPath());
         long total = 0, done = 0;
-        for (Item item : items) total += item.size;
+        for (Item item : items) {
+            try {
+                total = Math.addExact(total, item.size);
+            } catch (ArithmeticException e) {
+                throw new IOException("download size overflow", e);
+            }
+        }
         byte[] buf = new byte[65536];
         for (Item item : items) {
             File file = new File(dir, item.name);
-            if (file.isFile() && file.length() == item.size) {
-                try (InputStream in = Files.newInputStream(file.toPath())) {
+            if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && file.length() == item.size) {
+                try (InputStream in = Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     if (item.sha256.equals(sha256(in, null, item.size, buf, cancelled, null, 0, 0))) {
                         done += item.size;
                         progress.at(done, total);
@@ -160,13 +188,16 @@ final class SileoDownload {
                 }
             }
             File part = new File(dir, item.name + ".part");
-            try (InputStream in = fetcher.open(item.url); OutputStream out = new FileOutputStream(part)) {
+            Files.deleteIfExists(part.toPath());
+            try (InputStream in = fetcher.open(item.url);
+                 OutputStream out = Files.newOutputStream(part.toPath(),
+                         StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 String got = sha256(in, out, item.size, buf, cancelled, progress, done, total);
                 if (!item.sha256.equals(got)) {
                     throw new IOException(item.name + " is not the expected file (SHA-256 differs)");
                 }
-            } catch (IOException e) {
-                part.delete();
+            } catch (IOException | RuntimeException e) {
+                Files.deleteIfExists(part.toPath());
                 throw e;
             }
             Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
@@ -195,7 +226,7 @@ final class SileoDownload {
         }
         if (got != size) throw new IOException("less data than expected");
         StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) hex.append(String.format("%02x", b & 0xff));
+        for (byte b : digest.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
         return hex.toString();
     }
 
@@ -203,18 +234,29 @@ final class SileoDownload {
     static SileoBootstrap.Archive archive(File fwprep, File dir) {
         if (!ready(dir)) return null;
         return () -> {
-            Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "tar", dir.getPath())
+            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "sileo", "tar", dir.getPath()))
                     .redirectError(new File(dir, "fwprep.log")).start();
             return new FilterInputStream(p.getInputStream()) {
                 @Override public void close() throws IOException {
-                    super.close();
+                    IOException closeErr = null;
                     try {
-                        if (p.waitFor() != 0) throw new IOException("fwprep sileo tar failed (" + dir + "/fwprep.log)");
-                    } catch (InterruptedException e) {
+                        super.close();
+                    } catch (IOException e) {
+                        closeErr = e;
                         p.destroyForcibly();
-                        Thread.currentThread().interrupt();
-                        throw new InterruptedIOException();
+                    } finally {
+                        try {
+                            int status = p.waitFor();
+                            if (closeErr == null && status != 0) {
+                                closeErr = new IOException("fwprep sileo tar failed (" + dir + "/fwprep.log)");
+                            }
+                        } catch (InterruptedException e) {
+                            p.destroyForcibly();
+                            Thread.currentThread().interrupt();
+                            if (closeErr == null) closeErr = new InterruptedIOException();
+                        }
                     }
+                    if (closeErr != null) throw closeErr;
                 }
             };
         };

@@ -6,6 +6,8 @@
 // blocked receiver wakeups, and randomized parity against a reference model.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -46,6 +48,10 @@ void logf(const char* fmt, ...) {
   fputc(10, stderr);
   abort();
 }
+extern "C" int idroid_guest_write(void* dst, const void* src, size_t n) {
+  memcpy(dst, src, n);
+  return 0;
+}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   return pthread_create(t, attr, fn, arg);
 }
@@ -76,6 +82,18 @@ int32_t asid() { return 100000; }
 }  // namespace proc
 namespace trap {
 int32_t audit_auid_of(int32_t) { return -1; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 }
 namespace gpu {
 void event_port_gone(uint64_t) {}
@@ -149,11 +167,29 @@ static uint64_t recv_one(uint32_t name, uint32_t* out_id = nullptr, uint32_t* ou
 }
 
 static bool port_in_any_set(uint32_t name) {
-  int32_t st[10] = {};
-  uint32_t cnt = 10;
+  static uint8_t* arena = nullptr;
+  if (!arena) {
+    constexpr size_t kCap = 4096;
+    const uint64_t hints[] = {vm::kGuestLo, 0x200000000ull, 0x300000000ull, 0x400000000ull};
+    for (uint64_t hint : hints) {
+      void* p = mmap(reinterpret_cast<void*>(hint), kCap, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED) continue;
+      if (vm::range_in_guest(reinterpret_cast<uint64_t>(p), kCap)) {
+        arena = static_cast<uint8_t*>(p);
+        break;
+      }
+      munmap(p, kCap);
+    }
+  }
+  if (!arena) return false;
+  auto* st = reinterpret_cast<int32_t*>(arena + 16);
+  auto* cnt = reinterpret_cast<uint32_t*>(arena);
+  memset(st, 0, 10 * sizeof(int32_t));
+  *cnt = 10;
   return ipc::port_get_attributes(name, 2 /*MACH_PORT_RECEIVE_STATUS*/,
                                   reinterpret_cast<uint64_t>(st),
-                                  reinterpret_cast<uint64_t>(&cnt)) == 0 &&
+                                  reinterpret_cast<uint64_t>(cnt)) == 0 &&
          st[0] != 0;
 }
 
@@ -572,7 +608,15 @@ static void test_randomized_oracle() {
   std::deque<uint32_t> port_msgs[kPorts];
 
   for (int s = 0; s < kSets; ++s) sets[s] = ipc::port_allocate(3);
-  for (int p = 0; p < kPorts; ++p) ports[p] = ipc::port_allocate(1);
+  // Sends are not drained step by step, so give each port XNU's largest queue limit (with the
+  // default, 5, this single thread would block on a sixth message to one port).
+  auto oracle_port = [] {
+    uint32_t p = ipc::port_allocate(1);
+    const int32_t qlimit = 1024;
+    if (p && ipc::port_set_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, &qlimit, 1) != 0) return 0u;
+    return p;
+  };
+  for (int p = 0; p < kPorts; ++p) ports[p] = oracle_port();
 
   uint64_t rng = 0x9e3779b97f4a7c15ull;
   auto next_u32 = [&]() -> uint32_t {
@@ -686,7 +730,7 @@ static void test_randomized_oracle() {
       for (int s : port_sets[p]) set_members[s].erase(p);
       port_sets[p].clear();
       port_msgs[p].clear();
-      ports[p] = ipc::port_allocate(1);
+      ports[p] = oracle_port();
       if (!ports[p]) oracle_ok = false;
     } else {
       // Destroy and recreate a port set while members are queued.

@@ -55,9 +55,52 @@ final class BootStats {
     // values take. The input-device options (--keyboard, --mouse, --gamepad) take six values.
     static int optionWidth(String arg) {
         if ("--keyboard".equals(arg) || "--mouse".equals(arg) || "--gamepad".equals(arg)) return 7;
+        if ("--direct-lookup".equals(arg) || "--carplay-bluetooth".equals(arg) || "--carplay".equals(arg)
+                || "--no-carplay".equals(arg)) return 1;
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
-                || "--adaptive-phase".equals(arg) || "--no-frame-pace".equals(arg) ? 1 : 2;
+                || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
+                || "--no-frame-pace".equals(arg) ? 1 : 2;
+    }
+
+    enum CarPlayMode { OFF, BLUETOOTH, DISPLAY }
+
+    /**
+     * Takes the CarPlay options out of ikernel.args. Wireless CarPlay is on without any:
+     * --no-carplay turns it off, and --carplay-bluetooth without --carplay leaves the
+     * display out. It stays off beside a guest program. An option's value and that
+     * program's arguments are opaque.
+     */
+    static CarPlayMode takeCarPlay(java.util.List<String> args) {
+        boolean off = takeFlag(args, "--no-carplay");
+        boolean bluetooth = takeFlag(args, "--carplay-bluetooth");
+        boolean display = takeFlag(args, "--carplay");
+        if (off || guestProgram(args)) return CarPlayMode.OFF;
+        return bluetooth && !display ? CarPlayMode.BLUETOOTH : CarPlayMode.DISPLAY;
+    }
+
+    private static boolean guestProgram(java.util.List<String> args) {
+        int i = 0;
+        while (i < args.size()) {
+            String option = args.get(i);
+            if (!option.startsWith("-") || "--".equals(option)) return true;
+            i += optionWidth(option);
+        }
+        return i != args.size();
+    }
+
+    private static boolean takeFlag(java.util.List<String> args, String flag) {
+        boolean enabled = false;
+        int i = 0;
+        while (i < args.size()) {
+            String option = args.get(i);
+            if (!option.startsWith("-") || "--".equals(option)) return false;
+            if (flag.equals(option)) {
+                args.remove(i);
+                enabled = true;
+            } else i += optionWidth(option);
+        }
+        return enabled && i == args.size();
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
@@ -143,6 +186,12 @@ final class BootStats {
         return spec[0] + "x" + spec[1] + "@" + spec[2];
     }
 
+    /** Portrait state of the effective panel, or null until its geometry is known. */
+    static Boolean macPanelPortrait(String panelSpec) {
+        int[] dimensions = parsePanelSpec(panelSpec);
+        return dimensions == null ? null : dimensions[1] > dimensions[0];
+    }
+
     /** Whether macOS is running with a known panel spec different from the next boot's. */
     static boolean macDesktopRestartNeeded(String runningSpec, String effectiveSpec) {
         return runningSpec != null && !runningSpec.equals(effectiveSpec);
@@ -225,5 +274,17 @@ final class BootStats {
 
     synchronized void home(long now) {
         if (ready < 0) ready = now;
+    }
+
+    private boolean shown;
+
+    /** The panel gave up its boot screen for this boot's iOS (PanelView). */
+    synchronized void show() {
+        shown = true;
+    }
+
+    /** Whether this boot's iOS has been on the panel: if it ends now, it did not fail to start. */
+    synchronized boolean wasShown() {
+        return shown;
     }
 }

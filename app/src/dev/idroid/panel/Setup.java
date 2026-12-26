@@ -2,9 +2,12 @@
 
 package dev.idroid.panel;
 
+import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.StatFs;
@@ -28,7 +31,8 @@ import java.util.Locale;
  */
 final class Setup {
     private static final String PREFS = "setup";
-    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb",
+            BATTERY_PROMPT_DISMISSED = "battery-prompt-dismissed";
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
@@ -215,7 +219,7 @@ final class Setup {
         NONE,
         /** The limit's monitor is off (Developer options, or `settings put`). */
         OFF,
-        /** The user lifted the limit with ADB (device_config, which an app cannot read). */
+        /** Android 12: the user lifted the limit with ADB (device_config, which an app cannot read). */
         ADB,
         ON
     }
@@ -226,7 +230,7 @@ final class Setup {
      * FeatureFlagUtils reads it: the global setting, else the property Developer options'
      * switch ("Disable child process restrictions", Android 14) writes, else on. The limit
      * itself (device_config activity_manager max_phantom_processes, what scripts/demo.sh
-     * raises) cannot be read by an app: the user tells.
+     * raises) cannot be read by an app: on Android 12 the user tells (PhantomGuide.computerOnly).
      */
     static Phantom phantom(Context c) {
         if (Build.VERSION.SDK_INT < 31) return Phantom.NONE;
@@ -239,7 +243,8 @@ final class Setup {
         }
         if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
         if (!flagOn(v)) return Phantom.OFF;
-        return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
+        return PhantomGuide.computerOnly(Build.VERSION.SDK_INT) && prefs(c).getBoolean(PHANTOM_ADB, false)
+                ? Phantom.ADB : Phantom.ON;
     }
 
     /**
@@ -255,6 +260,26 @@ final class Setup {
         prefs(c).edit().putBoolean(PHANTOM_ADB, true).apply();
     }
 
+    /** Clears the unverified ADB confirmation after a suspected phantom-process kill. */
+    static void clearPhantomAdb(Context c) {
+        if (prefs(c).getBoolean(PHANTOM_ADB, false))
+            prefs(c).edit().remove(PHANTOM_ADB).apply();
+    }
+
+    /** Short English summary of the child-process limit state for device.txt and exit logs. */
+    static String phantomSummary(Context c) {
+        return phantomSummary(phantom(c));
+    }
+
+    static String phantomSummary(Phantom p) {
+        switch (p) {
+            case NONE: return "not needed";
+            case OFF: return "lifted (monitor off)";
+            case ADB: return "ADB confirmed (monitor on)";
+            default: return "monitor on";
+        }
+    }
+
     /** What the user runs on a computer to lift the limit (scripts/demo.sh does the same). */
     static final String PHANTOM_ADB_COMMANDS =
             "adb shell device_config set_sync_disabled_for_tests persistent\n"
@@ -268,6 +293,39 @@ final class Setup {
 
     static boolean batteryUnrestricted(Context c) {
         return c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
+    }
+
+    /** Opens Android's battery-optimization exemption dialog, falling back to its settings list. */
+    static void requestBatteryUnrestricted(Activity a) {
+        try {
+            a.startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + a.getPackageName())));
+            return;
+        } catch (RuntimeException ignored) { }
+        try {
+            a.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            return;
+        } catch (RuntimeException ignored) { }
+        try {
+            a.startActivity(new Intent(Settings.ACTION_SETTINGS));
+        } catch (RuntimeException ignored) { }
+    }
+
+    static boolean shouldPromptBatteryOnLaunch(Context c) {
+        SharedPreferences p = prefs(c);
+        boolean unrestricted = batteryUnrestricted(c);
+        boolean dismissed = p.getBoolean(BATTERY_PROMPT_DISMISSED, false);
+        boolean setupByScript = new File(Kernel.home(c), "setup-by-script").exists();
+        BatteryPrompt.LaunchDecision decision = BatteryPrompt.onLaunch(
+                unrestricted, dismissed, setupByScript, WatchActivity.companion);
+        if (decision.clearDismissed) {
+            p.edit().remove(BATTERY_PROMPT_DISMISSED).apply();
+        }
+        return decision.showPrompt;
+    }
+
+    static void dismissBatteryPrompt(Context c) {
+        prefs(c).edit().putBoolean(BATTERY_PROMPT_DISMISSED, true).apply();
     }
 
     private static String property(String name) {

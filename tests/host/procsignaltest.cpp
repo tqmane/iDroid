@@ -12,9 +12,18 @@
 
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
+bool guest_signal_deliver_uncaught(int) { return false; }
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
+namespace trap {
+static constexpr uint64_t kBadGuestAddr = 0x1000;
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!src || src == kBadGuestAddr) return false;
+  memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src)), n);
+  return true;
+}
+}  // namespace trap
 }
 
 namespace p = idroid::proc;
@@ -103,6 +112,146 @@ int main() {
     return 1;
   }
   puts("ok reserved and published child signals");
+
+  // proc_info(PROC_INFO_CALL_DIRTYCONTROL): who may say what of whom. The state itself is
+  // locktest's.
+  {
+    using D = p::DirtyState;
+    namespace d = idroid::darwin;
+    const uint32_t kDaemon = D::kTracked | D::kIdleExit | D::kDefer;
+    bool ok = true;
+    auto expect = [&](const char* what, idroid::trap::Sys got, int err, uint64_t value = 0) {
+      if (got.err == err && got.v0 == value) return;
+      fprintf(stderr, "dirty_control %s: error %d value %llu, expected %d and %llu\n", what, got.err,
+              static_cast<unsigned long long>(got.v0), err, static_cast<unsigned long long>(value));
+      ok = false;
+    };
+    const auto cred_before = p::self().cred;
+    const auto child_before = child.cred;
+    p::self().cred = {};
+    p::self().cred.euid = p::self().cred.ruid = p::self().cred.svuid = 501;
+    child.cred = {};  // root's: this process may not signal it
+    child.ppid = 1;
+    auto& other = table.procs[3];
+    other.used = true;
+    other.pid = 3;
+    other.ppid = 2;
+    other.cred = p::self().cred;
+    expect("no such process", p::dirty_control(99999, D::kGet, 0), d::ESRCH_);
+    expect("track a child", p::dirty_control(2, D::kTrack, kDaemon), 0);
+    expect("track another's child", p::dirty_control(3, D::kTrack, kDaemon), d::EPERM_);
+    expect("set root's", p::dirty_control(2, D::kSet, 1), d::EPERM_);
+    expect("clear root's", p::dirty_control(2, D::kClear, D::kDefer), d::EPERM_);
+    expect("get root's", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("set an untracked one", p::dirty_control(3, D::kSet, 1), d::EINVAL_);
+    expect("track itself", p::dirty_control(1, D::kTrack, D::kTracked), 0);
+    expect("set itself", p::dirty_control(1, D::kSet, 1), 0);
+    expect("get itself", p::dirty_control(1, D::kGet, 0), 0, D::kTracked | D::kIsDirty);
+    child.cred = p::self().cred;
+    expect("set its own user's", p::dirty_control(2, D::kSet, 1), 0);
+    expect("get, set by another", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("unknown flavor", p::dirty_control(2, 9, 0), 0);
+    ok &= child.dirty.by_other && !child.dirty.by_self && p::self().dirty.by_self;
+    child.exited = true;
+    expect("get after its exit", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("set after its exit", p::dirty_control(2, D::kSet, 0), d::ESRCH_);
+    child.exited = false;
+    p::self().cred.euid = 0;
+    expect("root tracks any", p::dirty_control(3, D::kTrack, kDaemon), 0);
+    child.cred = child_before;
+    p::self().cred = cred_before;
+    other.used = false;
+    if (!ok || table.lock.s_.load()) {
+      fprintf(stderr, "dirty_control wrong or lock held\n");
+      return 1;
+    }
+    puts("ok dirty tracking permissions and errors");
+  }
+
+  // Jetsam picks its victims in one look at the table and kills them after it. A daemon that
+  // takes a request in between is left alone.
+  {
+    using D = p::DirtyState;
+    constexpr int64_t kNow = 100000000000LL;  // long after the daemon below went clean
+    const p::ShedLevels levels = p::shed_levels(7594836);  // 8 GB: severe 9%, critical 4%
+    const auto dirty_before = child.dirty;
+    const pid_t host = child.host_pid;
+    snprintf(child.path, sizeof child.path, "/usr/libexec/adid");
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 0);
+    calls = 0;
+    bool ok = p::shed_tier(child.path, 5, levels, child.dirty.busy(kNow)) == 1;  // picked as idle
+    child.dirty.set(true, true, kNow);
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && !p::shed_picked(2, host, 1, 3, levels, kNow);
+    ok &= calls == 0 && child.killed_by == 0;
+    ok &= p::shed_picked(2, host, 2, 3, levels, kNow) && calls == 1 && target == host && signo == SIGKILL;
+    child.dirty.set(true, false, 0);
+    child.killed_by = 0;
+    ok &= !p::shed_picked(2, host + 1, 1, 5, levels, kNow) && !p::shed_picked(99999, host, 1, 5, levels, kNow);
+    child.exited = true;
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 1;
+    child.exited = false;
+    ok &= p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 2 && child.killed_by == p::kKilledByJetsam;
+    // Above-severe early swap daemon shedding must spare untracked and still-launching daemons
+    // while shedding established clean-idle non-core daemons.
+    child.killed_by = 0;
+    child.dirty = {};  // untracked (freshly spawned / exec'd)
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.track(D::kTracked | D::kIdleExit | D::kLaunching, 1000);
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clear(D::kLaunching);
+    child.dirty.clean_at_ns = kNow - 1000;  // clean, but inside aging window
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clean_at_ns = 1000;  // past aging window
+    ok &= p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3 &&
+          child.killed_by == p::kKilledByJetsam;
+    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, and min_idle_ns.
+    child.killed_by = 0;
+    child.dirty = {};
+    child.dirty.track(D::kTracked, 1000);  // no kIdleExit
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 1000);
+    child.dirty.set(true, true, 1000);  // dirty
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty.set(true, false, 1000);  // clean since 1000 ns (long past 60 s)
+    ok &= p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 4 &&
+          child.killed_by == p::kKilledByJetsam;
+    child.dirty = dirty_before;
+    child.killed_by = 0;
+    child.path[0] = 0;
+    calls = 0;
+    if (!ok || table.lock.s_.load()) {
+      fprintf(stderr, "jetsam killed a daemon at work, missed an idle one or left the lock held\n");
+      return 1;
+    }
+    puts("ok jetsam leaves a daemon that went to work after it was picked");
+  }
+
+  // pid_suspend holds a running process once (XNU refuses a second), and pid_resume ends the
+  // hold; a child held by POSIX_SPAWN_START_SUSPENDED is still let go by pid_resume.
+  {
+    using idroid::darwin::EPERM_;
+    using idroid::darwin::ESRCH_;
+    const uint32_t seq0 = child.hold.seq.load();
+    const int first = p::pid_suspend_resume(child.pid, true).err;
+    const int held = child.hold.held;
+    const int second = p::pid_suspend_resume(child.pid, true).err;
+    const int resumed = p::pid_suspend_resume(child.pid, false).err;
+    const bool let_go = !child.hold.held && child.hold.seq.load() != seq0;
+    child.suspend_count = 1;
+    const uint32_t start0 = child.suspend_seq.load();
+    const int started = p::pid_suspend_resume(child.pid, false).err;
+    if (first || held != 1 || second != EPERM_ || resumed || !let_go || started ||
+        child.suspend_count || child.suspend_seq.load() == start0 ||
+        p::pid_suspend_resume(0, true).err != EPERM_ ||
+        p::pid_suspend_resume(99999, true).err != ESRCH_ || table.lock.s_.load()) {
+      fprintf(stderr, "pid_suspend: first=%d held=%d second=%d resumed=%d let_go=%d started=%d\n", first,
+              held, second, resumed, let_go, started);
+      return 1;
+    }
+  }
+  puts("ok pid_suspend holds once and pid_resume lets go");
 
   // A kevent watcher reads its EVFILT_PROC targets in one batch (one lock hold per process
   // event, not one a knote): the batch must agree with event_state for each pid, including
@@ -236,6 +385,304 @@ int main() {
     return 1;
   }
   puts("ok group kill wakes the parent's observer");
+
+  // Signal permission: a uid-501 process (pid 50) and a root-owned one (pid 60).
+  static p::Table perm{};
+  p::g = &perm;
+  auto& sender = perm.procs[0];
+  sender.used = true;
+  sender.pid = sender.pgid = sender.sid = 50;
+  sender.host_pid = 1000050;
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  auto& other = perm.procs[1];
+  other.used = true;
+  other.pid = other.pgid = other.sid = 60;
+  other.host_pid = 1000060;
+  other.suspend_count = 1;
+  other.sig_watched = true;
+  int bad = 0;
+  auto expect = [&](const char* what, int pid, int sig, int posix, int err, int host_calls) {
+    calls = 0;
+    idroid::trap::Ctx c{};
+    uint64_t args[] = {static_cast<uint64_t>(static_cast<int64_t>(pid)), static_cast<uint64_t>(sig),
+                       static_cast<uint64_t>(posix)};
+    const int got = p::kill(c, args).err;
+    if (got != err || calls != host_calls) {
+      fprintf(stderr, "permission: %s: err %d (want %d), %d host calls (want %d)\n", what, got, err,
+              calls, host_calls);
+      bad = 1;
+    }
+  };
+  auto require = [&](const char* what, bool ok) {
+    if (!ok) {
+      fprintf(stderr, "permission: %s\n", what);
+      bad = 1;
+    }
+  };
+  const int eperm = idroid::darwin::EPERM_, esrch = idroid::darwin::ESRCH_;
+
+  expect("probe of a root process", 60, 0, 1, eperm, 0);
+  expect("SIGKILL of a root process", 60, 9, 1, eperm, 0);
+  expect("SIGCONT from another session", 60, kContinue, 1, eperm, 0);
+  require("a refused signal was posted or resumed the target",
+          !other.sig_posted[9] && !other.sig_posted[kContinue] && other.suspend_count == 1 &&
+              !other.suspend_seq.load() && !other.killed);
+  expect("group of refused members, POSIX", -60, 9, 1, eperm, 0);
+  expect("group of refused members", -60, 9, 0, esrch, 0);
+  expect("group SIGCONT from another session", -60, kContinue, 1, eperm, 0);
+  require("a refused group signal touched a member",
+          !other.sig_posted[9] && other.suspend_count == 1 && !other.killed);
+
+  other.sid = sender.sid;
+  expect("SIGTERM within a session", 60, 15, 1, eperm, 0);
+  expect("SIGCONT within a session", 60, kContinue, 1, 0, 1);
+  require("SIGCONT did not resume", !other.suspend_count);
+  other.sid = 60;
+
+  other.cred = {0, 501, 0, 0, 0, 0};
+  expect("only the target's effective uid matches", 60, 9, 1, eperm, 0);
+  other.cred = {0, 0, 501, 0, 0, 0};
+  expect("saved uid matches", 60, 0, 1, 0, 0);
+  other.cred = {501, 0, 0, 0, 0, 0};
+  expect("real uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {501, 502, 502, 501, 501, 501};
+  expect("sender's real uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {502, 501, 502, 501, 501, 501};
+  expect("sender's effective uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  other.cred = {0, 0, 0, 0, 0, 0};
+
+  other.exited = true;
+  expect("unreaped exited process", 60, 0, 1, 0, 0);
+  // No signal of any number reaches it, from a sender refused while it ran or from root.
+  const uint32_t term_posts = other.sig_posted[15], kill_posts = other.sig_posted[9];
+  const uint32_t cont_posts = other.sig_posted[kContinue];
+  other.suspend_count = 1;
+  expect("SIGTERM to an exited process", 60, 15, 1, 0, 0);
+  expect("SIGKILL to an exited process", 60, 9, 1, 0, 0);
+  expect("SIGCONT to an exited process", 60, kContinue, 1, 0, 0);
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  expect("root SIGKILL to an exited process", 60, 9, 1, 0, 0);
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  require("an exited process was posted to, resumed or marked",
+          other.sig_posted[15] == term_posts && other.sig_posted[9] == kill_posts &&
+              other.sig_posted[kContinue] == cont_posts && other.suspend_count == 1 && !other.killed);
+  other.suspend_count = 0;
+  other.exited = false;
+
+  // A group with a member the sender may signal: only that one is signalled.
+  auto& peer = perm.procs[2];
+  peer.used = true;
+  peer.pid = 61;
+  peer.pgid = 60;
+  peer.sid = 61;
+  peer.host_pid = 1000061;
+  peer.cred = sender.cred;
+  other.sig_posted[9] = 0;
+  expect("mixed group", -60, 9, 0, 0, 1);
+  require("mixed group signalled the wrong member",
+          target == peer.host_pid && peer.killed && !other.killed && !other.sig_posted[9]);
+  peer.killed = false;
+  expect("mixed group, POSIX", -60, 9, 1, 0, 1);
+  // The sender alone is allowed, and has no handler: still success.
+  sender.pgid = 60;
+  peer.used = false;
+  expect("own group with only itself allowed", 0, 15, 1, 0, 0);
+  sender.pgid = 50;
+
+  // Pid 1 is signalled by itself only, and a group signal leaves it out.
+  auto& init = perm.procs[3];
+  init.used = true;
+  init.pid = init.pgid = init.sid = 1;
+  init.host_pid = 1000001;
+  init.cred = sender.cred;
+  expect("pid 1 from its own uid", 1, 0, 1, eperm, 0);
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  expect("pid 1 from root", 1, 0, 1, eperm, 0);
+  expect("pid 1 from root, SIGKILL", 1, 9, 1, eperm, 0);
+  init.sid = sender.sid;
+  expect("pid 1 SIGCONT within a session", 1, kContinue, 1, eperm, 0);
+  init.pgid = 60;
+  expect("root's group signal with pid 1 in the group", -60, 15, 1, 0, 1);
+  require("group signal reached pid 1", target == other.host_pid);
+  other.used = false;
+  expect("group of pid 1 alone, POSIX", -60, 9, 1, eperm, 0);
+  init.pgid = 1;
+
+  // A group exists while an exited member is unreaped; a reservation is not yet a member.
+  other.used = other.exited = true;
+  expect("group of zombies, POSIX", -60, 9, 1, eperm, 0);
+  expect("group of zombies", -60, 9, 0, esrch, 0);
+  other.used = other.exited = false;  // reaped
+  expect("group whose members were reaped", -60, 9, 1, esrch, 0);
+  other.used = true;
+  other.host_pid = 0;
+  expect("group of one reservation", -60, 9, 1, esrch, 0);
+  other.host_pid = 1000060;
+  expect("missing group", -4000, 0, 1, esrch, 0);
+
+  // An identity the thread assumed counts for one process, not for a group.
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  p::t_assumed_by = sender.pid;
+  p::t_cred = {0, 0, 0, 0, 0, 0};
+  expect("thread assumed root, one process", 60, 9, 1, 0, 1);
+  expect("thread assumed root, group", -60, 9, 1, eperm, 0);
+  require("may_signal and the thread's identity", p::may_signal(60, 9));
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  p::t_cred = {501, 501, 501, 501, 501, 501};
+  expect("thread assumed uid 501, one process", 60, 9, 1, eperm, 0);
+  expect("thread assumed uid 501, group", -60, 9, 1, 0, 1);
+  require("may_signal and the thread's identity", !p::may_signal(60, 9));
+  p::t_assumed_by = 0;
+  p::g_self = 3;
+  expect("pid 1 signals itself", 1, 0, 1, 0, 0);
+  p::g_self = 0;
+  if (bad || perm.lock.s_.load()) return 1;
+  puts("ok signal permission");
+
+  // proc_info(PROC_INFO_CALL_{SIGNAL,TERMINATE}_AUDITTOKEN / DELEGATE_{SIGNAL,TERMINATE}):
+  // delegate calls carry {instigator, target} (64 bytes), so signaling or terminating must hit
+  // target (second token) and never instigator (first token).
+  {
+    static p::Table del_table{};
+    p::g = &del_table;
+    p::g_self = 0;
+    auto& launchd = del_table.procs[0];
+    launchd.used = true;
+    launchd.pid = launchd.pgid = launchd.sid = 1;
+    launchd.host_pid = 1000001;
+    launchd.cred = {0, 0, 0, 0, 0, 0};
+
+    auto& lw = del_table.procs[1];
+    lw.used = true;
+    lw.pid = lw.pgid = lw.sid = 94;
+    lw.host_pid = 1000094;
+    lw.cred = {0, 0, 0, 0, 0, 0};
+    lw.sig_watched = true;
+
+    auto& finder = del_table.procs[2];
+    finder.used = true;
+    finder.pid = finder.pgid = finder.sid = 286;
+    finder.host_pid = 1000286;
+    finder.cred = {501, 501, 501, 501, 501, 501};
+    finder.sig_watched = true;
+
+    auto make_tok = [](uint32_t (&out)[8], int32_t pid, int32_t ver = 1) {
+      memset(out, 0, sizeof out);
+      out[5] = static_cast<uint32_t>(pid);
+      out[7] = static_cast<uint32_t>(ver);
+    };
+
+    namespace d = idroid::darwin;
+    auto expect_call = [&](const char* what, int call, int32_t caller, int flavor, uint64_t buf,
+                           uint64_t cap, int want_err, uint64_t want_v0, int want_calls,
+                           pid_t want_target = 0, int want_sig = 0) {
+      calls = 0;
+      target = 0;
+      signo = 0;
+      const auto r = idroid::trap::proc_info_signal_audittoken(call, caller, flavor, buf, cap);
+      if (r.err != want_err || r.v0 != want_v0 || calls != want_calls ||
+          (want_calls && (target != want_target || signo != want_sig))) {
+        fprintf(stderr,
+                "delegate %s: err=%d(want %d) v0=%llu(want %llu) calls=%d(want %d) target=%d(want %d) sig=%d(want %d)\n",
+                what, r.err, want_err, static_cast<unsigned long long>(r.v0),
+                static_cast<unsigned long long>(want_v0), calls, want_calls, target, want_target,
+                signo, want_sig);
+        bad = 1;
+      }
+    };
+
+    uint32_t pair[2][8];
+    make_tok(pair[0], lw.pid);
+    make_tok(pair[1], finder.pid);
+    const uint64_t pair_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pair));
+
+    // Delegated terminate: must SIGKILL Finder (second token), never loginwindow (first token).
+    expect_call("terminate_delegate hits target", 20, launchd.pid, 0, pair_addr, sizeof pair, 0,
+                SIGKILL, 1, finder.host_pid, SIGKILL);
+    require("terminate_delegate touched instigator", !lw.killed && finder.killed);
+    finder.killed = false;
+
+    // Delegated signal: must SIGTERM Finder, never loginwindow.
+    expect_call("signal_delegate hits target", 19, launchd.pid, 15, pair_addr, sizeof pair, 0, 0,
+                1, finder.host_pid, SIGTERM);
+    require("signal_delegate posted to instigator",
+            lw.sig_posted[15] == 0 && finder.sig_posted[15] == 1);
+
+    // Non-delegate 32-byte audit_token forms hit their sole token.
+    uint32_t single[8];
+    make_tok(single, finder.pid);
+    const uint64_t single_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(single));
+    expect_call("signal_audittoken", 17, launchd.pid, 15, single_addr, sizeof single, 0, 0, 1,
+                finder.host_pid, SIGTERM);
+    expect_call("terminate_audittoken", 18, launchd.pid, 0, single_addr, sizeof single, 0, SIGKILL,
+                1, finder.host_pid, SIGKILL);
+    finder.killed = false;
+
+    // Buffer validation and fault handling.
+    expect_call("null buf", 20, launchd.pid, 0, 0, sizeof pair, d::EINVAL_, 0, 0);
+    expect_call("delegate wrong size", 20, launchd.pid, 0, pair_addr, sizeof single, d::EINVAL_, 0,
+                0);
+    expect_call("audittoken wrong size", 18, launchd.pid, 0, single_addr, sizeof pair, d::EINVAL_,
+                0, 0);
+    expect_call("copy_in fault", 20, launchd.pid, 0, idroid::trap::kBadGuestAddr, sizeof pair,
+                d::EFAULT_, 0, 0);
+
+    // Invalid signal numbers (including 0) are EINVAL before lookup.
+    expect_call("signal 0 audittoken", 17, launchd.pid, 0, single_addr, sizeof single, d::EINVAL_,
+                0, 0);
+    expect_call("signal 0 delegate", 19, launchd.pid, 0, pair_addr, sizeof pair, d::EINVAL_, 0, 0);
+    expect_call("signal 32 delegate", 19, launchd.pid, 32, pair_addr, sizeof pair, d::EINVAL_, 0,
+                0);
+    expect_call("signal -1 audittoken", 17, launchd.pid, -1, single_addr, sizeof single,
+                d::EINVAL_, 0, 0);
+
+    // Missing, exited, or wrong-pidversion instigator/target -> ESRCH.
+    make_tok(pair[0], 9999);
+    expect_call("missing instigator", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    make_tok(pair[0], lw.pid, 2);
+    expect_call("bad instigator pidversion", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_,
+                0, 0);
+    make_tok(pair[0], lw.pid, 1);
+    lw.exited = true;
+    expect_call("exited instigator", 19, launchd.pid, 15, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    lw.exited = false;
+
+    make_tok(pair[1], 9999);
+    expect_call("missing target", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    make_tok(pair[1], finder.pid, 2);
+    expect_call("bad target pidversion", 19, launchd.pid, 15, pair_addr, sizeof pair, d::ESRCH_, 0,
+                0);
+    make_tok(pair[1], finder.pid, 1);
+    finder.exited = true;
+    expect_call("exited target", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    finder.exited = false;
+
+    // Self-termination is EPERM even for root.
+    make_tok(pair[1], launchd.pid);
+    expect_call("terminate_delegate self", 20, launchd.pid, 0, pair_addr, sizeof pair, d::EPERM_,
+                0, 0);
+    make_tok(single, launchd.pid);
+    expect_call("terminate_audittoken self", 18, launchd.pid, 0, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+
+    // Unprivileged caller cannot signal or terminate a root target.
+    p::g_self = 2;  // Finder (uid 501)
+    make_tok(pair[0], finder.pid);
+    make_tok(pair[1], lw.pid);
+    expect_call("unprivileged signal_delegate", 19, finder.pid, 15, pair_addr, sizeof pair,
+                d::EPERM_, 0, 0);
+    expect_call("unprivileged terminate_delegate", 20, finder.pid, 0, pair_addr, sizeof pair,
+                d::EPERM_, 0, 0);
+    make_tok(single, lw.pid);
+    expect_call("unprivileged signal_audittoken", 17, finder.pid, 15, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+    expect_call("unprivileged terminate_audittoken", 18, finder.pid, 0, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+
+    if (bad || del_table.lock.s_.load()) return 1;
+    puts("ok proc_info audit_token and delegate signal/terminate");
+  }
 
   // A deferred wake survives another thread beginning the poster's exit. The poster bumps a
   // sleeping watcher's word under the lock (as post_signal does) while a sibling thread

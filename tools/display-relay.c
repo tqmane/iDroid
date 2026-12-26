@@ -9,6 +9,7 @@
 // (the app's package carries it as lib/arm64-v8a/libidroidrelay.so, a file any user may run).
 // It connects to the app's socket and ends when either side does.
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -73,6 +74,7 @@ static int carry(int from, int to) {
   }
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    if (c->cmsg_len < CMSG_LEN(0)) continue;
     int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
     for (int i = 0; i < count; ++i) {
       int fd;
@@ -88,16 +90,32 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: %s FD\n", argv[0]);
     return 2;
   }
-  int host = atoi(argv[1]);
+  char* end = NULL;
+  errno = 0;
+  long parsed_fd = strtol(argv[1], &end, 10);
+  if (errno != 0 || end == argv[1] || *end != '\0' || parsed_fd < 0 || parsed_fd > INT_MAX) {
+    fprintf(stderr, "display relay: invalid fd: %s\n", argv[1]);
+    return 2;
+  }
+  int host = (int)parsed_fd;
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  const char* name = getenv(IDROID_COMPANION_DISPLAY_ENV) ? IDROID_COMPANION_DISPLAY_NAME : IDROID_DISPLAY_LINK_NAME;
+  const size_t n = strlen(name);
+  memcpy(sa.sun_path + 1, name, n);
   const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
   for (;;) {  // until the app is there, for as long as the host is
     int app = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (app < 0) return 1;
     if (connect(app, (struct sockaddr*)&sa, length) == 0) {
+      if (getenv(IDROID_COMPANION_DISPLAY_ENV)) {
+        struct ucred peer;
+        socklen_t len = sizeof peer;
+        if (getsockopt(app, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || len != sizeof peer || peer.uid != getuid()) {
+          close(app);
+          return 1;
+        }
+      }
       struct pollfd p[2] = {{host, POLLIN, 0}, {app, POLLIN, 0}};
       int up = 1;
       while (up) {
@@ -107,7 +125,10 @@ int main(int argc, char** argv) {
         }
         if (p[1].revents) up = carry(app, host) && !(p[1].revents & (POLLHUP | POLLERR) && !(p[1].revents & POLLIN));
         if (up && p[0].revents) {
-          if (!carry(host, app)) return 0;  // the host is gone, or the app as it was sent to
+          if (!carry(host, app)) {
+            close(app);
+            return 0;  // the host is gone, or the app as it was sent to
+          }
         }
       }
       close(app);

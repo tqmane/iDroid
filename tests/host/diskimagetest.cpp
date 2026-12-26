@@ -47,6 +47,8 @@
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/diskimage.h"
+#include "../../kernel/iokit.h"
+#include "../../kernel/kevent.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/sandbox.h"
@@ -84,6 +86,28 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return true;
 }
 }  // namespace idroid::trap
+
+// The registry's APFS volumes here.
+namespace idroid::iokit {
+bool apfs_volume(const char* bsd, std::string* name, std::string* uuid) {
+  if (strcmp(bsd, "disk0s1s1") != 0) return false;
+  if (name) *name = "Macintosh HD";
+  if (uuid) *uuid = "DAC00000-0000-4000-8000-000000000001";
+  return true;
+}
+static std::string g_test_disk_img;
+bool disk_image_for_bsd(const char* bsd, std::string* image_guest, int* slot_out) {
+  if (!bsd || strcmp(bsd, "disk16s1s1") != 0 || g_test_disk_img.empty()) return false;
+  if (image_guest) *image_guest = g_test_disk_img;
+  if (slot_out) *slot_out = 0;
+  return true;
+}
+static std::string g_test_disk_vol_name;
+void set_disk_image_volume_name(int, const char* name) {
+  if (name) g_test_disk_vol_name = name;
+}
+void boot_disk_images() {}
+}  // namespace idroid::iokit
 
 using namespace idroid;
 
@@ -427,7 +451,8 @@ static std::string fake_fwprep(const std::string& top) {
   std::string p = top + "/fwprep";
   FILE* f = fopen(p.c_str(), "w");
   if (!f) fatal("%s: %s", p.c_str(), strerror(errno));
-  fprintf(f, "#!%s\n%s -p \"$3/App.app\" || exit 1\necho data > \"$3/App.app/file\"\n"
+  fprintf(f, "#!%s\nshift\n[ \"$1\" = \"-no-quarantine\" ] && shift\n"
+             "%s -p \"$2/App.app\" || exit 1\necho data > \"$2/App.app/file\"\n"
              "echo 'capacity 1048576 0'\necho 'volume Fake'\n", sh, mk);
   fclose(f);
   chmod(p.c_str(), 0755);
@@ -499,11 +524,11 @@ static void test_stale_pending(const std::string& top) {
   std::string place = top + "/root/Volumes/Orphan";
   check(reaped_ok(reserve_and_exit("/Volumes/Orphan", 78)), "a killed attach reserved a slot");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "its place is writable once its process is gone");
-  check(free_slots() == 8, "and its slot is free again");
+  check(free_slots() == 16, "and its slot is free again");
 
   // Nothing looks at it before an add_volume: that frees it by itself.
   check(reaped_ok(reserve_and_exit("/Volumes/Orphan", 78)), "another killed attach reserved a slot");
-  check(free_slots() == 8, "add_volume frees a dead process's reservation");
+  check(free_slots() == 16, "add_volume frees a dead process's reservation");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "and its place is writable");
 
   // Exited, not reaped yet: a zombie holds nothing.
@@ -511,7 +536,7 @@ static void test_stale_pending(const std::string& top) {
   for (int i = 0; i < 500 && proc_state(zombie) != 'Z'; ++i) usleep(10 * 1000);
   check(proc_state(zombie) == 'Z', "the reserving child is a zombie");
   check(!darwin::is_read_only_host_path((place + "/new").c_str()), "a zombie's reservation protects nothing");
-  check(reaped_ok(zombie) && free_slots() == 8, "and its slot is free");
+  check(reaped_ok(zombie) && free_slots() == 16, "and its slot is free");
 
   check(trap::add_volume("/Volumes/Mine", "idroid-dmg:M", "M", 0x1, "/Users/u/M.dmg", 7, 79, 1 << 20, 0, true) >= 0 &&
             darwin::is_read_only_host_path((top + "/root/Volumes/Mine/x").c_str()),
@@ -539,7 +564,7 @@ static void test_reattach_same_place(const std::string& top) {
   fsid = trap::add_volume("/Volumes/Same", "idroid-dmg:S", "S", 0x1, "/Users/u/S.dmg", 7, 81, 1 << 20, 0, true);
   check(fsid >= 0 && darwin::is_read_only_host_path((place + "/x").c_str()), "a new attach reserves it");
   check(trap::cancel_volume(fsid) && !trap::cancel_volume(fsid), "its rollback cancels its own reservation, once");
-  check(!darwin::is_read_only_host_path((place + "/x").c_str()) && !trap::volumes_attached() && free_slots() == 8,
+  check(!darwin::is_read_only_host_path((place + "/x").c_str()) && !trap::volumes_attached() && free_slots() == 16,
         "and nothing is left reserved");
 }
 
@@ -594,7 +619,7 @@ static void test_killed_after_placing(const std::string& top) {
   mkdir(place.c_str(), 0755);
   lsetxattr(place.c_str(), "user.idroid.volume", "ffffffffffffffffffffffffffffffff", 32, 0);
   check(!darwin::is_read_only_host_path((place + "/new").c_str()) && !trap::is_volume("/Volumes/Placed") &&
-            free_slots() == 8,
+            free_slots() == 16,
         "a reservation killed before placing is freed, whatever folder is there");
   rmdir(place.c_str());
 }
@@ -638,7 +663,7 @@ static void test_settle_by_mount_list_and_unreadable_mark(const std::string& top
   check(ro && unseen, "its mark unreadable, it stays reserved: read-only, not yet mounted");
   check(trap::is_volume("/Volumes/Late") && darwin::is_read_only_host_path((place + "/new").c_str()),
         "once the mark can be read, it is mounted");
-  check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 8, "and it ejects");
+  check(diskimage::detach("/Volumes/Late", true) == 0 && !exists(place) && free_slots() == 16, "and it ejects");
 }
 
 // A guest call that passed its read-only check and is about to make a file in an empty mount
@@ -1005,6 +1030,37 @@ static void test_attach_mount_point(const std::string& top) {
   diskimage::g_fwprep = nullptr;
 }
 
+// diskarbitrationd's probes of the internal disk: the volume's name (FSUR_RECOGNIZED), its UUID
+// (FSUR_IO_SUCCESS), clean; anything else runs the real tool.
+static void test_apfs_probes() {
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const char* util = "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util";
+  auto reply = [](const char* exe, const char* const* args, const char* out, const char* code) {
+    diskimage::ExecRequest request;
+    if (!diskimage::plan_exec(exe, args, request)) return false;
+    char** r = diskimage::run_exec(request);
+    bool ok = !strcmp(r[4], out) && !strcmp(r[6], code);
+    for (int i = 0; r[i]; ++i) free(r[i]);
+    free(r);
+    return ok;
+  };
+  const char* p[] = {"apfs.util", "-p", "disk0s1s1", "removable", "readonly", nullptr};
+  const char* k[] = {"apfs.util", "-k", "disk0s1s1", nullptr};
+  const char* q[] = {"fsck_apfs", "-q", "/dev/rdisk0s1s1", nullptr};
+  check(reply(util, p, "Macintosh HD", "255"), "apfs.util -p gives the volume's name, FSUR_RECOGNIZED");
+  check(reply(util, k, "DAC00000-0000-4000-8000-000000000001", "253"), "apfs.util -k gives its UUID");
+  check(reply("/sbin/fsck_apfs", q, "", "0"), "fsck_apfs -q finds it clean");
+  diskimage::ExecRequest request;
+  const char* other[] = {"apfs.util", "-p", "disk4s1", "removable", "readonly", nullptr};
+  const char* repair[] = {"fsck_apfs", "-y", "/dev/rdisk0s1s1", nullptr};
+  check(!diskimage::plan_exec(util, other, request) && !diskimage::plan_exec("/sbin/fsck_apfs", repair, request),
+        "other disks and other fsck runs are left to the real tools");
+  darwin::g_macos_ssv = false;
+  check(!diskimage::plan_exec(util, p, request), "and iOS has none of it");
+  darwin::g_macos_ssv = was_mac;
+}
+
 static void test_eject_and_boot(const std::string& top) {
   std::string root = top + "/root", volumes = root + "/Volumes";
   mkdir(root.c_str(), 0755);
@@ -1125,10 +1181,341 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+static void test_volumes_mount_and_ownership(const std::string& top) {
+  const std::string root = top + "/root";
+  const std::string volumes = root + "/Volumes";
+  const std::string vol = volumes + "/OwnerVol";
+  const bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  path::set_root(root.c_str());
+  trap::init_ino_cache();
+  if (mkdir(volumes.c_str(), 0755) && errno != EEXIST)
+    fatal("mkdir %s: %s", volumes.c_str(), strerror(errno));
+  chmod(volumes.c_str(), 0755);
+  if (mkdir(vol.c_str(), 0700) && errno != EEXIST)
+    fatal("mkdir %s: %s", vol.c_str(), strerror(errno));
+  chmod(vol.c_str(), 0700);
+  int32_t fsid = trap::add_volume("/Volumes/OwnerVol", "idroid-dmg:OwnerVol", "OwnerVol", 0x209019,
+                                  "/Users/u/OwnerVol.dmg", 1, 99, 1 << 20, 0);
+  check(fsid >= 0x1000010, "attached volume gets dynamic fsid");
+  check(trap::volume_dev(volumes.c_str()) == 0x1000001,
+        "/Volumes stays on root mount (0x1000001), not Data (0x1000002)");
+  check(trap::volume_dev(vol.c_str()) == fsid,
+        "attached disk image volume reports its own fsid");
+  struct stat st{};
+  check(stat(vol.c_str(), &st) == 0, "stat attached volume root");
+  darwin::apply_guest_mode(st, vol.c_str(), -1, true, true, true);
+  check(st.st_uid == 501 && st.st_gid == 20 && (st.st_mode & 0777) == 0700,
+        "macOS attached DMG root ignores ownership and defaults to darwin:staff (501:20)");
+  darwin::Owner vowner = darwin::default_owner(volumes.c_str(), -1);
+  check(vowner.uid == 0 && vowner.gid == 0, "/Volumes itself defaults to root:wheel");
+  trap::remove_volume("/Volumes/OwnerVol");
+  rmdir(vol.c_str());
+
+  // Unique monotonic fsid, RFC 4122 v4 UUID, disk slot reuse, FS event counters, and Preboot name.
+  kevent::FsEvents* fe = trap::fs_events();
+  check(fe != nullptr, "trap::fs_events() returns shared FS event counters");
+  const uint32_t mounts0 = fe ? fe->mounts.load(std::memory_order_acquire) : 0;
+  const uint32_t unmounts0 = fe ? fe->unmounts.load(std::memory_order_acquire) : 0;
+  const std::string vol_a = volumes + "/VolA";
+  const std::string vol_b = volumes + "/VolB";
+  if (mkdir(vol_a.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_a.c_str(), strerror(errno));
+  if (mkdir(vol_b.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", vol_b.c_str(), strerror(errno));
+  auto read_vol_name_uuid = [](const char* guest, std::string* name_out, uint8_t uuid_out[16]) -> bool {
+    uint32_t al[6] = {5, 0, 0x42000u, 0, 0, 0};  // ATTR_VOL_NAME | ATTR_VOL_UUID
+    uint8_t buf[256] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al),
+                                         reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+    if (r.err) return false;
+    int32_t off = 0;
+    uint32_t len = 0;
+    memcpy(&off, buf + 4, 4);
+    memcpy(&len, buf + 8, 4);
+    if (off < 0 || 4 + off + len > sizeof buf || len == 0) return false;
+    name_out->assign(reinterpret_cast<const char*>(buf + 4 + off), len - 1);
+    memcpy(uuid_out, buf + 12, 16);
+    return true;
+  };
+  int32_t fsid_a = trap::add_volume("/Volumes/VolA", "idroid-dmg:VolA", "VolA", 0x209019,
+                                    "/Users/u/VolA.dmg", 1, 101, 1 << 20, 0);
+  std::string name_a;
+  uint8_t uuid_a[16] = {};
+  check(fsid_a >= 0x1000010, "VolA gets dynamic fsid");
+  check(fe && fe->mounts.load(std::memory_order_acquire) == mounts0 + 1, "add_volume bumps mounts");
+  check(read_vol_name_uuid("/Volumes/VolA", &name_a, uuid_a) && name_a == "VolA",
+        "VolA reports ATTR_VOL_NAME");
+  check((uuid_a[6] >> 4) == 4 && (uuid_a[8] & 0xc0) == 0x80, "VolA UUID is RFC 4122 v4");
+  trap::AttachedVolume listed[4];
+  int nl = trap::list_volumes(listed, 4);
+  check(nl == 1 && listed[0].disk == 4, "VolA uses disk4 (slot 0)");
+  check(trap::remove_volume("/Volumes/VolA"), "remove_volume VolA succeeds");
+  check(fe && fe->unmounts.load(std::memory_order_acquire) == unmounts0 + 1,
+        "remove_volume bumps unmounts");
+  int32_t fsid_b = trap::add_volume("/Volumes/VolB", "idroid-dmg:VolB", "VolB", 0x209019,
+                                    "/Users/u/VolB.dmg", 1, 102, 1 << 20, 0);
+  std::string name_b;
+  uint8_t uuid_b[16] = {};
+  check(fsid_b > fsid_a, "VolB gets strictly newer fsid than detached VolA");
+  check(fe && fe->mounts.load(std::memory_order_acquire) == mounts0 + 2, "VolB bumps mounts again");
+  nl = trap::list_volumes(listed, 4);
+  check(nl == 1 && listed[0].disk == 4, "VolB reuses disk4 (slot 0) despite higher fsid");
+  check(read_vol_name_uuid("/Volumes/VolB", &name_b, uuid_b) && name_b == "VolB" &&
+            memcmp(uuid_a, uuid_b, 16) != 0,
+        "VolB gets a distinct RFC 4122 v4 UUID");
+  trap::remove_volume("/Volumes/VolB");
+  rmdir(vol_a.c_str());
+  rmdir(vol_b.c_str());
+
+  const std::string sys_dir = root + "/System";
+  const std::string sys_vols = sys_dir + "/Volumes";
+  const std::string preboot = sys_vols + "/Preboot";
+  mkdir(sys_dir.c_str(), 0755);
+  mkdir(sys_vols.c_str(), 0755);
+  mkdir(preboot.c_str(), 0755);
+  std::string pb_name;
+  uint8_t pb_uuid[16] = {};
+  check(read_vol_name_uuid("/System/Volumes/Preboot", &pb_name, pb_uuid) && pb_name == "Preboot",
+        "macOS Preboot volume reports ATTR_VOL_NAME Preboot");
+  darwin::g_macos_ssv = was_mac;
+}
+
+static void test_coresim_mount_and_cache(const std::string& top) {
+  std::string root = top + "/coresim";
+  std::string vols = root + "/Volumes";
+  std::string lib = root + "/Library";
+  std::string dev = lib + "/Developer";
+  std::string cs = dev + "/CoreSimulator";
+  std::string csvols = cs + "/Volumes";
+  std::string mp = csvols + "/iOS_24C64";
+  mkdir(root.c_str(), 0755);
+  mkdir(vols.c_str(), 0755);
+  mkdir(lib.c_str(), 0755);
+  mkdir(dev.c_str(), 0755);
+  mkdir(cs.c_str(), 0755);
+  mkdir(csvols.c_str(), 0755);
+  mkdir(mp.c_str(), 0755);
+  path::set_root(root.c_str());
+  bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+
+  std::string img = root + "/sim.dmg";
+  put_file(img, 1024);
+  std::string fake = top + "/fake-fwprep-cache";
+  std::string count_file = top + "/unpack-count";
+  unlink(count_file.c_str());
+  {
+    FILE* f = fopen(fake.c_str(), "w");
+    fprintf(f, "#!/bin/sh\necho x >> '%s'\nmkdir -p \"$4\"\necho ok > \"$4/runtime.txt\"\n"
+               "echo capacity 8192 1024\necho volume SimVol\n",
+            count_file.c_str());
+    fclose(f);
+    chmod(fake.c_str(), 0755);
+  }
+  diskimage::g_fwprep = fake.c_str();
+  iokit::g_test_disk_img = "/sim.dmg";
+  iokit::g_test_disk_vol_name.clear();
+
+  // plan_exec hooks /sbin/mount_apfs only for virtual disk images.
+  const char* argv_virt[] = {"/sbin/mount_apfs", "-o", "nobrowse,rdonly",
+                             "/dev/disk16s1s1", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64", nullptr};
+  diskimage::ExecRequest req;
+  check(diskimage::plan_exec("/sbin/mount_apfs", argv_virt, req) && req.mount_apfs &&
+            !req.browse && strcmp(req.mount_point, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0,
+        "plan_exec intercepts /sbin/mount_apfs for disk16s1s1 with nobrowse");
+  const char* argv_sys[] = {"/sbin/mount_apfs", "/dev/disk0s1s2", "/System/Volumes/Data", nullptr};
+  diskimage::ExecRequest req_sys;
+  check(!diskimage::plan_exec("/sbin/mount_apfs", argv_sys, req_sys),
+        "plan_exec ignores /sbin/mount_apfs for non-virtual disk0s1s2");
+
+  char on[path::kMax] = {}, err[256] = {};
+  std::string vname;
+  int rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                             false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
+  char resolved[path::kMax] = {};
+  bool has_rt = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, resolved) == 0 &&
+                exists(resolved);
+  check(rc == 0 && strcmp(on, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0 &&
+            vname == "SimVol" && has_rt,
+        "attach into /Library/Developer/CoreSimulator/Volumes succeeds");
+
+  uint32_t al[6] = {5, 0, 0x2u, 0xc000u, 0, 0};  // ATTR_CMN_DEVID | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE
+  uint8_t buf[256] = {};
+  trap::Sys gr = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                                        reinterpret_cast<uint64_t>(al),
+                                        reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  uint32_t devid = 0, mflags = 0, dev_len = 0;
+  int32_t dev_off = 0;
+  memcpy(&devid, buf + 4, 4);
+  memcpy(&mflags, buf + 8, 4);
+  memcpy(&dev_off, buf + 12, 4);
+  memcpy(&dev_len, buf + 16, 4);
+  std::string mdev;
+  if (dev_off >= 0 && 12 + static_cast<size_t>(dev_off) + dev_len <= sizeof buf && dev_len > 0)
+    mdev.assign(reinterpret_cast<const char*>(buf + 12 + dev_off), dev_len - 1);
+  check(!gr.err && devid >= 0x1000010u && (mflags & 0x100000u) != 0 && mdev == "/dev/disk16s1s1",
+        "getattrlist reports own fsid, MNT_DONTBROWSE, and /dev/disk16s1s1 for CoreSimulator mount");
+  check(trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == nullptr &&
+            trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == nullptr &&
+            trap::firmlink_mount("/Library/Developer/CoreSimulator/Volumes") != nullptr,
+        "firmlink_mount excludes attached CoreSimulator volume while keeping parent firmlinked");
+
+  // FSOPT_RETURN_REALDEV (0x200): statfs_ext(STATFS_EXT_NOBLOCK) queries firmlinked paths
+  // with options=0x201 and expects the physical Data mount's dev/fsid while inode-path
+  // cache entries stay indexed under the logical "/" device.
+  {
+    uint32_t al_dev[6] = {5, 0x2u | 0x4u, 0, 0, 0, 0};  // ATTR_CMN_DEVID | ATTR_CMN_FSID
+    uint8_t dbuf[32] = {};
+    trap::Sys r_log = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                             reinterpret_cast<uint64_t>(al_dev),
+                                             reinterpret_cast<uint64_t>(dbuf), sizeof dbuf, 0x1u);
+    uint32_t log_len = 0, log_dev = 0;
+    int32_t log_fsid[2] = {};
+    memcpy(&log_len, dbuf, 4);
+    memcpy(&log_dev, dbuf + 4, 4);
+    memcpy(log_fsid, dbuf + 8, 8);
+    check(!r_log.err && log_len == 16 && log_dev == 0x1000001u && log_fsid[0] == 0x1000001 &&
+              log_fsid[1] == 0x1a,
+          "getattrlist on firmlink returns logical / dev/fsid without FSOPT_RETURN_REALDEV");
+
+    memset(dbuf, 0, sizeof dbuf);
+    trap::Sys r_real = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                              reinterpret_cast<uint64_t>(al_dev),
+                                              reinterpret_cast<uint64_t>(dbuf), sizeof dbuf, 0x201u);
+    uint32_t real_len = 0, real_dev = 0;
+    int32_t real_fsid[2] = {};
+    memcpy(&real_len, dbuf, 4);
+    memcpy(&real_dev, dbuf + 4, 4);
+    memcpy(real_fsid, dbuf + 8, 8);
+    check(!r_real.err && real_len == 16 && real_dev == 0x1000002u && real_fsid[0] == 0x1000002 &&
+              real_fsid[1] == 0x1a,
+          "getattrlist on firmlink returns Data dev/fsid with FSOPT_RETURN_REALDEV");
+
+    uint32_t al_sfe[6] = {5, 0x4u, 0x80080000u, 0, 0, 0};  // ATTR_CMN_FSID | ATTR_VOL_INFO | ATTR_VOL_MOUNTEXTFLAGS
+    uint8_t sbuf[32] = {};
+    trap::Sys r_sfe = trap::getattrlist_path("/Library/Developer/CoreSimulator/Volumes",
+                                             reinterpret_cast<uint64_t>(al_sfe),
+                                             reinterpret_cast<uint64_t>(sbuf), sizeof sbuf, 0x201u);
+    uint32_t sfe_len = 0, flags_ext = 0;
+    int32_t sfe_fsid[2] = {};
+    memcpy(&sfe_len, sbuf, 4);
+    memcpy(sfe_fsid, sbuf + 4, 8);
+    memcpy(&flags_ext, sbuf + 12, 4);
+    check(!r_sfe.err && sfe_len == 16 && sfe_fsid[0] == 0x1000002 && flags_ext == 0x1u,
+          "getattrlist with FSOPT_RETURN_REALDEV matches Data fsid and MNT_EXT_ROOT_DATA_VOL");
+
+    struct stat vst{};
+    char cached_log[path::kMax] = {}, cached_data[path::kMax] = {};
+    check(stat(csvols.c_str(), &vst) == 0 &&
+              trap::lookup_inode_path(0x1000001, vst.st_ino, cached_log, sizeof cached_log) &&
+              strcmp(cached_log, "/Library/Developer/CoreSimulator/Volumes") == 0 &&
+              trap::lookup_inode_path(0x1000002, vst.st_ino, cached_data, sizeof cached_data) &&
+              strcmp(cached_data, "/Library/Developer/CoreSimulator/Volumes") == 0,
+          "FSOPT_RETURN_REALDEV keeps inode-path cache indexed under logical / device");
+  }
+
+  // VOL_CAP_FMT_PATH_FROM_ID (0x4000): set on attached CoreSimulator volumes for all
+  // processes, and on "/" when running a Simulator process (darwin::g_simulator_process).
+  auto read_vol_caps_fmt = [](const char* guest, uint32_t* fmt_out) -> bool {
+    uint32_t al_caps[6] = {5, 0, 0x80020000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+    uint8_t cbuf[64] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_caps),
+                                         reinterpret_cast<uint64_t>(cbuf), sizeof cbuf, 0);
+    if (r.err) return false;
+    memcpy(fmt_out, cbuf + 4, 4);
+    return true;
+  };
+  auto read_vol_uuid = [](const char* guest, uint8_t uuid_out[16]) -> bool {
+    uint32_t al_u[6] = {5, 0, 0x80040000u, 0, 0, 0};  // ATTR_VOL_INFO | ATTR_VOL_UUID
+    uint8_t ubuf[32] = {};
+    trap::Sys r = trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al_u),
+                                         reinterpret_cast<uint64_t>(ubuf), sizeof ubuf, 0);
+    if (r.err) return false;
+    memcpy(uuid_out, ubuf + 4, 16);
+    return true;
+  };
+  uint32_t sim_fmt = 0, root_fmt_mac = 0, root_fmt_sim = 0;
+  uint8_t sim_uuid1[16] = {}, sim_uuid2[16] = {}, verify_uuid[16] = {};
+  const bool was_sim = darwin::g_simulator_process;
+  darwin::g_simulator_process = false;
+  check(read_vol_caps_fmt("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", &sim_fmt) &&
+            (sim_fmt & 0x4000u) != 0,
+        "attached CoreSimulator volume advertises VOL_CAP_FMT_PATH_FROM_ID");
+  check(read_vol_caps_fmt("/", &root_fmt_mac) && (root_fmt_mac & 0x4000u) == 0,
+        "macOS process keeps VOL_CAP_FMT_PATH_FROM_ID clear on /");
+  darwin::g_simulator_process = true;
+  check(read_vol_caps_fmt("/", &root_fmt_sim) && (root_fmt_sim & 0x4000u) != 0,
+        "Simulator process sees VOL_CAP_FMT_PATH_FROM_ID on /");
+  darwin::g_simulator_process = was_sim;
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid1) &&
+            (sim_uuid1[6] >> 4) == 4 && (sim_uuid1[8] & 0xc0) == 0x80,
+        "CoreSimulator volume reports RFC 4122 v4 UUID");
+
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", true) == 0,
+        "detach CoreSimulator mount succeeds and keeps backing cached");
+  mkdir(mp.c_str(), 0755);
+  vname.clear();
+  rc = diskimage::attach("/sim.dmg", "/Library/Developer/CoreSimulator/Volumes/iOS_24C64",
+                         false, on, sizeof on, err, sizeof err, "/dev/disk16s1s1", &vname);
+  struct stat cst{};
+  resolved[0] = 0;
+  has_rt = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, resolved) == 0 &&
+           exists(resolved);
+  check(rc == 0 && vname == "SimVol" && has_rt &&
+            stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
+        "second CoreSimulator attach hits cache without re-running fwprep");
+  check(read_vol_uuid("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", sim_uuid2) &&
+            memcmp(sim_uuid1, sim_uuid2, 16) == 0,
+        "re-attaching cached CoreSimulator volume preserves deterministic ATTR_VOL_UUID");
+
+  // Concurrent second mount sharing the same backing directory.
+  std::string mnt_dir = cs + "/Images";
+  std::string mnt_root = mnt_dir + "/mnt";
+  std::string verify_guest = "/Library/Developer/CoreSimulator/Images/mnt/VerifyB";
+  mkdir(mnt_dir.c_str(), 0755);
+  mkdir(mnt_root.c_str(), 0755);
+  char on2[path::kMax] = {}, err2[256] = {};
+  std::string vname2;
+  int rc2 = diskimage::attach("/sim.dmg", verify_guest.c_str(),
+                              false, on2, sizeof on2, err2, sizeof err2, "/dev/disk17s1s1", &vname2);
+  check(rc2 == 0 && read_vol_uuid(verify_guest.c_str(), verify_uuid) &&
+            memcmp(sim_uuid2, verify_uuid, 16) != 0,
+        "concurrent mount of same backing at different path gets distinct ATTR_VOL_UUID");
+  char r1[path::kMax] = {}, r2[path::kMax] = {}, g1[path::kMax] = {}, g2[path::kMax] = {};
+  int e1 = path::resolve("/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt", true, r1, g1);
+  int e2 = path::resolve((verify_guest + "/runtime.txt").c_str(), true, r2, g2);
+  check(rc2 == 0 && strcmp(on2, verify_guest.c_str()) == 0 && e1 == 0 && e2 == 0 &&
+            strcmp(r1, r2) == 0 && strcmp(g1, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == 0 &&
+            strcmp(g2, (verify_guest + "/runtime.txt").c_str()) == 0 &&
+            stat(count_file.c_str(), &cst) == 0 && cst.st_size == 2,
+        "concurrent CoreSimulator attach shares backing without re-unpacking");
+  int open_fd = open(r1, O_RDONLY);
+  char fd_guest[path::kMax] = {};
+  int fd_e = open_fd >= 0 ? path::fd_guest_path(open_fd, fd_guest) : -1;
+  int32_t dev_sim = trap::volume_dev(r1);
+  int32_t dev_root = trap::volume_dev((root + "/Users").c_str());
+  check(open_fd >= 0 && fd_e == 0 &&
+            strcmp(fd_guest, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64/runtime.txt") == 0 &&
+            dev_sim >= 0x1000010 && dev_sim != dev_root && darwin::is_read_only_host_path(r1),
+        "fd_guest_path prefers Volumes mount, volume_dev reports own fsid, and backing is read-only");
+  check(diskimage::detach(verify_guest.c_str(), false) == 0 && exists(r1) &&
+            trap::is_volume("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"),
+        "detaching transient VerifyB succeeds while SimA holds an open fd");
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == darwin::EBUSY_,
+        "detaching last mount SimA while fd is open returns EBUSY");
+  if (open_fd >= 0) close(open_fd);
+  check(diskimage::detach("/Library/Developer/CoreSimulator/Volumes/iOS_24C64", false) == 0 && exists(r1),
+        "detaching last mount SimA after closing fd succeeds and keeps backing cached");
+  diskimage::g_fwprep = nullptr;
+  iokit::g_test_disk_img.clear();
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
+  check(proc::shared_slot("acm", 128 * 1024) != nullptr, "proc::shared_slot allocates acm slot");
   test_mount_source();
+  test_apfs_probes();
 
   const char* dir = getenv("TMPDIR");
   if (!dir || !*dir) dir = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -1153,6 +1540,22 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_volumes_mount_and_ownership(top);
+  test_coresim_mount_and_cache(top);
+  check(diskimage::is_image_path("/Users/darwin/Downloads/googlechrome.dmg"),
+        "recognizes .dmg image path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/App.DMG"),
+        "recognizes uppercase .DMG image path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/archive.sparseimage"),
+        "recognizes .sparseimage path");
+  check(diskimage::is_image_path("/Users/darwin/Downloads/disk.sparsebundle/Info.plist"),
+        "recognizes file inside .sparsebundle");
+  check(!diskimage::is_image_path("/Volumes/Google Chrome/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        "does not treat ordinary app binary on mounted volume as disk image");
+  check(!diskimage::is_image_path("/Users/darwin/Downloads/foo.dmg.txt"),
+        "does not treat .dmg.txt as disk image");
+  check(!diskimage::is_image_path("/Users/darwin/dir.dmg/file"),
+        "does not match directory extension for child file");
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

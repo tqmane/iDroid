@@ -11,18 +11,18 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-c/include/reims_vgpu.h  | 17 +++++
- crates/reims-vgpu-c/src/graphics.rs       | 45 ++++++++++++
- crates/reims-vgpu-c/src/graphics/tests.rs | 90 +++++++++++++++++++++++
- crates/reims-vgpu/src/graphics.rs         | 23 +++++-
- 4 files changed, 174 insertions(+), 1 deletion(-)
+ crates/reims-vgpu-c/src/graphics.rs       | 45 +++++++++++++
+ crates/reims-vgpu-c/src/graphics/tests.rs | 78 +++++++++++++++++++++++
+ crates/reims-vgpu/src/graphics.rs         | 23 ++++++-
+ 4 files changed, 162 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index c08208bf5acab6ccb286bdb515bf2a11af0cf7ba..3d52d34f09f116afa4a9e452d2c4045f94aeb423 100644
+index d62b9c4dfd033386846e214546b13a0e5a8c95f6..75b04f8b8dee3c1faf8f77c0728f58ade5cf79f2 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
-@@ -1300,6 +1300,23 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
-                                             const uint8_t *data,
-                                             size_t len);
+@@ -1661,6 +1661,23 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
+                                             char *why,
+                                             size_t why_length);
  
 +// Answers a wire `HEAP_TEXTURE_SIZE_AND_ALIGN` message (`msg` of `msg_len` bytes) directly on
 +// the GPU device without posting onto ring 0, writing the `RgfxSizeAndAlign` reply into
@@ -41,14 +41,14 @@ index c08208bf5acab6ccb286bdb515bf2a11af0cf7ba..3d52d34f09f116afa4a9e452d2c4045f
 +                                                uint8_t *answer_out,
 +                                                size_t answer_cap);
 +
- #ifdef __cplusplus
- }  // extern "C"
- #endif  // __cplusplus
+ // A new Wi-Fi device, as the chip comes out of reset. Its config and table are read before the
+ // table is the library's: a struct_size refusal runs no destroy, and a later refusal runs it.
+ // Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no dma_read or dma_write, a
 diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
-index 3cbef25a311a15973dd4515d3bb7bdfc920ce474..6a3b1899aeaad2a86a2634c676ed950ee166b8a1 100644
+index 0c917abc4a488ee0ef0d43c1ebb872b4d369f782..97e4b08b955d9e1653570d5ffafbc73447a81d97 100644
 --- a/crates/reims-vgpu-c/src/graphics.rs
 +++ b/crates/reims-vgpu-c/src/graphics.rs
-@@ -1663,5 +1663,50 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
+@@ -1834,5 +1834,50 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
      })
  }
  
@@ -100,10 +100,10 @@ index 3cbef25a311a15973dd4515d3bb7bdfc920ce474..6a3b1899aeaad2a86a2634c676ed950e
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
-index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485ab35dc9e5 100644
+index 7405e3e0995bfa76e4231933a4773a7bb40b01b5..a41e20cd039ccf1107a0feb3da6e4133276fae5c 100644
 --- a/crates/reims-vgpu-c/src/graphics/tests.rs
 +++ b/crates/reims-vgpu-c/src/graphics/tests.rs
-@@ -1213,3 +1213,93 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
+@@ -1304,3 +1304,81 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
          rvg_graphics_device_release(device);
      }
  }
@@ -131,7 +131,7 @@ index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485a
 +            },
 +            obj_id: 0,
 +            desc: RgfxTextureDescriptor {
-+                texture_type: 2, // MTLTextureType2D
++                texture_type: 2,  // MTLTextureType2D
 +                pixel_format: 80, // BGRA8Unorm
 +                width: 64,
 +                height: 64,
@@ -139,7 +139,7 @@ index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485a
 +                mipmap_level_count: 1,
 +                sample_count: 1,
 +                array_length: 1,
-+                usage: 1, // ShaderRead
++                usage: 1,      // ShaderRead
 +                options: 0x20, // Private
 +                swizzle: 0,
 +                reserved_2c: 0,
@@ -161,13 +161,7 @@ index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485a
 +            RVG_ERR_INVALID_ARGUMENT
 +        );
 +        assert_eq!(
-+            rvg_graphics_device_heap_texture_size(
-+                device,
-+                bytes_ptr,
-+                4,
-+                ans_ptr,
-+                ans_len,
-+            ),
++            rvg_graphics_device_heap_texture_size(device, bytes_ptr, 4, ans_ptr, ans_len,),
 +            RVG_ERR_INVALID_ARGUMENT
 +        );
 +        assert_eq!(
@@ -181,13 +175,7 @@ index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485a
 +            RVG_ERR_INVALID_ARGUMENT
 +        );
 +        assert_eq!(
-+            rvg_graphics_device_heap_texture_size(
-+                device,
-+                bytes_ptr,
-+                bytes_len,
-+                ans_ptr,
-+                ans_len,
-+            ),
++            rvg_graphics_device_heap_texture_size(device, bytes_ptr, bytes_len, ans_ptr, ans_len,),
 +            RVG_OK
 +        );
 +        assert_eq!(ans.header.r#type, RGFX_EVT_SIZE_AND_ALIGN);
@@ -198,10 +186,10 @@ index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485a
 +    }
 +}
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 859523d9e58e1f897a719bb49e37acdaa15a9671..ff25047239e98a3f27a1e5f423202bd6b555d5a0 100644
+index 5819fc9c53bfab1f01c5391eb4ba8db52ca7a191..50341720b6fa4fda44d4f536f5e5bb5f2c8f991c 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -118,7 +118,7 @@ use reims_vgpu_graphics::wire::{
+@@ -124,7 +124,7 @@ use reims_vgpu_graphics::wire::{
      RgfxHeapOverPages, RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun,
      RgfxPipelineAnswersQuery, RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake,
      RgfxRateMapAnswer, RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName,
@@ -210,7 +198,7 @@ index 859523d9e58e1f897a719bb49e37acdaa15a9671..ff25047239e98a3f27a1e5f423202bd6
  };
  use reims_vgpu_graphics::{
      CompleteAnswer, CompletionPoster, CursorImage, DoorbellAt, Host, Mode, PoolAnswer,
-@@ -1720,6 +1720,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1805,6 +1805,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
          self.pool.as_ref().map(Pool::range)
      }
  
@@ -235,6 +223,6 @@ index 859523d9e58e1f897a719bb49e37acdaa15a9671..ff25047239e98a3f27a1e5f423202bd6
 +        })
 +    }
 +
-     /// Asks for at least `length` more bytes of the guest's Shared pool now, as the guest's own
-     /// ask does: the pool's taker takes a block, and the pool's thread asks the host to map it
-     /// ([`GraphicsCallbacks::pool_add`]). Waits for nothing and calls back never.
+     /// Tests: asks for a piece of `length` bytes, as the pool's headroom does ([`Pool::grow`]).
+     #[cfg(any(test, feature = "testkit"))]
+     pub fn pool_grow(&self, length: u64) {

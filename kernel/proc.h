@@ -28,6 +28,15 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
+// The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
+// grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
+// numbered kMaxPtys and above, and one not granted, are the caller's own.
+inline constexpr unsigned kMaxPtys = 1024;
+void set_pty_owner(unsigned n, uint32_t uid);
+// A new pair took number n (an open of /dev/ptmx): the grant of the pair that had it before
+// is gone with that pair.
+void forget_pty_owner(unsigned n);
+uint32_t pty_owner(unsigned n);
 
 // The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
 // futex-woken after the events it follows: exec, fork and exit of the processes it has
@@ -79,8 +88,10 @@ uint32_t watch_signal(int32_t dsig);
 
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
-// process table lock. Writes the stored path to `canonical_out` when non-null.
-void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+// process table lock, with the exec's arguments (argv, argc of them: see exec_of). Writes the
+// stored path to `canonical_out` when non-null.
+void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap,
+                       int argc = 0, const char* const* argv = nullptr);
 
 // Read the 16-byte _posix_spawnattr prefix and the process type if present.
 // A zero size ignores attr. An absent type is zero, preserving the inherited type.
@@ -135,13 +146,61 @@ trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys wait_id(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
+// Whether the calling process may send Darwin signal `dsig` to `pid` (false: no such
+// process), by XNU's permission rule.
+bool may_signal(int32_t pid, int dsig);
 // proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the
 // memorystatus clean-process path) and wake its parent's child-event waiters.
 // Returns 0 or a Darwin errno.
 int terminate_process(int32_t pid);
+// Send a Darwin signal (0..31) to a single guest process (used by proc_info
+// PROC_INFO_CALL_SIGNAL_AUDITTOKEN / PROC_INFO_CALL_SIGNAL_DELEGATE and kill()).
+// Returns 0 or a Darwin errno.
+int signal_process(int32_t gpid, int dsig);
+// What a process says of its work through proc_info(PROC_INFO_CALL_DIRTYCONTROL), libproc's
+// proc_track_dirty and proc_set_dirty: libxpc marks a daemon dirty while it has a transaction
+// open (a request it has not answered) and clean after, so that jetsam takes idle daemons
+// first. Zero for a new process, and again at each exec, as in XNU. The values are
+// bsd/sys/proc_info_private.h's.
+struct DirtyState {
+  // PROC_DIRTYCONTROL_*
+  enum Flavor : int { kTrack = 1, kSet = 2, kGet = 3, kClear = 4 };
+  // PROC_DIRTY_*, the argument of kTrack and kClear. SHUTDOWN_ON_CLEAN (0x20), with which XNU
+  // ends the process once it is clean, is accepted and does nothing here: in a whole boot of
+  // the firmware no daemon asked for it.
+  static constexpr uint32_t kTracked = 1, kIdleExit = 2, kDefer = 4, kLaunching = 8, kDeferAlways = 0x10;
+  // PROC_DIRTY_*, the answer of kGet: these, with kTracked and kIdleExit.
+  static constexpr uint32_t kIsDirty = 4, kIsLaunching = 8;
+  // XNU's longest stay in the aging band, for the daemons launchd starts again at once.
+  static constexpr int64_t kIdleAfterNs = 10000000000LL;
+
+  uint32_t flags;       // kTrack's, as asked for so far
+  bool by_self;         // dirty, as the process itself says
+  bool by_other;        // and as another one said of it (launchd, shutting down)
+  int64_t clean_at_ns;  // when it last went clean, or began to be tracked
+
+  bool dirty() const { return by_self || by_other; }
+  // In the middle of its work, or so shortly after it that more may follow: a daemon goes
+  // clean between the requests of one sign-in, and many go dirty and clean several times a second.
+  bool busy(int64_t now_ns) const {
+    return (flags & kTracked) && (dirty() || now_ns - clean_at_ns < kIdleAfterNs);
+  }
+  // Each returns 0 or a Darwin errno; get, kGet's answer.
+  int track(uint32_t want, int64_t now_ns);
+  int set(bool self, bool on, int64_t now_ns);
+  int clear(uint32_t what);
+  uint32_t get() const;
+};
+// proc_info(PROC_INFO_CALL_DIRTYCONTROL).
+trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
+// The executable's path (as path_of) and the arguments of the process's exec (the first
+// ones, whole, NUL-ended; argc counts them), of the one exec: for KERN_PROCARGS2. len is 0
+// where none were kept. false: no such process.
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
 // reinstalled while it runs keeps the old build's signature until it exits. The process
@@ -207,17 +266,18 @@ struct ShedLevels {
   long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
   long severe_pct;       // below it, WebKit helpers and non-core daemons (6%, 600 MB at least,
                          // but always under interactive_pct: 11% at most)
+  long critical_pct;     // below it, busy daemons too (DirtyState::busy): half of severe_pct
 };
 ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
-// then 1), or -1 when it is not shed at that level.
-int shed_tier(const char* path, long pct, const ShedLevels& levels);
+// then 1, then 2), or -1 when it is not shed at that level. busy: a daemon in the middle of
+// its work, which goes last and only once memory is critical. Its client would lose the
+// request (akd, a sign-in), and launchd starts it again for the client's next one.
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = false);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);
-// Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
-// and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count);
 struct ShedAction {
@@ -232,6 +292,100 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
 bool poll_children();
 // True within 2 seconds of a guest SIGKILL so parents reap dead children at 20 ms latency.
 bool has_recent_kill();
+// Policy derived from host ZRAM/swap pressure and panel background duration:
+// keeps memory footprint bounded before OEM reclaimers (e.g. HyperOS mimd) push core
+// processes (gpu-host, backboardd, SpringBoard) into swap.
+struct SwapPressurePolicy {
+  int keep_suspended_apps = -1;  // -1: do not shed suspended apps; >=0: keep N most-recent LRU
+  int64_t min_suspended_ns = 0;  // minimum continuous suspension age before shedding an app
+  bool shed_idle_daemons = false;  // shed clean non-core idle daemons even above severe_pct
+  int early_appex_limit = 16;      // tighter cap on early-shed extensions under swap/background pressure
+  int swap_budget = 0;             // per-tick cap for swap/background shedding
+  bool elevated_pressure = false;  // report vm.memory_pressure=1 so guest frameworks trim caches
+};
+SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_total_kb,
+                                        long swap_free_kb, int64_t hidden_for_ns, bool is_mac,
+                                        int live_procs = 0);
+// True when a process is a user/system .app suspended in the background via pid_suspend long
+// enough to be safely jetsam'd (never foreground/active apps, never SpringBoard/PosterBoard/
+// InputUI/Spotlight or CoreServices).
+bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
+                                int64_t now_ns, int64_t min_suspended_ns);
+// True when a non-core daemon is eligible for early (above-severe) swap-pressure shedding:
+// requires established dirty tracking, completed launch, and the clean-idle aging window.
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns);
+// Proactive XNU-style idle-exit policy for daemons and restartable extensions that opted into
+// PROC_DIRTY_ALLOWS_IDLE_EXIT (DirtyState::kIdleExit): reaps clean, long-idle processes even
+// before host memory drops to severe levels, keeping resident process count and ZRAM growth
+// bounded while preserving on-demand XPC respawn via launchd.
+struct IdleExitPolicy {
+  int64_t min_idle_ns = 0;  // minimum clean-idle age (doubled when kDefer/kDeferAlways)
+  int budget = 0;           // per-tick cap, independent of orig_budget and swap_budget
+};
+IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
+                                bool is_mac);
+bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, int64_t now_ns,
+                           int64_t min_idle_ns, bool allow_early_appex = true);
+// Tracks paths reaped by proactive kIdleExit so daemons immediately respawned by a live XPC
+// client are detected as client-pinned and never churned in a respawn loop, while truly
+// one-shot daemons remain reapable if started again much later.
+class IdleExitHistory {
+ public:
+  static constexpr int64_t kFastRespawnNs = 300000000000LL;  // 5 minutes
+  bool may_reap(const char* path, int64_t clean_at_ns);
+  void reaped(const char* path, int64_t now_ns);
+
+ private:
+  static constexpr int kCap = 256;
+  struct Entry {
+    uint64_t hash;  // 0: free
+    int64_t last_reap_ns;
+    bool pinned;
+  };
+  static uint64_t hash(const char* path);
+  Entry entries_[kCap] = {};
+};
+// Notify jetsam whether the Android panel is currently attached/visible.
+void set_panel_visible(bool visible);
+// Notify resident shell UI processes (e.g. SpringBoard) that the display panel resumed after
+// being hidden in the background so they can asynchronously warm their swapped-out pages.
+// `skip_host_pid` excludes the calling process when it already runs a local panel warm pass.
+void notify_panel_resume(pid_t skip_host_pid = 0);
+// Whether `path` is a persistent system UI shell that runs a sleeping resume-warm watcher.
+bool is_resume_warm_shell(const char* path);
+// Pure gate for the sleeping shell resume-warm watcher after shm::wait_raw returns.
+bool should_run_shell_resume_warm(uint32_t seen_gen, uint32_t cur_gen, bool hidden,
+                                  pid_t skip_host_pid, pid_t self_host_pid);
+// What was shed, by path, so that one iOS starts again at once is not killed in a loop. The
+// extension that draws the wallpaper is in use while it shows: shed, it comes straight back, and
+// killing it every 20 s for as long as memory stays low costs its whole launch each time and
+// gives nothing back. Each time a path is shed again soon after its wait ended, the wait doubles
+// (20 s up to 640 s); one that stayed away as long again starts over. Idle ones, which do not
+// come back, are shed as before, and below severe_pct the wait is 20 s whatever the history.
+// For one thread (pid 1's).
+class ShedHistory {
+ public:
+  static constexpr int64_t kBaseNs = 20000000000LL;
+  static constexpr int kMaxDoublings = 5;
+  // How long a path shed `again` times in a row is left alone.
+  static constexpr int64_t wait_ns(int again) {
+    return kBaseNs << (again < 0 ? 0 : again > kMaxDoublings ? kMaxDoublings : again);
+  }
+  // Whether path may be shed at now_ns.
+  bool may_shed(const char* path, int64_t now_ns, bool severe) const;
+  // path was shed at now_ns.
+  void shed(const char* path, int64_t now_ns);
+
+ private:
+  static constexpr int kCap = 512;  // more than the 320 a severe shortage sheds in 20 s
+  struct Entry {
+    uint64_t hash;  // 0: free
+    int64_t at_ns;
+    int again;
+  };
+  static uint64_t hash(const char* path);
+  Entry entries_[kCap] = {};
+};
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
@@ -300,12 +454,11 @@ struct NetSnapshot {
 };
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
-// Darwin task role (TASK_CATEGORY_POLICY / PRIO_DARWIN_ROLE / posix_spawn psa_darwin_role).
-int32_t task_role_of_task(int task);
-bool set_task_role_of_task(int task, int32_t role);
-int32_t darwin_role_of_pid(int32_t pid, bool* found = nullptr);
-// Returns 0 on success, or a Darwin errno (ESRCH / EINVAL).
 int set_darwin_role_of_pid(int32_t pid, int32_t darwin_role);
+// When a process started, on the wall clock (XNU's p_start: kinfo_proc's p_starttime and
+// proc_bsdinfo's pbi_start_tvsec/usec, from which ps reckons ELAPSED and STARTED).
+// false: no such process.
+bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
@@ -375,6 +528,9 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+// Optional comma-separated executable names for cluster affinity.
+extern const char* g_p_core_programs;
+extern const char* g_e_core_programs;
 extern bool g_sileo_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 extern bool g_ignore_host_markers;
@@ -397,6 +553,11 @@ uint32_t persona_of_pid(int32_t pid);
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+// Process responsibility tracking (libquarantine responsibility_{get,set}_*).
+// Returns 0 when `pid` does not exist; falls back to `pid` when unset or exited.
+int32_t responsible_pid_of(int32_t pid);
+// Sets `target_pid`'s responsible pid (0 or target_pid resets to self).
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid);
 // A process member or a live session port (including a right in transit).
 bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
@@ -422,12 +583,18 @@ bool container_of_pid(int32_t pid, char* out, size_t cap);
 bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();
+// Whether that container is one the process was given, not one only guessed from HOME or
+// CFFIXED_USER_HOME at spawn: what Sandbox call 0x43 answers. No for the bootstrap's tools.
+bool container_expected();
+// Whether `path`, canonical, is one of the rootless bootstrap's programs and not one of its apps.
+bool is_bootstrap_tool(const char* path);
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
-void consume_container(const char* path);
+// True if it is the process's own container now (or it has none); false if it keeps another.
+bool consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
@@ -468,6 +635,7 @@ struct TaskSuppressionPolicy {
 bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
 bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
+trap::Sys pid_suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 

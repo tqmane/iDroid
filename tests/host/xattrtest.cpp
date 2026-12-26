@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -132,6 +133,39 @@ int main() {
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
 
+  // Symlink mode hooks: set_guest_mode(nofollow) records the symlink's own mode and
+  // apply_guest_mode restores it, while set_guest_mode(follow) changes the target file.
+  {
+    static uint64_t s_dev = 0, s_ino = 0;
+    static uint16_t s_mode = 0;
+    static bool s_has = false;
+    s_has = false;
+    darwin::g_set_symlink_mode = [](uint64_t dev, uint64_t ino, uint16_t mode) {
+      s_dev = dev;
+      s_ino = ino;
+      s_mode = mode & 07777;
+      s_has = true;
+    };
+    darwin::g_get_symlink_mode = [](uint64_t dev, uint64_t ino, uint16_t* mode) -> bool {
+      if (!s_has || dev != s_dev || ino != s_ino) return false;
+      *mode = s_mode;
+      return true;
+    };
+    check(darwin::set_guest_mode(lnk, -1, 0755, false) == 0, "set_guest_mode(nofollow) 0755 on symlink");
+    check(lstat(lnk, &st) == 0 && S_ISLNK(st.st_mode), "lstat symlink");
+    darwin::apply_guest_mode(st, lnk, -1, false);
+    check((st.st_mode & 07777) == 0755, "apply_guest_mode restores symlink mode 0755");
+    check(darwin::set_guest_mode(lnk, -1, 0644, true) == 0, "set_guest_mode(follow) 0644 updates target");
+    check(stat(reg, &st) == 0, "stat target after follow chmod");
+    darwin::apply_guest_mode(st, reg, -1, true);
+    check((st.st_mode & 07777) == 0644, "follow chmod changed target to 0644");
+    check(lstat(lnk, &st) == 0 && S_ISLNK(st.st_mode), "lstat symlink after follow chmod");
+    darwin::apply_guest_mode(st, lnk, -1, false);
+    check((st.st_mode & 07777) == 0755, "follow chmod preserved symlink mode 0755");
+    darwin::g_set_symlink_mode = nullptr;
+    darwin::g_get_symlink_mode = nullptr;
+  }
+
   // Restrictive guest modes (e.g. 0440 read-only package files) keep host files owner-writable,
   // allowing subsequent set_owner xattr updates and persisting 0440 across stat/apply_guest_mode.
   check(darwin::set_guest_mode(reg, -1, 0440) == 0, "set_guest_mode 0440");
@@ -188,6 +222,19 @@ int main() {
             darwin::is_macos_sealed_guest_path("/System/Volumes/HardwareOther") &&
             darwin::is_macos_sealed_guest_path("/System/Volumes"),
         "the Hardware volume, but not its parent or a similar name, is writable");
+  check(!darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices-0001.bundle") &&
+            !darwin::is_macos_sealed_guest_path("/usr/local/bin/foo") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/Caches/test") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/AssetsV2/x") &&
+            !darwin::is_macos_sealed_guest_path("/System/Library/Speech/Voices") &&
+            !darwin::is_macos_sealed_guest_path("/usr/libexec/cups/filter") &&
+            !darwin::is_macos_sealed_guest_path("/usr/share/snmp/mibs") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Info.plist") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/CoreServices/CoreTypes.bundle/Contents/LibraryOther") &&
+            darwin::is_macos_sealed_guest_path("/usr/local2") &&
+            darwin::is_macos_sealed_guest_path("/usr/bin/ls") &&
+            darwin::is_macos_sealed_guest_path("/System/Library/Caches2"),
+        "macOS writable firmlinks are excluded from sealed paths with component boundaries");
   int hfd = open(hardware, O_RDONLY | O_DIRECTORY);
   check(hfd >= 0 && !darwin::is_macos_sealed_fd(hfd) &&
             darwin::set_guest_flags(hardware, -1, 0x20, false) == 0 &&
@@ -195,6 +242,29 @@ int main() {
         "Hardware flags survive a round trip and agree with descriptor policy");
   if (hfd >= 0) close(hfd);
   rmdir(hardware);
+  // A file of the sealed System volume reports whole-second times, as a Mac's does; one of
+  // the writable Data volume keeps its nanoseconds.
+  {
+    const struct timespec t[2] = {{1600000002, 123456789}, {1600000003, 987654321}};
+    struct stat ss{}, ds{};
+    check(utimensat(AT_FDCWD, sealed, t, 0) == 0 && utimensat(AT_FDCWD, datafile, t, 0) == 0 &&
+              stat(sealed, &ss) == 0 && stat(datafile, &ds) == 0,
+          "host times with nanoseconds set");
+    const long ctime_sec = ss.st_ctim.tv_sec;
+    darwin::sealed_volume_times(sealed, ss);
+    check(ss.st_atim.tv_sec == 1600000002 && ss.st_atim.tv_nsec == 0 && ss.st_mtim.tv_sec == 1600000003 &&
+              ss.st_mtim.tv_nsec == 0 && ss.st_ctim.tv_sec == ctime_sec && ss.st_ctim.tv_nsec == 0,
+          "sealed System volume times are whole seconds");
+    darwin::sealed_volume_times(datafile, ds);
+    check(ds.st_atim.tv_nsec == 123456789 && ds.st_mtim.tv_nsec == 987654321,
+          "Data volume times keep their nanoseconds");
+    darwin::g_macos_ssv = false;
+    struct stat is{};
+    stat(sealed, &is);
+    darwin::sealed_volume_times(sealed, is);
+    check(is.st_mtim.tv_nsec == 987654321, "an iOS guest's /System times keep their nanoseconds");
+    darwin::g_macos_ssv = true;
+  }
   check(darwin::set_guest_flags(datafile, -1, 0x20, false) == 0 &&
             darwin::get_guest_flags(datafile, -1, false) == 0x20,
         "writable Mac Data files keep guest flags");
@@ -273,6 +343,36 @@ int main() {
   check(darwin::set_owner(home, -1, 501, 20, false) == 0 && recorded(home) && owner_of(home, -1).gid == 20,
         "chown darwin:staff of a home is recorded");
   if (hffd >= 0) close(hffd);
+
+  // A link keeps no owner (Linux keeps user.* off links): it reads as its directory's owner's,
+  // whoever that is. darwin's temporary directory is outside the home (Squirrel's ShipIt
+  // stages updates there and takes ownership of every item, links included).
+  char folders[512], tmpdir[512], tlink[512], rootdir[512], rlink[512];
+  snprintf(folders, sizeof folders, "%s/private/var/folders", dir);
+  snprintf(tmpdir, sizeof tmpdir, "%s/private/var/folders/T", dir);
+  snprintf(tlink, sizeof tlink, "%s/private/var/folders/T/link", dir);
+  snprintf(rootdir, sizeof rootdir, "%s/private/var/rootdir", dir);
+  snprintf(rlink, sizeof rlink, "%s/private/var/rootdir/link", dir);
+  char pvar[512];
+  snprintf(pvar, sizeof pvar, "%s/private", dir);
+  mkdir(pvar, 0755);
+  snprintf(pvar, sizeof pvar, "%s/private/var", dir);
+  mkdir(pvar, 0755);
+  mkdir(folders, 0755);
+  mkdir(tmpdir, 0700);
+  mkdir(rootdir, 0755);
+  check(darwin::set_owner(tmpdir, -1, 501, 20, false) == 0 && recorded(tmpdir) && symlink("target", tlink) == 0 &&
+            symlink("target", rlink) == 0,
+        "a link in darwin's directory outside the home");
+  o = owner_of(tlink, -1);
+  check(o.uid == 501 && o.gid == 20, "a link reads as its directory's owner (darwin:staff) by path");
+  int lfd = open(tlink, O_PATH | O_NOFOLLOW);
+  o = owner_of(nullptr, lfd);
+  check(lfd >= 0 && o.uid == 501 && o.gid == 20, "a link reads as its directory's owner by O_PATH descriptor");
+  if (lfd >= 0) close(lfd);
+  check(darwin::set_owner(tlink, -1, 501, 20, false) == 0, "chown of a link to its owner is no error");
+  o = owner_of(rlink, -1);
+  check(o.uid == 0 && o.gid == 0, "a link in root's directory stays root:wheel");
 
   // A rename is no owner change (XNU), and it writes nothing: what darwin made keeps its record
   // wherever it goes; root's default (root:wheel outside a home) is still left unrecorded.
@@ -391,6 +491,29 @@ int main() {
   snprintf(ptmp, sizeof ptmp, "%s/private", dir);
   rmdir(ptmp);
 
+  // /Applications on macOS: root:admin while nothing is recorded, as on a Mac, and its
+  // contents root:wheel; an explicit root:wheel is kept, by path and by descriptor, and
+  // root:admin again is the default, so nothing is recorded.
+  o = owner_of(apps, -1);
+  check(o.uid == 0 && o.gid == 80 && !recorded(apps), "/Applications defaults to root:admin on macOS");
+  char fresh[512];
+  snprintf(fresh, sizeof fresh, "%s/Applications/fresh", dir);
+  close(open(fresh, O_CREAT | O_RDWR, 0644));
+  o = owner_of(fresh, -1);
+  check(o.uid == 0 && o.gid == 0, "a file in /Applications keeps the root:wheel default");
+  unlink(fresh);
+  check(darwin::set_owner(apps, -1, 0, 0) == 0 && owner_of(apps, -1).gid == 0 && recorded(apps),
+        "an explicit root:wheel on /Applications is kept");
+  check(darwin::set_owner(apps, -1, 0, 80) == 0 && owner_of(apps, -1).gid == 80 && !recorded(apps),
+        "root:admin on /Applications is its default, not recorded");
+  int adfd = open(apps, O_RDONLY | O_DIRECTORY);
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 0) == 0 && owner_of(nullptr, adfd).gid == 0,
+        "an explicit root:wheel on /Applications is kept by descriptor");
+  check(adfd >= 0 && darwin::set_owner(nullptr, adfd, 0, 80) == 0 && owner_of(nullptr, adfd).gid == 80 &&
+            !recorded(apps),
+        "root:admin by descriptor goes back to the default");
+  if (adfd >= 0) close(adfd);
+
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
 
@@ -450,17 +573,20 @@ int main() {
   if (cfd >= 0) close(cfd);
   if (pfd >= 0) close(pfd);
 
-  // A directory opened with O_SYMLINK is an O_PATH descriptor; read without following
-  // (getattrlist's FSOPT_NOFOLLOW), it is still no link and keeps its creation time.
+  // A directory opened with O_SYMLINK is the directory, as on XNU: listable (mkbom lists the
+  // folder it records through it); read without following (getattrlist's FSOPT_NOFOLLOW), it
+  // is still no link and keeps its creation time.
   char bdir[512];
   snprintf(bdir, sizeof bdir, "%s/born", dir);
   mkdir(bdir, 0755);
   int dfd = open(bdir, darwin::open_flags_to_linux(darwin::O_SYMLINK_, bdir));
   sec = nsec = 0;
-  check(dfd >= 0 && fcntl(dfd, F_GETFL) & O_PATH, "O_SYMLINK opens a directory as O_PATH");
+  char dents[512];
+  check(dfd >= 0 && !(fcntl(dfd, F_GETFL) & O_PATH) && syscall(SYS_getdents64, dfd, dents, sizeof dents) > 0,
+        "O_SYMLINK opens a directory to be listed");
   check(darwin::set_guest_crtime(bdir, -1, 1500000001, 8) == 0 &&
             darwin::get_guest_crtime(nullptr, dfd, false, &sec, &nsec) && sec == 1500000001 && nsec == 8,
-        "creation time through a directory's O_PATH descriptor, not followed");
+        "creation time through a directory's O_SYMLINK descriptor, not followed");
   if (dfd >= 0) close(dfd);
   rmdir(bdir);
 
@@ -528,6 +654,47 @@ int main() {
   rmdir(data);
   rmdir(sys);
   rmdir(apps);
+
+  // Sockets and FIFOs inherit their immediate parent directory's guest owner (Linux forbids
+  // user.* xattrs on them): inside a user-owned dir they report 501:20; directly inside a
+  // root-owned dir they still report 0:0.
+  {
+    char udir[512], usock[512], ufifo[512];
+    snprintf(udir, sizeof udir, "%s/user-owned", dir);
+    snprintf(usock, sizeof usock, "%s/u.sock", udir);
+    snprintf(ufifo, sizeof ufifo, "%s/u.fifo", udir);
+    check(mkdir(udir, 0700) == 0 && darwin::set_owner(udir, -1, 501, 20, false, true) == 0,
+          "create user-owned directory for socket/FIFO owner check");
+    if (mkfifo(ufifo, 0600) == 0) {
+      struct stat st{};
+      check(lstat(ufifo, &st) == 0, "lstat FIFO in user-owned directory");
+      darwin::apply_guest_mode(st, ufifo, -1, false);
+      check(st.st_uid == 501 && st.st_gid == 20, "FIFO inherits owner from user-owned parent directory");
+      unlink(ufifo);
+    }
+    int usfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (usfd >= 0) {
+      struct sockaddr_un uaddr{};
+      uaddr.sun_family = AF_UNIX;
+      snprintf(uaddr.sun_path, sizeof uaddr.sun_path, "%s", usock);
+      if (bind(usfd, reinterpret_cast<struct sockaddr*>(&uaddr), sizeof uaddr) == 0) {
+        struct stat st{};
+        check(lstat(usock, &st) == 0, "lstat Unix socket in user-owned directory");
+        darwin::apply_guest_mode(st, usock, -1, false);
+        check(st.st_uid == 501 && st.st_gid == 20,
+              "Unix socket inherits owner from user-owned parent directory");
+        unlink(usock);
+      }
+      close(usfd);
+    }
+    struct stat root_fifo_st{};
+    if (lstat(fifo, &root_fifo_st) == 0) {
+      darwin::apply_guest_mode(root_fifo_st, fifo, -1, false);
+      check(root_fifo_st.st_uid == 0 && root_fifo_st.st_gid == 0,
+            "FIFO in root-owned directory still reports root:wheel");
+    }
+    rmdir(udir);
+  }
 
   unlink(reg);
   unlink(sock);
