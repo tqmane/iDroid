@@ -63,9 +63,15 @@ final class GuestFiles {
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            timeZone(root, device);
+            tvDaemon(c, root, "idroid-dns");
+            if (device == Device.TV) {
+                tvAudio(c, root);
+                tvDaemon(c, root, "idroid-installd");
+            }
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
+            // The watch also starts with a UTC Data volume, even alongside a local-time phone.
+            timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root, false, null, null);
@@ -653,6 +659,8 @@ final class GuestFiles {
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
             if (CarPlay.enabled(c)) command.add("-carplay");
+            if (Device.current(c) == Device.PHONE && Device.WATCH.installed(c))
+                command.add("-watch-companion");
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);
@@ -721,6 +729,16 @@ final class GuestFiles {
         return copy(c, prefix, to, false);
     }
 
+    static boolean stopwatch(Context c, Device device, File root) {
+        if (device != Device.PHONE && device != Device.WATCH) return false;
+        String prefix = device == Device.PHONE ? "native-clock-phone/" : "native-clock-watch/";
+        try (java.io.InputStream ignored = c.getAssets().open(prefix + "idroid-stopwatch.dylib")) {
+            return copyCached(c, "assets/" + prefix, new File(root, "usr/libexec")) > 0;
+        } catch (IOException missing) {
+            return false;
+        }
+    }
+
     /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
     private static void cellular(Context c, File root) {
         boolean on = CellularLink.optedIn(c);
@@ -731,6 +749,104 @@ final class GuestFiles {
             new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
         if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
         else daemon.delete();
+    }
+
+    /**
+     * Stages the bundled iDroidAudio HAL plug-in for Apple TV by adapting its Info.plist
+     * to AppleTVOS and retargeting the iOS binary via `fwprep tv-binary`.
+     */
+    private static void tvAudio(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File dest = new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver");
+        File stage = new File(root.getParentFile(), "iDroidAudio.ios");
+        File target = new File(dest, "iDroidAudio");
+        File plist = new File(dest, "Info.plist");
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            ZipEntry binEntry = apk.getEntry("assets/audio/iDroidAudio.driver/iDroidAudio");
+            ZipEntry plistEntry = apk.getEntry("assets/audio/iDroidAudio.driver/Info.plist");
+            if (binEntry == null || plistEntry == null) return;
+            if (!dest.isDirectory() && !dest.mkdirs()) throw new IOException("cannot create " + dest);
+            chmod(dest, 0755);
+
+            byte[] rawInfo;
+            try (InputStream in = apk.getInputStream(plistEntry)) {
+                rawInfo = readAll(in);
+            }
+            String infoXml = new String(rawInfo, java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("<string>iPhoneOS</string>", "<string>AppleTVOS</string>");
+            byte[] infoBytes = infoXml.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (!plist.isFile() || plist.length() != infoBytes.length || !Arrays.equals(readAll(plist), infoBytes)) {
+                File tmp = new File(plist.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(infoBytes);
+                }
+                chmod(tmp, 0644);
+                if (!tmp.renameTo(plist)) throw new IOException("cannot install " + plist);
+            }
+
+            byte[] src;
+            try (InputStream in = apk.getInputStream(binEntry)) {
+                src = readAll(in);
+            }
+            if (!stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src)) {
+                File tmp = new File(stage.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(src);
+                }
+                if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
+            }
+            // Always run tv-binary so a previously interrupted or failed upgrade is retried;
+            // fwprep's replaceFile leaves an already-current target untouched.
+            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-tv-audio.log"))
+                    .start();
+            if (!BootWait.exited(p, 30)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot install tvOS audio driver", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Stages a bundled iOS daemon for tvOS by retargeting it via `fwprep tv-binary`
+     * (preserving its ad-hoc signature and entitlements).
+     */
+    private static void tvDaemon(Context c, File root, String name) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File stage = new File(root.getParentFile(), name + ".ios");
+        File target = new File(root, "usr/libexec/" + name);
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            ZipEntry entry = apk.getEntry("assets/daemons/" + name);
+            if (entry == null) return;
+            byte[] src;
+            try (InputStream in = apk.getInputStream(entry)) {
+                src = readAll(in);
+            }
+            if (!stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src)) {
+                File tmp = new File(stage.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(src);
+                }
+                if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
+            }
+            // Always run tv-binary so a previously interrupted or failed upgrade is retried;
+            // fwprep's replaceFile leaves an already-current target untouched.
+            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-tv-" + name + ".log"))
+                    .start();
+            if (!BootWait.exited(p, 30)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary " + name + " failed");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot install tvOS " + name, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */

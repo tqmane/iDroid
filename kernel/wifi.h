@@ -55,11 +55,13 @@ static_assert(sizeof(Report) == 84 && offsetof(Report, carplay_peer) == 76);
 
 struct CarPlayLink {
   uint32_t local = 0, mask = 0, peer = 0, session = 0, epoch = 0;
+  bool mdns_responder = false;
   explicit operator bool() const { return session != 0; }
   bool operator==(const CarPlayLink&) const = default;
 };
 
-// Only the AirPlay sender and its mDNS discovery see this additional address.
+// Only CarPlay media/audio daemons (airplayd, mediaserverd, audiomxd),
+// mDNSResponder, configd and wifid see this additional address.
 // A scoped, local-only access point must never replace Android's default route.
 CarPlayLink carplay_link();
 void set_bind_socket_path(const char* wifi_path);
@@ -129,6 +131,7 @@ bool next_command(uint32_t after_seq, Command* out, uint32_t* new_cursor);
 void current(Report* out);
 bool powered();
 bool associated();
+bool control_plane();
 
 // Fork hooks for per-process kernel-event socket state.
 void before_fork();

@@ -74,11 +74,14 @@ DEXDUMP=
 for cand in "$BT/dexdump" "$BT/dexdump.exe"; do
   if [ -f "$cand" ]; then DEXDUMP="$cand"; break; fi
 done
-if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$O/dex/classes.dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
-  echo "build-apk.sh: compile-only hidden-api stub leaked into classes.dex" >&2
-  exit 1
-fi
-(cd "$O/dex" && zip -q -j ../base.apk classes.dex)
+# D8 can split a large app across classes.dex, classes2.dex, ... (native since API 21).
+for dex in "$O"/dex/classes*.dex; do
+  if [ -n "$DEXDUMP" ] && "$DEXDUMP" "$dex" | grep -qE "Class descriptor.*Landroid/(net/wifi/IWifiManager|bluetooth/IBluetoothManager|app/IActivityManager)"; then
+    echo "build-apk.sh: compile-only hidden-api stub leaked into ${dex##*/}" >&2
+    exit 1
+  fi
+done
+(cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user
@@ -88,7 +91,10 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
-(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+# The keyboard's taker (app/jni/keygrab.c), run as the shell user or root (KeyboardCapture.java).
+"$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidkeygrab.so" app/jni/keygrab.c
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so \
+  lib/arm64-v8a/libidroidkeygrab.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
@@ -244,6 +250,7 @@ mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
               build/camera/idroid-camera-zoom.dylib \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
+              build/guest-installer/idroid-airdrop.dylib \
               build/guest-installer/idroid-status-bar.dylib \
               build/guest-dns/idroid-dns build/guest-location/idroid-location build/guest-sh/idroid-sh \
               build/guest-anisette/libidroid-anisette.dylib build/guest-prefloader/libidroid-prefloader.dylib; do
@@ -260,6 +267,17 @@ if [ -f build/guest-cellular/idroid-cellular ]; then
   (cd "$O" && zip -q -r base.apk assets/cellular)
 else
   echo "build-apk.sh: no build/guest-cellular/idroid-cellular"
+fi
+clock=build/guest-stopwatch
+if [ -s "$clock/native-clock-phone/idroid-stopwatch.dylib" ] &&
+   [ -s "$clock/native-clock-watch/idroid-stopwatch.dylib" ]; then
+  for side in phone watch; do
+    mkdir -p "$O/assets/native-clock-$side"
+    cp "$clock/native-clock-$side/idroid-stopwatch.dylib" "$O/assets/native-clock-$side/"
+  done
+  (cd "$O" && zip -q base.apk assets/native-clock-phone/idroid-stopwatch.dylib assets/native-clock-watch/idroid-stopwatch.dylib)
+else
+  echo "build-apk.sh: no complete stopwatch pair; run scripts/build-installer.sh for companion sync"
 fi
 mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then

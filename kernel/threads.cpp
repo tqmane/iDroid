@@ -154,6 +154,7 @@ struct Start {
   GuestState state{};
 };
 void park_until_request(Worker* w);
+GuestRegs wq_idle_regs(const Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
@@ -168,6 +169,32 @@ void store_thread_port(uint64_t tsd, uint32_t port) {
     logf("ikernel: thread port %#x: no memory at its TSD %#llx", port, (unsigned long long)tsd);
 }
 
+void fill_startup_regs(ThreadHost* th, const GuestRegs& r) {
+  memset(&th->fast_uc, 0, sizeof th->fast_uc);
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  auto& m = th->fast_uc.uc_mcontext;
+  for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
+  m.regs[18] = r.x18;
+  m.sp = r.sp;
+  m.pc = r.pc;
+}
+
+void fill_startup_state(ThreadHost* th, const GuestState& st) {
+  memset(&th->fast_uc, 0, sizeof th->fast_uc);
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  auto& m = th->fast_uc.uc_mcontext;
+  for (int i = 0; i < 29; ++i) m.regs[i] = st.x[i];
+  m.regs[29] = st.fp;
+  m.regs[30] = st.lr;
+  m.sp = st.sp;
+  m.pc = st.pc;
+  m.pstate = st.cpsr;
+}
+
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
@@ -179,6 +206,23 @@ void* host_thread_main(void* arg) {
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
   // workqueue worker sets niceness as it takes its work.
   if (!s.worker) qos_nice_reset_state(s.initial_policy_state);
+  // Populate an immutable initial register frame and mark the thread in a kernel startup
+  // call before exposing its port in g_live, so peer thread_suspend / thread_get_state
+  // succeed immediately if this thread parks before entering guest code (e.g. an unentered
+  // workqueue worker in park_until_request, PTHREAD_START_SUSPENDED, or wait_task_hold).
+  if (s.whole_state) {
+    s.state.x[18] = 0;
+    th->tsd = 0;
+    fill_startup_state(th, s.state);
+  } else if (s.worker) {
+    GuestRegs idle = wq_idle_regs(s.worker);
+    th->tsd = idle.x18;
+    fill_startup_regs(th, idle);
+  } else {
+    th->tsd = s.regs.x18;
+    fill_startup_regs(th, s.regs);
+  }
+  thread_startup_enter(th);
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -197,11 +241,9 @@ void* host_thread_main(void* arg) {
   if (s.whole_state) {
     // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
     // leaves 0 for a thread thread_create_running makes.
-    s.state.x[18] = 0;
-    th->tsd = 0;
     if (s.ready) sem_post(s.ready);
     wait_task_hold();
-    end_if_terminating();
+    thread_startup_leave(th);
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
@@ -211,14 +253,18 @@ void* host_thread_main(void* arg) {
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) {
+    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  }
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
+  if (hold) thread_mark_started(th);
   wait_task_hold();
-  end_if_terminating();
+  thread_startup_leave(th);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -609,6 +655,18 @@ struct BlockingHookInit {
   }
 } g_blocking_hook_init;
 
+GuestRegs wq_idle_regs(const Worker* w) {
+  const uint64_t self = w->stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
+  GuestRegs r{};
+  r.pc = g_reg.wqthread;
+  r.x[0] = self;
+  r.x[1] = w->port;
+  r.x[2] = w->stack_base + vm::kPage;
+  r.sp = self & ~15ull;
+  r.x18 = self + g_reg.tsd_offset;
+  return r;
+}
+
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   t_constrained_worker = w->constrained;
   if (!flags) flags = w->req.upcall_flags;
@@ -634,6 +692,9 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   Worker* w = t_worker;
   if (!w || !c.th) return false;
   sync_worker_port(c.th, w);
+  // XNU clears the adopted thread voucher on every workqueue return/park so a
+  // persona voucher adopted for one work item never leaks onto the next recycled item.
+  ipc::thread_set_voucher_by_key(w->port_key, 0);
   GuestRegs r;
   if (workloop) {
     // Same workloop again if it still has work (its changes applied first).
@@ -852,11 +913,17 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
-  // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
-  // released, as XNU does here.
+  // Destroy the dying thread's actual kThread port by its stable key so its adopted
+  // voucher and port are released even if the guest dropped its original send-right name,
+  // while releasing the libpthread-supplied name a[2] separately as XNU does.
+  uint64_t own_key = c.th ? __atomic_load_n(&c.th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+  if (!own_key && c.th && c.th->thread_port)
+    own_key = ipc::kobject_key(c.th->thread_port, mig::Kobj::kThread);
+  if (own_key) ipc::kobject_destroy_key(own_key);
   if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
+    const uint32_t kthport = static_cast<uint32_t>(a[2]);
+    if (!own_key) ipc::kobject_destroy(kthport);
+    ipc::port_deallocate(kthport);
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into

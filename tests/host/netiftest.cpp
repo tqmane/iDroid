@@ -20,6 +20,7 @@ CarPlayLink carplay_link() { return active; }
 bool enabled() { return false; }
 bool powered() { return false; }
 bool associated() { return false; }
+bool control_plane() { return false; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
 namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
@@ -75,6 +76,9 @@ int main() {
     fixture.addr = active.local;
     if (addresses() != first + 68) return 8;
     fixture.addr = old;
+    active.mdns_responder = true;
+    if (addresses() != first + 68 || memcmp(bytes + first + 40, &active.local, 4)) return 9;
+    active.mdns_responder = false;
   }
   active = {};
 

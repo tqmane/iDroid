@@ -4,6 +4,7 @@
     <string name="status_first_boot">Starting iOS for the first time</string>
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
     <string name="status_failed">iOS did not start</string>
+    <string name="status_stopped">iOS stopped</string>
     <string name="status_failed_detail">Its log is files/ikernel.log</string>
     <string name="status_failed_phantom">Likely stopped by Android\'s 32 child-process limit. Lift it in Developer options or with ADB.</string>
 
@@ -88,8 +89,13 @@
     <string name="phantom_adb_note">The app cannot read the limit ADB sets. A device restart may undo it; if iOS stops after a restart, run the commands again.</string>
     <string name="battery_item">Battery optimization</string>
     <string name="battery_off">Off for iDroid</string>
-    <string name="battery_on">On: Android may stop the download or iOS in the background</string>
+    <string name="battery_on">On: may cause stuttering, slow resumes, or restart iOS in the background</string>
     <string name="battery_allow">Allow running in the background</string>
+    <string name="battery_warn_title">Battery optimization may cause lag</string>
+    <string name="battery_warn_body">Battery optimization is still on for iDroid. Android may throttle performance, cause severe stuttering when you switch back, freeze or restart iOS (losing open apps), or interrupt firmware downloads.</string>
+    <string name="battery_skip_confirm">Continue anyway</string>
+    <string name="battery_dont_ask">Don\'t remind me</string>
+    <string name="battery_settings_banner_detail">Tap to turn off battery optimization to avoid stuttering, slow resumes, or unexpected iOS restarts.</string>
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
@@ -173,14 +179,14 @@
     <string name="share_failed">Cannot load iDroid Assistant</string>
     <string name="ipa_no_picker">No file picker available.</string>
     <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
-    <string name="ipa_target">Install in iOS</string>
+    <string name="ipa_target">Install IPA with iDroid</string>
     <string name="ipa_not_ipa">Select an IPA or TIPA file: %1$s</string>
     <string name="ipa_not_zip">%1$s is not an IPA file (not a ZIP archive).</string>
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_storage_full">Storage filled up while unpacking the IPA. Free space and try again.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
-    <string name="ipa_phone_only">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</string>
+    <string name="ipa_phone_only">Apps are installed on the iPhone, iPad, or Apple TV: switch to one in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
 
     <string name="homeview_zoom_guest">Send two-finger gestures to HomeView</string>
@@ -341,6 +347,10 @@
     <string name="mac_cmd_key_caps_lock">Caps Lock → Command (⌘)</string>
     <string name="mac_cmd_key_swap_ctrl">Swap Ctrl ↔ Command (⌘)</string>
     <string name="mac_cmd_key_standard">Standard (Meta/Win → ⌘, Alt → ⌥)</string>
+    <string name="settings_mac_capture_keys">Send all keys to macOS</string>
+    <string name="settings_mac_capture_keys_on">While iDroid is in front, a physical keyboard belongs to macOS alone: Win/Command, Ctrl, Alt and their shortcuts (Command-Tab, Control-Space…) reach the Mac instead of Android.</string>
+    <string name="settings_mac_capture_keys_needs_bridge">Needs the privileged bridge (Shizuku or Root) below. Until then Android keeps Win/Command, Alt-Tab, Ctrl-Space and other system shortcuts for itself.</string>
+    <string name="settings_mac_capture_keys_off">Off: Android sees the keyboard first and keeps its system shortcuts. Turn on to give macOS Win/Command, Alt-Tab, Ctrl-Space and the rest through the privileged bridge below.</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
@@ -481,7 +491,7 @@
     <string name="safemode_body_loaded">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nLoaded tweaks: %1$s\n\nOpen Sileo to remove incompatible tweaks.</string>
     <string name="safemode_body_unknown">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nOpen Sileo to remove recently installed tweaks.</string>
     <string name="settings_privilege">Privileged bridge (Shizuku / Root)</string>
-    <string name="settings_privilege_help">Optional backend for unthrottled Wi-Fi scanning and privileged Wi-Fi status queries via Shizuku or Direct Root. Standard Android SDK APIs remain active when turned off or unavailable.</string>
+    <string name="settings_privilege_help">Optional backend for unthrottled Wi-Fi scanning and privileged Wi-Fi status queries via Shizuku or Direct Root. Standard Android SDK APIs remain active when turned off or unavailable. On a Mac, it lets iDroid hand the whole physical keyboard to macOS while in front.</string>
     <string name="settings_priv_mode_off">Off (standard Android SDK)</string>
     <string name="settings_priv_mode_auto">Auto (Shizuku or Direct Root)</string>
     <string name="settings_priv_mode_shizuku">Shizuku only</string>

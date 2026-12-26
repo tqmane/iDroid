@@ -280,7 +280,10 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
       // to wlan0, while preserving the default route's address for cellular sockets.
       if (index == kEn0Index && link) {
         append_ipv4_addr(index, link.local, link.mask, link.mask != UINT32_MAX);
-        if (has_ipv4 && ip_be != link.local) append_ipv4_addr(index, ip_be, mask_be, has_brd);
+        // Keep mDNSResponder advertising only the CarPlay Wi-Fi address on en0 so
+        // head units resolving _carplay-ctrl._tcp never receive a cellular IP.
+        if (has_ipv4 && ip_be != link.local && !link.mdns_responder)
+          append_ipv4_addr(index, ip_be, mask_be, has_brd);
       } else if (has_ipv4) {
         append_ipv4_addr(index, ip_be, mask_be, has_brd);
       }
@@ -620,7 +623,7 @@ Sys interface_list(uint64_t arg) {
     put_sin(entries[count] + 16, link.local);
     count++;
   }
-  if (en.addr && en.addr != link.local) {
+  if (en.addr && en.addr != link.local && !link.mdns_responder) {
     memcpy(entries[count], "en0", 3);
     put_sin(entries[count] + 16, en.addr);
     count++;
@@ -811,7 +814,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       }
       const auto route = network_route();
       const auto link = wifi::carplay_link();
-      const int32_t media = link ? 0x80 : route.media(wifi::enabled());
+      const int32_t media = (link || wifi::control_plane()) ? 0x80 : route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;

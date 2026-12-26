@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted;
+    private boolean micEnabled, cellularGranted, shownBattery;
     private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -90,7 +90,7 @@ public final class SettingsActivity extends Activity {
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
-    private TextView lanDetail, locationDetail;
+    private TextView lanDetail, locationDetail, batteryDetail;
     private DisplayManager displayManager;
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
@@ -127,15 +127,19 @@ public final class SettingsActivity extends Activity {
         }
     }
 
-    private final HostPrivilege.Listener privilegeListener = tier ->
-            runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
-            });
+    private KeyboardCapture.Status shownCapture;  // what the keyboard's rows say, once shown
+    private final Runnable privilegeChanged = () -> runOnUiThread(() -> {
+        if (!isFinishing() && !isDestroyed() && (page == Page.MAIN || page == Page.CONTROLS)) render();
+    });
+    private final HostPrivilege.Listener privilegeListener = tier -> privilegeChanged.run();
 
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
         HostPrivilege.addListener(privilegeListener);
+        KeyboardCapture.addStatusListener(privilegeChanged);
+        // Answered while this was stopped (su's prompt over the Mac): nobody told it.
+        if (shownCapture != null && shownCapture != KeyboardCapture.status(this)) privilegeChanged.run();
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -189,6 +193,9 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
+        boolean batteryNow = Setup.batteryUnrestricted(this);
+        if (batteryDetail != null) batteryDetail.setText(batteryDetailText());
+        if (resumedOnce && page == Page.MAIN && batteryNow != shownBattery) render();
         // An async operation started by another instance may have finished while this one
         // was covered (or may finish while this one is active). Adopt state and deliver any
         // one-time result once on this resumed page.
@@ -220,6 +227,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStop() {
         HostPrivilege.removeListener(privilegeListener);
+        KeyboardCapture.removeStatusListener(privilegeChanged);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -511,7 +519,7 @@ public final class SettingsActivity extends Activity {
                 : Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setPadding(dp(8), 0, 0, 0);
         if (back != null) back.setVisibility(page == Page.MAIN ? View.GONE : View.VISIBLE);
-        locationDetail = lanDetail = null;
+        locationDetail = lanDetail = batteryDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         homeSearchInput = null;
         rebuildIcons = null;
@@ -568,8 +576,8 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current.ios() || current == Device.MAC;
-            case APPS: return current.ios() || current == Device.MAC;
-            case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
+            case APPS: return current.supportsIpa() || current == Device.MAC;
+            case HARDWARE: return true;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
         }
@@ -583,6 +591,14 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         // v0.1 minimalist category rows: monochrome icons on a flat card; red only for shutdown.
         final int neutral = ui.textSecondary, destructive = ui.error;
+        shownBattery = Setup.batteryUnrestricted(this);
+        if (BatteryPrompt.showSettingsBanner(shownBattery)) {
+            LinearLayout banner = group(null);
+            ui.leadingRow(banner, R.drawable.ic_ui_warning, ui.warn,
+                    getString(R.string.battery_warn_title),
+                    current.words(getString(R.string.battery_settings_banner_detail)).toString(),
+                    null, v -> Setup.requestBatteryUnrestricted(this));
+        }
         LinearLayout g = group(null);
         ui.leadingRow(g, R.drawable.ic_ui_home_device, neutral,
                 getString(R.string.settings_device),
@@ -864,6 +880,8 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_mac_top_handle_detail;
         else if (titleRes == R.string.settings_mac_cmd_key)
             summaryRes = R.string.settings_mac_cmd_key_detail;
+        else if (titleRes == R.string.settings_mac_capture_keys)
+            summaryRes = R.string.settings_mac_capture_keys_on;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
@@ -885,6 +903,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_shutdown_all)
             summaryRes = R.string.settings_shutdown_all_detail;
         else if (titleRes == R.string.stop_on_remove) summaryRes = R.string.stop_on_remove_detail;
+        else if (titleRes == R.string.battery_item) summaryRes = batterySummary();
         return summaryRes;
     }
 
@@ -1177,7 +1196,15 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.nav_button,
                         "quick button floating ball 快捷按钮 悬浮球", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                if (Device.WATCH.installed(this))
+                    indexSetting(R.string.companion_alarms,
+                            "watchOS Apple Watch alarms 手表 闹钟", Page.CONTROLS,
+                            R.drawable.ic_ui_home_controls, purple);
                 if (MainActivity.hasPip(this)) {
+                    if (Device.WATCH.installed(this))
+                        indexSetting(R.string.companion_auto_float,
+                                "watchOS automatic floating Apple Watch 自动 手表 浮窗", Page.CONTROLS,
+                                R.drawable.ic_ui_home_controls, purple);
                     indexSetting(R.string.settings_pip,
                             "picture in picture floating window 画中画 小窗 悬浮窗", Page.CONTROLS,
                             R.drawable.ic_ui_home_controls, purple);
@@ -1226,6 +1253,12 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_key_intercept,
                         "accessibility intercept special hardware keys cmd alt tab space 特殊キー 横取り 无障碍 快捷键", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_mac_capture_keys,
+                        "keyboard shortcut command win meta capture system keys 快捷键 系统键 键盘 捕获", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_privilege,
+                        "privilege shizuku root adb 权限 提权", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
             }
         }
 
@@ -1247,17 +1280,19 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.ipa_history,
                     "install history 安装记录 历史", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
-            indexSetting(R.string.share_install,
-                    "helper share extension 助手 分享 安装", Page.APPS,
-                    R.drawable.ic_ui_home_apps, green);
-            if (phone) {
-                indexSetting(R.string.clip_title,
-                        "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
+            if (ios) {
+                indexSetting(R.string.share_install,
+                        "helper share extension 助手 分享 安装", Page.APPS,
+                        R.drawable.ic_ui_home_apps, green);
+                if (phone) {
+                    indexSetting(R.string.clip_title,
+                            "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
+                            R.drawable.ic_ui_home_apps, green);
+                }
+                indexSetting(R.string.folder_title,
+                        "android folder files shared directory 文件 目录 共享", Page.APPS,
                         R.drawable.ic_ui_home_apps, green);
             }
-            indexSetting(R.string.folder_title,
-                    "android folder files shared directory 文件 目录 共享", Page.APPS,
-                    R.drawable.ic_ui_home_apps, green);
         }
 
         // HARDWARE
@@ -1300,6 +1335,9 @@ public final class SettingsActivity extends Activity {
                         "local network permission lan 局域网 本地网络 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            indexSetting(R.string.battery_item,
+                    "battery optimization background unrestricted whitelist doze kill 电池 优化 后台 运行 白名单 无限制 杀后台",
+                    Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
         }
 
         // LANGUAGE
@@ -1802,8 +1840,21 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
+        if (current == Device.PHONE && Device.WATCH.installed(this)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(g, getString(R.string.companion_alarms),
+                    getString(R.string.companion_alarms_detail),
+                    prefs.getBoolean(NativeAlarms.ENABLED, false),
+                    (button, checked) -> prefs.edit().putBoolean(NativeAlarms.ENABLED, checked).apply());
+        }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            if (Device.WATCH.installed(this)) {
+                ui.switchRow(g, getString(R.string.companion_auto_float),
+                        getString(R.string.companion_auto_float_detail),
+                        prefs.getBoolean(WatchActivity.AUTO_FLOAT, false),
+                        (button, checked) -> prefs.edit().putBoolean(WatchActivity.AUTO_FLOAT, checked).apply());
+            }
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
                     getString(on ? R.string.settings_pip_on : R.string.settings_pip_off, current.words(current.kind)), on,
@@ -1911,6 +1962,19 @@ public final class SettingsActivity extends Activity {
             row(input, getString(R.string.settings_key_intercept),
                     getString(interceptOn ? R.string.settings_key_intercept_on : R.string.settings_key_intercept_off),
                     v -> openAccessibilitySettings());
+            boolean capture = KeyboardCapture.enabled(this);
+            shownCapture = KeyboardCapture.status(this);
+            ui.switchRow(input, getString(R.string.settings_mac_capture_keys),
+                    getString(!capture ? R.string.settings_mac_capture_keys_off
+                            : KeyboardCapture.ready(this) ? R.string.settings_mac_capture_keys_on
+                            : R.string.settings_mac_capture_keys_needs_bridge), capture,
+                    (button, checked) -> {
+                        KeyboardCapture.setEnabled(this, checked);
+                        button.post(this::render);
+                    });
+            // On a Mac the bridge is the keyboard's: its home is here, beside what it enables.
+            ui.row(input, getString(R.string.settings_privilege), keyboardPrivilegeStatusText(),
+                    R.string.settings_privilege_help, v -> choosePrivilegeMode());
             ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
                     getString(R.string.settings_mac_touch_external));
         }
@@ -1937,12 +2001,14 @@ public final class SettingsActivity extends Activity {
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                 v -> { Installer.recover(this); InstallHistory.show(this); });
-        row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
-                v -> Installer.manageHelper(this, current));
-        if (current == Device.PHONE)
-            row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
-        row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
-                v -> AndroidFolder.choose(this, current));
+        if (current.ios()) {
+            row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
+                    v -> Installer.manageHelper(this, current));
+            if (current == Device.PHONE)
+                row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
+                    v -> AndroidFolder.choose(this, current));
+        }
         boolean storageGranted = hasAndroidStorageAccess();
         row(g, getString(R.string.settings_android_storage),
                 getString(storageGranted ? R.string.settings_android_storage_on : R.string.settings_android_storage_off),
@@ -2015,6 +2081,17 @@ public final class SettingsActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
+        shownBattery = Setup.batteryUnrestricted(this);
+        batteryDetail = ui.row(g, getString(R.string.battery_item), batteryDetailText(),
+                R.string.battery_help, v -> Setup.requestBatteryUnrestricted(this));
+    }
+
+    private int batterySummary() {
+        return Setup.batteryUnrestricted(this) ? R.string.battery_off : R.string.battery_on;
+    }
+
+    private String batteryDetailText() {
+        return Device.current(this).words(getString(batterySummary())).toString();
     }
 
     private void language() {
@@ -2078,6 +2155,20 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    // On a Mac the bridge serves the keyboard alone: its state is the keyboard's backend.
+    private String keyboardPrivilegeStatusText() {
+        switch (KeyboardCapture.status(this)) {
+            case OFF: return getString(R.string.settings_priv_status_off);
+            case ROOT: return getString(R.string.settings_priv_status_root);
+            case SHIZUKU:
+                return getString(HostPrivilege.shizukuUid() == 0 ? R.string.settings_priv_status_shizuku_root
+                        : R.string.settings_priv_status_shizuku_adb);
+            default:
+                return getString(R.string.settings_priv_status_waiting,
+                        privilegeModeLabel(HostPrivilege.getMode(this)));
+        }
+    }
+
     private String privilegeStatusText() {
         HostPrivilege.Mode mode = HostPrivilege.getMode(this);
         if (mode == HostPrivilege.Mode.OFF) return getString(R.string.settings_priv_status_off);
@@ -2108,6 +2199,7 @@ public final class SettingsActivity extends Activity {
             if (modes[i] == cur) selected = i;
         }
         ui.choose(getString(R.string.settings_privilege), labels, selected, which -> {
+            KeyboardCapture.bridgeChosen(this);
             HostPrivilege.setMode(this, modes[which], true);
             render();
         });
@@ -2572,7 +2664,7 @@ public final class SettingsActivity extends Activity {
         shuttingDown = true;
         LocationLink.stop(this);
         new Thread(() -> {
-            Kernel.shutdownAll();
+            Kernel.shutdownAll(this);
             runOnUiThread(() -> {
                 MainActivity.closeTask();
                 if (!isFinishing() && !isDestroyed()) finishAndRemoveTask();
@@ -2596,7 +2688,8 @@ public final class SettingsActivity extends Activity {
         }
         Dialogs.builder(this)
                 .setTitle(getString(R.string.settings_device_switch, d.name))
-                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
+                .setMessage(Kernel.companionRunning(this) ? getString(R.string.companion_switch)
+                        : getString(R.string.settings_device_switch_detail, Device.current(this).name))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                     final android.content.Context app = getApplicationContext();

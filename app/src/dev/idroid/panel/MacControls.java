@@ -105,6 +105,8 @@ final class MacControls extends FrameLayout {
     private int topInset;
     private final MacKeyMap.HeldKeys pressedKeys = new MacKeyMap.HeldKeys();
     private final SparseIntArray heldPhysical = new SparseIntArray();
+    /** The device of KeyboardCapture's keys in pressedKeys: no InputDevice has this id. */
+    private static final int RAW_KEYBOARD = Integer.MIN_VALUE;
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
     private Runnable onBarChange;
@@ -730,6 +732,43 @@ final class MacControls extends FrameLayout {
         trackpadBtn.setTooltipText(desc);
     }
 
+    /** A key KeyboardCapture read below Android: a Linux key code, laid out by macOS alone. */
+    void handleRawKey(int linuxCode, boolean down) {
+        if (MacKeyMap.isMacScreenshotShortcutKey(0, linuxCode)) {
+            if (down) sendScreenshotShortcut();
+            return;
+        }
+        int key = Keyboard.usage(0, linuxCode);
+        int page = key >>> 16, usage = key & 0xFFFF;
+        if (usage == 0) {
+            page = PanelLink.PAGE_KEYBOARD;
+            usage = MacKeyMap.scanCodeToHid(linuxCode);
+            if (usage == 0) return;
+        }
+        if (page == PanelLink.PAGE_KEYBOARD) {
+            keyboardUsage(RAW_KEYBOARD, usage, down);
+        } else if (page == PanelLink.PAGE_CONSUMER) {
+            PanelLink link = linkSupplier.get();
+            if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
+        }
+    }
+
+    private void keyboardUsage(int deviceId, int usage, boolean down) {
+        usage = MacKeyMap.usageCode(
+                MacKeyMap.applyCmdKeyMapping((MacKeyMap.PAGE_KEYBOARD << 16) | usage, cmdKeyMap));
+        boolean mod = MacKeyMap.isModifier(usage);
+        if (down) {
+            boolean repeat = pressedKeys.pressedBy(deviceId, usage);
+            if (mod && repeat) return;
+            if (!pressedKeys.press(deviceId, usage) && !repeat) return;
+        } else if (!pressedKeys.release(deviceId, usage)) {
+            return;
+        }
+        if (latched.get(usage) == null) sendHid(usage, down);
+        if (mod) updateShortcuts();
+        if (!down && !mod) releaseLatchedModifiers();
+    }
+
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
     boolean handleKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
@@ -1073,9 +1112,10 @@ final class MacControls extends FrameLayout {
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
             if (!keyboardOpen) return null;
             boolean composing = unicode;
-            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT :
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            // TYPE_NULL requests direct key/commit input without password variations:
+            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD triggers OEM secure/safe keyboards
+            // (e.g. ColorOS) and blocks third-party IMEs such as Gboard.
+            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT : InputType.TYPE_NULL;
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
             // Only the connection the IME is served by gets its calls: typing is not tied to the

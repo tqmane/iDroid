@@ -388,7 +388,8 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // this kernel keeps one, the bank attribute's persona: how a thread acts as another
       // persona (libdispatch asks the adopted voucher for it). A voucher without a bank
       // attribute is the null voucher, which every client takes for "nothing to carry".
-      // Vouchers do not travel in messages here (msgh_voucher_port is not carried).
+      // Vouchers travel across Mach IPC via msgh_voucher_port when the receiver passes
+      // MACH_RCV_VOUCHER.
       // Recipes: {u32 key, command, previous_voucher, content_size; content}.
       constexpr uint32_t kKeyAll = ~0u, kKeyBank = 3, kCopy = 1, kRemove = 2, kSendPreprocess = 5, kRedeem = 10,
                          kBankCreate = 610, kModifyPersona = 611;

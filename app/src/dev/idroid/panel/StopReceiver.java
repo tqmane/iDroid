@@ -61,7 +61,7 @@ public final class StopReceiver extends BroadcastReceiver {
         final PendingResult pr = goAsync();
         new Thread(() -> {
             try {
-                Kernel.shutdown();
+                Kernel.shutdown(context);
             } finally {
                 pr.finish();
                 android.os.Process.killProcess(android.os.Process.myPid());

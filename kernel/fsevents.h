@@ -1,315 +1,189 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// The guest's /dev/fsevents descriptors (kernel/bsd.cpp), kept header-only and apart from
-// the arm64 trap layer and shm.h so tests/host/fseventsidtest.cpp and bsd_fs.cpp unit tests
-// can compile against it standalone.
+// /dev/fsevents: what the guest's file system calls tell fseventsd, which Finder and every
+// FSEvents client hear it from.
 //
-// Constants and wire record layout follow Darwin <sys/fsevents.h> and XNU xnu-12377.1.9
-// bsd/vfs/vfs_fsevents.c (copy_out_kfse / fill_buff / fseventsf_ioctl).
+// The interface is Darwin's <sys/fsevents.h>. FSEVENTS_CLONE on the device (root's alone to
+// open) makes a watcher: the event types it wants, a queue, and a descriptor its events are
+// read from. As in XNU (bsd/vfs/vfs_fsevents.c, read for its behavior only), a slow watcher
+// never holds up a file system call: a full queue loses the event, and the next read starts
+// with FSE_EVENTS_DROPPED, at which fseventsd has its clients scan again.
+//
+// Guest processes are host processes, so the watchers and their queues are in the shared arena
+// (one per guest system), and a file system call puts its event there itself. The watcher's
+// descriptor is a doorbell: a Unix datagram socket holding one byte while there is something
+// to read, which is what a blocking read, select and kqueue wait for. No event goes through it.
+//  - It has a random name in the host's abstract namespace. That name is the watcher: it is the
+//    same through dup, fork and exec, and gone once the last descriptor closed, however that
+//    came about. Ringing it then fails, and the watcher's slot is taken back.
+//  - It is connected to the one socket every guest process inherits to ring with (init), so
+//    the host refuses a datagram from anybody else, and no call makes a descriptor to notify.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "darwin.h"
 
-struct stat;
-
 namespace idroid::fsevents {
 
-// Event types (<sys/fsevents.h>).
-inline constexpr int32_t kCreateFile = 0;
-inline constexpr int32_t kDelete = 1;
-inline constexpr int32_t kStatChanged = 2;
-inline constexpr int32_t kRename = 3;
-inline constexpr int32_t kContentModified = 4;
-inline constexpr int32_t kExchange = 5;
-inline constexpr int32_t kFinderInfoChanged = 6;
-inline constexpr int32_t kCreateDir = 7;
-inline constexpr int32_t kChown = 8;
-inline constexpr int32_t kXattrModified = 9;
-inline constexpr int32_t kXattrRemoved = 10;
-inline constexpr int32_t kClone = 14;
-inline constexpr int32_t kMaxEvents = 16;
-inline constexpr int32_t kEventsDropped = 999;
+// The ioctls: FSEVENTS_CLONE, _IOW('s', 1, 24 bytes), on the device, and a watcher's own,
+// DEVICE_FILTER, _IOW('s', 100, 12 bytes: its struct is packed to 4), WANT_COMPACT_EVENTS and
+// WANT_EXTENDED_INFO, _IO('s', 101 and 102), and GET_CURRENT_ID, _IOR('s', 103, uint64_t).
+inline constexpr uint32_t kClone = 0x80187301u;
+inline constexpr uint32_t kDeviceFilter = 0x800c7364u;
+inline constexpr uint32_t kWantCompact = 0x20007365u;
+inline constexpr uint32_t kWantExtended = 0x20007366u;
+inline constexpr uint32_t kGetCurrentId = 0x40087367u;
 
-inline constexpr int32_t kTypeMask = 0x0fff;
+// The event types made here (FSE_*): changes of a directory's entries. Not made: changes of a
+// file's contents, attributes, owner, mode and document ID, clone pairs, and exchanges.
+inline constexpr int32_t kCreateFile = 0, kDelete = 1, kRename = 3, kCreateDir = 7;
+inline constexpr int kTypes = 16;               // FSE_MAX_EVENTS
+inline constexpr int32_t kEventsDropped = 999;  // FSE_EVENTS_DROPPED
 
-// Actions in fsevent_clone_args.event_list.
-inline constexpr uint8_t kIgnore = 0;
-inline constexpr uint8_t kReport = 1;
+inline constexpr uint32_t kModeHardLink = 1u << 31;  // FSE_MODE_HLINK, in an event's mode
 
-// Argument tags in serialized event records (<sys/fsevents.h>).
-inline constexpr uint16_t kArgString = 0x0002;
-inline constexpr uint16_t kArgInt32 = 0x0004;
-inline constexpr uint16_t kArgInt64 = 0x0005;
-inline constexpr uint16_t kArgIno = 0x0007;
-inline constexpr uint16_t kArgUid = 0x0008;
-inline constexpr uint16_t kArgDev = 0x0009;
-inline constexpr uint16_t kArgMode = 0x000a;
-inline constexpr uint16_t kArgGid = 0x000b;
-inline constexpr uint16_t kArgFinfo = 0x000c;
-inline constexpr uint16_t kArgDone = 0xb33f;
+// XNU's limits.
+inline constexpr int kWatchers = 8, kMaxListed = 4096, kMaxDevices = 256, kDefaultDepth = 4096;
+inline constexpr size_t kPathMax = 1024, kMinRead = 2048;
 
-// ioctl numbers on /dev/fsevents and cloned watcher descriptors (<sys/fsevents.h>).
-inline constexpr uint32_t kIoctlClone = 0x80187301u;         // _IOW('s', 1, fsevent_clone_args)
-inline constexpr uint32_t kDeviceFilter = 0x800c7364u;       // _IOW('s', 100, fsevent_dev_filter_args)
-inline constexpr uint32_t kWantCompact = 0x20007365u;        // _IO('s', 101)
-inline constexpr uint32_t kWantExtended = 0x20007366u;       // _IO('s', 102)
-inline constexpr uint32_t kGetCurrentId = 0x40087367u;       // _IOR('s', 103, uint64_t)
-inline constexpr uint32_t kUnmountPendingAck = 0x80047368u;  // _IOW('s', 104, dev_t)
-
-// The 8 bytes FSEVENTS_GET_CURRENT_ID writes: the descriptor's id of its last event.
-inline constexpr size_t kIdBytes = 8;
-
-// The id a descriptor that was given no event holds.
-inline constexpr uint64_t kNoEvent = 0;
-
-// Sentinel slot values in Watchers::fd.
-inline constexpr int kUnwatched = -1;
-inline constexpr int kClaiming = -2;
-
-// How many descriptors are kept as watchers. A number leaves the table when its descriptor is
-// closed and a duplicated descriptor carries its watch to its new number, so the table holds
-// only the descriptors a process has open at once.
-inline constexpr size_t kMaxWatched = 64;
-
-inline constexpr size_t kMaxPath = 512;
-
-// Packed FSE_ARG_FINFO payload (24 bytes): XNU's struct fse_info up to KFSE_INFO_COPYSIZE.
-struct __attribute__((packed)) Finfo {
-  uint64_t ino;
-  int32_t dev;
-  int32_t mode;
-  uint32_t uid;
-  uint32_t gid;
-};
-static_assert(sizeof(Finfo) == 24);
-
-// Shared-memory ring entry describing one filesystem event.
-struct Record {
-  uint64_t seq;
-  uint64_t event_id;
-  int32_t type;
-  int32_t pid;
-  int32_t dev;
-  uint64_t ino;
-  int32_t mode;
-  uint32_t uid;
-  uint32_t gid;
-  uint16_t path_len;
-  uint16_t dest_path_len;
-  int32_t dest_dev;
-  uint64_t dest_ino;
-  int32_t dest_mode;
-  uint32_t dest_uid;
-  uint32_t dest_gid;
-  char path[kMaxPath];
-  char dest_path[kMaxPath];
+// What an event says of one file. Without info it has only the path, as a rename's destination
+// that did not exist.
+struct File {
+  uint64_t ino = 0;
+  int32_t dev = 0;
+  uint32_t mode = 0, uid = 0, document = 0;
+  bool info = false;
+  bool cut = false;  // the path was too long: it is a parent's
+  char path[kPathMax];
 };
 
-namespace detail {
-
-inline bool append_raw(uint8_t* dst, size_t cap, size_t& off, const void* src, size_t n) {
-  if (n > cap - off) return false;
-  if (n) memcpy(dst + off, src, n);
-  off += n;
-  return true;
+// The types some watcher wants, a bit each. In the arena; null before init.
+extern std::atomic<uint32_t>* g_wanted;
+// Whether to make an event of this type at all. Asked before anything is looked up for one.
+inline bool wanted(int32_t type) {
+  return g_wanted && (g_wanted->load(std::memory_order_relaxed) >> type & 1u);
 }
 
-inline bool append_arg(uint8_t* dst, size_t cap, size_t& off, uint16_t tag,
-                       const void* data, uint16_t len) {
-  return append_raw(dst, cap, off, &tag, sizeof tag) &&
-         append_raw(dst, cap, off, &len, sizeof len) &&
-         append_raw(dst, cap, off, data, len);
-}
+// Before the first guest fork: the shared state, and the socket every process rings with.
+void init();
 
-inline bool append_path_and_info(uint8_t* dst, size_t cap, size_t& off, bool compact,
-                                 const char* path, uint16_t path_len,
-                                 int32_t dev, uint64_t ino, int32_t mode,
-                                 uint32_t uid, uint32_t gid) {
-  const char* p = (path && path_len > 0 && path[0] != '\0') ? path : "/";
-  const uint16_t plen = (path && path_len > 0 && path[0] != '\0') ? path_len : 1;
-  if (plen >= 0xffffu) return false;
-  const uint16_t slen = static_cast<uint16_t>(plen + 1);
-  if (!append_arg(dst, cap, off, kArgString, p, slen)) return false;
-  if (dev == 0 && ino == 0) return true;
-  if (compact) {
-    Finfo fi{ino, dev, mode, uid, gid};
-    return append_arg(dst, cap, off, kArgFinfo, &fi, sizeof fi);
-  }
-  return append_arg(dst, cap, off, kArgDev, &dev, sizeof dev) &&
-         append_arg(dst, cap, off, kArgIno, &ino, sizeof ino) &&
-         append_arg(dst, cap, off, kArgMode, &mode, sizeof mode) &&
-         append_arg(dst, cap, off, kArgUid, &uid, sizeof uid) &&
-         append_arg(dst, cap, off, kArgGid, &gid, sizeof gid);
-}
+// Gives the event to every watcher that wants it; to is a rename's destination. Never waits
+// for a watcher.
+void post(int32_t type, int32_t pid, uint64_t time, const File& from, const File* to = nullptr);
 
-}  // namespace detail
+// A new watcher's descriptor, or -1 with a Darwin errno in *error. list has count dispositions
+// by event type (FSE_REPORT is 1).
+int clone(const int8_t* list, int32_t count, int32_t depth, int* error);
 
-// Serializes one Record into XNU's /dev/fsevents stream format. Returns bytes written,
-// or 0 if dst[0..cap) cannot hold the entire record (never writes a partial record).
-inline size_t encode_record(const Record& r, bool compact, bool extended,
-                            uint8_t* dst, size_t cap) {
-  if (!dst || cap == 0) return 0;
-  size_t off = 0;
-  const int32_t wire_type = extended ? (r.type & kTypeMask) : r.type;
-  if (!detail::append_raw(dst, cap, off, &wire_type, sizeof wire_type) ||
-      !detail::append_raw(dst, cap, off, &r.pid, sizeof r.pid)) {
-    return 0;
+// Which watcher fd is, or 0. Costs nothing in a process that no watcher was made in, forked into
+// or sent to.
+uint64_t watcher(int fd);
+// Tells of a descriptor another process sent, for watcher(): it may be one of a watcher.
+void fd_received(int fd);
+
+// The next events of a watcher, whole records up to cap bytes, into out: the bytes written, 0
+// with none there, or -1 where the first does not fit.
+long take(uint64_t watcher, uint8_t* out, size_t cap);
+// After reading: leaves the doorbell rung only if there is more. lost says that events taken
+// did not reach the guest. Called with fd kept from being closed or replaced meanwhile.
+void settle(uint64_t watcher, int fd, bool lost = false);
+
+// A watcher's ioctls: 0 or a Darwin errno.
+int want(uint64_t watcher, uint32_t request);
+int filter_devices(uint64_t watcher, const int32_t* devices, uint32_t count);  // those not to report
+int current_id(uint64_t watcher, uint64_t* id);
+
+// read(2) on a watcher. Waits while there is nothing (EAGAIN where fd is nonblocking, which
+// XNU ignores). *error is a Darwin errno, wait(fd) a host one or 0 once the doorbell rang.
+// fd has to stay the watcher's until this returns, as a number of the guest's own may not.
+// As in XNU, 0 bytes where the next event is larger than len: it stays for a larger read.
+template <typename Wait, typename CopyOut, typename Settle>
+long read_events(uint64_t w, int fd, uint64_t addr, size_t len, int* error, Wait&& wait, CopyOut&& copy_out,
+                 Settle&& settle) {
+  *error = 0;
+  if (len < kMinRead) {
+    *error = darwin::EINVAL_;
+    return -1;
   }
-  if (r.type == kEventsDropped) {
-    return detail::append_raw(dst, cap, off, &kArgDone, sizeof kArgDone) ? off : 0;
-  }
-  if (!detail::append_path_and_info(dst, cap, off, compact, r.path, r.path_len,
-                                    r.dev, r.ino, r.mode, r.uid, r.gid)) {
-    return 0;
-  }
-  if ((r.type == kRename || r.type == kExchange || r.type == kClone) && r.dest_path_len > 0) {
-    if (!detail::append_path_and_info(dst, cap, off, compact, r.dest_path, r.dest_path_len,
-                                      r.dest_dev, r.dest_ino, r.dest_mode,
-                                      r.dest_uid, r.dest_gid)) {
-      return 0;
+  for (;;) {
+    uint8_t out[4096];
+    size_t total = 0;
+    long n = 0;
+    bool lost = false;
+    while (total < len && (n = take(w, out, len - total < sizeof out ? len - total : sizeof out)) > 0) {
+      if (!copy_out(addr + total, out, static_cast<size_t>(n))) {
+        lost = true;
+        break;
+      }
+      total += static_cast<size_t>(n);
+    }
+    settle(w, fd, lost);
+    if (total || n < 0) return static_cast<long>(total);
+    if (lost) {
+      *error = darwin::EFAULT_;
+      return -1;
+    }
+    if (int e = wait(fd)) {
+      *error = darwin::err(e);
+      return -1;
     }
   }
-  if (!detail::append_arg(dst, cap, off, kArgInt64, &r.event_id, sizeof r.event_id) ||
-      !detail::append_raw(dst, cap, off, &kArgDone, sizeof kArgDone)) {
-    return 0;
-  }
-  return off;
 }
 
-using GetIdFn = uint64_t (*)(int sidx);
-using RefFn = void (*)(int sidx);
-using ReleaseFn = void (*)(int sidx);
-using PublishFn = void (*)(int32_t type, const char* host_path, const char* dest_host_path,
-                           int fd, const struct stat* pre_st);
+// The numbers /dev/fsevents is open at in this process, which FSEVENTS_CLONE is taken on. The
+// device is /dev/null on the host, so nothing in the descriptor tells. A number leaves when its
+// descriptor is closed, and a duplicate joins. Entries are claimed and dropped by
+// compare-exchange, so an open racing a close takes or frees no other's.
+inline constexpr int kFree = -1;  // an entry with none
+inline constexpr size_t kMaxDevicesOpen = 64;
 
-// The descriptors that are fsevents watchers, each entry one descriptor number paired with
-// an optional state index owned by kernel/bsd.cpp. Claimed and dropped by compare-exchange,
-// so a clone racing a close takes or frees no other's entry.
-struct Watchers {
-  std::atomic<int> fd[kMaxWatched];
-  std::atomic<int> state[kMaxWatched];
-  std::atomic<GetIdFn> get_id_fn{nullptr};
-  std::atomic<RefFn> ref_fn{nullptr};
-  std::atomic<ReleaseFn> release_fn{nullptr};
-  std::atomic<PublishFn> publish_fn{nullptr};
+struct Devices {
+  std::atomic<int> fd[kMaxDevicesOpen];
 
-  Watchers() {
-    for (size_t i = 0; i < kMaxWatched; ++i) {
-      fd[i].store(kUnwatched, std::memory_order_relaxed);
-      state[i].store(-1, std::memory_order_relaxed);
-    }
+  Devices() {
+    for (std::atomic<int>& f : fd) f.store(kFree, std::memory_order_relaxed);
   }
 
   bool has(int f) const {
-    if (f < 0) return false;
+    if (f < 0) return false;  // a free entry reads as kFree, which no descriptor number is
     for (const std::atomic<int>& e : fd)
-      if (e.load(std::memory_order_acquire) == f) return true;
+      if (e.load(std::memory_order_relaxed) == f) return true;
     return false;
   }
 
-  int state_of(int f) const {
-    if (f < 0) return -1;
-    for (size_t i = 0; i < kMaxWatched; ++i) {
-      if (fd[i].load(std::memory_order_acquire) == f)
-        return state[i].load(std::memory_order_acquire);
-    }
-    return -1;
-  }
-
-  bool note_with_state(int f, int sidx) {
+  bool note(int f) {
     if (f < 0) return false;
-    for (size_t i = 0; i < kMaxWatched; ++i) {
-      int free = kUnwatched;
-      if (fd[i].compare_exchange_strong(free, kClaiming, std::memory_order_acq_rel)) {
-        state[i].store(sidx, std::memory_order_relaxed);
-        fd[i].store(f, std::memory_order_release);
-        return true;
-      }
+    if (has(f)) return true;
+    for (std::atomic<int>& e : fd) {
+      int free = kFree;
+      if (e.compare_exchange_strong(free, f, std::memory_order_relaxed)) return true;
     }
     return false;
   }
-
-  void note(int f) { (void)note_with_state(f, -1); }
 
   void forget(int f) {
-    if (f < 0) return;
-    ReleaseFn rel = release_fn.load(std::memory_order_acquire);
-    for (size_t i = 0; i < kMaxWatched; ++i) {
+    for (std::atomic<int>& e : fd) {
       int held = f;
-      if (fd[i].compare_exchange_strong(held, kClaiming, std::memory_order_acq_rel)) {
-        const int sidx = state[i].exchange(-1, std::memory_order_relaxed);
-        fd[i].store(kUnwatched, std::memory_order_release);
-        if (sidx >= 0 && rel) rel(sidx);
-      }
+      e.compare_exchange_strong(held, kFree, std::memory_order_relaxed);
     }
   }
 };
 
-inline Watchers& watchers() {
-  static Watchers w;
-  return w;
+inline Devices& devices() {
+  static Devices d;
+  return d;
 }
 
-inline void set_hooks(GetIdFn get_id, RefFn ref, ReleaseFn rel, PublishFn pub) {
-  Watchers& w = watchers();
-  w.get_id_fn.store(get_id, std::memory_order_release);
-  w.ref_fn.store(ref, std::memory_order_release);
-  w.release_fn.store(rel, std::memory_order_release);
-  w.publish_fn.store(pub, std::memory_order_release);
-}
+inline bool note(int fd) { return devices().note(fd); }
+inline void forget(int fd) { devices().forget(fd); }
+inline bool is_device(int fd) { return devices().has(fd); }
 
-inline PublishFn publish_fn() { return watchers().publish_fn.load(std::memory_order_acquire); }
-
-inline void emit(int32_t type, const char* host_path, const char* dest_host_path = nullptr,
-                 int fd = -1, const struct stat* pre_st = nullptr) {
-  PublishFn fn = publish_fn();
-  if (fn) fn(type, host_path, dest_host_path, fd, pre_st);
-}
-
-inline void note(int fd) { watchers().note(fd); }
-inline bool note_with_state(int fd, int sidx) { return watchers().note_with_state(fd, sidx); }
-inline void forget(int fd) { watchers().forget(fd); }
-inline bool watched(int fd) { return watchers().has(fd); }
-inline int state_of(int fd) { return watchers().state_of(fd); }
-
-// A duplicated descriptor is the same watcher under two numbers: the new one becomes one and
-// the number it took stops being whatever it was, as with the descriptors kevent and necp keep.
 inline void fd_duplicated(int from, int to) {
+  if (from == to) return;
   forget(to);
-  if (from < 0 || to < 0) return;
-  Watchers& w = watchers();
-  for (size_t i = 0; i < kMaxWatched; ++i) {
-    if (w.fd[i].load(std::memory_order_acquire) == from) {
-      const int sidx = w.state[i].load(std::memory_order_acquire);
-      if (sidx >= 0) {
-        if (RefFn ref = w.ref_fn.load(std::memory_order_acquire)) ref(sidx);
-      }
-      if (!w.note_with_state(to, sidx) && sidx >= 0) {
-        if (ReleaseFn rel = w.release_fn.load(std::memory_order_acquire)) rel(sidx);
-      }
-      return;
-    }
-  }
-}
-
-// FSEVENTS_GET_CURRENT_ID on fd: the descriptor's id of its last event, in the guest's 8 bytes
-// at addr. ENOTTY where fd is not a descriptor of ours, as XNU keeps a watcher only on the one
-// FSEVENTS_CLONE made, and EFAULT where those bytes cannot be written.
-template <typename CopyOut>
-int current_id(int fd, uint64_t addr, CopyOut&& copy_out) {
-  namespace d = idroid::darwin;
-  if (!watched(fd)) return d::ENOTTY_;
-  if (!addr) return d::EFAULT_;
-  uint64_t id = kNoEvent;
-  const int sidx = state_of(fd);
-  if (sidx >= 0) {
-    if (GetIdFn fn = watchers().get_id_fn.load(std::memory_order_acquire)) id = fn(sidx);
-  }
-  return copy_out(addr, &id, kIdBytes) ? 0 : d::EFAULT_;
+  if (is_device(from)) note(to);
 }
 
 }  // namespace idroid::fsevents

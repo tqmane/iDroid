@@ -5,6 +5,7 @@
     <string name="status_first_boot">iOS を初回起動しています</string>
     <string name="status_first_boot_detail">約 1 分かかります。次回以降はより速く起動します。</string>
     <string name="status_failed">iOS を起動できませんでした</string>
+    <string name="status_stopped">iOS が停止しました</string>
     <string name="status_failed_detail">ログは files/ikernel.log にあります</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -172,7 +173,7 @@
     <string name="share_failed">iDroid アシスタントを読み込めません</string>
     <string name="ipa_no_picker">ファイル選択アプリが利用できません。</string>
     <string name="ipa_invalid_selection">選択したファイルを読み取れません。ローカルの IPA ファイルを選択してください。</string>
-    <string name="ipa_target">iOS にインストール</string>
+    <string name="ipa_target">iDroid で IPA をインストール</string>
     <string name="ipa_not_ipa">IPA または TIPA ファイルを選択してください：%1$s</string>
     <string name="ipa_not_zip">%1$s は IPA ファイルではありません（ZIP アーカイブではありません）。</string>
     <string name="ipa_no_payload">%1$s にアプリが含まれていません（Payload フォルダがありません）。</string>

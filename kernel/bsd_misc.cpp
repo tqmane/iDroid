@@ -19,6 +19,7 @@
 #include "darwin.h"
 #include "device_id.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "identity.h"
 #include "ipc.h"
 #include "kevent.h"
@@ -236,10 +237,11 @@ Sys fileport_makefd(uint32_t name) {
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
+  fsevents::fd_received(fd);
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
-Sys persona_call(const uint64_t* a) {
+Sys persona_call(Ctx& c, const uint64_t* a) {
   // persona(operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
   uint32_t op = static_cast<uint32_t>(a[0]);
   PersonaTable* t = personas();
@@ -249,6 +251,17 @@ Sys persona_call(const uint64_t* a) {
   if (op == 6 && a[3] && !copy_in(&about, a[3], 4)) return Sys::fail(d::EFAULT_);
   if (op == 10 && a[3] && !copy_in(&about, a[3] + 20, 4)) return Sys::fail(d::EFAULT_);
   uint32_t current = proc::persona_of_pid(about);
+  // XNU current_persona_get_id(): GET (4) and INFO (5, id == 0) observe the calling
+  // thread's adopted voucher persona before falling back to the process persona, while
+  // PIDINFO (6, 10) always reports the target process's persona.
+  if (op == 4 || op == 5) {
+    ThreadHost* th = c.th ? c.th : self_thread();
+    uint64_t key = th ? __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+    if (!key && th && th->thread_port) key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+    uint32_t vp = proc::kNoPersona;
+    if (key && ipc::thread_voucher_persona_by_key(key, &vp) && vp != proc::kNoPersona)
+      current = vp;
+  }
   auto id_of_buf = [](const uint8_t* buf) { uint32_t v; memcpy(&v, buf + 4, 4); return v; };
   auto type_of_buf = [](const uint8_t* buf) { int32_t v; memcpy(&v, buf + 8, 4); return v; };
   switch (op) {
@@ -323,44 +336,55 @@ Sys persona_call(const uint64_t* a) {
       if (a[2] && !copy_out(a[2], snap, sizeof snap)) return Sys::fail(d::EFAULT_);
       return Sys::ok(0);
     }
-    case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
-      int32_t want_type = -1;
-      char want_name[256] = {};
-      uint32_t want_uid = 0xffffffffu;
-      if (a[2]) {
-        if (op == 9) {
-          if (!copy_in(&want_type, a[2] + 8, 4)) return Sys::fail(d::EFAULT_);
-        } else {
-          if (!copy_in(want_name, a[2] + 88, sizeof want_name - 1)) return Sys::fail(d::EFAULT_);
-          want_name[sizeof want_name - 1] = '\0';
-          uint32_t ver = 0;
-          if (!copy_in(&ver, a[2], 4)) return Sys::fail(d::EFAULT_);
-          if (ver >= 2 && !copy_in(&want_uid, a[2] + 344, 4)) return Sys::fail(d::EFAULT_);
-        }
-      }
+    case 7: case 9: {  // FIND (by name/id/type/uid in info), FIND_BY_TYPE (info->persona_type)
+      // XNU kpersona_find_syscall / persona_find_all: both ops pass kpersona_info v1 (344 bytes)
+      // or v2 (with uid at +344) and filter by every supplied criterion. Always writes *idlen;
+      // returns ESRCH when 0 match.
+      if (!a[2] || !a[4]) return Sys::fail(d::EFAULT_);
       uint64_t cap = 0;
-      if (a[4] && !copy_in(&cap, a[4], 8)) return Sys::fail(d::EFAULT_);
-      uint32_t ids[64];
+      if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
+      uint8_t in[344];
+      if (!copy_in(in, a[2], sizeof in)) return Sys::fail(d::EFAULT_);
+      uint32_t ver = 0, want_id = 0xffffffffu, want_uid = 0xffffffffu;
+      int32_t want_type = 0;
+      char want_name[256] = {};
+      memcpy(&ver, in, 4);
+      memcpy(&want_id, in + 4, 4);
+      memcpy(&want_type, in + 8, 4);
+      memcpy(want_name, in + 88, 255);
+      want_name[255] = '\0';
+      if (op == 7 && ver >= 2 && !copy_in(&want_uid, a[2] + 344, 4)) return Sys::fail(d::EFAULT_);
+      const bool by_name = want_name[0] != '\0';
+      const bool by_id = want_id != 0xffffffffu;
+      const bool by_type = want_type > 0 && want_type <= 8;
+      const bool by_uid = op == 7 && ver >= 2 && want_uid != 0xffffffffu;
+      if ((ver != 1 && ver != 2) || (want_type != 0 && !by_type) ||
+          (!by_name && !by_id && !by_type && !by_uid)) {
+        uint64_t zero = 0;
+        (void)copy_out(a[4], &zero, sizeof zero);
+        return Sys::fail(d::EINVAL_);
+      }
+      uint32_t matched[64];
       uint64_t found = 0;
       {
         shm::Hold h(t->lock);
         for (int i = 0; i < t->n; ++i) {
-          if (op == 9 && type_of_buf(t->info[i]) != want_type) continue;
-          if (op == 7) {
-            if (want_name[0] != '\0') {
-              if (strncmp(reinterpret_cast<const char*>(t->info[i] + 88), want_name, 255) != 0) continue;
-            } else if (want_uid != 0xffffffffu) {
-              uint32_t u = 0;
-              memcpy(&u, t->info[i] + 344, 4);
-              if (u != want_uid) continue;
-            }
+          if (by_name && strncmp(reinterpret_cast<const char*>(t->info[i] + 88), want_name, 256) != 0)
+            continue;
+          if (by_id && id_of_buf(t->info[i]) != want_id) continue;
+          if (by_type && type_of_buf(t->info[i]) != want_type) continue;
+          if (by_uid) {
+            uint32_t u = 0;
+            memcpy(&u, t->info[i] + 344, 4);
+            if (u != want_uid) continue;
           }
-          ids[found++] = id_of_buf(t->info[i]);
+          matched[found++] = id_of_buf(t->info[i]);
         }
       }
-      uint64_t to_copy = found < cap ? found : cap;
-      if (a[3] && to_copy && !copy_out(a[3], ids, to_copy * 4)) return Sys::fail(d::EFAULT_);
-      if (a[4] && !copy_out(a[4], &found, 8)) return Sys::fail(d::EFAULT_);
+      if (!copy_out(a[4], &found, sizeof found)) return Sys::fail(d::EFAULT_);
+      if (found == 0) return Sys::fail(d::ESRCH_);
+      const uint64_t ncopy = found < cap ? found : cap;
+      if (ncopy && (!a[3] || !copy_out(a[3], matched, ncopy * 4))) return Sys::fail(d::EFAULT_);
       return Sys::ok(0);
     }
     default:
@@ -792,7 +816,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_persona:
-      *out = persona_call(a);
+      *out = persona_call(c, a);
       return true;
     case B_fileport_makeport:
       *out = fileport_makeport(static_cast<int>(a[0]), a[1]);

@@ -260,6 +260,14 @@ var codePatches = []codePatch{
 		words: []uint32{0x911E8108}},
 	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
 		words: []uint32{0x911E8108}},
+	// AVIOKitOutputSettingsAssistantVideoEncoderCapabilities on iPhone 24B156:
+	// averageNonDroppableFrameIntervalIsSupportedByDefaultEncoderForVideoCodec:
+	// assumes any H.264 encoder supports temporal layers. The software encoder
+	// rejects AverageNonDroppableFrameRate, so AVAssetWriterInput throws on
+	// AVOutputSettingsAssistant's own 60 fps preset (#4572). Report NO here
+	// (mov w0, #0; ret) to omit that hint and keep ExpectedFrameRate intact.
+	{addr: 0x19692D6E4, phone: true, sum: "25bf99d71a3670d53ce414cec458f5dca0d00305cfa6694de97b6d7f359001e5",
+		words: []uint32{0x52800000, 0xD65F03C0}},
 	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
 	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
 	// the reference list with missing pictures and turns subsequent frames green (#2139).
@@ -1003,6 +1011,13 @@ var macCodePatches = []codePatch{
 	// Metal path. IconServices then caches just the coloured enclosure.
 	// Choose the scale before CoreUI computes both the transform and the bounds.
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
+
+	// QuartzCore's vibrant text (CA::OGL::render_vibrant_color_matrix) loses its layer's
+	// opacity in a window drawn into a kept copy: copying the backdrop sets the current
+	// color to 1, and the function reads it only after that, so the sidebar labels of an
+	// unfocused Finder window stay bright. Read the color from the graphics state, as the
+	// caller (emit_filter) does: ldr x8, [x19, #0x2d8]; ldr d1, [x8, #0x20].
+	{addr: 0x18DEB6E6C, sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca", words: []uint32{0xF9416E68, 0xFD401101}},
 }
 
 // iPhone Duo (iPhone19,4 / V68AP, iOS 27.2.1 / 24B91034, arm64e_x1).
@@ -1718,7 +1733,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-16\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15..16: Duo 24B91034, PathRasterizer rotated targets, iPad Chamois keyboard bar
+	phoneCachePatchVersion = "phone-17\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16..17: Duo 24B91034, PathRasterizer rotated targets, iPad Chamois keyboard bar
 )
 
 func refreshCachePatches(root string) error {
@@ -1874,8 +1889,9 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 }
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
-// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-const macCachePatchVersion = "mac-5\n"
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
+// mac-6: opacity of vibrant text.
+const macCachePatchVersion = "mac-6\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -2066,9 +2082,9 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	// mac-4 already has the data repairs. The icon-only upgrade need not
+	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
@@ -2086,6 +2102,12 @@ func refreshMacCachePatches(root string) error {
 				return nil // keep the old stamp so the retry state can be written next boot
 			}
 		}
+	case "mac-5\n":
+		// The indexes were invalidated by mac-5. Only retry a removal that failed then,
+		// as a boot without an upgrade does.
+		if _, err := refreshMacIconIndexes(root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot retry macOS icon indexes: %v\n", err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
@@ -2100,7 +2122,12 @@ func refreshMacCachePatches(root string) error {
 var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
-	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
+	if dir == "" {
+		return errors.New("missing cache destination directory")
+	}
+	// Match the paths filepath.Join will use for each cache file.
+	src, dir = filepath.Clean(src), filepath.Clean(dir)
+	all, err := fs.Glob(os.DirFS(src), "dyld_shared_cache_arm64e*")
 	if err != nil {
 		return err
 	}
@@ -2110,12 +2137,27 @@ func cloneCache(src, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+	// Check the directories before unlinking any destination. Different paths
+	// can name the same cache, including through a symlink.
+	from, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	dest, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(from, dest) {
+		return errors.New("cache -from requires a separate destination directory")
+	}
+	for _, name := range all {
+		if !cacheFileName.MatchString(name) {
 			continue
 		}
-		to := filepath.Join(dir, filepath.Base(p))
-		os.Remove(to)
+		p, to := filepath.Join(src, name), filepath.Join(dir, name)
+		if err := os.Remove(to); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if runtime.GOOS == "darwin" && exec.Command("cp", "-c", p, to).Run() == nil {
 			continue
 		}

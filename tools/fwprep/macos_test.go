@@ -927,3 +927,42 @@ func TestPruneCachedSimulatorRuntimes(t *testing.T) {
 		t.Fatalf("refreshMacLaunchd sim stamp = %q (%v), want %q", stamp, err, "sim-5\n")
 	}
 }
+
+func TestPruneMacLaunchDirRetriesDisabledJobs(t *testing.T) {
+	root := t.TempDir()
+	const rel = "System/Library/LaunchAgents"
+	dir := filepath.Join(root, rel)
+	dis := dir + ".disabled"
+	const name = "org.example.job.plist"
+	// A directory at the destination prevents the legacy plist from moving.
+	blocker := filepath.Join(dir, name)
+	for _, path := range []string{dis, blocker} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := filepath.Join(dis, name)
+	if err := writePlist(src, map[string]any{"Label": "org.example.job"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneMacLaunchDir(root, rel, nil, true); err == nil {
+		t.Error("ignored failed migration")
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("lost disabled job: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneMacLaunchDir(root, rel, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{dir, dir + ".orig"} {
+		if _, err := os.Stat(filepath.Join(base, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(dis); !os.IsNotExist(err) {
+		t.Errorf("disabled directory after retry: %v", err)
+	}
+}

@@ -22,7 +22,7 @@ import android.window.OnBackInvokedDispatcher;
  * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
-public final class MainActivity extends Activity {
+public class MainActivity extends Activity {
     static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
@@ -225,19 +225,36 @@ public final class MainActivity extends Activity {
     private BootHelp bootHelp;
     private boolean tv;
     private boolean watch;
+    private WatchTimerWake timerWake;
     private boolean mac;
     private android.widget.FrameLayout macRoot;
     private android.widget.FrameLayout padSafeAreaRoot;
     private Boolean hwKeyboardOverride;  // null = auto; false = force on-screen keyboard; true = hardware
     private int lastDensityDpi;
     private MacControls macControls;
+    private KeyboardCapture keyCapture;  // macOS: the whole keyboard while in front
     private TvControls tvControls;
     private ExternalDisplay external;
     private final ReturnKey returnKey = new ReturnKey();
-    private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
-    private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
     private final java.lang.ref.WeakReference<MainActivity> self = new java.lang.ref.WeakReference<>(this);
     private static java.lang.ref.WeakReference<MainActivity> visible;
+
+    /** The panel that is on screen or was last; null without one. */
+    static MainActivity shown() {
+        return visible == null ? null : visible.get();
+    }
+
+    /** Whether it is the screen in use now, from where Android lets it open another. */
+    boolean onScreen() {
+        return resumed;
+    }
+
+    static void pressPipCrown() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (!(a instanceof WatchActivity) || !a.isInPictureInPictureMode() || a.link == null) return;
+        a.link.key(PanelLink.USAGE_HOME, true);
+        a.link.key(PanelLink.USAGE_HOME, false);
+    }
 
     /** Closes this task when Settings shuts down all instances. */
     static void closeTask() {
@@ -255,7 +272,7 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(watchCase = new WatchCase(this, panel, () -> link));
-        return all;
+        return this instanceof WatchActivity ? ((WatchActivity) this).withControls(all, performance) : all;
     }
 
     /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
@@ -284,11 +301,18 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onFocus(boolean focused) {
-                if (!focused) scheduleKeyRelease();
+                syncKeyCapture();
+                if (!focused) {
+                    scheduleKeyRelease();
+                    if (!panelHasFocus() && panel != null) panel.cancelTouches();
+                }
             }
         });
         macControls = newMacControls();
         all.addView(macControls);
+        keyCapture = new KeyboardCapture(this, (code, down) -> {
+            if (macControls != null) macControls.handleRawKey(code, down);
+        });
         return all;
     }
 
@@ -326,6 +350,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onFocus(boolean focused) {
                 inputFocus(resumed && panelHasFocus());
+                if (!panelHasFocus() && panel != null) panel.cancelTouches();
             }
         });
         tvControls = new TvControls(this, content, external::toggle, key -> {
@@ -423,6 +448,11 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        pinAttemptedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted");
+        if (WatchActivity.companion && (!WatchActivity.available(this) || Setup.needed(this))) {
+            finish();
+            return;
+        }
         visible = self;
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
@@ -437,17 +467,30 @@ public final class MainActivity extends Activity {
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
-        end = restart -> {
-            if (!restart) {
-                runOnUiThread(this::finishAndRemoveTask);
-                return;
+        // An end nobody asked for: the panel says so, and the next start boots.
+        end = new Kernel.EndListener() {
+            @Override
+            public void onEnd(boolean restart) {
+                if (!restart) {
+                    runOnUiThread(MainActivity.this::finishAndRemoveTask);
+                    return;
+                }
+                if (mac) ExternalDisplay.setLaunchDisplayId(ExternalDisplay.activityDisplayId(MainActivity.this));
+                android.content.Context app = getApplicationContext();
+                Kernel.boot(app);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) recreate();
+                });
             }
-            if (mac) ExternalDisplay.setLaunchDisplayId(ExternalDisplay.activityDisplayId(this));
-            android.content.Context app = getApplicationContext();
-            Kernel.boot(app);
-            runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed()) recreate();
-            });
+
+            @Override
+            public void onFailure(boolean ran, boolean phantom, String why) {
+                if (panel == null) return;  // still in onCreate: the start that follows boots
+                panel.showFailure(Device.current(MainActivity.this)
+                                .words(getString(ran ? R.string.status_stopped : R.string.status_failed)).toString(),
+                        phantom ? getString(R.string.status_failed_phantom)
+                                : why != null ? why : getString(R.string.status_failed_detail));
+            }
         };
         Kernel.onEnd = end;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -493,10 +536,18 @@ public final class MainActivity extends Activity {
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
-                runOnUiThread(bluetooth::reconcile);
+                int boot = Kernel.generation();
+                runOnUiThread(() -> {
+                    bluetooth.reconcile();
+                    if (device == Device.PHONE) {
+                        watchReadyBoot = boot;
+                        floatWatchIfReady();
+                    }
+                });
             });
         }
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        performance = new PerformanceOverlay(this, panel);
         android.view.View content;
         if (watch) content = withWatchCase(panel);
         else if (mac) {
@@ -519,12 +570,13 @@ public final class MainActivity extends Activity {
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
-        performance = new PerformanceOverlay(this, panel);
-        android.widget.FrameLayout.LayoutParams overlayParams = new android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
-        overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
-        root.addView(performance, overlayParams);
+        if (!(this instanceof WatchActivity)) {
+            android.widget.FrameLayout.LayoutParams overlayParams = new android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+            overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
+            root.addView(performance, overlayParams);
+        }
         setContentView(root);
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -546,6 +598,22 @@ public final class MainActivity extends Activity {
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+        if (savedInstanceState == null) maybeWarnBatteryOptimization();
+    }
+
+    private Dialogs.Modal batteryDialog;
+
+    private void maybeWarnBatteryOptimization() {
+        if (isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        if (!Setup.shouldPromptBatteryOnLaunch(this)) return;
+        if (batteryDialog != null) batteryDialog.dismiss();
+        batteryDialog = Dialogs.builder(this)
+                .setTitle(R.string.battery_warn_title)
+                .setMessage(Device.current(this).words(getString(R.string.battery_warn_body)))
+                .setPositiveButton(R.string.battery_allow, (d, w) -> Setup.requestBatteryUnrestricted(this))
+                .setNeutralButton(R.string.battery_skip_confirm, null)
+                .setNegativeButton(R.string.battery_dont_ask, (d, w) -> Setup.dismissBatteryPrompt(this))
+                .show();
     }
 
     @Override
@@ -641,32 +709,45 @@ public final class MainActivity extends Activity {
      * Android's back gesture from the left edge — and from the right edge where right-edge-to-Home
      * is turned off — is forwarded directly to iOS as an edge swipe as it happens (PanelView.backStart),
      * so pages and horizontal gestures follow the finger without Android kicking iOS to Home.
-     * Right-edge swipes with right-edge-to-Home on (the default), or a hardware/3-button back with no
-     * edge, go through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
+     * On iPhone and iPad with right-edge-to-Home on (the default), a right-edge swipe is mapped live
+     * to iOS's bottom-edge Home swipe (PanelView.homeStart), so apps shrink interactively with the
+     * finger instead of waiting for release. A hardware/3-button back with no edge, or non-iOS guests,
+     * go through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
-                    private boolean following;  // a gesture under way, which iOS takes
-                    private boolean fromEdge;   // a gesture from an edge owned by iOS (taken or not)
-                    private boolean fromLeft;   // a gesture under way from the left edge, taken or not
-                    private final int[] panelOrigin = new int[2];
+                    private boolean following;    // a gesture under way, which iOS takes
+                    private boolean fromEdge;     // a gesture from an edge owned by iOS (taken or not)
+                    private boolean homeGesture;  // right-edge swipe mapped to iOS's bottom-edge Home swipe
 
                     @Override
                     public void onBackStarted(BackEvent e) {
                         int swipeEdge = e.getSwipeEdge();
                         boolean left = swipeEdge == BackEvent.EDGE_LEFT;
-                        boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && rightEdgeForwardsToIos(MainActivity.this);
-                        fromEdge = !mac && (left || rightForIos);
+                        boolean right = swipeEdge == BackEvent.EDGE_RIGHT;
+                        boolean rightForIos = right && rightEdgeForwardsToIos(MainActivity.this);
+                        boolean rightForHome = right && !rightForIos && Device.current(MainActivity.this).ios();
+                        fromEdge = !mac && (left || rightForIos || rightForHome);
+                        homeGesture = !mac && rightForHome;
                         float[] at = inPanel(e);
-                        following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
+                        if (homeGesture) {
+                            boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
+                            following = panel.homeStart(hasTouch ? at[0] : Float.NaN, e.getProgress());
+                        } else {
+                            following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
+                        }
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) {
-                            float[] at = inPanel(e);
+                        if (!following) return;
+                        float[] at = inPanel(e);
+                        if (homeGesture) {
+                            boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
+                            panel.homeMove(hasTouch ? at[0] : Float.NaN, e.getProgress());
+                        } else {
                             panel.backMove(at[0], at[1]);
                         }
                     }
@@ -674,13 +755,13 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
-                        following = fromEdge = false;
+                        following = fromEdge = homeGesture = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromEdge = fromEdge;
-                        following = fromEdge = false;
+                        following = fromEdge = homeGesture = false;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
                         else if (!wasFromEdge || !panel.showsIos()) backWithoutGesture();
@@ -754,13 +835,17 @@ public final class MainActivity extends Activity {
         if (e.getAction() == KeyEvent.ACTION_DOWN && HomeReady.isSince(this, 0)) {
             HapticLink.onUserInteraction();
         }
-        if (tv && panel != null && panel.showsIos()) {
-            int key = TvRemote.key(e.getKeyCode());
-            if (key != 0) {
-                if (e.getAction() == KeyEvent.ACTION_DOWN) panel.tvPress(key);
-                return true;
+        if (tv) {
+            int code = e.getKeyCode();
+            // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
+            // the device rocker and external keyboards before forwarding keyboard events to tvOS.
+            if (code == KeyEvent.KEYCODE_VOLUME_UP
+                    || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                    || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(e);
             }
         }
+        if (tv && panel != null && panel.tvPhysicalKey(e)) return true;
         if (!watch && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE)
                     || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
@@ -835,6 +920,7 @@ public final class MainActivity extends Activity {
                 @Override public void onInputDeviceAdded(int id) { inputDevicesChanged(); }
                 @Override public void onInputDeviceRemoved(int id) {
                     if (macControls != null) macControls.inputDeviceRemoved(id);
+                    if (tv && panel != null) panel.tvInputDeviceRemoved(id);
                     inputDevicesChanged();
                 }
                 @Override public void onInputDeviceChanged(int id) { inputDevicesChanged(); }
@@ -848,8 +934,16 @@ public final class MainActivity extends Activity {
         sound.devicesChanged(this);
     }
 
+    /** The keyboard is macOS's while either of its windows, here or external, has the focus. */
+    private void syncKeyCapture() {
+        if (keyCapture != null)
+            keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
+    }
+
     private void inputFocus(boolean focused) {
+        syncKeyCapture();
         if (watch || mac || link == null) return;
+        if (tv && panel != null) panel.tvInputFocus(focused);
         link.keyboard.focus(focused);
         panel.mouseFocus(focused);
         gamepad.focus(focused);
@@ -913,7 +1007,7 @@ public final class MainActivity extends Activity {
     static final String BOTTOM_ROOM = "bottom-gesture-room";
     static final String RIGHT_EDGE_HOME = "right-edge-home";
     static final String PIN_SCREEN = "pin-screen";
-    private boolean pinAttemptedThisResume;
+    private boolean pinAttemptedThisVisit;
 
     /**
      * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
@@ -930,6 +1024,20 @@ public final class MainActivity extends Activity {
     private boolean wantsScreenPin() {
         return Device.current(this) == Device.PHONE
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
+    }
+
+    // Resume and window focus can arrive in either order. The second one
+    // requests pinning once, even if Android later returns from the lock screen.
+    private void maybePinScreen() {
+        if (!resumed || !hasWindowFocus() || pinAttemptedThisVisit || isFinishing()
+                || isInPictureInPictureMode() || !wantsScreenPin()) return;
+        pinAttemptedThisVisit = true;
+        if (isScreenPinned()) return;
+        try {
+            startLockTask();
+        } catch (IllegalStateException | SecurityException e) {
+            android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
+        }
     }
 
     /** Whether Android Screen Pinning (Lock Task Mode) is currently active for this task. */
@@ -1215,8 +1323,49 @@ public final class MainActivity extends Activity {
         lockReceiverRegistered = false;
     }
 
+    private int watchReadyBoot = -1;
+
+    /** Whether this activity gave up its guest before the boot thread got to start it. */
+    boolean bootAbandoned() {
+        return false;
+    }
+
+    private void floatWatchIfReady() {
+        if (watchReadyBoot < 0 || !resumed || !hasWindowFocus() || isFinishing() || isDestroyed()
+                || isInPictureInPictureMode() || !Kernel.takeWatchLaunch(watchReadyBoot)) return;
+        if (!getSharedPreferences("panel", MODE_PRIVATE).getBoolean(WatchActivity.AUTO_FLOAT, false)
+                || !pipAllowed(this) || wantsScreenPin() || isScreenPinned()
+                || !WatchActivity.available(this) || Kernel.companionRunning(this)) return;
+        try {
+            startActivity(new android.content.Intent(this, WatchActivity.class)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+                    .putExtra(WatchActivity.AUTO_FLOAT, true));
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            android.util.Log.w("iDroid", "Cannot open companion watch", e);
+        }
+    }
+
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    /**
+     * Whether a window of this app can enter picture-in-picture now: the device has it and the
+     * user has not turned it off for the app (Settings > Apps > Picture-in-picture).
+     */
+    static boolean pipAllowed(android.content.Context c) {
+        if (!hasPip(c)) return false;
+        android.app.AppOpsManager ops = c.getSystemService(android.app.AppOpsManager.class);
+        if (ops == null) return true;
+        int uid = android.os.Process.myUid();
+        String op = android.app.AppOpsManager.OPSTR_PICTURE_IN_PICTURE;
+        try {
+            int mode = Build.VERSION.SDK_INT >= 29 ? ops.unsafeCheckOpNoThrow(op, uid, c.getPackageName())
+                    : ops.checkOpNoThrow(op, uid, c.getPackageName());
+            return mode != android.app.AppOpsManager.MODE_IGNORED && mode != android.app.AppOpsManager.MODE_ERRORED;
+        } catch (RuntimeException e) {
+            return true;  // let enterPictureInPictureMode decide
+        }
     }
 
     private boolean wantsPip() {
@@ -1264,6 +1413,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
+        // Unpinning can pause the panel for device credentials and return straight
+        // here. Only rearm automatic pinning when the user actually leaves.
+        pinAttemptedThisVisit = false;
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
         try { enterPictureInPictureMode(pipParams()); }
@@ -1331,8 +1483,10 @@ public final class MainActivity extends Activity {
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
             if (resumed) {
-                inputFocus(panelHasFocus());
-                openCameraLink();
+                if (!watch) {
+                    inputFocus(panelHasFocus());
+                    openCameraLink();
+                }
                 if (Device.current(this).ios()) LocationLink.start(this);
                 applyImmersiveMode();
                 updatePip();
@@ -1449,6 +1603,10 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        if (batteryDialog != null && Setup.batteryUnrestricted(this)) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1480,6 +1638,7 @@ public final class MainActivity extends Activity {
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
         registerLockReceiver();
+        maybePinScreen();
         if (lockEntryPending) {
             lockEntryPending = false;
             if (lockScreen() && !isInPictureInPictureMode()) {
@@ -1495,17 +1654,18 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(android.os.Bundle out) {
         super.onSaveInstanceState(out);
+        out.putBoolean("pin_attempted", pinAttemptedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
     }
 
     @Override
     protected void onPause() {
         resumed = false;
-        pinAttemptedThisResume = false;
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);
         volumeKeys.cancel();
+        if (panel != null) panel.cancelTouches();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
@@ -1522,9 +1682,7 @@ public final class MainActivity extends Activity {
             else volumeHandler.removeCallbacks(this);
         }
         @Override void key(int usage, boolean down) { link.key(usage, down); }
-        @Override void pair(int first, boolean firstDown, int second, boolean secondDown) {
-            link.keyPair(PanelLink.PAGE_CONSUMER, first, firstDown, second, secondDown);
-        }
+        @Override void chord(int... changes) { link.consumerChord(changes); }
     };
 
     @Override
@@ -1542,21 +1700,18 @@ public final class MainActivity extends Activity {
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();
-            }
+            } else floatWatchIfReady();
             applyImmersiveMode();
-            if (panel != null) panel.onPanelWindowFocus(true);
-            if (wantsScreenPin() && !pinAttemptedThisResume && !isScreenPinned() && !isInPictureInPictureMode()) {
-                pinAttemptedThisResume = true;
-                try {
-                    startLockTask();
-                } catch (IllegalStateException | SecurityException e) {
-                    android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
-                }
+            if (panel != null) {
+                panel.onPanelWindowFocus(true);
+                panel.refreshGestureExclusion();
             }
+            maybePinScreen();
         } else {
             returnKey.cancel();
             if (panel != null) panel.onPanelWindowFocus(false);
             volumeKeys.cancel();
+            if (!panelHasFocus() && panel != null) panel.cancelTouches();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
@@ -1569,6 +1724,7 @@ public final class MainActivity extends Activity {
         startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
+        if (watch && panel != null && link != null) timerWake = new WatchTimerWake(this, panel, link);
         if (displayManager != null) {
             if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
@@ -1606,6 +1762,7 @@ public final class MainActivity extends Activity {
             // The service follows the guest, not the Activity connection. Keep the
             // decision with boot so an old failure cannot stop a newer guest.
             synchronized (Kernel.class) {
+                if (bootAbandoned()) return;
                 if (Kernel.needsSetup(app)) {
                     runOnUiThread(() -> openSetup(startLink, generation));
                     return;
@@ -1617,7 +1774,13 @@ public final class MainActivity extends Activity {
                     runOnUiThread(() -> showBootFailure(startLink, generation, state, gpu));
                     return;
                 }
+                if (bootAbandoned()) return;  // its stop is waiting for this lock
                 BackgroundService.start(app);
+                // Under the lock, as Kernel reports a failure: one of this boot's, however
+                // early, comes after this and stays.
+                panel.clearFailure(first || Kernel.started());
+                if (first)
+                    panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
             }
             // Boot has selected (or restored) the effective Mac geometry.
             if (Device.current(app) == Device.MAC) {
@@ -1649,10 +1812,6 @@ public final class MainActivity extends Activity {
                     if (!startLink.stopped() && !linkRetiring) homeReady.start();
                 }
             }
-            panel.clearFailure(first || Kernel.started());
-            if (first)
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-            if (Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
@@ -1687,6 +1846,11 @@ public final class MainActivity extends Activity {
 
     private void openSetup(PanelLink startLink, int generation) {
         if (!bootCallbackCurrent(startLink, generation)) return;
+        if (WatchActivity.companion) {
+            android.widget.Toast.makeText(this, R.string.companion_failed, android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         startActivity(new android.content.Intent(this, SetupActivity.class)
                 .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                         | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
@@ -1696,6 +1860,11 @@ public final class MainActivity extends Activity {
     private void showBootFailure(PanelLink startLink, int generation,
             Kernel.State state, boolean gpu) {
         if (!bootCallbackCurrent(startLink, generation)) return;
+        if (WatchActivity.companion) {
+            android.widget.Toast.makeText(this, R.string.companion_failed, android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         Device device = Device.current(this);
         String detail;
         if (state == Kernel.State.NO_FIRMWARE)
@@ -1732,48 +1901,6 @@ public final class MainActivity extends Activity {
             syncDisplayRefreshRate();
         }
     };
-
-    /**
-     * A boot that ends after it started: ikernel is up, then its first process, launchd, exits
-     * (a guest process trapped, a daemon crash-looped until the system gave up) and the panel
-     * never answers. The panel used to keep the boot screen, and the reason stayed in
-     * files/ikernel.log, where only adb found it. This watches the system this app process
-     * started for five minutes and, when it ends, says so with the log's last word on it
-     * (Kernel.why: the guest process and its signal, launchd's status).
-     */
-    private void watchBoot(android.content.Context app) {
-        final int boot = Kernel.generation();  // this boot's: another one's end is not this one's
-        // A watcher of an earlier boot may still be alive (its report is dropped by Kernel.report):
-        // that is not a reason to leave this boot unwatched.
-        if (bootWatch != null && bootWatch.isAlive() && bootWatched == boot) return;
-        bootWatched = boot;
-        // A recreated activity may watch the same boot. Keep watching for the service,
-        // but do not hold this activity and its panel for the full five minutes.
-        final java.lang.ref.WeakReference<MainActivity> owner = self;
-        bootWatch = new Thread(() -> {
-            for (int i = 0; i < 150; i++) {
-                android.os.SystemClock.sleep(2000);
-                if (boot != Kernel.generation()) return;
-                if (!Kernel.ended()) continue;
-                Kernel.report(boot, () -> {  // this boot's system is gone
-                    BackgroundService.stop();
-                    WifiLink.stop();
-                });
-                if (owner.get() == null) return;
-                boolean phantom = Kernel.awaitPhantomKill(boot, 1500);
-                String why = phantom ? null : Kernel.why(app);
-                Kernel.report(boot, () -> {  // the boot or the activity may have changed during the read
-                    MainActivity a = owner.get();
-                    if (a != null) a.panel.showFailure(
-                            Device.current(app).words(a.getString(R.string.status_failed)).toString(),
-                            phantom ? a.getString(R.string.status_failed_phantom)
-                                    : why != null ? why : a.getString(R.string.status_failed_detail));
-                });
-                return;
-            }
-        }, "boot-watch");
-        bootWatch.start();
-    }
 
     /** The phone's own volume, to iOS: only a change, and not while iOS's is landing. */
     private final Runnable volumePoll = new Runnable() {
@@ -1957,6 +2084,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         panelFocused = false;
+        if (timerWake != null) { timerWake.stop(); timerWake = null; }
         started = false;
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
@@ -2028,6 +2156,8 @@ public final class MainActivity extends Activity {
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }
+        if (keyCapture != null) { keyCapture.stop(); keyCapture = null; }
+        if (batteryDialog != null) { batteryDialog.dismiss(); batteryDialog = null; }
         if (mac && isFinishing()) ExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }

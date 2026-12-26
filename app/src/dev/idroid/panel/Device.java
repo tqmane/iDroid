@@ -232,6 +232,11 @@ enum Device {
         return this == TV || this == HOMEVIEW;
     }
 
+    /** Whether the device accepts IPA app installs through idroid-installd. */
+    boolean supportsIpa() {
+        return ios() || this == TV;
+    }
+
     /** Whether Android's Wi-Fi state feeds this guest's Wi-Fi UI (iOS wifid, macOS airportd). */
     boolean wifiBridge() {
         return ios() || this == MAC;
@@ -276,6 +281,23 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /**
+     * The build the installed root says it is (ProductBuildVersion in its SystemVersion.plist),
+     * which an imported or older root can have apart from {@link #build}; null when unknown.
+     */
+    String installedBuild(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        File plist = new File(home, "root/System/Library/CoreServices/SystemVersion.plist");
+        try {
+            String xml = new String(java.nio.file.Files.readAllBytes(plist.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<key>ProductBuildVersion</key>\\s*<string>([^<]+)</string>").matcher(xml);
+            return m.find() ? m.group(1).trim() : null;
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
@@ -285,16 +307,45 @@ enum Device {
         int h = mode == null ? 0 : mode.getPhysicalHeight();
         android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
         int longSide = Math.max(w, h);
-        int navigation = 0;
-        if (mode != null && android.os.Build.VERSION.SDK_INT >= 30
-                && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
-            navigation = navigationHeight(c, d, longSide);
-        }
+        int navigation = mode == null ? 0 : navigationRoom(c, d, longSide);
         boolean immersive = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PhoneDisplay.IMMERSIVE, false);
         return new PhoneDisplay(points, quality,
                 Gpu.isMidRangeSoC() || (power != null && power.isPowerSaveMode()),
                 Math.min(w, h), longSide, navigation, immersive);
+    }
+
+    /** {@link PhoneDisplay#cameraHole} of this phone, for a picture that begins at the panel's top. */
+    @SuppressWarnings("deprecation")
+    static String cameraHole(Context c, PhoneDisplay display) {
+        android.content.SharedPreferences panel = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (android.os.Build.VERSION.SDK_INT < 29 || panel.getBoolean(MainActivity.STATUS_ROOM, false)) return null;
+        android.view.Display d = c.getSystemService(android.hardware.display.DisplayManager.class)
+                .getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        android.view.DisplayCutout cutout = d == null ? null : d.getCutout();
+        if (cutout == null) return null;
+        android.graphics.RectF hole = new android.graphics.RectF();
+        // The rectangles go up to the edge; only the path has the hole's own outline.
+        android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+        if (outline != null) outline.computeBounds(hole, true);
+        else if (cutout.getBoundingRects().size() == 1) hole.set(cutout.getBoundingRects().get(0));
+        android.graphics.Point real = new android.graphics.Point();
+        d.getRealSize(real);
+        // Without a --phone-display option iOS has the iPhone 14's screen.
+        int width = display == null ? 1170 : display.width, height = display == null ? 2532 : display.height;
+        // Pixel-perfect, a smaller picture has a margin all around it.
+        if (width < Math.min(real.x, real.y) && c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PhoneDisplay.PIXEL_PERFECT, false)) return null;
+        return PhoneDisplay.cameraHole(width, height, display == null ? 3 : display.scale,
+                navigationRoom(c, d, Math.max(real.x, real.y)), d.getRotation(), real.x, real.y,
+                hole.left, hole.top, hole.right, hole.bottom);
+    }
+
+    /** What a navigation bar that stays shown takes of `longSide` pixels, or 0. */
+    private static int navigationRoom(Context c, android.view.Display display, int longSide) {
+        return android.os.Build.VERSION.SDK_INT >= 30
+                && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)
+                ? navigationHeight(c, display, longSide) : 0;
     }
 
     /** The persistent navigation bar in physical pixels, independent of transient visibility. */
@@ -445,16 +496,21 @@ enum Device {
 
     /** The device the app is now. */
     static Device current(Context c) {
+        if (WatchActivity.companion) return WATCH;
         Device d = current;
         if (d != null) return d;
-        d = PHONE;
+        current = selected(c);
+        return current;
+    }
+
+    static Device selected(Context c) {
+        Device d = PHONE;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
             for (Device x : values()) if (x.model.equals(name)) d = x;
         } catch (IOException e) {
             // no choice made: the phone
         }
-        current = d;
         return d;
     }
 

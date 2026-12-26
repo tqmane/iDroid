@@ -205,6 +205,15 @@ final class GuestQuickActions {
         ImageButton pin = button(extras, R.drawable.nav_pin,
                 pinned ? R.string.nav_unpin : R.string.nav_pin, activity::toggleScreenPin);
         if (pinned) pin.setColorFilter(activity.getColor(R.color.accent));
+        if (WatchActivity.available(activity)) {
+            LinearLayout companion = row(box);
+            button(companion, R.drawable.nav_watch, R.string.companion_open, () -> {
+                activity.unpinIfPinned();
+                activity.startActivity(new Intent(activity, WatchActivity.class));
+            });
+            button(companion, R.drawable.nav_remote, R.string.companion_remote,
+                    () -> CompanionRemote.show(activity, Device.WATCH));
+        }
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch, () -> {
             activity.unpinIfPinned();
@@ -244,7 +253,8 @@ final class GuestQuickActions {
             if (since == 0 || !isShown()) return;
             cancel();
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            restart();
+            if (Kernel.companionRunning(activity)) confirm(true);
+            else restart();
         };
 
         HoldPower() {
@@ -258,10 +268,14 @@ final class GuestQuickActions {
             setImageResource(R.drawable.nav_restart);
             setColorFilter(activity.getColor(R.color.quick_power_icon));
             // Keyboard and accessibility users confirm in a dialog instead of holding the screen.
-            setOnClickListener(v -> Dialogs.danger(Dialogs.builder(activity)
-                    .setMessage(R.string.nav_confirm_restart)
+            setOnClickListener(v -> confirm(Kernel.companionRunning(activity)));
+        }
+
+        private void confirm(boolean both) {
+            Dialogs.danger(Dialogs.builder(activity)
+                    .setMessage(both ? R.string.companion_restart : R.string.nav_confirm_restart)
                     .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show()));
+                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show());
         }
 
         private void cancel() {

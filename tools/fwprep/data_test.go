@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -852,6 +853,35 @@ func TestSyncSpringBoardIslandFillCorruptAndSymlink(t *testing.T) {
 	}
 }
 
+func TestJobCmdUpgradeGlassTime(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, springBoardManagedRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An upgraded phone can already have the requested lock and island settings.
+	for _, lock := range []string{"yes", "no"} {
+		old := map[string]any{"SBDisallowGlassTime": true}
+		if lock == "no" {
+			old["SBDontLockEver"] = true
+		}
+		if err := writePlist(path, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := jobCmd([]string{"-root", root, "-island-fill", "no", "-lockscreen", lock}); err != nil {
+			t.Fatal(err)
+		}
+		doc, _ := readSpringBoardPlist(t, path)
+		if lock == "yes" {
+			if len(doc) != 1 || doc[disableHomeDoublePressKey] != true {
+				t.Errorf("expected only %s, got %#v", disableHomeDoublePressKey, doc)
+			}
+		} else if len(doc) != 2 || doc["SBDontLockEver"] != true || doc[disableHomeDoublePressKey] != true {
+			t.Errorf("expected lock and double-press overrides, got %#v", doc)
+		}
+	}
+}
+
 func TestJobCmdIslandFill(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, springBoardManagedRelPath)
@@ -865,13 +895,20 @@ func TestJobCmdIslandFill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Omitting -island-fill leaves the key untouched.
+	// Omitting -island-fill leaves the key untouched and adds SBDisableHomeButtonDoublePress.
 	if err := jobCmd([]string{"-root", root}); err != nil {
 		t.Fatalf("jobCmd default: %v", err)
 	}
 	doc, _ := readSpringBoardPlist(t, path)
-	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true {
+	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true {
 		t.Fatalf("omitted -island-fill altered plist: %#v", doc)
+	}
+	beforeSecond, _ := os.ReadFile(path)
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd default second: %v", err)
+	}
+	if afterSecond, _ := os.ReadFile(path); !bytes.Equal(afterSecond, beforeSecond) {
+		t.Fatalf("second jobCmd default rewrote already-synced plist")
 	}
 
 	// -island-fill no removes only the island key.
@@ -915,8 +952,27 @@ func TestJobCmdIslandFill(t *testing.T) {
 		t.Fatalf("jobCmd lockscreen only: %v", err)
 	}
 	doc, _ = readSpringBoardPlist(t, path)
-	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true {
+	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true {
 		t.Fatalf("jobCmd lockscreen only mismatch: %#v", doc)
+	}
+}
+
+func TestJobCmdHomeDoublePressSkipsWatchAndTV(t *testing.T) {
+	for _, product := range []string{"Watch OS", "Apple TVOS"} {
+		root := t.TempDir()
+		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sysVer, map[string]any{"ProductName": product}); err != nil {
+			t.Fatal(err)
+		}
+		if err := jobCmd([]string{"-root", root}); err != nil {
+			t.Fatalf("jobCmd(%s): %v", product, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
+			t.Fatalf("jobCmd(%s) unexpectedly created SpringBoard managed prefs: %v", product, err)
+		}
 	}
 }
 
@@ -964,6 +1020,152 @@ func TestSyncSpringBoardIslandFillPreservesGuestXattrs(t *testing.T) {
 	}
 }
 
+func testDiskHeader() []byte {
+	return append(make([]byte, 32), "NXSB"...)
+}
+
+func TestMakeDiskRetryAfterTruncateFailure(t *testing.T) {
+	// Limit only the child. The parent retries against the same disks directory.
+	if root := os.Getenv("FWPREP_TRUNCATE_TEST_ROOT"); root != "" {
+		if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: 4096, Max: 4096}); err != nil {
+			t.Fatal(err)
+		}
+		if err := makeDisk(root, ""); !errors.Is(err, unix.EFBIG) {
+			t.Fatalf("makeDisk returned %v, want EFBIG", err)
+		}
+		return
+	}
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMakeDiskRetryAfterTruncateFailure$")
+	cmd.Env = append(os.Environ(), "FWPREP_TRUNCATE_TEST_ROOT="+root)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("limited makeDisk: %v: %s", err, out)
+	}
+	image := filepath.Join(base, "disks", "disk0s1")
+	if _, err := os.Lstat(image); !os.IsNotExist(err) {
+		t.Errorf("expected no image after failed truncate, got %v", err)
+	}
+
+	ikernel := filepath.Join(base, "ikernel")
+	const formatter = "#!/bin/sh\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n"
+	if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeDisk(root, ikernel); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if err := checkDiskHeader(image); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMakeDiskExistingImage(t *testing.T) {
+	const formatter = "#!/bin/sh\n: > invoked\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n"
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		size  int64
+		valid bool
+	}{
+		{"interrupted after truncate", nil, 128 << 30, false},
+		{"empty", nil, 0, false},
+		{"short", []byte("NXSB"), 4, false},
+		{"wrong magic", append(make([]byte, 32), "keep"...), 4096, false},
+		{"formatted", testDiskHeader(), 4096, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			image := filepath.Join(base, "disks", "disk0s1")
+			if err := os.Mkdir(filepath.Dir(image), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(image, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(image, tc.size); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ikernel := filepath.Join(base, "ikernel")
+			if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := makeDisk(filepath.Join(base, "root"), ikernel); err != nil {
+				t.Fatalf("makeDisk: %v", err)
+			}
+			_, invokedErr := os.Stat(filepath.Join(base, "invoked"))
+			if tc.valid {
+				if !os.IsNotExist(invokedErr) {
+					t.Errorf("unexpected formatter invocation: %v", invokedErr)
+				}
+				after, err := os.Stat(image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !os.SameFile(before, after) || after.Size() != tc.size || !after.ModTime().Equal(before.ModTime()) {
+					t.Error("existing formatted disk replaced or modified")
+				}
+				f, err := os.Open(image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				got := make([]byte, len(tc.data))
+				if _, err := f.ReadAt(got, 0); err != nil || !bytes.Equal(got, tc.data) {
+					t.Errorf("disk contents changed: %x, %v", got, err)
+				}
+				return
+			}
+			if invokedErr != nil {
+				t.Errorf("expected formatter invocation to recreate invalid image: %v", invokedErr)
+			}
+			after, err := os.Stat(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Size() != 128<<30 {
+				t.Errorf("recreated disk size = %d, want %d", after.Size(), int64(128<<30))
+			}
+			if err := checkDiskHeader(image); err != nil {
+				t.Errorf("recreated disk header invalid: %v", err)
+			}
+		})
+	}
+
+	t.Run("non-regular rejected", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "outside")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		image := filepath.Join(base, "disks", "disk0s1")
+		if err := os.Mkdir(filepath.Dir(image), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, image); err != nil {
+			t.Fatal(err)
+		}
+		ikernel := filepath.Join(base, "ikernel")
+		if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := makeDisk(filepath.Join(base, "root"), ikernel); err == nil {
+			t.Fatal("expected error for symlink disk0s1, got nil")
+		}
+		if _, err := os.Stat(filepath.Join(base, "invoked")); !os.IsNotExist(err) {
+			t.Errorf("unexpected formatter invocation: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "keep" {
+			t.Errorf("symlink target modified: %q, %v", got, err)
+		}
+	})
+}
+
 func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -971,8 +1173,7 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Existing non-empty disk0s1 lets makeDisk return without invoking ikernel.
-	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sysDir := filepath.Join(root, "System/Library/CoreServices")
@@ -998,13 +1199,13 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting SBDontLockEver + fill.
+	// dataCmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting SBDontLockEver + fill + double-press disable.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd -island-fill yes: %v", err)
 	}
 	doc, format := readSpringBoardPlist(t, path)
 	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc["SBDontLockEver"] != true ||
-		doc[islandFillKey] != true || len(doc) != 3 {
+		doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 4 {
 		t.Fatalf("dataCmd -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
@@ -1028,45 +1229,40 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("dataCmd -island-fill keep skipped Data volume preparation: %v", err)
 	}
 
-	// dataCmd -lockscreen keeps XML + Custom, clears SBDontLockEver and island fill.
+	// dataCmd -lockscreen keeps XML + Custom + double-press disable, clears SBDontLockEver and island fill.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
 		t.Fatalf("dataCmd -lockscreen: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.XMLFormat || doc["Custom"] != "keep" || len(doc) != 1 {
+	if format != plist.XMLFormat || doc["Custom"] != "keep" || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -lockscreen mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -island-fill keep on a fresh root still initializes SBDontLockEver.
+	// dataCmd -island-fill keep on a fresh root still initializes SBDontLockEver and double-press disable.
 	os.Remove(path)
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-island-fill", "keep"}); err != nil {
 		t.Fatalf("dataCmd -island-fill keep (missing): %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || len(doc) != 1 {
+	if format != plist.BinaryFormat || doc["SBDontLockEver"] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -island-fill keep (missing) mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -lockscreen removes the plist when SBDontLockEver was its only key, and keeps it absent.
+	// dataCmd -lockscreen keeps SBDisableHomeButtonDoublePress while clearing SBDontLockEver.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
-		t.Fatalf("dataCmd -lockscreen remove empty: %v", err)
+		t.Fatalf("dataCmd -lockscreen keep double-press: %v", err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("dataCmd -lockscreen did not remove empty plist: %v", err)
-	}
-	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen"}); err != nil {
-		t.Fatalf("dataCmd -lockscreen missing noop: %v", err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("dataCmd -lockscreen recreated plist: %v", err)
+	doc, format = readSpringBoardPlist(t, path)
+	if format != plist.BinaryFormat || doc[disableHomeDoublePressKey] != true || len(doc) != 1 {
+		t.Fatalf("dataCmd -lockscreen keep double-press mismatch: format=%d doc=%#v", format, doc)
 	}
 
-	// dataCmd -lockscreen -island-fill yes creates a fill-only plist without SBDontLockEver.
+	// dataCmd -lockscreen -island-fill yes keeps fill + double-press disable without SBDontLockEver.
 	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent", "-lockscreen", "-island-fill", "yes"}); err != nil {
 		t.Fatalf("dataCmd -lockscreen -island-fill yes: %v", err)
 	}
 	doc, format = readSpringBoardPlist(t, path)
-	if format != plist.BinaryFormat || doc[islandFillKey] != true || len(doc) != 1 {
+	if format != plist.BinaryFormat || doc[islandFillKey] != true || doc[disableHomeDoublePressKey] != true || len(doc) != 2 {
 		t.Fatalf("dataCmd -lockscreen -island-fill yes mismatch: format=%d doc=%#v", format, doc)
 	}
 
@@ -1193,7 +1389,7 @@ func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
 		if err := os.MkdirAll(disks, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte{1}, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
@@ -1352,5 +1548,111 @@ func TestRecordingCodecKeepsGuestMetadata(t *testing.T) {
 	}
 	if st, err := f.Stat(); err != nil || st.Mode().Perm() != 0600 {
 		t.Errorf("host mode changed: %v, %v", st, err)
+	}
+}
+
+func TestWatchRestore(t *testing.T) {
+	root := t.TempDir()
+	prefs := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	info := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	dst := filepath.Join(prefs, "com.apple.pairedsync.plist")
+	for _, dir := range []string{prefs, filepath.Dir(info)} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		product                string
+		standalone, done, want bool
+	}{
+		{"iPhone OS", true, true, false}, {"Watch OS", false, true, false}, {"Watch OS", true, false, false}, {"Watch OS", true, true, true},
+	} {
+		if err := writePlist(info, map[string]any{"ProductName": tc.product}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(prefs, "com.apple.nanobuddy.plist"), map[string]any{"ForceNoBuddy": tc.standalone, "SetupDone": tc.done}); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedWatchRestore(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(dst)
+		if !tc.want {
+			if !os.IsNotExist(err) {
+				t.Fatalf("%+v created sync state", tc)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var domain map[string]map[string]any
+		if _, err := plist.Unmarshal(raw, &domain); err != nil {
+			t.Fatal(err)
+		}
+		state := domain["PSYWatchSyncState"]
+		if state["syncProgressState"] != uint64(3) || state["globalProgress"] != float64(1) {
+			t.Fatalf("state=%#v", domain)
+		}
+	}
+	if err := os.WriteFile(dst, []byte("existing state"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedWatchRestore(root); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "existing state" {
+		t.Fatal("overwrote sync state")
+	}
+}
+
+func TestLegacyAppRequiresMatchingInstalledBundle(t *testing.T) {
+	root := t.TempDir()
+	const id = "org.example.notes"
+	src := filepath.Join(root, "Applications/Notes.app")
+	writeTestApp(t, src, id, "1")
+	dir := filepath.Join(root, "private/var/containers/Bundle/Application/UUID")
+	app := filepath.Join(dir, "Updated.app")
+	cache := filepath.Join(root, "private/var/containers/Data/System/F/Library/Caches")
+	for _, path := range []string{app, cache, filepath.Join(root, "System/Library/AppPlaceholders/Notes.app")} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(filepath.Join(dir, mcmMetadataFile), map[string]any{"MCMMetadataIdentifier": id}); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(cache, "com.apple.LaunchServices-1.csstore")
+	if err := os.WriteFile(index, []byte("current"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A partial installation or a different app under stale metadata is insufficient.
+	for _, installed := range []string{"", "org.example.other"} {
+		if installed != "" {
+			writeTestApp(t, app, installed, "2")
+		}
+		if err := stageSystemApps(root); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := appBundleID(src); err != nil || got != id {
+			t.Fatalf("lost legacy app: %q, %v", got, err)
+		}
+		if _, err := os.Stat(index); err != nil {
+			t.Fatalf("cleared index without a migration: %v", err)
+		}
+	}
+	// A matching app need not have the same name or sort first.
+	app = filepath.Join(dir, "Working.app")
+	writeTestApp(t, app, id, "2")
+	if err := stageSystemApps(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{src, index} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s still present after migration: %v", path, err)
+		}
+	}
+	if got, err := appBundleID(app); err != nil || got != id {
+		t.Errorf("installed app after retry: %q, %v", got, err)
 	}
 }

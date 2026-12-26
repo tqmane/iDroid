@@ -80,6 +80,14 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
 
+// Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
+// thread_{get,set}_mach_voucher, and persona GET/INFO).
+int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
+bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona);
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name);
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target);
+
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
@@ -133,6 +141,7 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_INVALID_VOUCHER = 0x10000005,
   MACH_SEND_INTERRUPTED = 0x10000007,
   MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
@@ -263,6 +272,11 @@ bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t s
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 // A nonzero key binds a knote to the original port generation, checked under the IPC lock.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
+// Byte size of the Mach message trailer selected by receive options.
+inline constexpr uint32_t trailer_size(uint64_t options) {
+  constexpr uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
+}
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,

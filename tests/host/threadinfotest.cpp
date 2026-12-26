@@ -146,6 +146,32 @@ int exception_ports_swap(ExcTarget target, uint64_t tid, int32_t pid, uint32_t m
   *out = exc_reply;
   return 0;
 }
+static int tv_get_calls = 0, tv_set_calls = 0;
+static uint32_t tv_last_thread = 0, tv_last_voucher = 0, tv_last_disp = 0;
+static uint64_t tv_last_key = 0;
+static bool tv_last_allow = false;
+static uint32_t tv_reply_voucher = 0;
+static int tv_rc = 0;
+static void (*tv_set_hook)(uint64_t key, uint32_t voucher, bool allow) = nullptr;
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name) {
+  ++tv_get_calls;
+  tv_last_thread = thread_name;
+  if (tv_rc) return tv_rc;
+  *out_voucher_name = tv_reply_voucher;
+  return 0;
+}
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target) {
+  ++tv_set_calls;
+  tv_last_key = thread_key;
+  tv_last_thread = static_cast<uint32_t>(thread_key);
+  tv_last_voucher = voucher_name;
+  tv_last_disp = disposition;
+  tv_last_allow = allow_target;
+  if (tv_set_hook) tv_set_hook(thread_key, voucher_name, allow_target);
+  if (tv_rc) return tv_rc;
+  return (allow_target && thread_key) ? 0 : 4;
+}
 int port_deallocate(uint32_t) { return 0; }
 static int port_destroy_calls = 0;
 static int port_destroy_task = -1;
@@ -620,16 +646,42 @@ static void check_host_vm_info() {
         "host_statistics64 returns legacy HOST_VM_INFO as 32-bit words");
 }
 
+static void check_host_priority_info() {
+  constexpr uint32_t kHostPort = 0x103, kHostInfo = 200;
+  constexpr int32_t kPriorityInfo = 5;
+  // struct host_priority_info: kernel, system, server, user, depress, idle, min, max
+  constexpr uint32_t kWant[8] = {80, 80, 64, 31, 0, 0, 0, 79};
+  ReplyView reply{};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, kPriorityInfo, 8, 8, &reply, kHostInfo) &&
+            reply.id == kHostInfo + 100 && reply.ret == kKernSuccess && reply.count == 8,
+        "host_info HOST_PRIORITY_INFO wire layout");
+  bool match = true;
+  for (int i = 0; i < 8; ++i) {
+    if (reply.words[i] != kWant[i]) match = false;
+  }
+  // Darwin libsystem_pthread computes sched_get_priority_min/max(SCHED_OTHER) as user_priority +/- 16.
+  check(match && reply.words[3] == 31 && reply.words[3] >= 16 && reply.words[6] <= reply.words[3] &&
+            reply.words[3] <= reply.words[7],
+        "HOST_PRIORITY_INFO matches XNU layout and yields non-negative SCHED_OTHER range");
+  reply = {};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, kPriorityInfo, 4, 8, &reply, kHostInfo) &&
+            reply.id == kHostInfo + 100 && reply.ret == kKernSuccess && reply.count == 4 &&
+            reply.words[3] == 31,
+        "HOST_PRIORITY_INFO honors caller capacity");
+}
+
 int main() {
   check_method_replies();
   check_resident_pages();
   check_host_vm_info();
+  check_host_priority_info();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
   ThreadHost* self = thread_prepare();
   self->tsd = kSelfTsd;
   __atomic_store_n(&self->thread_port, kSelfPort, __ATOMIC_RELEASE);
+  ipc::owned_self = kSelfPort;
 
   check_budget(6000, 60, false);
   check_budget(-1, 60, true);  // MemTotal only
@@ -701,6 +753,7 @@ int main() {
   check(prc == 0, "peer thread created");
   if (prc != 0) fatal("create_host_thread failed: %d", prc);
   while (!peer.ready.load(std::memory_order_acquire)) usleep(500);
+  ipc::owned_thread = PeerState::kPort;
 
   ReplyView pb{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 3, 10, 8, &pb), "peer basic parsed");
@@ -712,6 +765,7 @@ int main() {
   check(pbi[5] == 1 && (pbi[6] == 1 || pbi[6] == 3) && pbi[8] == 0, "peer basic running/waiting");
 
   ReplyView sched{};
+  ipc::owned_thread = 0;
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
         sched.ret == kKernInvalidArgument, "timeshare requires a live local send right");
   ipc::owned_thread = PeerState::kPort;
@@ -762,6 +816,291 @@ int main() {
   memcpy(psbi, psusp.words, sizeof psbi);
   check(psusp.ret == kKernSuccess && psbi[6] == 2 && psbi[8] == 1, "peer suspended state=STOPPED susp=1");
   __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
+
+  // 4.5. Thread voucher MIG RPCs (3625 get, 3626 set, 3627 swap).
+  {
+    ipc::owned_self = kSelfPort;
+    auto call_get_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t which, uint32_t req_size,
+                                bool complex, uint32_t* out_id, int32_t* out_ret,
+                                uint32_t* out_voucher, uint8_t* out_disp, uint32_t* out_rsize) {
+      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &which, 4);
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3625;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      *out_rsize = rsize;
+      uint32_t bits = 0;
+      memcpy(&bits, reply, 4);
+      memcpy(out_id, reply + 20, 4);
+      if (bits & 0x80000000u) {
+        *out_ret = 0;
+        memcpy(out_voucher, reply + 28, 4);
+        *out_disp = reply[38];
+      } else {
+        memcpy(out_ret, reply + 32, 4);
+        *out_voucher = 0;
+        *out_disp = 0;
+      }
+    };
+    auto call_set_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t voucher, uint8_t disp,
+                                uint32_t dcnt, uint32_t req_size, bool complex, int32_t* out_ret) {
+      uint8_t body[32] = {};
+      memcpy(body, &dcnt, 4);
+      memcpy(body + 4, &voucher, 4);
+      body[14] = disp;
+      body[15] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3626;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_ret, reply + 32, 4);
+    };
+    auto call_swap_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t dcnt, uint32_t req_size,
+                                 bool complex, int32_t* out_ret) {
+      uint8_t body[40] = {};
+      memcpy(body, &dcnt, 4);
+      body[14] = 19;
+      body[26] = 19;
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3627;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_ret, reply + 32, 4);
+    };
+
+    uint32_t rid = 0, got_v = 0, rsize = 0;
+    uint8_t got_disp = 0;
+    int32_t ret = -1;
+    ipc::tv_rc = 0;
+    ipc::tv_reply_voucher = 0x7703;
+    ipc::tv_get_calls = 0;
+    call_get_voucher(kSelfPort, mig::Kobj::kThread, 0, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(rid == 3725 && ret == 0 && rsize == 40 && got_v == 0x7703 && got_disp == 17 &&
+              ipc::tv_get_calls == 1 && ipc::tv_last_thread == kSelfPort,
+          "MIG thread_get_mach_voucher returns complex MOVE_SEND voucher descriptor");
+
+    ipc::tv_reply_voucher = 0;
+    call_get_voucher(PeerState::kPort, mig::Kobj::kThread, 1, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(rid == 3725 && ret == 0 && rsize == 40 && got_v == 0 && got_disp == 17 &&
+              ipc::tv_last_thread == PeerState::kPort,
+          "MIG thread_get_mach_voucher returns null voucher descriptor when none adopted");
+
+    call_get_voucher(kSelfPort, mig::Kobj::kTask, 0, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(ret == kKernInvalidArgument, "MIG thread_get_mach_voucher rejects non-kThread");
+    call_get_voucher(kSelfPort, mig::Kobj::kThread, 0, 32, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(ret == -304, "MIG thread_get_mach_voucher rejects short request with MIG_BAD_ARGUMENTS");
+
+    // thread_set_mach_voucher: allowed on self (COPY_SEND & MOVE_SEND), rejected on running peer,
+    // allowed on unstarted peer (PTHREAD_START_SUSPENDED).
+    const uint64_t self_key = ipc::kobject_key(kSelfPort, mig::Kobj::kThread);
+    const uint64_t peer_key = ipc::kobject_key(PeerState::kPort, mig::Kobj::kThread);
+    ipc::tv_set_calls = 0;
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == 0 && ipc::tv_set_calls == 1 && ipc::tv_last_key == self_key &&
+              ipc::tv_last_voucher == 0x8803 && ipc::tv_last_disp == 19 && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher allows self thread with COPY_SEND and validated key");
+
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8807, 17, 1, 40, true, &ret);
+    check(ret == 0 && ipc::tv_last_key == self_key && ipc::tv_last_voucher == 0x8807 &&
+              ipc::tv_last_disp == 17 && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher passes MOVE_SEND disposition");
+
+    call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == kKernInvalidArgument && ipc::tv_last_key == peer_key && !ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher rejects running peer thread");
+
+    const uint64_t saved_peer_key = __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&pth->thread_port_key, peer_key, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+    ipc::remap_from = PeerState::kPort;
+    ipc::remap_to = 0x5503;
+    call_set_voucher(ipc::remap_to, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    ipc::remap_from = ipc::remap_to = 0;
+    __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&pth->thread_port_key, saved_peer_key, __ATOMIC_SEQ_CST);
+    check(ret == 0 && ipc::tv_last_key == peer_key && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher allows unstarted peer via validated stable key");
+
+    // Serialize peer thread_set_mach_voucher with thread_mark_started and thread_resume_port:
+    // a resumed thread cannot leave startup hold while a peer voucher commit is in progress,
+    // final thread_resume_port closes peer eligibility before returning, and racing resume +
+    // self-adoption with peer thread_set_mach_voucher never lets the peer overwrite it.
+    {
+      // Multi-count resume: decrementing 2 -> 1 keeps unstarted set; final 1 -> 0 clears
+      // unstarted before thread_resume_port returns, so an immediate peer setter fails.
+      __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&pth->suspend_count, 2, __ATOMIC_SEQ_CST);
+      const int r1 = thread_resume_port(PeerState::kPort);
+      call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+      const bool still_allowed =
+          r1 == 0 && __atomic_load_n(&pth->suspend_count, __ATOMIC_ACQUIRE) == 1 &&
+          __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 1 && ret == 0;
+      const int r2 = thread_resume_port(PeerState::kPort);
+      call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+      const bool closed_on_final_resume =
+          r2 == 0 && __atomic_load_n(&pth->suspend_count, __ATOMIC_ACQUIRE) == 0 &&
+          __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 0 &&
+          ret == kKernInvalidArgument && !ipc::tv_last_allow;
+      __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+      check(still_allowed && closed_on_final_resume,
+            "final thread_resume_port closes peer voucher eligibility before returning");
+
+      struct HoldProbe {
+        ThreadHost* target = nullptr;
+        std::atomic<bool> go{false};
+        std::atomic<bool> started_done{false};
+        bool hook_ran = false;
+        bool blocked_during_commit = false;
+      };
+      static HoldProbe* g_probe = nullptr;
+      HoldProbe probe;
+      probe.target = pth;
+      g_probe = &probe;
+      __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+      pthread_t starter{};
+      const int starter_rc = pthread_create(
+          &starter, nullptr,
+          [](void* arg) -> void* {
+            auto* pr = static_cast<HoldProbe*>(arg);
+            while (!pr->go.load(std::memory_order_acquire)) sched_yield();
+            thread_mark_started(pr->target);
+            pr->started_done.store(true, std::memory_order_release);
+            return nullptr;
+          },
+          &probe);
+      ipc::tv_set_hook = [](uint64_t, uint32_t, bool allow) {
+        if (!allow || !g_probe) return;
+        g_probe->hook_ran = true;
+        g_probe->go.store(true, std::memory_order_release);
+        usleep(20000);
+        g_probe->blocked_during_commit = !g_probe->started_done.load(std::memory_order_acquire);
+      };
+      if (starter_rc == 0) {
+        call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+        ipc::tv_set_hook = nullptr;
+        // Unconditionally release starter even if peer authorization regressed and skipped the hook.
+        probe.go.store(true, std::memory_order_release);
+        pthread_join(starter, nullptr);
+      } else {
+        ipc::tv_set_hook = nullptr;
+      }
+      g_probe = nullptr;
+      __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+      check(starter_rc == 0 && ret == 0 && probe.hook_ran && probe.blocked_during_commit &&
+                probe.started_done.load() &&
+                __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 0,
+            "MIG thread_set_mach_voucher serializes peer commit against thread_mark_started");
+
+      struct RaceState {
+        ThreadHost* target = nullptr;
+        std::atomic<int> round{0};
+        std::atomic<int> done{0};
+        std::atomic<bool> stop{false};
+        std::atomic<uint32_t> voucher{0};
+      };
+      static RaceState* g_race = nullptr;
+      RaceState race;
+      race.target = pth;
+      g_race = &race;
+      pthread_t racer{};
+      const int racer_rc = pthread_create(
+          &racer, nullptr,
+          [](void* arg) -> void* {
+            auto* rs = static_cast<RaceState*>(arg);
+            int cur = 0;
+            while (!rs->stop.load(std::memory_order_acquire)) {
+              int r = rs->round.load(std::memory_order_acquire);
+              if (r == cur) {
+                sched_yield();
+                continue;
+              }
+              cur = r;
+              thread_mark_started(rs->target);
+              // Models the newly resumed thread self-adopting a voucher in guest code.
+              rs->voucher.store(0x2222, std::memory_order_release);
+              rs->done.store(cur, std::memory_order_release);
+            }
+            return nullptr;
+          },
+          &race);
+      ipc::tv_set_hook = [](uint64_t key, uint32_t voucher, bool allow) {
+        if (!g_race || !allow || !key) return;
+        sched_yield();
+        g_race->voucher.store(voucher, std::memory_order_release);
+      };
+      bool race_ok = racer_rc == 0;
+      for (int r = 1; r <= 200 && race_ok; ++r) {
+        race.voucher.store(0, std::memory_order_relaxed);
+        __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+        race.round.store(r, std::memory_order_release);
+        if (r & 1) sched_yield();
+        call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x1111, 19, 1, 40, true, &ret);
+        bool progressed = false;
+        for (int wait_i = 0; wait_i < 20000; ++wait_i) {
+          if (race.done.load(std::memory_order_acquire) == r) {
+            progressed = true;
+            break;
+          }
+          if (wait_i < 1000) sched_yield();
+          else usleep(100);
+        }
+        if (!progressed || (ret != 0 && ret != kKernInvalidArgument) ||
+            race.voucher.load(std::memory_order_acquire) != 0x2222) {
+          race_ok = false;
+        }
+      }
+      race.stop.store(true, std::memory_order_release);
+      if (racer_rc == 0) pthread_join(racer, nullptr);
+      ipc::tv_set_hook = nullptr;
+      g_race = nullptr;
+      __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+      check(race_ok, "concurrent thread_mark_started + self-adopt never overwritten by peer set");
+    }
+
+    call_set_voucher(kSelfPort, mig::Kobj::kTask, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == kKernInvalidArgument, "MIG thread_set_mach_voucher rejects non-kThread");
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, false, &ret);
+    check(ret == -304, "MIG thread_set_mach_voucher rejects non-complex with MIG_BAD_ARGUMENTS");
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 48, true, &ret);
+    check(ret == -304, "MIG thread_set_mach_voucher rejects bad size with MIG_BAD_ARGUMENTS");
+
+    call_swap_voucher(kSelfPort, mig::Kobj::kThread, 2, 52, true, &ret);
+    check(ret == 46 /*KERN_NOT_SUPPORTED*/, "MIG thread_swap_mach_voucher returns KERN_NOT_SUPPORTED");
+    call_swap_voucher(kSelfPort, mig::Kobj::kTask, 2, 52, true, &ret);
+    check(ret == kKernInvalidArgument, "MIG thread_swap_mach_voucher rejects non-kThread");
+    call_swap_voucher(kSelfPort, mig::Kobj::kThread, 1, 40, true, &ret);
+    check(ret == -304, "MIG thread_swap_mach_voucher rejects wrong descriptor count");
+    ipc::owned_self = 0;
+  }
 
   // 4a. task_threads (MIG 3402): an OOL array of send rights, one per live thread of this task.
   {
@@ -1019,7 +1358,7 @@ int main() {
           "MIG_thread_set_policy rejects null pset, truncated limit, out-of-range limit, and non-thread kobject");
 
     ipc::remap_from = ipc::remap_to = 0;
-    ipc::owned_self = 0;
+    ipc::owned_self = kSelfPort;
     ipc::owned_thread = PeerState::kPort;
   }
 
@@ -1052,6 +1391,106 @@ int main() {
           "thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing");
     __atomic_store_n(&pth->pthread_made, 0, __ATOMIC_SEQ_CST);
     check(thread_terminate_port(0x5998) == 4, "thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT");
+
+    // Stale own port name resolution for thread_suspend, thread_resume, thread_get_state,
+    // and thread_info: PeerState::kPort now remaps to self's stable key while pth still holds
+    // PeerState::kPort in its stale thread_port field.
+    ipc::owned_thread = 0;
+    ipc::remap_from = kSelfPort;
+    ipc::remap_to = PeerState::kPort;
+    ucontext_t self_uc{};
+    self_uc.uc_mcontext.regs[0] = 0xdeadbeef1234ull;
+    self_uc.uc_mcontext.pc = 0x180123450ull;
+    self_uc.uc_mcontext.sp = 0x16f000100ull;
+    ucontext_t* saved_in_call = self->in_call;
+    self->in_call = &self_uc;
+    const int32_t susp_before = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
+    check(thread_suspend_port(PeerState::kPort) == 0 &&
+              __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST) == susp_before + 1 &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_suspend_port resolves recycled port name by stable key, not stale thread_port");
+    uint32_t st[68] = {};
+    uint32_t st_cnt = 68;
+    uint64_t got_x0 = 0, got_pc = 0;
+    check(thread_get_state_port(PeerState::kPort, 6, st, &st_cnt) == 0 && st_cnt == 68,
+          "thread_get_state_port resolves recycled port name by stable key");
+    memcpy(&got_x0, &st[0], sizeof got_x0);
+    memcpy(&got_pc, &st[64], sizeof got_pc);
+    check(got_x0 == 0xdeadbeef1234ull && got_pc == 0x180123450ull,
+          "thread_get_state_port returns self's registers rather than stale peer's");
+    uint32_t id_info[6] = {};
+    uint32_t id_cnt = 6;
+    uint64_t got_tid = 0, got_tsd = 0;
+    check(thread_info_port(PeerState::kPort, 4, id_info, &id_cnt) == 0,
+          "thread_info_port resolves recycled port name by stable key");
+    memcpy(&got_tid, &id_info[0], sizeof got_tid);
+    memcpy(&got_tsd, &id_info[2], sizeof got_tsd);
+    check(got_tid == static_cast<uint64_t>(self->host_tid) && got_tsd == kSelfTsd,
+          "thread_info_port returns self's identifier info rather than stale peer's");
+    check(thread_resume_port(PeerState::kPort) == 0 &&
+              __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST) == susp_before &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_resume_port resolves recycled port name by stable key");
+
+    // A foreign task's thread right returns 0 from ipc::kobject_key() in production. Even
+    // when its numeric port name still matches pth's stale thread_port field, every thread
+    // operation must reject it with KERN_INVALID_ARGUMENT.
+    ipc::owned_thread = 0;
+    ipc::remap_from = ipc::remap_to = 0;
+    st_cnt = 68;
+    id_cnt = 6;
+    check(thread_suspend_port(PeerState::kPort) == 4 &&
+              thread_resume_port(PeerState::kPort) == 4 &&
+              thread_get_state_port(PeerState::kPort, 6, st, &st_cnt) == 4 &&
+              thread_info_port(PeerState::kPort, 4, id_info, &id_cnt) == 4,
+          "foreign thread right (kobject_key == 0) never falls back to stale thread_port");
+
+    // A non-local key (not in g_live) on a recycled name must also return KERN_INVALID_ARGUMENT.
+    ipc::remap_from = 0x7777;
+    ipc::remap_to = PeerState::kPort;
+    st_cnt = 68;
+    id_cnt = 6;
+    check(thread_suspend_port(PeerState::kPort) == 4 &&
+              thread_resume_port(PeerState::kPort) == 4 &&
+              thread_get_state_port(PeerState::kPort, 6, st, &st_cnt) == 4 &&
+              thread_info_port(PeerState::kPort, 4, id_info, &id_cnt) == 4,
+          "unknown kThread key on recycled name never falls back to stale thread_port");
+
+    // MIG_thread_suspend (3605), MIG_thread_resume (3606), and MIG_thread_get_state_to_user
+    // (3603) reject non-kThread kobjects even when the port name matches a live thread.
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_self = kSelfPort;
+    auto call_simple_mig = [&](uint32_t id, uint32_t port, mig::Kobj kind, uint32_t* out_ret) {
+      mig::Request rq{};
+      rq.size = 24;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = id;
+      trap::Ctx ctx{};
+      uint8_t reply[64] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(out_ret, reply + 32, 4);
+      return true;
+    };
+    uint32_t mig_ret = 0;
+    check(call_simple_mig(3605, kSelfPort, mig::Kobj::kTask, &mig_ret) &&
+              mig_ret == kKernInvalidArgument &&
+              __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST) == susp_before,
+          "MIG_thread_suspend rejects non-kThread kobject");
+    check(call_simple_mig(3606, kSelfPort, mig::Kobj::kTask, &mig_ret) &&
+              mig_ret == kKernInvalidArgument,
+          "MIG_thread_resume rejects non-kThread kobject");
+    ReplyView gs_bad{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kTask, 6, 68, 8, &gs_bad, 3603) &&
+              gs_bad.ret == kKernInvalidArgument,
+          "MIG_thread_get_state_to_user rejects non-kThread kobject");
+
+    self->in_call = saved_in_call;
+    ipc::owned_self = kSelfPort;
+    ipc::owned_thread = PeerState::kPort;
     __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
     __atomic_store_n(&pth->thread_port_key, peer_saved, __ATOMIC_RELEASE);
   }
@@ -2125,6 +2564,83 @@ int main() {
     pthread_join(starting, nullptr);
     check(through.load() == 2, "they go on once the hold ends");
     g_task_hold = nullptr;
+  }
+
+  // Concurrent thread_retire() and ThreadHost block reuse under peer thread_suspend_port,
+  // thread_get_state_port, thread_info_port, and thread_resume_port. Each generation writes
+  // distinct, correlated (x0, sp, pc) values so any cross-thread register mismatch is caught.
+  {
+    constexpr uint32_t kChurnPort = 0x5203;
+    ipc::owned_thread = kChurnPort;
+    struct ChurnCtx {
+      std::atomic<bool> stop{false};
+      std::atomic<bool> corrupt{false};
+      std::atomic<uint64_t> gen{0};
+    };
+    ChurnCtx cctx;
+    pthread_t churn{};
+    int crc = pthread_create(&churn, nullptr, [](void* arg) -> void* {
+      auto* c = static_cast<ChurnCtx*>(arg);
+      for (uint64_t i = 1; i <= 120 && !c->stop.load(std::memory_order_acquire); ++i) {
+        c->gen.store(i, std::memory_order_release);
+        pthread_t w{};
+        if (pthread_create(&w, nullptr, [](void* cp) -> void* {
+              auto* cc = static_cast<ChurnCtx*>(cp);
+              const uint64_t g = cc->gen.load(std::memory_order_acquire);
+              ThreadHost* th = thread_prepare();
+              memset(&th->fast_uc, 0, sizeof th->fast_uc);
+              memset(th->fast_q, 0, sizeof th->fast_q);
+              th->fast_uc.uc_mcontext.regs[0] = g;
+              th->fast_uc.uc_mcontext.pc = 0x180004200ull + (g << 4);
+              th->fast_uc.uc_mcontext.sp = 0x16f004200ull + (g << 4);
+              th->tsd = 0x16f004280ull;
+              th->in_call = &th->fast_uc;
+              __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+              __atomic_store_n(&th->thread_port_key, (1ull << 32) | kChurnPort, __ATOMIC_RELEASE);
+              __atomic_store_n(&th->thread_port, kChurnPort, __ATOMIC_RELEASE);
+              usleep(250);
+              if (__atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST) < 0)
+                cc->corrupt.store(true, std::memory_order_release);
+              thread_retire();
+              return nullptr;
+            }, c) == 0) {
+          pthread_join(w, nullptr);
+        }
+      }
+      c->stop.store(true, std::memory_order_release);
+      return nullptr;
+    }, &cctx);
+    check(crc == 0, "churn controller thread created");
+    if (crc == 0) {
+      int ok_ops = 0;
+      bool bad_regs = false;
+      while (!cctx.stop.load(std::memory_order_acquire)) {
+        uint32_t st[68] = {}, st_cnt = 68;
+        if (thread_get_state_port(kChurnPort, 6, st, &st_cnt) == 0) {
+          uint64_t got_x0 = 0, got_sp = 0, got_pc = 0;
+          memcpy(&got_x0, &st[0], sizeof got_x0);
+          memcpy(&got_sp, &st[62], sizeof got_sp);
+          memcpy(&got_pc, &st[64], sizeof got_pc);
+          if (st_cnt != 68 || got_x0 == 0 || got_pc != 0x180004200ull + (got_x0 << 4) ||
+              got_sp != 0x16f004200ull + (got_x0 << 4))
+            bad_regs = true;
+          ++ok_ops;
+        }
+        uint32_t info[10] = {}, info_cnt = 10;
+        if (thread_info_port(kChurnPort, 3, info, &info_cnt) == 0) ++ok_ops;
+        if (thread_suspend_port(kChurnPort) == 0) {
+          ++ok_ops;
+          (void)thread_resume_port(kChurnPort);
+        }
+      }
+      pthread_join(churn, nullptr);
+      uint32_t gone_st[68] = {}, gone_cnt = 68;
+      check(!cctx.corrupt.load(std::memory_order_acquire) && !bad_regs && ok_ops > 0 &&
+                thread_suspend_port(kChurnPort) == 4 &&
+                thread_get_state_port(kChurnPort, 6, gone_st, &gone_cnt) == 4,
+            "concurrent thread_retire and ThreadHost reuse stay safe under suspend/get_state/info");
+    }
+    ipc::owned_thread = 0;
   }
 
   printf(failures ? "FAILED\n" : "done\n");

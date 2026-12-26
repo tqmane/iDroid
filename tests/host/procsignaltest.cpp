@@ -192,6 +192,31 @@ int main() {
     ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 1;
     child.exited = false;
     ok &= p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 2 && child.killed_by == p::kKilledByJetsam;
+    // Above-severe early swap daemon shedding must spare untracked and still-launching daemons
+    // while shedding established clean-idle non-core daemons.
+    child.killed_by = 0;
+    child.dirty = {};  // untracked (freshly spawned / exec'd)
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.track(D::kTracked | D::kIdleExit | D::kLaunching, 1000);
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clear(D::kLaunching);
+    child.dirty.clean_at_ns = kNow - 1000;  // clean, but inside aging window
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clean_at_ns = 1000;  // past aging window
+    ok &= p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3 &&
+          child.killed_by == p::kKilledByJetsam;
+    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, and min_idle_ns.
+    child.killed_by = 0;
+    child.dirty = {};
+    child.dirty.track(D::kTracked, 1000);  // no kIdleExit
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 1000);
+    child.dirty.set(true, true, 1000);  // dirty
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty.set(true, false, 1000);  // clean since 1000 ns (long past 60 s)
+    ok &= p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 4 &&
+          child.killed_by == p::kKilledByJetsam;
     child.dirty = dirty_before;
     child.killed_by = 0;
     child.path[0] = 0;

@@ -40,14 +40,17 @@ build/host/fwprep ota OTA.aea DEST DeviceTree.j255ap.im4p
 ## Using the remote
 
 The first boot can take a minute. The TV is landscape.
-The whole screen acts as a clickpad, including the area beside the picture.
+The whole screen acts as a Siri Remote indirect touchpad, including the area beside the picture,
+so tvOS drives native 3D parallax, smooth focus movement, and inertial scrolling.
 
 | Action | Touch | Keyboard or D-pad |
 | --- | --- | --- |
-| Move focus | Swipe once in the direction of travel | Arrow |
-| Select | Tap anywhere | Enter or center |
-| Back | Android Back | Escape |
-| TV button (Home by default) | Hold, then release | Home |
+| Move focus / parallax | Drag or flick with one finger | Arrow |
+| Select | Tap with one finger | Enter or center |
+| Long-press Select (edit mode, context menu) | Hold one finger | Hold Enter or center |
+| Back | Two-finger tap or Android Back | Escape |
+| TV button (Home) | Two-finger hold (~0.35 s, first buzz) then release, or three-/four-finger tap | Home |
+| Control Center | Keep holding two fingers (~1 s, second buzz) or hold three/four fingers | Hold Home |
 | Play/Pause | | Space or media Play/Pause |
 
 For small text, spread two fingers to magnify the entire TV picture up to 4×.
@@ -69,12 +72,20 @@ The button in the corner brings the picture back, or sends it out again. Unplugg
 display brings it back too. Keep iDroid in front: leaving the app or locking the device
 ends the output. Android chooses the display's mode and scales the TV's picture to it. The
 guest takes its refresh rate at boot, so connect the display before starting the TV to
-use the display's rate. There is no sound, here as on the device itself.
+use the display's rate.
 
 Use the normal device switcher to return to another guest. Delete the TV from
 Settings like any installed system.
 
+## Installing apps
+
+Decrypted tvOS `.ipa` and `.tipa` files (including unsigned ones) can be installed from
+**Settings → Apps and files → Install IPA** or by sharing/opening an `.ipa` file with iDroid. At boot,
+`fwprep tv-binary` retargets `idroid-installd` to tvOS and registers it with `launchd`; the
+daemon ad-hoc signs unsigned Mach-O binaries in the bundle, creates its containers, and
+rebuilds LaunchServices so the app appears on the Apple TV Home Screen.
+
 ## Limits
 
-Use hardware rendering. Apple Account services, app installation, protected video,
-Siri, HDMI mode switching and guest audio are outside this experiment.
+Use hardware rendering. Apple Account services, protected video,
+Siri and HDMI mode switching are outside this experiment.
