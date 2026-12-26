@@ -87,6 +87,14 @@ final class MacKeyMap {
         return keyCode == 120 || scanCode == 99;  // KEYCODE_SYSRQ / Linux KEY_SYSRQ
     }
 
+    /**
+     * True for Linux KEY_ESC (1) or Consumer AC Back / KEY_BACK (158) emitted by tablet keyboards
+     * (e.g. OnePlus Pad 3 Keyboard Consumer Control sending HID 0x0C:0x0224 for its Esc key).
+     */
+    static boolean isMacBackEscapeScanCode(int scanCode) {
+        return scanCode == 1 || scanCode == 158;
+    }
+
     // The guest sees one keyboard, even when two Android devices hold the same usage.
     static final class HeldKeys {
         private final Map<Integer, BitSet> devices = new HashMap<>();
@@ -374,7 +382,7 @@ final class MacKeyMap {
         mapScanAndCode(152, 276, CONS | 0x19E); // LOCK
         mapScanAndCode(155, 65, CONS | 0x18A); // ENVELOPE
         SCANS[156] = CONS | 0x22A;
-        SCANS[158] = CONS | 0x224; // Browser back
+        SCANS[158] = KBD | HID_ESCAPE; // KEY_BACK (tablet keyboard Esc key emitting 0x0C:0x0224)
         mapScanAndCode(159, 125, CONS | 0x225); // FORWARD
         mapScanAndCode(161, 129, CONS | 0xB8); // EJECT
         SCANS[162] = SCANS[161];

@@ -738,9 +738,12 @@ final class MacControls extends FrameLayout {
                 || code == KeyEvent.KEYCODE_HOME) {
             return false;
         }
-        // Only treat KEYCODE_BACK as Escape when it originates from the physical Escape scan code;
-        // navigation bar / gesture Back keeps its Android behavior.
-        if (code == KeyEvent.KEYCODE_BACK && scan != 1) {
+        boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
+        // Only treat KEYCODE_BACK as Escape when it originates from a physical Escape / keyboard
+        // AC Back scan code (1 = KEY_ESC, 158 = KEY_BACK on tablet keyboards); navigation bar /
+        // gesture Back (scan 0) and mouse Back (0x116) keep their Android behavior.
+        if (code == KeyEvent.KEYCODE_BACK && (soft || !MacKeyMap.isMacBackEscapeScanCode(scan))) {
             return false;
         }
         int action = e.getAction();
@@ -754,8 +757,6 @@ final class MacControls extends FrameLayout {
         }
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         boolean down = action == KeyEvent.ACTION_DOWN;
-        boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
-                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
         if (!soft && MacKeyMap.isMacScreenshotShortcutKey(code, scan)) {
             if (down && e.getRepeatCount() == 0) {
                 sendScreenshotShortcut();

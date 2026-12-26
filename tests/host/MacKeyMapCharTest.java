@@ -157,6 +157,11 @@ public final class MacKeyMapCharTest {
                 "ISO 102nd scan code");
         check(MacKeyMap.hidUsage(4, 1) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_ESCAPE),
                 "physical Escape scan code maps even when Android sends KEYCODE_BACK");
+        check(MacKeyMap.hidUsage(4, 158) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_ESCAPE),
+                "tablet keyboard KEY_BACK scan code 158 maps to macOS Escape");
+        check(MacKeyMap.isMacBackEscapeScanCode(1) && MacKeyMap.isMacBackEscapeScanCode(158)
+                && !MacKeyMap.isMacBackEscapeScanCode(0) && !MacKeyMap.isMacBackEscapeScanCode(0x116),
+                "isMacBackEscapeScanCode accepts only physical KEY_ESC (1) and KEY_BACK (158)");
         check(MacKeyMap.hidUsage(204, 368) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
                 "Globe / language switch maps to consumer 0x29D");
         check(MacKeyMap.hidUsage(0, 584) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
