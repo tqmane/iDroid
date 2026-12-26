@@ -46,6 +46,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);
+Sys proc_info_signal_audittoken(int call, int32_t caller, int flavor, uint64_t buf, uint64_t cap);
 void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 

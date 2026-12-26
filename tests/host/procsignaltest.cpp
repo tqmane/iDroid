@@ -16,6 +16,14 @@ bool guest_signal_deliver_uncaught(int) { return false; }
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
+namespace trap {
+static constexpr uint64_t kBadGuestAddr = 0x1000;
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!src || src == kBadGuestAddr) return false;
+  memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src)), n);
+  return true;
+}
+}  // namespace trap
 }
 
 namespace p = idroid::proc;
@@ -506,6 +514,150 @@ int main() {
   p::g_self = 0;
   if (bad || perm.lock.s_.load()) return 1;
   puts("ok signal permission");
+
+  // proc_info(PROC_INFO_CALL_{SIGNAL,TERMINATE}_AUDITTOKEN / DELEGATE_{SIGNAL,TERMINATE}):
+  // delegate calls carry {instigator, target} (64 bytes), so signaling or terminating must hit
+  // target (second token) and never instigator (first token).
+  {
+    static p::Table del_table{};
+    p::g = &del_table;
+    p::g_self = 0;
+    auto& launchd = del_table.procs[0];
+    launchd.used = true;
+    launchd.pid = launchd.pgid = launchd.sid = 1;
+    launchd.host_pid = 1000001;
+    launchd.cred = {0, 0, 0, 0, 0, 0};
+
+    auto& lw = del_table.procs[1];
+    lw.used = true;
+    lw.pid = lw.pgid = lw.sid = 94;
+    lw.host_pid = 1000094;
+    lw.cred = {0, 0, 0, 0, 0, 0};
+    lw.sig_watched = true;
+
+    auto& finder = del_table.procs[2];
+    finder.used = true;
+    finder.pid = finder.pgid = finder.sid = 286;
+    finder.host_pid = 1000286;
+    finder.cred = {501, 501, 501, 501, 501, 501};
+    finder.sig_watched = true;
+
+    auto make_tok = [](uint32_t (&out)[8], int32_t pid, int32_t ver = 1) {
+      memset(out, 0, sizeof out);
+      out[5] = static_cast<uint32_t>(pid);
+      out[7] = static_cast<uint32_t>(ver);
+    };
+
+    namespace d = idroid::darwin;
+    auto expect_call = [&](const char* what, int call, int32_t caller, int flavor, uint64_t buf,
+                           uint64_t cap, int want_err, uint64_t want_v0, int want_calls,
+                           pid_t want_target = 0, int want_sig = 0) {
+      calls = 0;
+      target = 0;
+      signo = 0;
+      const auto r = idroid::trap::proc_info_signal_audittoken(call, caller, flavor, buf, cap);
+      if (r.err != want_err || r.v0 != want_v0 || calls != want_calls ||
+          (want_calls && (target != want_target || signo != want_sig))) {
+        fprintf(stderr,
+                "delegate %s: err=%d(want %d) v0=%llu(want %llu) calls=%d(want %d) target=%d(want %d) sig=%d(want %d)\n",
+                what, r.err, want_err, static_cast<unsigned long long>(r.v0),
+                static_cast<unsigned long long>(want_v0), calls, want_calls, target, want_target,
+                signo, want_sig);
+        bad = 1;
+      }
+    };
+
+    uint32_t pair[2][8];
+    make_tok(pair[0], lw.pid);
+    make_tok(pair[1], finder.pid);
+    const uint64_t pair_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pair));
+
+    // Delegated terminate: must SIGKILL Finder (second token), never loginwindow (first token).
+    expect_call("terminate_delegate hits target", 20, launchd.pid, 0, pair_addr, sizeof pair, 0,
+                SIGKILL, 1, finder.host_pid, SIGKILL);
+    require("terminate_delegate touched instigator", !lw.killed && finder.killed);
+    finder.killed = false;
+
+    // Delegated signal: must SIGTERM Finder, never loginwindow.
+    expect_call("signal_delegate hits target", 19, launchd.pid, 15, pair_addr, sizeof pair, 0, 0,
+                1, finder.host_pid, SIGTERM);
+    require("signal_delegate posted to instigator",
+            lw.sig_posted[15] == 0 && finder.sig_posted[15] == 1);
+
+    // Non-delegate 32-byte audit_token forms hit their sole token.
+    uint32_t single[8];
+    make_tok(single, finder.pid);
+    const uint64_t single_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(single));
+    expect_call("signal_audittoken", 17, launchd.pid, 15, single_addr, sizeof single, 0, 0, 1,
+                finder.host_pid, SIGTERM);
+    expect_call("terminate_audittoken", 18, launchd.pid, 0, single_addr, sizeof single, 0, SIGKILL,
+                1, finder.host_pid, SIGKILL);
+    finder.killed = false;
+
+    // Buffer validation and fault handling.
+    expect_call("null buf", 20, launchd.pid, 0, 0, sizeof pair, d::EINVAL_, 0, 0);
+    expect_call("delegate wrong size", 20, launchd.pid, 0, pair_addr, sizeof single, d::EINVAL_, 0,
+                0);
+    expect_call("audittoken wrong size", 18, launchd.pid, 0, single_addr, sizeof pair, d::EINVAL_,
+                0, 0);
+    expect_call("copy_in fault", 20, launchd.pid, 0, idroid::trap::kBadGuestAddr, sizeof pair,
+                d::EFAULT_, 0, 0);
+
+    // Invalid signal numbers (including 0) are EINVAL before lookup.
+    expect_call("signal 0 audittoken", 17, launchd.pid, 0, single_addr, sizeof single, d::EINVAL_,
+                0, 0);
+    expect_call("signal 0 delegate", 19, launchd.pid, 0, pair_addr, sizeof pair, d::EINVAL_, 0, 0);
+    expect_call("signal 32 delegate", 19, launchd.pid, 32, pair_addr, sizeof pair, d::EINVAL_, 0,
+                0);
+    expect_call("signal -1 audittoken", 17, launchd.pid, -1, single_addr, sizeof single,
+                d::EINVAL_, 0, 0);
+
+    // Missing, exited, or wrong-pidversion instigator/target -> ESRCH.
+    make_tok(pair[0], 9999);
+    expect_call("missing instigator", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    make_tok(pair[0], lw.pid, 2);
+    expect_call("bad instigator pidversion", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_,
+                0, 0);
+    make_tok(pair[0], lw.pid, 1);
+    lw.exited = true;
+    expect_call("exited instigator", 19, launchd.pid, 15, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    lw.exited = false;
+
+    make_tok(pair[1], 9999);
+    expect_call("missing target", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    make_tok(pair[1], finder.pid, 2);
+    expect_call("bad target pidversion", 19, launchd.pid, 15, pair_addr, sizeof pair, d::ESRCH_, 0,
+                0);
+    make_tok(pair[1], finder.pid, 1);
+    finder.exited = true;
+    expect_call("exited target", 20, launchd.pid, 0, pair_addr, sizeof pair, d::ESRCH_, 0, 0);
+    finder.exited = false;
+
+    // Self-termination is EPERM even for root.
+    make_tok(pair[1], launchd.pid);
+    expect_call("terminate_delegate self", 20, launchd.pid, 0, pair_addr, sizeof pair, d::EPERM_,
+                0, 0);
+    make_tok(single, launchd.pid);
+    expect_call("terminate_audittoken self", 18, launchd.pid, 0, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+
+    // Unprivileged caller cannot signal or terminate a root target.
+    p::g_self = 2;  // Finder (uid 501)
+    make_tok(pair[0], finder.pid);
+    make_tok(pair[1], lw.pid);
+    expect_call("unprivileged signal_delegate", 19, finder.pid, 15, pair_addr, sizeof pair,
+                d::EPERM_, 0, 0);
+    expect_call("unprivileged terminate_delegate", 20, finder.pid, 0, pair_addr, sizeof pair,
+                d::EPERM_, 0, 0);
+    make_tok(single, lw.pid);
+    expect_call("unprivileged signal_audittoken", 17, finder.pid, 15, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+    expect_call("unprivileged terminate_audittoken", 18, finder.pid, 0, single_addr, sizeof single,
+                d::EPERM_, 0, 0);
+
+    if (bad || del_table.lock.s_.load()) return 1;
+    puts("ok proc_info audit_token and delegate signal/terminate");
+  }
 
   // A deferred wake survives another thread beginning the poster's exit. The poster bumps a
   // sleeping watcher's word under the lock (as post_signal does) while a sibling thread

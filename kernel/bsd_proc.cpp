@@ -281,6 +281,41 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
   return proc_info(c, b);
 }
 
+// PROC_INFO_CALL_SIGNAL_AUDITTOKEN (0x11), PROC_INFO_CALL_TERMINATE_AUDITTOKEN (0x12),
+// PROC_INFO_CALL_DELEGATE_SIGNAL (0x13), and PROC_INFO_CALL_DELEGATE_TERMINATE (0x14).
+// XNU bsd/sys/proc_info_private.h defines the 64-byte delegate payload as
+//   struct proc_delegated_signal_info { audit_token_t instigator; audit_token_t target; };
+// whereas the 32-byte non-delegate payload carries only the target audit_token_t.
+Sys proc_info_signal_audittoken(int call, int32_t caller, int flavor, uint64_t buf, uint64_t cap) {
+  const bool is_delegate = (call == 19 || call == 20);
+  const bool is_signal = (call == 17 || call == 19);
+  const uint64_t expected = is_delegate ? 64 : 32;
+  if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
+  uint32_t toks[2][8] = {};
+  if (!idroid::trap::copy_in(toks, buf, static_cast<size_t>(expected))) return Sys::fail(d::EFAULT_);
+  if (is_signal && (flavor <= 0 || flavor >= 32)) return Sys::fail(d::EINVAL_);
+  if (is_delegate) {
+    const int32_t instigator = static_cast<int32_t>(toks[0][5]);
+    const int32_t instigator_ver = static_cast<int32_t>(toks[0][7]);
+    if (instigator <= 0 || instigator_ver != 1 || proc::host_pid_of(instigator) <= 0)
+      return Sys::fail(d::ESRCH_);
+  }
+  const uint32_t (&target_tok)[8] = is_delegate ? toks[1] : toks[0];
+  const int32_t target = static_cast<int32_t>(target_tok[5]);
+  const int32_t target_ver = static_cast<int32_t>(target_tok[7]);
+  if (target <= 0 || target_ver != 1 || proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
+  if (!is_signal && target == caller) return Sys::fail(d::EPERM_);
+  const int sig = is_signal ? flavor : 9 /* SIGKILL */;
+  if (!proc::may_signal(target, sig)) return Sys::fail(d::EPERM_);
+  if (is_signal) {
+    int error = proc::signal_process(target, sig);
+    return error ? Sys::fail(error) : Sys::ok();
+  }
+  int error = proc::terminate_process(target);
+  if (error) return Sys::fail(error);
+  return Sys::ok(SIGKILL);
+}
+
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
 Sys proc_info(Ctx&, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
@@ -738,34 +773,11 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 8:   // PROC_INFO_CALL_DIRTYCONTROL
       return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
-    case 17:    // PROC_INFO_CALL_SIGNAL_AUDITTOKEN
-    case 19: {  // PROC_INFO_CALL_SIGNAL_DELEGATE
-      const uint64_t expected = (call == 17) ? 32 : 64;
-      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
-      uint32_t tok[8] = {};
-      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
-      const int32_t target = static_cast<int32_t>(tok[5]);
-      if (target <= 0 || static_cast<uint32_t>(flavor) >= 32) return Sys::fail(d::EINVAL_);
-      if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
-      if (!proc::may_signal(target, flavor)) return Sys::fail(d::EPERM_);
-      int error = proc::signal_process(target, flavor);
-      return error ? Sys::fail(error) : Sys::ok();
-    }
-    case 18:    // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
-    case 20: {  // PROC_INFO_CALL_TERMINATE_DELEGATE
-      const uint64_t expected = (call == 18) ? 32 : 64;
-      if (!buf || cap != expected) return Sys::fail(d::EINVAL_);
-      uint32_t tok[8] = {};
-      if (!idroid::trap::copy_in(tok, buf, sizeof tok)) return Sys::fail(d::EFAULT_);
-      const int32_t target = static_cast<int32_t>(tok[5]);
-      if (target <= 0) return Sys::fail(d::EINVAL_);
-      if (target == caller) return Sys::fail(d::EPERM_);
-      if (proc::host_pid_of(target) <= 0) return Sys::fail(d::ESRCH_);
-      if (!proc::may_signal(target, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
-      int error = proc::terminate_process(target);
-      if (error) return Sys::fail(error);
-      return Sys::ok(SIGKILL);
-    }
+    case 17:  // PROC_INFO_CALL_SIGNAL_AUDITTOKEN
+    case 18:  // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+    case 19:  // PROC_INFO_CALL_DELEGATE_SIGNAL
+    case 20:  // PROC_INFO_CALL_DELEGATE_TERMINATE
+      return proc_info_signal_audittoken(call, caller, flavor, buf, cap);
     case 5:   // SETCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
