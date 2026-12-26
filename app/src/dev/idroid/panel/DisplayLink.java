@@ -49,7 +49,7 @@ final class DisplayLink {
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
                 ? target.getSurfaceControl() : null;
-        setSurface(surface, parent != null && parent.isValid() ? parent : null);
+        setSurface(surface, parent != null && parent.isValid() ? parent : null, WatchActivity.companion);
     }
 
     /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
@@ -126,6 +126,14 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    static synchronized void press(PanelView view, int guestHz) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = view.getDisplay();
+        onPress(ScrollPacing.retouchPeriodNanos(guestHz, d == null ? 0 : d.getRefreshRate()));
+    }
+
+    private static native void onPress(long periodNanos);
+
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
@@ -153,7 +161,7 @@ final class DisplayLink {
 
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
-    private static native void setSurface(Surface surface, SurfaceControl parent);
+    private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion);
 
     private static native void setFrameRate(float hz);
 

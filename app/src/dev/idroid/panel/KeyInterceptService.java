@@ -28,6 +28,10 @@ public final class KeyInterceptService extends AccessibilityService {
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         if (!MainActivity.isFocused()) return false;
+        if (IosKeyboard.isMacScreenshotInterceptKey(event)
+                || IosKeyboard.isMacBackEscapeInterceptKey(event)) {
+            return MainActivity.isMacFocused() && MainActivity.deliverInterceptedKey(event);
+        }
         if (!IosKeyboard.isSpecialInterceptKey(event)) return false;
         return MainActivity.deliverInterceptedKey(event);
     }

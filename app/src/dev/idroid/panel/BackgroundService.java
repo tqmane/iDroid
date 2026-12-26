@@ -9,8 +9,14 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 
 /**
@@ -20,17 +26,45 @@ import android.util.Log;
  * notifications stopped, and the next visit booted iOS again. Started once a boot has the
  * system running, while the app is in the foreground (a background start is refused), and
  * stopped when the system ends: a failed boot, its end, a shut down or a device switch.
+ *
+ * With BACKGROUND_AUDIO on, it also holds the panel's speaker link while no panel is on the
+ * screen, so that iOS is still heard, and once something plays there the notification has the
+ * media controls. Without it, MainActivity ends the link as it leaves.
  */
-public final class BackgroundService extends Service {
+public class BackgroundService extends Service {
     static final String STOP_ON_REMOVE = "stopPhoneOnTaskRemoval";
     private static final String CHANNEL = "running";
     private static final int NOTIFICATION = 2;
 
+    /** The preference: iPhone's and iPad's sound goes on while the panel is not on the screen. */
+    static final String BACKGROUND_AUDIO = "background-audio";
+    private static final String KEY = "key";  // a control's HID usage
+    /** A sound shorter than this, such as a notification's, brings no media controls. */
+    private static final int CONTROLS_AFTER_MS = 3000;
+    /** A silence shorter than this, such as between two songs, is not a pause. */
+    private static final int PAUSED_AFTER_MS = 1000;
+    /** How long a control shows what it asked for: iOS's sound ends seconds after a pause. */
+    private static final int ASKED_MS = 6000;
+
     private static volatile BackgroundService running;
+    /**
+     * Whether the system it keeps is still wanted. A start the system has not delivered yet
+     * when stop() runs finds this false and ends at once instead of holding the process
+     * with a notification for a guest that is gone.
+     */
+    private static volatile boolean wanted;
+
+    // The held link and its controls, on the main thread.
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable update = this::updateControls;
+    private AudioLink audio;
+    private MediaSession session;  // from the first sound the held link plays
+    private boolean playing;  // what the controls show
 
     static void start(Context c) {
+        wanted = true;
         try {
-            c.startForegroundService(new Intent(c, BackgroundService.class));
+            c.startForegroundService(new Intent(c, WatchActivity.companion ? WatchActivity.KeepAlive.class : BackgroundService.class));
         } catch (RuntimeException e) {  // ForegroundServiceStartNotAllowedException, and the like
             Log.w("iDroid", "cannot keep iOS running in the background", e);
         }
@@ -38,8 +72,119 @@ public final class BackgroundService extends Service {
 
     /** The system has ended: the notification goes, and the process is no longer held. */
     static void stop() {
+        wanted = false;
         BackgroundService s = running;
         if (s != null) s.stopSelf();
+    }
+
+    private static boolean audioWanted(Context c) {
+        return Device.current(c).ios()
+                && c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BACKGROUND_AUDIO, false);
+    }
+
+    /** Takes over the link of a panel that leaves the screen. False: the caller ends it. */
+    static boolean keepAudio(AudioLink link) {
+        BackgroundService s = running;
+        if (s == null || !audioWanted(s)) return false;
+        s.audio = link;
+        link.listen(new AudioLink.Listener() {
+            @Override public void onPlaying() { s.main.post(s::audioChanged); }
+            // iOS does not know of Android's focus and would play on unheard.
+            @Override public void onFocusLost() {
+                s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
+            }
+        });
+        s.audioChanged();
+        return true;
+    }
+
+    /** The held link, for the panel that is back on the screen; null: there is none. */
+    static AudioLink takeAudio() {
+        BackgroundService s = running;
+        return s == null ? null : s.releaseAudio();
+    }
+
+    /** A sound setting changed while the panel is away (main thread). */
+    static void audioSettingsChanged() {
+        BackgroundService s = running;
+        if (s == null) return;
+        if (!audioWanted(s)) s.endAudio();
+        else if (s.audio != null) s.audio.reconnect();
+        s.show();  // the service's type follows the setting
+    }
+
+    private AudioLink releaseAudio() {
+        AudioLink link = audio;
+        audio = null;
+        main.removeCallbacks(update);
+        if (link != null) link.listen(null);
+        if (session != null) {
+            session.release();
+            session = null;
+            getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
+        }
+        return link;
+    }
+
+    private void endAudio() {
+        AudioLink link = releaseAudio();
+        if (link != null) link.stop();
+    }
+
+    private void audioChanged() {
+        if (audio == null) return;
+        main.removeCallbacks(update);
+        main.postDelayed(update, session == null ? CONTROLS_AFTER_MS : audio.playing() ? 0 : PAUSED_AFTER_MS);
+    }
+
+    private void updateControls() {
+        if (audio != null) showControls(audio.playing());
+    }
+
+    private void showControls(boolean on) {
+        playing = on;
+        if (session == null) {
+            if (!on) return;
+            session = new MediaSession(this, "iDroid");
+            session.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() { tap(PanelLink.USAGE_PLAY); }
+                @Override public void onPause() { tap(PanelLink.USAGE_PAUSE); }
+                @Override public void onSkipToNext() { tap(PanelLink.USAGE_NEXT); }
+                @Override public void onSkipToPrevious() { tap(PanelLink.USAGE_PREVIOUS); }
+            }, main);
+            session.setActive(true);
+        }
+        session.setPlaybackState(new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                        | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
+                .build());
+        getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
+    }
+
+    /** Presses one of iOS's media keys, while the panel is away. */
+    private void tap(int usage) {
+        if (audio == null) return;
+        if (session != null && (usage == PanelLink.USAGE_PLAY || usage == PanelLink.USAGE_PAUSE)) {
+            main.removeCallbacks(update);
+            showControls(usage == PanelLink.USAGE_PLAY);
+            main.postDelayed(update, ASKED_MS);
+        }
+        java.io.File panel = PanelLink.socketPath(this);
+        new Thread(() -> {
+            try {
+                PanelLink.tap(panel, usage);
+            } catch (java.io.IOException e) {
+                Log.w("iDroid", "media key " + usage + " did not reach iOS", e);
+            }
+        }, "media-key").start();
+    }
+
+    private Notification.Action control(int icon, int label, int usage) {
+        return new Notification.Action.Builder(Icon.createWithResource(this, icon), getString(label),
+                PendingIntent.getService(this, usage, new Intent(this, BackgroundService.class).putExtra(KEY, usage),
+                        PendingIntent.FLAG_IMMUTABLE)).build();
     }
 
     @Override
@@ -53,11 +198,33 @@ public final class BackgroundService extends Service {
         if (s == null) return false;
         NotificationManager nm = s.getSystemService(NotificationManager.class);
         if (nm == null) return false;
-        nm.notify(NOTIFICATION, s.buildNotification());
+        nm.notify(NOTIFICATION, s.notification());
         return true;
     }
 
-    private Notification buildNotification() {
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        int key = intent == null ? 0 : intent.getIntExtra(KEY, 0);
+        if (key != 0) {
+            if (running == this) tap(key);
+            else stopSelf(startId);  // a control of a notification that has gone since
+            return START_NOT_STICKY;
+        }
+        running = this;
+        show();  // a foreground start must reach startForeground, even one that ends at once
+        if (!wanted) stopSelf();
+        // Not restarted by the system: a new process has no system running until a boot.
+        return START_NOT_STICKY;
+    }
+
+    private void show() {
+        // Before Android 14 a service has the types the manifest gives it.
+        if (Build.VERSION.SDK_INT < 34) startForeground(WatchActivity.companion ? 4 : NOTIFICATION, notification());
+        else startForeground(WatchActivity.companion ? 4 : NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                | (audioWanted(this) ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK : 0));
+    }
+
+    private Notification notification() {
         Device device = Device.current(this);
         CharSequence title = device.words(getString(R.string.running_title));
         boolean duo = device.duo();
@@ -65,8 +232,11 @@ public final class BackgroundService extends Service {
         CharSequence text = duo
                 ? getString(folded ? R.string.running_duo_folded : R.string.running_duo_unfolded)
                 : getString(R.string.running_text);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
+                NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
         PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                new Intent(this, WatchActivity.companion ? WatchActivity.class : MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getBroadcast(this, 1,
                 new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_STOP),
@@ -74,23 +244,33 @@ public final class BackgroundService extends Service {
         PendingIntent screenshot = PendingIntent.getBroadcast(this, 3,
                 new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_SCREENSHOT),
                 PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder nb = new Notification.Builder(this, CHANNEL)
+        Notification.Builder n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
+        if (session != null) {
+            n.addAction(control(android.R.drawable.ic_media_previous, R.string.media_previous, PanelLink.USAGE_PREVIOUS));
+            n.addAction(playing
+                    ? control(android.R.drawable.ic_media_pause, R.string.media_pause, PanelLink.USAGE_PAUSE)
+                    : control(android.R.drawable.ic_media_play, R.string.media_play, PanelLink.USAGE_PLAY));
+            n.addAction(control(android.R.drawable.ic_media_next, R.string.media_next, PanelLink.USAGE_NEXT));
+            n.setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
+                    .setShowActionsInCompactView(0, 1, 2));
+            return n.build();
+        }
         if (duo) {
             PendingIntent toggleFold = PendingIntent.getBroadcast(this, 4,
                     new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_TOGGLE_FOLD),
                     PendingIntent.FLAG_IMMUTABLE);
-            nb.addAction(new Notification.Action.Builder(
+            n.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                     getString(folded ? R.string.running_notification_unfold : R.string.running_notification_fold),
                     toggleFold).build());
         } else {
-            nb.addAction(new Notification.Action.Builder(
+            n.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                     getString(R.string.running_notification_screenshot),
                     screenshot).build());
@@ -99,28 +279,17 @@ public final class BackgroundService extends Service {
             PendingIntent respring = PendingIntent.getBroadcast(this, 2,
                     new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),
                     PendingIntent.FLAG_IMMUTABLE);
-            nb.addAction(new Notification.Action.Builder(
+            n.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                     getString(R.string.running_notification_respring),
                     respring).build());
         }
-        return nb
+        return n
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                         getString(R.string.running_notification_stop),
                         stop).build())
                 .build();
-    }
-
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        running = this;
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
-                NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
-        startForeground(NOTIFICATION, buildNotification());
-        // Not restarted by the system: a new process has no system running until a boot.
-        return START_NOT_STICKY;
     }
 
     @Override
@@ -157,6 +326,11 @@ public final class BackgroundService extends Service {
     @Override
     public void onDestroy() {
         if (running == this) running = null;
+        AudioLink link = audio;
+        audio = null;
+        main.removeCallbacksAndMessages(null);
+        if (link != null) link.stop();
+        if (session != null) session.release();
         super.onDestroy();
     }
 

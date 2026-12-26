@@ -884,6 +884,54 @@ inline int32_t unseal_payload(int32_t keybag_handle, const ParsedRefKey& rk, Der
   return kReturnDecodeError;
 }
 
+// Returns true if `in` is a selector-43 decrypt/unwrap request carrying a legacy vSEP
+// ref-key blob (inner dictionary with 16B "kid" and 60B "wk" and no AKS "id" marker),
+// whose protection class and optional ACL permit decryption. Tampered AKS 'IDRK' blobs
+// and passcode/biometry-protected keys return false so callers never bypass AKS checks.
+inline bool is_vsep_ref_key_decrypt_request(const uint8_t* in, size_t in_len) {
+  const DerView req{in, in_len};
+  if (!dict_validate(req)) return false;
+  DerView op_der, op_str, rk_der;
+  if (!dict_find(req, "o", op_der) || !read_exact_tlv(op_der, kTagUtf8, op_str)) return false;
+  if (!str_eq(op_str, "od") && !str_eq(op_str, "ouw")) return false;
+  if (!dict_find(req, "rk", rk_der)) return false;
+
+  DerView rk_dict = rk_der;
+  if (rk_der.len >= 2 && rk_der.data[0] == kTagOctet && !read_exact_tlv(rk_der, kTagOctet, rk_dict))
+    return false;
+  if (!dict_validate(rk_dict)) return false;
+
+  DerView inner = rk_dict;
+  DerView nested;
+  if (dict_find(rk_dict, "rk", nested)) {
+    inner = nested;
+    if (nested.len >= 2 && nested.data[0] == kTagOctet && !read_exact_tlv(nested, kTagOctet, inner))
+      return false;
+    if (!dict_validate(inner)) return false;
+  }
+
+  DerView id_der, kid_der, kid_val, wk_der, wk_val;
+  if (dict_find(inner, "id", id_der)) return false;
+  if (!dict_find(inner, "kid", kid_der) || !read_exact_tlv(kid_der, kTagOctet, kid_val) ||
+      kid_val.len != 16)
+    return false;
+  if (!dict_find(inner, "wk", wk_der) || !read_exact_tlv(wk_der, kTagOctet, wk_val) ||
+      wk_val.len != 12 + 32 + 16)
+    return false;
+
+  DerView bc_der;
+  if (dict_find(inner, "bc", bc_der)) {
+    int64_t bc = 0;
+    if (!read_int(bc_der, bc) || check_key_class(bc, kReturnBadArgument) != kReturnSuccess)
+      return false;
+  }
+  DerView ed_der;
+  if (!find_external_data(inner, ed_der)) return false;
+  if (!ed_der.data && !find_external_data(rk_dict, ed_der)) return false;
+  if (ed_der.data && check_acl(ed_der, "od") != kReturnSuccess) return false;
+  return true;
+}
+
 // Handles AppleKeyStore selector 43 (0x2b): input is a DER dictionary carrying operation "o"
 // and operation parameters; output is written to `out`.
 inline int32_t ref_key_method(int32_t keybag_handle, const uint8_t* in, size_t in_len,

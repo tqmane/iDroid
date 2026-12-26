@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -45,6 +46,17 @@ final class InstallJobs {
         return key.substring("install-".length(), REQUEST_LENGTH);
     }
 
+    private static boolean validShareKey(String key) {
+        return key != null && key.matches(SHARE_KEY)
+                && key.indexOf('/') < 0 && key.indexOf('\\') < 0 && key.indexOf('\0') < 0;
+    }
+
+    private static boolean absentOrRealDir(File dir) {
+        Path p = dir.toPath();
+        return Files.notExists(p, LinkOption.NOFOLLOW_LINKS)
+                || Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS);
+    }
+
     // Called only after the previous guest has stopped. No preview can still be active.
     void discardPreviews() {
         File[] files = shares.listFiles();
@@ -60,7 +72,9 @@ final class InstallJobs {
     // Keep the original request outside the guest root until extraction has a durable outcome.
     // Assistant 11 sent a single install-UUID-filename file instead of a directory.
     File claimShare(String key) throws IOException {
-        if (!key.matches(SHARE_KEY)) return null;
+        if (!validShareKey(key)) return null;
+        if (!absentOrRealDir(shares) || !absentOrRealDir(pendingShares))
+            throw new IOException("Share directory is not a real directory");
         File entry = new File(pendingShares, key);
         if (!Files.exists(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File source = new File(shares, key);
@@ -86,11 +100,21 @@ final class InstallJobs {
             if (!job.id.endsWith(uuid)) continue;
             if (published(job.id) || !("queued".equals(job.stage) || "unpacking".equals(job.stage)
                     || "interrupted".equals(job.stage) || "waiting".equals(job.stage))) return null;
-            deletePart(new File(inbox, job.id + ".part"));
+            discardStaging(job, new File(inbox, job.id + ".part"));
             return new Job(job.id, job.name);
         }
         return new Job(newId(UUID.fromString(uuid)), key.length() == REQUEST_LENGTH
                 ? file.getName() : key.substring(REQUEST_LENGTH + 1));
+    }
+
+    private void discardStaging(Job job, File part) throws IOException {
+        // Only .part distinguishes an unpublished waiting job from a retired one
+        // without a receipt. Keep it until the job is durably resumable.
+        if ("waiting".equals(job.stage)) {
+            clearPart(part); // Free space for the status write without losing the marker.
+            save(job, "interrupted", "");
+        }
+        deletePart(part);
     }
 
     static final class Job {
@@ -288,7 +312,7 @@ final class InstallJobs {
                 j.stage = row[2];
                 j.detail = row[3];
                 if ("waiting".equals(j.stage)) {
-                    boolean pending = new File(inbox, id + ".part").isDirectory() || published(id);
+                    boolean pending = isPartDirectory(new File(inbox, id + ".part")) || published(id);
                     String[] receipt = read(new File(results, id)).split("\n", 2);
                     if (receipt.length == 2) {
                         j.stage = receipt[0];
@@ -311,17 +335,17 @@ final class InstallJobs {
         boolean canTrim = keys != null || Files.notExists(pendingShares.toPath(), LinkOption.NOFOLLOW_LINKS);
         Set<String> claimed = new HashSet<>();
         if (keys != null) for (String key : keys)
-            if (key.matches(SHARE_KEY)) claimed.add(requestUuid(key));
+            if (validShareKey(key)) claimed.add(requestUuid(key));
 
         int keep = 0;
         for (Job j : list()) {
             File part = new File(inbox, j.id + ".part");
             if ("queued".equals(j.stage) || "unpacking".equals(j.stage) ||
-                    ("waiting".equals(j.stage) && part.isDirectory())) {
+                    ("waiting".equals(j.stage) && isPartDirectory(part))) {
                 if (published(j.id)) save(j, "waiting", "");
                 else {
-                    deletePart(part);
-                    save(j, "interrupted", "");
+                    discardStaging(j, part);
+                    if (!"interrupted".equals(j.stage)) save(j, "interrupted", "");
                 }
             }
             if (canTrim && j.finished() && ++keep > 32 && !published(j.id)
@@ -337,11 +361,18 @@ final class InstallJobs {
         }
     }
 
+    private static boolean isPartDirectory(File f) {
+        return Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static void clearPart(File f) {
+        if (!isPartDirectory(f)) return;
+        File[] children = f.listFiles();
+        if (children != null) for (File ch : children) deletePart(ch);
+    }
+
     static void deletePart(File f) {
-        if (Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            File[] children = f.listFiles();
-            if (children != null) for (File ch : children) deletePart(ch);
-        }
+        clearPart(f);
         f.delete();
     }
 }

@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 
 import java.util.HashSet;
@@ -54,6 +55,36 @@ final class IosKeyboard {
         }
     }
 
+    /** True for physical SysRq/PrintScreen (scanCode=99 / KEYCODE_SYSRQ=120), intercepted only in macOS mode. */
+    static boolean isMacScreenshotInterceptKey(KeyEvent e) {
+        if (!isHardwareKeyboardEvent(e)) return false;
+        if ((e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            return false;
+        }
+        return MacKeyMap.isMacScreenshotShortcutKey(e.getKeyCode(), e.getScanCode());
+    }
+
+    /**
+     * True for physical keyboard Escape / AC Back (KEYCODE_BACK with scanCode 1 or 158),
+     * intercepted only while macOS has focus so Android nav/gesture Back and mouse Back stay intact.
+     */
+    static boolean isMacBackEscapeInterceptKey(KeyEvent e) {
+        if (e == null) return false;
+        if ((e.getSource() & InputDevice.SOURCE_KEYBOARD) == 0) return false;
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE)
+                || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+                || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            return false;
+        }
+        if ((e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            return false;
+        }
+        return e.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && MacKeyMap.isMacBackEscapeScanCode(e.getScanCode());
+    }
+
     /** True for special keys / OS shortcuts that KeyInterceptService should capture while focused. */
     static boolean isSpecialInterceptKey(KeyEvent e) {
         if (!isHardwareKeyboardEvent(e)) return false;
@@ -70,6 +101,7 @@ final class IosKeyboard {
         int meta = e.getMetaState();
         if ((meta & KeyEvent.META_META_ON) != 0) return true;
         if ((meta & KeyEvent.META_ALT_ON) != 0 && code == KeyEvent.KEYCODE_TAB) return true;
+        if ((meta & KeyEvent.META_ALT_ON) != 0 && code == KeyEvent.KEYCODE_SPACE) return true;
         if ((meta & KeyEvent.META_CTRL_ON) != 0 && code == KeyEvent.KEYCODE_SPACE) return true;
         return false;
     }

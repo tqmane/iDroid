@@ -40,6 +40,13 @@ struct Smbios {
   char region_info[16] = {};        // region-info (e.g. LL/A)
 };
 
+// Optional iOS device model identifier override (e.g. "iPhone16,2", "iPad16,6") for this boot.
+bool configure_device_model(const char* model);
+bool model_overridden();
+// Drops MobileGestalt's cache when display geometry, Dynamic Island, or an active --device-model
+// override changes from the previous boot. Unmodified iPad boots are left untouched unless an
+// earlier override marker must be cleared. Returns true when the cache/marker was updated.
+bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, bool dynamic_island);
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();
@@ -50,10 +57,12 @@ const Identity& get();
 void set_serial_override(const char* serial);
 // Persistent per-device SMBIOS identity (initialized before fork in PID 1).
 const Smbios& smbios();
-// Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
+// Whether the root is a phone's (the firmware iDroid was made for), a watch's, an Apple TV's, or a Mac's.
 bool phone();
 bool duo();
 bool watch();
+bool homeview();
+bool tv();  // tvOS family, including HomeView
 bool mac();
 bool ipad();
 // Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in

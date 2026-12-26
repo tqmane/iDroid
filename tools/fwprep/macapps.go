@@ -149,6 +149,11 @@ func unpackMacApps(home, name string) error {
 	defer dest.Close()
 	w := appWriter{root: dest, quarantine: q, left: 48 << 30, buf: make([]byte, 128<<10)}
 	if err := w.unpack(vol); err != nil {
+		// Unpacking writes into a fresh private staging directory, so any
+		// existence conflict comes from duplicate or colliding entries in the image.
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: duplicate entry in disk image", errDMGFormat)
+		}
 		return err
 	}
 	after, err := file.Stat()
@@ -250,6 +255,7 @@ type appFile struct {
 	io.ReaderAt
 	size       int64
 	executable bool
+	unpack     func(io.Writer) error // writes a compressed file, which has no ReaderAt
 }
 
 type apfsApps struct{ volumeReader }
@@ -260,7 +266,7 @@ func (v apfsApps) open(item apfs.Entry) (appFile, error) {
 		if err != nil {
 			return appFile{}, err
 		}
-		return appFile{strings.NewReader(target), int64(len(target)), false}, nil
+		return appFile{ReaderAt: strings.NewReader(target), size: int64(len(target))}, nil
 	}
 	f, err := v.OpenFileID(item.ID)
 	if err != nil {
@@ -269,7 +275,7 @@ func (v apfsApps) open(item apfs.Entry) (appFile, error) {
 	if !f.Mode.IsRegular() {
 		return appFile{}, errDMGFormat
 	}
-	return appFile{f, f.Size, f.Mode&0111 != 0}, nil
+	return appFile{ReaderAt: f, size: f.Size, executable: f.Mode&0111 != 0}, nil
 }
 
 type appWriter struct {
@@ -415,7 +421,7 @@ func (w *appWriter) write(v appVolume, item apfs.Entry, name string, depth int) 
 		if _, err := fork.ReadAt(target, 0); err != nil {
 			return err
 		}
-		if target[0] == '/' || !utf8.Valid(target) {
+		if target[0] == '/' || bytes.IndexByte(target, 0) >= 0 || !utf8.Valid(target) {
 			return errDMGFormat
 		}
 		w.links = append(w.links, name)
@@ -433,8 +439,13 @@ func (w *appWriter) write(v appVolume, item apfs.Entry, name string, depth int) 
 		out.Close()
 		return err
 	}
-	// Hide os.File.ReadFrom to reuse the buffer for every file in a large bundle.
-	n, err := io.CopyBuffer(struct{ io.Writer }{out}, io.NewSectionReader(fork, 0, fork.size), w.buf)
+	n := fork.size
+	if fork.unpack != nil {
+		err = fork.unpack(out)
+	} else {
+		// Hide os.File.ReadFrom to reuse the buffer for every file in a large bundle.
+		n, err = io.CopyBuffer(struct{ io.Writer }{out}, io.NewSectionReader(fork, 0, fork.size), w.buf)
+	}
 	closeErr := out.Close()
 	if err != nil {
 		return err
@@ -633,8 +644,8 @@ func (z zipApps) open(item apfs.Entry) (appFile, error) {
 		if int64(len(b)) != size {
 			return appFile{}, io.ErrUnexpectedEOF
 		}
-		return appFile{bytes.NewReader(b), size, false}, nil
+		return appFile{bytes.NewReader(b), size, false, nil}, nil
 	}
 	exec := n.file.Mode()&0111 != 0
-	return appFile{&streamReaderAt{zf: n.file, size: size}, size, exec}, nil
+	return appFile{&streamReaderAt{zf: n.file, size: size}, size, exec, nil}, nil
 }

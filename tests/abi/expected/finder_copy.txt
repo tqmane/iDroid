@@ -1,0 +1,8 @@
+access read: r=0 result=0
+access rattr: r=0 result=0
+access rext: r=0 result=0
+access rperm: r=0 result=0
+access read rattr rext rperm: r=0 result=0
+access write: r=0 result=13
+symlink fstat: lstat=0 open=1 fstat=0 link=1 same_dev=1 same_ino=1
+end: reached

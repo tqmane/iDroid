@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#import <Accelerate/Accelerate.h>
+#include "nv12.h"
 #import <CoreMedia/CMSync.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -17,6 +17,8 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
   CMVideoFormatDescriptionRef _format;
   size_t _width, _height;
   double _lastPreview;
+  double _lastPts;
+  double _frameInterval;
 }
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample;
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source;
@@ -36,13 +38,6 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   }
   if (!coefficients) return false;
   bool full = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-  vImage_YpCbCrPixelRange range = {full ? 0 : 16, 128, full ? 255 : 235, full ? 255 : 240,
-                                  255, 0, 255, 0};
-  vImage_YpCbCrToARGB info;
-  if (vImageConvert_YpCbCrToARGB_GenerateConversion(coefficients, &range, &info,
-                                                    kvImage420Yp8_CbCr8, kvImageARGB8888, 0))
-    return false;
-
   if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly)) return false;
   if (CVPixelBufferLockBaseAddress(image, 0)) {
     CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
@@ -54,23 +49,25 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
                                CVPixelBufferGetHeightOfPlane(source, i),
                                CVPixelBufferGetWidthOfPlane(source, i),
                                CVPixelBufferGetBytesPerRowOfPlane(source, i)};
-  vImage_Buffer output = {CVPixelBufferGetBaseAddress(image), CVPixelBufferGetHeight(image),
-                          CVPixelBufferGetWidth(image), CVPixelBufferGetBytesPerRow(image)};
-  const uint8_t bgra[] = {3, 2, 1, 0};
-  vImage_Error err = vImageConvert_420Yp8_CbCr8ToARGB8888(
-      &planes[0], &planes[1], &output, &info, bgra, 255, kvImageDoNotTile);
+  bool converted = nv12_to_bgra(planes, image, coefficients, full);
   CVPixelBufferUnlockBaseAddress(image, 0);
   CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
-  return err == kvImageNoError;
+  return converted;
 }
 
 @implementation IDroidPreviewConverter
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample {
   // The provider timestamps frames against the host clock. If the queue is
-  // three 30 Hz frames behind, keep updating the viewfinder as it catches up.
+  // several frames behind, keep updating the viewfinder as it catches up.
   double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
   double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-  if (now - pts > 0.100 && now - _lastPreview < 0.060) return YES;
+  if (_lastPts > 0.0 && pts > _lastPts && pts - _lastPts < 0.2) {
+    double dt = pts - _lastPts;
+    _frameInterval = _frameInterval > 0.0 ? (_frameInterval * 0.75 + dt * 0.25) : dt;
+  }
+  _lastPts = pts;
+  double cadence = (_frameInterval > 0.010 && _frameInterval < 0.025) ? 0.030 : 0.060;
+  if (now - pts > 0.100 && now - _lastPreview < cadence) return YES;
   _lastPreview = now;
   return NO;
 }

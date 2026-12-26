@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="status_first_boot">正在首次启动 iOS</string>
     <string name="status_first_boot_detail">大约需要一分钟，以后启动会更快。</string>
     <string name="status_failed">iOS 没有启动</string>
+    <string name="status_stopped">iOS 已停止运行</string>
     <string name="status_failed_detail">日志在 files/ikernel.log</string>
+    <string name="status_failed_phantom">可能被 Android 的 32 子进程限制终止。请在开发者选项或用 ADB 解除限制。</string>
 
     <string name="setup_step">第 %1$d 步，共 %2$d 步</string>
     <string name="next">下一步</string>
@@ -63,10 +66,17 @@
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的确认）</string>
     <string name="phantom_on">尚未确认限制是否解除</string>
-    <string name="phantom_adb_verify">已经用过 ADB？请运行下方命令核对。若显示 max_phantom_processes=2147483647，即使仍有警告，也可以点击下方的“%1$s”。否则，请按提示解除限制。</string>
+    <string name="phantom_adb_verify">已经用过 ADB？请用下方命令核对。若显示 max_phantom_processes=2147483647，即使仍有警告，也可以点击“%1$s”。</string>
     <string name="phantom_not_needed">这个 Android 版本没有这项限制。</string>
-    <string name="phantom_how_settings">在开发者选项中打开<b>停用子进程限制</b>（Disable child process restrictions），然后回到这里。</string>
-    <string name="phantom_how_devoptions">开发者选项还没有打开。进入<b>关于手机</b>，连续点按<b>版本号</b>（有些手机是系统版本号）七次，然后回到这里。</string>
+    <string name="phantom_steps">在 Android 设置中完成两步即可解除限制，无需电脑。只做第一步是不够的。</string>
+    <string name="phantom_step1">第 1 步（共 2 步）：显示开发者选项</string>
+    <string name="phantom_step2">第 2 步（共 2 步）：打开开关</string>
+    <string name="phantom_step_next">现在进行</string>
+    <string name="phantom_step_skip">已能看到开发者选项，跳过</string>
+    <string name="phantom_step_done">已完成</string>
+    <string name="phantom_other_way">没有这个开关，或已经用电脑操作过了？</string>
+    <string name="phantom_how_settings">点击下方按钮。在列表很靠下的位置打开<b>停止限制子进程</b>（Disable child process restrictions），然后回到这里。</string>
+    <string name="phantom_how_devoptions">点击下方按钮。在<b>关于手机</b>中找到<b>版本号</b>（通常在最下方，三星手机在“软件信息”中，有些手机是系统版本号），连续点击七次。Android 可能会要求输入你的 PIN 码。完成后回到这里进行第 2 步。</string>
     <string name="phantom_how_adb">这个 Android 版本只能在电脑上用 ADB 解除（需打开 USB 调试）。运行：</string>
     <string name="phantom_how_adb_fallback">如果手机上没有这个开关，可以在电脑上用 ADB 解除：</string>
     <string name="phantom_open_devoptions">打开开发者选项</string>
@@ -78,8 +88,13 @@
     <string name="phantom_adb_note">App 读不到 ADB 设置的限制。重启手机后设置可能失效；如果重启后 iOS 被结束，请再运行一次。</string>
     <string name="battery_item">电池优化</string>
     <string name="battery_off">已对 iDroid 关闭</string>
-    <string name="battery_on">开启中：Android 可能在后台结束下载或 iOS</string>
+    <string name="battery_on">开启中：可能导致卡顿、切回缓慢，或切后台后重启 iOS</string>
     <string name="battery_allow">允许后台运行</string>
+    <string name="battery_warn_title">电池优化可能导致卡顿</string>
+    <string name="battery_warn_body">iDroid 的电池优化尚未关闭。Android 可能会限制性能并压榨后台内存，导致切回时严重卡顿、响应缓慢，甚至冻结或直接重启 iOS（丢失未保存的应用状态），也可能中断固件下载。</string>
+    <string name="battery_skip_confirm">仍然继续</string>
+    <string name="battery_dont_ask">不再提醒</string>
+    <string name="battery_settings_banner_detail">点按关闭电池优化，避免切回卡顿、响应缓慢或 iOS 被杀重启。</string>
     <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
@@ -163,16 +178,18 @@
     <string name="share_failed">无法加载 iDroid 助手</string>
     <string name="ipa_no_picker">无法打开系统文件选择器</string>
     <string name="ipa_invalid_selection">无法读取所选文件，请重新选择本地 IPA 文件</string>
-    <string name="ipa_target">安装到 iOS</string>
+    <string name="ipa_target">通过 iDroid 安装 IPA</string>
     <string name="ipa_not_ipa">请选择 IPA 或 TIPA 文件：%1$s</string>
     <string name="ipa_not_zip">%1$s 不是 IPA 文件（不是 ZIP 压缩包）。</string>
     <string name="ipa_no_payload">%1$s 里没有 App（缺少 Payload 文件夹）。</string>
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_storage_full">解压 IPA 时存储空间已满。请释放空间后重试。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
-    <string name="ipa_phone_only">App 只能安装到 iPhone 或 iPad：请先在设置中切换。</string>
+    <string name="ipa_phone_only">App 只能安装到 iPhone、iPad 或 Apple TV：请先在设置中切换。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
 
+    <string name="homeview_zoom_guest">将双指手势交给 HomeView</string>
+    <string name="homeview_zoom_panel">用双指缩放 HomeView 屏幕</string>
     <string name="pad_zoom_guest">将双指手势交给 iPadOS</string>
     <string name="pad_zoom_panel">用双指缩放 iPad 屏幕</string>
 
@@ -203,6 +220,8 @@
     <string name="theme_system">跟随系统</string>
     <string name="theme_light">浅色</string>
     <string name="theme_dark">深色</string>
+    <string name="settings_color_style">动态取色（Monet）</string>
+    <string name="settings_color_style_detail">关闭时使用默认绿色主题，开启后跟随壁纸取色</string>
     <string name="settings_device">设备</string>
     <string name="settings_cat_display">显示与图形</string>
     <string name="settings_cat_controls">导航与输入</string>
@@ -224,12 +243,27 @@
     <string name="settings_status_room">为安卓状态栏下拉留出空间</string>
     <string name="settings_status_room_on">顶部留出一条给安卓，从 iOS 顶部边缘开始的滑动和点按更不容易被安卓抢走</string>
     <string name="settings_status_room_off">画面铺满到顶部边缘；安卓的状态栏下拉可能抢走那里的滑动和点按</string>
+    <string name="settings_bottom_room">为安卓底部手势留出空间</string>
+    <string name="settings_bottom_room_on">安卓导航栏隐藏时，底部留出一条黑边给安卓，从 iOS 底部边缘上滑不会触发安卓的回到桌面</string>
+    <string name="settings_bottom_room_off">画面铺满到底部边缘；安卓的回到桌面手势可能抢走那里的上滑</string>
+    <string name="settings_right_edge_home">右边缘返回手势回到主屏幕</string>
+    <string name="settings_right_edge_home_on">从安卓右边缘向内滑动会回到 iOS 主屏幕，不会传给 iOS</string>
+    <string name="settings_right_edge_home_off">右边缘的滑动不触发安卓返回，直接交给 iOS</string>
+    <string name="settings_pin_screen">固定屏幕以阻止安卓手势</string>
+    <string name="settings_pin_screen_on">打开时请求安卓固定屏幕，阻止安卓的回到桌面、最近任务和通知栏下拉手势</string>
+    <string name="settings_pin_screen_off">安卓系统手势在顶部和底部边缘仍然有效</string>
     <string name="location_access">Android 定位权限</string>
     <string name="location_allowed">已允许。还需在客体系统中为各应用授权。</string>
     <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>
     <string name="settings_audio_effects">系统音效</string>
     <string name="settings_audio_effects_on">让客体音频走普通混音路径，使设备有机会应用系统音效（如杜比全景声 / 空间音频，视设备与耳机支持而定），可能提升音质；若发现铃声与振动不同步可关闭</string>
     <string name="settings_audio_effects_off">低延迟路径（默认），保持铃声与振动同步</string>
+    <string name="settings_background_audio">后台播放</string>
+    <string name="settings_background_audio_detail">离开 iDroid 或锁屏后，iOS 继续播放声音，并可用通知栏和耳机控制。</string>
+    <string name="media_play">播放</string>
+    <string name="media_pause">暂停</string>
+    <string name="media_next">下一首</string>
+    <string name="media_previous">上一首</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="bluetooth_permission_off">要在 iOS 中发现蓝牙设备，请在 Android 的 iDroid 应用权限中允许访问「附近的设备」，然后在 iOS 中重新打开蓝牙。</string>
@@ -295,6 +329,9 @@
     <string name="settings_shutdown_all_confirm_detail">所有正在运行的 iDroid 系统都将停止，应用也会关闭。已安装的应用和数据会保留。</string>
     <string name="settings_shutdown_all_action">关闭</string>
     <string name="settings_mac_touch">macOS 触控方式</string>
+    <string name="settings_mac_resolution">显示分辨率</string>
+    <string name="settings_mac_resolution_auto_detail">自动（%1$s）</string>
+    <string name="settings_mac_resolution_desktop_override">由电脑桌面模式接管</string>
     <string name="settings_mac_touchscreen">原生触屏</string>
     <string name="settings_mac_trackpad">触控板</string>
     <string name="settings_mac_touch_external">macOS 显示在外接屏幕上时，本机会作为触控板。</string>
@@ -302,6 +339,10 @@
     <string name="settings_mac_keyboard_button_detail">在右下角显示 ⌨ 按钮。开启顶部快捷栏下拉条时仍可从顶部栏打开键盘；若两者都关闭，需回设置重新开启其一。</string>
     <string name="settings_mac_top_handle">顶部快捷栏下拉条</string>
     <string name="settings_mac_top_handle_detail">在菜单栏顶部居中显示下拉快捷键条。若同时关闭此项与悬浮键盘按钮，需回设置重新开启其一才能打开屏幕键盘。</string>
+    <string name="settings_mac_capture_keys">所有按键交给 macOS</string>
+    <string name="settings_mac_capture_keys_on">iDroid 在前台时，物理键盘只交给 macOS：Win/Command、Ctrl、Alt 及其快捷键（Command-Tab、Control-空格等）都进入 Mac，不再被 Android 拦截。</string>
+    <string name="settings_mac_capture_keys_needs_bridge">需要开启下方的特权桥接（Shizuku 或 Root）。开启前，Win/Command、Alt-Tab、Ctrl-空格等系统快捷键仍由 Android 拦截。</string>
+    <string name="settings_mac_capture_keys_off">已关闭：键盘先交给 Android，系统快捷键由 Android 处理。开启后通过下方的特权桥接，把 Win/Command、Alt-Tab、Ctrl-空格等交给 macOS。</string>
     <string name="mac_bar_handle_desc">展开 Mac 控制栏</string>
     <string name="settings_refresh">刷新率</string>
     <string name="settings_refresh_auto">自动</string>
@@ -430,7 +471,7 @@
     <string name="safemode_body_loaded">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n已加载插件：%1$s\n\n请打开 Sileo 卸载不兼容的插件，然后注销桌面。</string>
     <string name="safemode_body_unknown">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n请打开 Sileo 卸载最近安装的插件，然后注销桌面。</string>
     <string name="settings_privilege">特权桥接底座（Shizuku / Root）</string>
-    <string name="settings_privilege_help">可选的增强后端，通过 Shizuku 或 Direct Root 提供免限频 Wi-Fi 扫描与特权 Wi-Fi 状态读取；关闭或未授权时始终回落到标准 Android SDK。</string>
+    <string name="settings_privilege_help">可选的增强后端，通过 Shizuku 或 Direct Root 提供免限频 Wi-Fi 扫描与特权 Wi-Fi 状态读取；关闭或未授权时始终回落到标准 Android SDK。在 Mac 上，它还让 iDroid 在前台时把整个物理键盘交给 macOS。</string>
     <string name="settings_priv_mode_off">关闭（标准 Android SDK）</string>
     <string name="settings_priv_mode_auto">自动（优先已授权 Shizuku 或直连 Root）</string>
     <string name="settings_priv_mode_shizuku">仅 Shizuku</string>
@@ -440,4 +481,7 @@
     <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
+    <string name="settings_mac_orientation">显示方向</string>
+    <string name="settings_mac_orientation_landscape">横屏</string>
+    <string name="settings_mac_orientation_portrait">竖屏</string>
 </resources>

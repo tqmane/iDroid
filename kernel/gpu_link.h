@@ -77,7 +77,8 @@ enum Op : uint32_t {
   // in the surface RAM and in[7] their length, both whole 16 KiB pages.
   //
   // The surface RAM: out[0] its size in bytes, the file as SCM_RIGHTS. kIOReturnUnsupported
-  // where the device uses no surface in place. Of no client.
+  // where the device uses no surface in place. An optional out[1] advertises kSurfacePoll.
+  // Of no client.
   kSurfaceRam = 12,
   // A CPU's lock of the surface in[0] (an IOSurface's id), in[1] nonzero for one that only
   // reads: returns once the surface's pages hold what the GPU drew, and has the GPU read them
@@ -117,14 +118,28 @@ enum Op : uint32_t {
 
   // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
   // compositor's render thread, or the main thread of a process spawned as an app. in[1] is 1
-  // for the first, the thread that gives the compositor's swaps, and 0 or absent for an app's.
+  // for the first, the thread that gives the compositor's swaps, 2 for a foreground app's
+  // main thread starting cold (admit to the guest hint session and request ADPF headroom at
+  // once; older hosts treat it as 0), and 0 or absent for any other app thread.
   // The host puts it under the frame's performance hint with the threads of its own that carry
   // the frame, the compositor's before the apps' where the hint takes fewer threads than there
   // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
   // Of no client.
   kFrameThread = 17,
-  kDisplaySize = 18,
+  // For a host advertising kSurfacePolling, one IOSurfaceID per input, after the last
+  // guest reference. Bit i in out[0] means no block still names in[i]'s pages. Neither
+  // the guest nor the host waits for other blocks to go away. Of no client.
+  kSurfacePoll = 18,
+  // After an interrupted surface registration, in[0] is the client that
+  // submitted it. Echo its id only after teardown has finished. A surface
+  // poll on another connection is insufficient while that call can still run.
+  kSurfaceClientGone = 19,
+  // A CPU published surface in[0] while still writing it. Invalidate a clean
+  // device copy only; this is not a lock or a request for the GPU's pixels.
+  kSurfacePublish = 20,
+  kDisplaySize = 21,
 };
+inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
 inline constexpr unsigned shown_stride(unsigned feedback) {

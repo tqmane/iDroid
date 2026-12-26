@@ -127,6 +127,55 @@ public final class AvcProtocolTest {
         return b;
     }
 
+    private static void encoderParameters() throws IOException {
+        // libx264 Baseline, 320x192 black frame at 30 Hz. Preserve the SPS escape bytes.
+        byte[] sps = hex("6742c00dd901419b0110000003001000000303c0f142a480"), pps = hex("68cb83cb20");
+        byte[] first = concat(hex("00000001"), sps), second = concat(hex("000001"), pps);
+        byte[][] expected = {sps, pps};
+        ByteBuffer a = ByteBuffer.wrap(first), b = ByteBuffer.wrap(second);
+        if (!Arrays.deepEquals(AvcProtocol.encoderParameterSets(a, b), expected) ||
+                a.position() != 0 || b.position() != 0)
+            throw new AssertionError("separate AVC parameter sets");
+
+        // A read-only view with nonzero position and unrelated bytes outside its limits.
+        byte[] both = concat(first, second, hex("0000"));
+        ByteBuffer storage = ByteBuffer.allocateDirect(both.length + 2);
+        storage.put((byte) 1).put(both).put((byte) 2);
+        ByteBuffer view = storage.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        view.limit(both.length + 1).position(1);
+        ByteBuffer empty = ByteBuffer.wrap(second);
+        empty.position(empty.limit());
+        if (!Arrays.deepEquals(AvcProtocol.encoderParameterSets(view, null), expected) ||
+                !Arrays.deepEquals(AvcProtocol.encoderParameterSets(view, empty), expected) ||
+                view.position() != 1 || view.limit() != both.length + 1 || view.order() != ByteOrder.LITTLE_ENDIAN)
+            throw new AssertionError("combined AVC configuration");
+
+        // A packed buffer and a non-empty companion cannot describe a single pair.
+        reject("extra PPS in csd-0", IOException.class, () -> AvcProtocol.encoderParameterSets(view, b));
+        reject("extra SPS in csd-1", IOException.class, () -> AvcProtocol.encoderParameterSets(a, view));
+        reject("two packed buffers", IOException.class, () -> AvcProtocol.encoderParameterSets(view, view));
+        reject("missing AVC configuration", IOException.class, () -> AvcProtocol.encoderParameterSets(null, b));
+        reject("missing AVC PPS", IOException.class, () -> AvcProtocol.encoderParameterSets(a, null));
+        reject("reversed parameter sets", IOException.class, () -> AvcProtocol.encoderParameterSets(b, a));
+        reject("truncated packed PPS", IOException.class, () ->
+                AvcProtocol.encoderParameterSets(ByteBuffer.wrap(concat(first, hex("00000168"))), null));
+        reject("extra packed PPS", IOException.class, () ->
+                AvcProtocol.encoderParameterSets(ByteBuffer.wrap(concat(first, second, second)), null));
+        for (String invalid : new String[]{"", "6764", "000001", "00000167", "000001e742",
+                "0000016542", "0000016742000001", "00000167420000016742"})
+            reject("AVC configuration " + invalid, IOException.class,
+                    () -> AvcProtocol.encoderParameterSets(ByteBuffer.wrap(hex(invalid)), b));
+        byte[] large = new byte[4 + 65536];
+        large[3] = 1;
+        large[4] = 0x67;
+        Arrays.fill(large, 5, large.length, (byte) 0x55);
+        ByteBuffer max = ByteBuffer.wrap(large, 0, large.length - 1);
+        if (AvcProtocol.encoderParameterSets(max, b)[0].length != 65535)
+            throw new AssertionError("maximum encoder SPS");
+        reject("oversized encoder SPS", IOException.class,
+                () -> AvcProtocol.encoderParameterSets(ByteBuffer.wrap(large), b));
+    }
+
     private static ByteBuffer hevc(String sps) {
         ByteBuffer data = ByteBuffer.allocate(1024).putInt(0x49485631).putInt(322).putInt(194);
         for (String nal : new String[]{"40010c", sps, "4401c172b46240"}) data.putInt(nal.length() / 2).put(hex(nal));
@@ -397,6 +446,7 @@ public final class AvcProtocolTest {
             if (AvcProtocol.admission((i & 1) != 0, (i & 2) != 0, (i & 4) != 0) != masks[i])
                 throw new AssertionError("decoder admission " + i);
         videoRange();
+        encoderParameters();
         if (args.length == 1) {
             System.load(args[0]);
             for (boolean ten : new boolean[]{false, true})
@@ -464,6 +514,28 @@ public final class AvcProtocolTest {
         AvcProtocol blocked = open(full);
         for (int i = 1; i <= 64; i++) submit(blocked, i, SLICE);
         reject("pending limit", IOException.class, () -> submit(blocked, 65, SLICE));
+        if (AvcProtocol.clampBitrate(20_000_000, 1_000_000, 40_000_000) != 20_000_000
+                || AvcProtocol.clampBitrate(108_000_000, 1_000_000, 40_000_000) != 40_000_000
+                || AvcProtocol.clampBitrate(500, 1_000_000, 40_000_000) != 1_000_000
+                || AvcProtocol.clampBitrate(1_000_000, 1_000_000, 40_000_000) != 1_000_000
+                || AvcProtocol.clampBitrate(40_000_000, 1_000_000, 40_000_000) != 40_000_000
+                || AvcProtocol.clampBitrate(20_000_000, 1_000_000, 0) != 20_000_000
+                || AvcProtocol.clampBitrate(20_000_000, 50_000_000, 40_000_000) != 20_000_000) {
+            throw new AssertionError("clampBitrate");
+        }
+        if (AvcProtocol.carPlayBitrate(800, 480) != 2_500_000
+                || AvcProtocol.carPlayBitrate(1280, 720) != 3_686_400
+                || AvcProtocol.carPlayBitrate(1440, 540) != 3_110_400
+                || AvcProtocol.carPlayBitrate(1920, 720) != 5_500_000
+                || AvcProtocol.carPlayBitrate(2560, 1440) != 5_500_000) {
+            throw new AssertionError("carPlayBitrate");
+        }
+        if (AvcProtocol.nextCarPlayPtsUs(0L, 0L) != 1_000L
+                || AvcProtocol.nextCarPlayPtsUs(1_000L, -5_000L) != 2_000L
+                || AvcProtocol.nextCarPlayPtsUs(2_000L, 33_333L) != 35_333L
+                || AvcProtocol.nextCarPlayPtsUs(35_333L, 2_000_000L) != 285_333L) {
+            throw new AssertionError("nextCarPlayPtsUs");
+        }
         System.out.println("AvcProtocol OK");
     }
 }

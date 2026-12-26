@@ -2,6 +2,7 @@
 
 // Darwin ABI values the kernel speaks to the guest, and conversions from Linux's.
 #pragma once
+#include <sys/types.h>
 #include <cerrno>
 #include <cstdint>
 #include <time.h>
@@ -10,14 +11,14 @@ namespace idroid::darwin {
 
 // errno (Darwin values; suffixed to avoid the host's macros).
 enum : int {
-  EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
+  EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, E2BIG_ = 7, EBADF_ = 9, ECHILD_ = 10,
   EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
   ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
-  ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
+  ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EBADMSG_ = 94, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
 };
 
@@ -43,6 +44,12 @@ enum : int {
 inline constexpr int AT_FDCWD_ = -2;
 inline constexpr int AT_EACCESS_ = 0x10;
 inline constexpr int AT_SYMLINK_NOFOLLOW_ = 0x20;
+inline constexpr int AT_SYMLINK_FOLLOW_ = 0x40;
+// Neither the last component nor any before it may be a link: XNU's namei stops with ELOOP
+// at a link it would have to follow, and a call that does not follow its last component
+// (AT_SYMLINK_NOFOLLOW, unlinkat, linkat's first path without AT_SYMLINK_FOLLOW) is given
+// a last link itself. fstatat, faccessat, fchmodat, fchownat, unlinkat and linkat take it.
+inline constexpr int AT_SYMLINK_NOFOLLOW_ANY_ = 0x800;
 inline constexpr int AT_REMOVEDIR_ = 0x80;
 // The bits fstatat, and fchmodat and fchownat, take for flags: AT_SYMLINK_NOFOLLOW 0x20,
 // AT_SYMLINK_NOFOLLOW_ANY 0x800, AT_RESOLVE_BENEATH 0x2000 and AT_UNIQUE 0x8000, and of
@@ -75,6 +82,10 @@ inline size_t filesec_size(uint32_t magic, uint32_t count) {
   if (count == kFilesecNoAcl) return kFilesecHeader;
   return count > kAclMaxEntries ? 0 : kFilesecHeader + count * kAclEntrySize;
 }
+// The host xattr that keeps a file's kauth_filesec, under the name bsd_fs.cpp's
+// xattr_name translates "com.apple.system.Security" to.
+inline constexpr char kAclAttr[] = "user.com.apple.system.Security";
+inline constexpr size_t kAclMaxSize = kFilesecHeader + kAclMaxEntries * kAclEntrySize;
 
 // struct stat64 (Darwin, 144 bytes).
 struct timespec_ { int64_t sec; int64_t nsec; };
@@ -163,6 +174,15 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint
 // whose own XNU keeps (tests/abi/deviations.txt).
 int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, bool follow = true);
 bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, int64_t* nsec);
+// A file's ACL (kauth_filesec), kept beside the file in kAclAttr so that setattrlist's
+// ATTR_CMN_EXTENDED_SECURITY and getattrlist's answer to it round-trip (needed by bird's
+// libfssync when creating an FPFS domain). Only regular files and directories keep one:
+// Linux has no user.* xattrs on a symbolic link. The stored bytes are not evaluated for
+// access control: the host enforces permissions. set with len == 0 removes the attribute;
+// get returns the number of bytes read, or 0 when none is stored. follow applies to
+// host_path; an fd is read as the file it refers to.
+int set_guest_acl(const char* host_path, int fd, bool follow, const void* data, size_t len);
+ssize_t get_guest_acl(const char* host_path, int fd, bool follow, void* data, size_t cap);
 // XNU (APFS) moves the creation time back to a modification time set before it, by utimes,
 // futimes or setattrlist without ATTR_CMN_CRTIME (tests/abi/setattrlist.c); call after the
 // times were set. old_ctime is the change time from before the call: a file with no
@@ -171,11 +191,24 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
 void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
+// True when the current guest executable is a simulator binary
+// (PLATFORM_{IOS,TVOS,WATCHOS,VISIONOS}SIMULATOR).
+extern bool g_simulator_process;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System
 // volume (/System outside its writable Data and Hardware mounts, /usr, /bin, /sbin).
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);
+// A Mac's sealed System volume has whole-second times (its files carry the build's, with no
+// nanoseconds); the host's copies carry the time of their unpacking, nanoseconds and all.
+// secinitd keeps an app's compiled sandbox profile with the modification times of the
+// profiles it was compiled from, and compiles it again when one differs: with the host's
+// nanoseconds it did at every launch. whole_second_times drops them from a stat;
+// sealed_volume_times does that for a file of the sealed volume and leaves any other alone.
+// Applied wherever a time of such a file reaches the guest (stat, fstat, getattrlist,
+// proc_info, clonefile's copy).
+void whole_second_times(struct ::stat& st);
+void sealed_volume_times(const char* host_path, struct ::stat& st);
 // True when a write to the file must fail with EROFS: one on the sealed System volume, or on
 // an attached disk image's volume (read-only: kernel/diskimage.h).
 bool is_read_only_host_path(const char* host_path);
@@ -184,5 +217,12 @@ bool is_read_only_fd(int fd);
 // trap::init_ino_cache where the mount table is (bsd_fs.cpp); null in a program without it.
 extern bool (*g_read_only_folders)();
 extern bool (*g_on_attached_volume)(const char* host_path);
+// Symlink POSIX permission bits (07777): Linux fixes lstat() of a symlink at 0777 and denies
+// user.* xattrs on symlinks (EPERM), whereas XNU/APFS keeps a symlink's own mode (e.g. 0755
+// on framework symlinks verified by AppleArchive). Wired to a shared-memory (dev, ino) table
+// by trap::init_ino_cache(); null in standalone host tests without shm.
+extern void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode);
+extern bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode);
+extern void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino);
 
 }

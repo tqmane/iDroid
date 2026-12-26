@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <!-- Android 12's splash screen: black with no icon. The boot animation that follows
          begins on black (PanelView), so the two read as one. -->
@@ -9,5 +10,20 @@
              values/themes.xml. -->
         <item name="android:alertDialogTheme">@style/Idroid.Dialog</item>
         <item name="android:dialogTheme">@style/Idroid.Dialog</item>
+    </style>
+
+    <!-- Optional Android 12+ Monet wallpaper palette (dark mode). Opt-in via ThemePrefs.monet(). -->
+    <style name="Theme.Idroid.Monet" parent="@style/Theme.Idroid">
+        <item name="android:windowBackground">@android:color/system_neutral1_1000</item>
+        <item name="android:colorBackground">@android:color/system_neutral1_1000</item>
+        <item name="android:statusBarColor">@android:color/system_neutral1_1000</item>
+        <item name="android:navigationBarColor">@android:color/system_neutral1_1000</item>
+        <item name="android:colorPrimary">@android:color/system_neutral1_1000</item>
+        <item name="android:colorPrimaryDark">@android:color/system_neutral1_1000</item>
+        <item name="android:colorAccent">@android:color/system_accent1_200</item>
+        <item name="android:colorControlActivated">@android:color/system_accent1_200</item>
+        <item name="android:colorControlNormal">@android:color/system_neutral2_200</item>
+        <item name="android:textColorPrimary">@android:color/system_neutral1_50</item>
+        <item name="android:textColorSecondary">@android:color/system_neutral2_200</item>
     </style>
 </resources>

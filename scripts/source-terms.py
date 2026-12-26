@@ -24,24 +24,43 @@ def terms(text):
     it names a license or has none."""
     if 'SPDX-License-Identifier' in text:
         return None
-    m = re.search(r'(?im)^.*copyright', text)
-    if not m:
+    start = None
+    in_block = False
+    pos = 0
+    for line in text.splitlines(True):
+        if re.search(r'(?i)copyright', line) or (
+            (in_block or COMMENT.match(line)) and HOLDER.match(MARKER.sub('', line))
+        ):
+            start = pos
+            break
+        opened = line.rfind('/*')
+        closed = line.rfind('*/')
+        if opened >= 0 and closed < opened:
+            in_block = True
+        elif closed >= 0:
+            in_block = False
+        pos += len(line)
+    if start is None:
         return None
-    start = text.rfind('\n', 0, m.start()) + 1
-    opened = text.rfind('/*', 0, m.start())
-    in_block = opened >= 0 and text.find('*/', opened, m.start()) < 0
+    line_end = text.find('\n', start)
+    first_line = text[start:] if line_end < 0 else text[start:line_end]
+    in_block = in_block or first_line.lstrip().startswith('/*')
     lines = []
     for line in text[start:].splitlines():
         if not in_block and not COMMENT.match(line):
             break
+        end = line.find('*/') if in_block else -1
+        if end != -1:
+            line = line[:end + 2]
         lines.append(MARKER.sub('', re.sub(r'\s*\*+/\s*$', '', line)).rstrip())
-        if in_block and '*/' in line:
+        if end != -1:
             break
-    # The terms without the notices, a notice's lines up to the next blank one: what tells
-    # two sources' terms apart.
+    # The terms without the notices, a notice's lines up to the next blank one or the first
+    # line that carries license terms: what tells two sources' terms apart.
     rest, notice = [], False
     for line in lines:
-        notice = bool(HOLDER.match(line)) or (notice and bool(line.strip()))
+        notice = bool(HOLDER.match(line)) or (
+            notice and bool(line.strip()) and not TERMS.search(line))
         if not notice:
             rest.append(line)
     rest = '\n'.join(rest)

@@ -227,6 +227,21 @@ test('reads the issue form, with "_No response_" as no answer', () => {
     assert.deepEqual(parseFields('just text'), { version: null, device: null, stage: null, what: null, logs: null });
 });
 
+test('split uploads keep kernel and Android logs within the five attachment limit', () => {
+    const upload = name => 'https://github.com/user-attachments/files/123/' + name;
+    const files = ['device.txt', 'fwprep-job.log', 'fwprep-registry.log', 'fwprep.log', 'gpu-host.log',
+        'gpu-probe.log', 'ikernel.log', 'ikernel.previous.log', 'logcat.txt'].map(upload);
+    const report = issue(1700, { body: FORM(files.join('\n')) });
+    assert.deepEqual(attachments(report, []), [
+        upload('ikernel.log'), upload('logcat.txt'), upload('device.txt'), upload('gpu-host.log'), upload('gpu-probe.log'),
+    ]);
+    const comments = [comment('reporter', LOG_URL), comment('reporter', LOG_URL)];
+    assert.deepEqual(attachments(report, comments), [
+        LOG_URL, upload('ikernel.log'), upload('logcat.txt'), upload('device.txt'), upload('gpu-host.log'),
+    ]);
+    assert.deepEqual(attachments(issue(1700, { body: FORM(files.slice(-3).join('\n')) }), []), files.slice(-3));
+});
+
 test('takes attachments from the reporter only', () => {
     const reported = issue(1700, { body: 'no form' });
     const comments = [
@@ -912,6 +927,109 @@ test('closed for want of logs: editing them into the report reopens it for triag
     assert.deepEqual((await h.discover()).issues, [1700]);
 });
 
+test('Logs as text counts in the report and in reporter replies without an attachment', async t => {
+    const kernel = '--- ikernel.log ---\n ikernel: starting\nikernel: brightness: panel 0.4';
+    const gpu = '--- gpu-probe.log ---\r\ngpu-host: Vulkan\r\nlibidroid_vulkan: the driver';
+    const event = { action: 'opened' };
+    const h = harness(t, { issueOverrides: { body: FORM(kernel) }, event });
+    assert.deepEqual((await h.discover()).issues, [1700]);
+    const snapshot = await h.prepare();
+    assert.equal(snapshot.has_logs, true);
+    assert.deepEqual(snapshot.attachments, []);
+    assert.equal(snapshot.fields.logs, kernel);
+
+    const reply = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, comments: [comment('reporter', gpu)], event });
+    assert.deepEqual((await reply.discover()).issues, [1700]);
+    const other = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, comments: [comment('someone', gpu)], event });
+    assert.deepEqual((await other.discover()).noLogs, [1700]);
+});
+
+test('named fenced excerpts count in Logs and reporter replies', async t => {
+    const kernel = '`ikernel.log` (tail, last boot)\n\n```\n  detail\nikernel: one\nikernel: two\n```';
+    const gpu = '`gpu-probe.log`\r\n\r\n```\r\nother: detail\r\ngpu-host: one\r\nlibidroid_vulkan: two\r\n```';
+    const event = { action: 'opened' };
+    for (const logs of [
+        kernel, gpu, '`other.log`\n```\nother: detail\n```\n\n' + kernel,
+        '```js\nexample\n```\n' + kernel,
+        kernel.replace('  detail', 'detail\n'.repeat(97) + 'detail'),
+        kernel.replace('```', '````text extra') + '`',
+        kernel.replace('```', '~~~log').replace('```', '~~~~'),
+    ]) {
+        const h = harness(t, { issueOverrides: { body: FORM(logs) }, event });
+        assert.deepEqual((await h.discover()).issues, [1700]);
+    }
+    for (const user of ['reporter', 'someone']) {
+        const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, comments: [comment(user, gpu)], event });
+        const result = await h.discover();
+        assert.deepEqual(user === 'reporter' ? result.issues : result.noLogs, [1700]);
+    }
+});
+
+test('discovery sees the closing fence beyond the snapshot field limit', async t => {
+    const line = 'ikernel: display: presenting framebuffer 1170x2532, format BGRA8, stride 4736, surface id 42\n';
+    const logs = '`ikernel.log`\n```\n' + line.repeat(90) + '```';
+    assert.ok(logs.length - 3 > 8000);
+    const event = { action: 'opened' };
+    const body = FORM(logs) + '\n\n### Extra notes\n' + 'detail\n'.repeat(2000);
+    const h = harness(t, { issueOverrides: { body }, event });
+    assert.deepEqual((await h.discover()).issues, [1700]);
+    const snapshot = await h.prepare();
+    assert.equal(snapshot.has_logs, true);
+    assert.equal(snapshot.fields.logs, logs.slice(0, 8000) + `\n[… ${logs.length - 8000} more characters]`);
+    assert.equal(snapshot.issue.body, body.slice(0, 20000) + `\n[… ${body.length - 20000} more characters]`);
+
+    for (const invalid of [
+        logs.slice(0, -3), logs.slice(0, -3) + '### Extra notes\n```',
+        logs.replace(line.repeat(90), line.repeat(101)), '### Extra notes\n' + logs,
+        'ikernel: ' + 'x'.repeat(8000) + '\nikernel: two\nikernel: three',
+    ]) {
+        const report = harness(t, { issueOverrides: { body: FORM(invalid) }, event });
+        assert.deepEqual((await report.discover()).noLogs, [1700]);
+    }
+});
+
+test('named excerpts require two matching lines in one bounded, closed fence', async t => {
+    const block = '`ikernel.log`\n```\nikernel: one\nikernel: two\n```';
+    for (const logs of [
+        '### Extra notes\n' + block, 'I saw ' + block, block.replace(/^/gm, '> '),
+        block.replace('ikernel.log', 'other.log'), block.replace('ikernel.log', 'gpu-probe.log'),
+        block.replace('```\n', ''), block.slice(0, -3), block.replace('```', '~~~'),
+        block.replace('ikernel: two', ''), block.replace('ikernel: two', '```\nikernel: two'),
+        block.replace('ikernel: two', '````\nikernel: two\n```\nother'),
+        block.replace('```', '````'), block.replace('```', '```log`invalid'),
+        block + ' trailing text', block.slice(0, -3) + 'detail\n'.repeat(99) + '```',
+        block.replace('ikernel: two', 'detail\n'.repeat(99) + 'ikernel: two'),
+    ]) {
+        const h = harness(t, { issueOverrides: { body: FORM(logs) }, event: { action: 'opened' } });
+        assert.deepEqual((await h.discover()).noLogs, [1700], logs);
+    }
+});
+
+test('a raw kernel log can start the Logs field or a reporter reply', async t => {
+    const raw = 'ikernel: cpu_topo: 8 CPUs\r\nikernel: torch: flash present\r\nikernel: battery: 15%';
+    const event = { action: 'opened' };
+    const report = harness(t, { issueOverrides: { body: FORM(raw) }, event });
+    assert.deepEqual((await report.discover()).issues, [1700]);
+    assert.equal((await report.prepare()).fields.logs, raw);
+    for (const [user, body, accepted] of [
+        ['reporter', raw, true], ['someone', raw, false],
+        ['reporter', 'The message was:\n' + raw, false],
+        ['reporter', raw.replace('ikernel: torch', 'torch'), false],
+    ]) {
+        const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, comments: [comment(user, body)], event });
+        const result = await h.discover();
+        assert.deepEqual(accepted ? result.issues : result.noLogs, [1700]);
+    }
+});
+
+test('short excerpts need a matching section and more than a single quoted line', async t => {
+    for (const text of ['--- ikernel.log ---', '--- ikernel.log ---\nikernel: one',
+        'ikernel: one\nikernel: two', '--- gpu-probe.log ---\nikernel: one\nikernel: two']) {
+        const h = harness(t, { issueOverrides: { body: FORM(text) }, event: { action: 'opened' } });
+        assert.deepEqual((await h.discover()).noLogs, [1700]);
+    }
+});
+
 test('a ZIP named without its upload is no logs', async t => {
     const h = harness(t, { issueOverrides: { body: FORM('idroid-logs-20261214-010203.zip') }, event: { action: 'opened' } });
     assert.deepEqual((await h.discover()).noLogs, [1700]);
@@ -1157,6 +1275,51 @@ test('a release\'s failed closing keeps its label, and a retry for that release 
     assert.match(h.triage(), /Closing as fixed in \[v0\.7\.1\]/);
     assert.deepEqual(h.labels(), ['bug', 'triage:fixed']);
 });
+
+test('a third answer quoting pending log text still counts toward the round limit', async t => {
+    const comments = [triageComment('a'), triageComment('b')];
+    const h = harness(t, { comments });
+    const snapshot = await h.prepare();
+    const text = 'The log shows `state:pending --> ready`.';
+    await h.publish(answer({ confidence: 'medium', comment: text }));
+    assert.ok(comments.at(-1).body.includes(text));
+    assert.ok(comments.at(-1).body.includes(marker(snapshot.input_id)));
+    comments.push(comment('reporter', 'The freeze still happens.'));
+    const next = await h.discover({ ISSUE_NUMBER: '1700' });
+    assert.deepEqual(next.issues, []);
+    assert.match(next.skipped[0].reason, /3 times/);
+});
+
+for (const mode of ['regular', 'release']) {
+    test(`a failed third closing leaves the last round available for a ${mode} retry`, async t => {
+        const comments = ['a', 'b'].map(id => triageComment(id, { created_at: RELEASE_TRIAGED }));
+        const release = mode === 'release';
+        const h = release ? releaseHarness(t, { comments }) : harness(t, { comments });
+        const env = release ? { RELEASE_TAG: 'v0.7.1' } : {};
+        const result = release ? FIXED : answer();
+        const snapshot = await h.prepare(env);
+        h.state.closeError = Object.assign(new Error('GraphQL is down'), { status: 502 });
+        await assert.rejects(h.publish(result, env), /GraphQL is down/);
+        assert.equal(h.live().state, 'open');
+        const pending = comments.at(-1);
+        assert.ok(pending.body.includes(marker(snapshot.input_id, 'pending')));
+
+        if (!release) {
+            await h.markError();
+            assert.deepEqual(h.labels(), ['bug', 'triage:error']);
+        }
+        h.state.closeError = null;
+        assert.deepEqual((await h.discover(release ? env : { ISSUE_NUMBER: '1700' })).issues, [1700]);
+        await h.prepare(release ? env : { RETRY_ERROR: 'true' });
+        await h.publish(result, env);
+        assert.equal(h.state.posts.length, 1);
+        assert.equal(h.state.closes.length, 1);
+        assert.ok(pending.body.includes(marker(snapshot.input_id, 'closed')));
+        // Check the completed round limit independently of the closed-issue guard.
+        const open = harness(t, { comments, event: { action: 'opened' } });
+        assert.match((await open.discover()).skipped[0].reason, /3 times/);
+    });
+}
 
 test('the stale rule reopens on a reply what triage would not take up: three rounds', async t => {
     const three = [1, 2, 3].map(n => triageComment(String(n), { created_at: `2026-12-01T0${n}:00:00Z` }));

@@ -86,12 +86,43 @@ class TranslationTest(unittest.TestCase):
                 self.write("values-es/menu.xml", f'<string name="copy_status">{text}</string>')
                 self.check(error="copy_status")
 
+    def test_unicode_percent_in_formatted_resources(self):
+        for name, body in (
+            ("opacity", r'<string name="opacity">%1$d\u0025</string>'),
+            ("levels", r'<string-array name="levels"><item>%s</item>'
+                       r'<item>%1$d\u0025</item></string-array>'),
+        ):
+            with self.subTest(name=name):
+                self.write("values-es/menu.xml", body)
+                self.check(error=f"{name}: unsupported format")
+
+    def test_unicode_format_arguments_and_literals(self):
+        self.write("values-es/menu.xml", r"""
+            <string name="opacity">\u00251$\u0064\u0025\u0025</string>
+            <string name="file_name">%s\\u0025</string>
+        """)
+        self.write("values/plain.xml", r"""
+            <string name="battery">100\u0025 charged</string>
+            <string name="example" formatted="false">%1$d\u0025</string>
+        """)
+        self.check()
+
     def test_plain_text_and_empty_translation(self):
         self.write("values/battery.xml", '<string name="battery">100% charged</string>')
         self.write("values-es/battery.xml", '<string name="battery">100% de carga</string>')
         self.check()
         self.write("values-es/battery.xml", '<string name="battery"> </string>')
         self.check(error="battery")
+
+    def test_blank_android_escapes(self):
+        self.write("values/note.xml", '<string name="note">Note</string>')
+        for blank in (r"\u0020", r"\n\t", r" \t\u00a0 "):
+            with self.subTest(blank=blank):
+                self.write("values-es/note.xml", f'<string name="note" formatted="false">{blank}</string>')
+                self.check(error="note: empty text")
+        for text in (r"\\u0020", r"\\n", r"\nNota\t"):
+            self.write("values-es/note.xml", f'<string name="note">{text}</string>')
+            self.check()
 
     def write_plurals(self, folder, *forms):
         items = "".join(f'<item quantity="{q}">{text}</item>' for q, text in forms)
@@ -129,7 +160,7 @@ class TranslationTest(unittest.TestCase):
 
     def test_formatted_plural_rejects_unrecognized_percent_sequences(self):
         self.write_plurals("values", ("one", "One file"), ("other", "%d files"))
-        for text in ("%q files", "100%"):
+        for text in ("%q files", "100%", r"100\u0025"):
             with self.subTest(text=text):
                 self.write_plurals("values-ru", ("one", text), ("other", "%d"))
                 self.check(error="files: one: unsupported format")

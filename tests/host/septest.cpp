@@ -28,8 +28,10 @@
 
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/septest";
+static bool g_test_mac = false;
 
 namespace identity {
+bool mac() { return g_test_mac; }
 const Identity& get() {
   static Identity i{};
   return i;
@@ -401,6 +403,26 @@ int main() {
       check(!find_in_set(obytes, "lks", nullptr, nullptr), "sel=17/35 no bogus 'lks'");
     }
 
+    // macOS mode: unlocked (sls=0) and noPin cleared (ss=0xc004).
+    idroid::g_test_mac = true;
+    inband_out = 128;
+    obytes.resize(128);
+    check(idroid::sep::aks_method(0, 7, {0}, "", 1, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "mac sel=7");
+    check(ret == 0 && oscal[0] == 0xc004 && inband_out == 0 && ool_written == 0, "mac sel=7 returns 0xc004");
+    for (uint32_t sel : {17u, 35u}) {
+      inband_out = 256;
+      obytes.resize(256);
+      check(idroid::sep::aks_method(0, sel, {0}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "mac sel=17/35");
+      check(ret == 0 && inband_out == obytes.size(), "mac sel=17/35 ret");
+      std::vector<uint8_t> ss_val, sls_val;
+      uint8_t vtag = 0;
+      check(find_in_set(obytes, "ss", &vtag, &ss_val) && vtag == 0x02, "mac sel=17/35 has 'ss'");
+      check(decode_int_val(ss_val) == 0xc004, "mac sel=17/35 'ss' == +0xc004");
+      check(find_in_set(obytes, "sls", &vtag, &sls_val) && vtag == 0x02, "mac sel=17/35 has 'sls'");
+      check(decode_int_val(sls_val) == 0, "mac sel=17/35 'sls' == 0");
+    }
+    idroid::g_test_mac = false;
+
     inband_out = 256;
     check(idroid::sep::aks_method(0, 31, {0}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "sel=31");
     std::vector<uint8_t> mua_val;
@@ -409,6 +431,14 @@ int main() {
     inband_out = 256;
     check(idroid::sep::aks_method(0, 26, {0, 1, 30}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "sel=26");
     check(ret == 0 && inband_out == 0, "sel=26 zeros inband_out");
+    inband_out = 256;
+    ool_written = 123;
+    obytes = {1, 2, 3};
+    check(idroid::sep::aks_method(0, 0x96, {0}, "", 0, &inband_out, 0, 0x4000, &ool_written,
+                                  oscal, obytes, &ret), "sel=0x96 handled");
+    check(ret == static_cast<int32_t>(0xe00002c7u) && inband_out == 0 && ool_written == 0 &&
+              obytes.empty(),
+          "sel=0x96 returns kIOReturnUnsupported with empty output");
     inband_out = 256;
     check(idroid::sep::aks_method(0, 999, {0}, "", 0, &inband_out, 0, 0, &ool_written, oscal, obytes, &ret), "default sel");
     check(ret == 0 && inband_out == 0 && ool_written == 0, "default zeros inband_out");

@@ -15,6 +15,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "iokit.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
@@ -210,7 +212,8 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
   posix_spawnattr_setsigmask(&at, &none);  // not the trap handler's blocked signals
   posix_spawnattr_setsigdefault(&at, &all);
   posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-  char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"), const_cast<char*>(image),
+  char* argv[] = {const_cast<char*>("fwprep"), const_cast<char*>("dmg"),
+                  const_cast<char*>("-no-quarantine"), const_cast<char*>(image),
                   const_cast<char*>(dest), nullptr};
   // FWPREP_PARENT: fwprep ends with this thread (parent_linux.go), so an extraction does not
   // go on after the guest is powered off or the program asking is killed.
@@ -260,7 +263,11 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
   close(pfd[0]);
   if (!ended) {
     int st;
-    if (waitpid(pid, &st, 0) == pid) status = st;
+    pid_t w;
+    do {
+      w = waitpid(pid, &st, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w == pid) status = st;
   }
   // Its records, a line each: "capacity TOTAL FREE", "volume NAME" (the rest of the line).
   bool named = false;
@@ -290,14 +297,7 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
 
 bool ends_with(std::string_view s, std::string_view t) { return s.size() >= t.size() && s.substr(s.size() - t.size()) == t; }
 
-bool image_name(std::string_view p) {
-  size_t dot = p.rfind('.');
-  if (dot == std::string_view::npos) return false;
-  std::string ext(p.substr(dot + 1));
-  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-  return ext == "dmg" || ext == "cdr" || ext == "iso" || ext == "img" || ext == "toast" || ext == "udif" ||
-         ext == "sparseimage" || ext == "sparsebundle";
-}
+bool image_name(std::string_view p) { return is_image_path(p); }
 
 std::string xml_escape(const std::string& s) {
   std::string r;
@@ -319,11 +319,11 @@ char** make_argv(std::initializer_list<std::string> args) {
 
 // The device the volume pretends to be on (hdiutil prints one): disk4 onwards, by its slot.
 int disk_number(const char* on) {
-  char host[path::kMax];
-  struct stat st;
-  if (path::resolve(on, true, host) != 0 || stat(host, &st) != 0) return 4;
-  int32_t fsid = trap::volume_dev(host);
-  return fsid >= 0x1000010 ? 4 + (fsid - 0x1000010) : 4;
+  std::vector<trap::AttachedVolume> vols(kMaxListed);
+  int count = trap::list_volumes(vols.data(), kMaxListed);
+  for (int i = 0; i < count; ++i)
+    if (strcmp(vols[i].on, on) == 0) return vols[i].disk;
+  return 4;
 }
 
 // Whether a process has a file of the volume at host path `host` open or mapped (a program
@@ -375,9 +375,239 @@ bool in_use(const char* host) {
   return false;
 }
 
-// Whether a guest path is a mount point this attaches at: /Volumes/NAME, one level below.
+// Whether a guest path is a mount point this attaches at: /Volumes/NAME, one level below,
+// or under /Library/Developer/CoreSimulator/ (for simdiskimaged's /sbin/mount_apfs mounts).
 bool volumes_child(const char* guest) {
   return strncmp(guest, "/Volumes/", 9) == 0 && guest[9] && guest[9] != '.' && !strchr(guest + 9, '/');
+}
+
+bool core_simulator_mount_point(const char* guest) {
+  return strncmp(guest, "/Library/Developer/CoreSimulator/", 33) == 0 && guest[33] &&
+         guest[33] != '.' && !strstr(guest, "/../") && !strstr(guest, "/.idroid-");
+}
+
+bool allowed_mount_point(const char* guest) {
+  return volumes_child(guest) || core_simulator_mount_point(guest);
+}
+
+constexpr char kCacheDirGuest[] = "/Library/Developer/CoreSimulator/.idroid-cache";
+constexpr size_t kMaxCacheEntries = 2;
+
+std::string cache_key_for(const char* img_host, const struct stat& st) {
+  char buf[128];
+  if (S_ISREG(st.st_mode) && img_host && img_host[0]) {
+    int fd = open(img_host, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      constexpr size_t kChunk = 65536;
+      std::vector<uint8_t> chunk(kChunk);
+      auto fnv1a = [](uint64_t h, const void* data, size_t n) -> uint64_t {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+          h ^= p[i];
+          h *= 0x100000001b3ULL;
+        }
+        return h;
+      };
+      uint64_t sz = static_cast<uint64_t>(st.st_size);
+      uint64_t h = fnv1a(0xcbf29ce484222325ULL, &sz, sizeof sz);
+      size_t want_head = static_cast<size_t>(std::min<uint64_t>(sz, kChunk));
+      bool ok = true;
+      auto read_at = [&](off_t off, size_t want) -> bool {
+        size_t got = 0;
+        while (got < want) {
+          ssize_t r = pread(fd, chunk.data() + got, want - got, off + static_cast<off_t>(got));
+          if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+          }
+          if (r == 0) return false;
+          got += static_cast<size_t>(r);
+        }
+        h = fnv1a(h, chunk.data(), got);
+        return true;
+      };
+      if (want_head > 0) ok = read_at(0, want_head);
+      if (ok && sz > kChunk) {
+        ok = read_at(static_cast<off_t>(sz - kChunk), kChunk);
+      }
+      close(fd);
+      if (ok) {
+        snprintf(buf, sizeof buf, "%llu-%016llx",
+                 static_cast<unsigned long long>(sz),
+                 static_cast<unsigned long long>(h));
+        return buf;
+      }
+    }
+  }
+  snprintf(buf, sizeof buf, "%llu-%llu-%lld-%lld",
+           static_cast<unsigned long long>(st.st_ino),
+           static_cast<unsigned long long>(st.st_size),
+           static_cast<long long>(st.st_mtim.tv_sec),
+           static_cast<long long>(st.st_mtim.tv_nsec));
+  return buf;
+}
+
+bool cache_root_path(char* out, size_t cap, bool create) {
+  if (path::resolve(kCacheDirGuest, false, out) != 0) return false;
+  if (create) {
+    char sim[path::kMax];
+    if (path::resolve("/Library/Developer/CoreSimulator", false, sim) == 0) mkdir(sim, 0755);
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) return false;
+  }
+  struct stat st;
+  return stat(out, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int lock_cache(const char* cache_root) {
+  std::string lock_path = std::string(cache_root) + "/.cache.lock";
+  int fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  int r;
+  while ((r = flock(fd, LOCK_EX)) != 0 && errno == EINTR) {}
+  if (r != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+void unlock_cache(int fd) {
+  if (fd >= 0) close(fd);
+}
+
+bool read_cache_meta(const std::string& meta, std::string* name, uint64_t* size, uint64_t* free) {
+  FILE* f = fopen(meta.c_str(), "re");
+  if (!f) return false;
+  unsigned long long s = 0, fr = 0;
+  char line[512] = {};
+  bool ok = fscanf(f, "%llu %llu\n", &s, &fr) == 2 && fgets(line, sizeof line, f) != nullptr;
+  fclose(f);
+  if (!ok) return false;
+  line[strcspn(line, "\r\n")] = 0;
+  if (!line[0]) return false;
+  *size = s;
+  *free = fr;
+  *name = line;
+  return true;
+}
+
+void save_cache_meta(const std::string& key, const std::string& name, uint64_t size, uint64_t free) {
+  char root[path::kMax];
+  if (!cache_root_path(root, sizeof root, true)) return;
+  std::string meta = std::string(root) + "/" + key + ".meta";
+  std::string tmp = meta + ".new";
+  FILE* f = fopen(tmp.c_str(), "we");
+  if (!f) return;
+  bool ok = fprintf(f, "%llu %llu\n%s\n", static_cast<unsigned long long>(size),
+                    static_cast<unsigned long long>(free), name.c_str()) > 0;
+  if (fclose(f) != 0) ok = false;
+  if (ok) rename(tmp.c_str(), meta.c_str());
+  else unlink(tmp.c_str());
+}
+
+void prune_cache(const char* root, const std::string& keep_key) {
+  struct Entry {
+    std::string key;
+    time_t mtime;
+  };
+  std::vector<Entry> entries;
+  DIR* d = opendir(root);
+  if (!d) return;
+  while (dirent* e = readdir(d)) {
+    std::string n = e->d_name;
+    if (n.empty() || n[0] == '.' || ends_with(n, ".meta") || ends_with(n, ".new")) continue;
+    if (n == keep_key) continue;
+    std::string backing_guest = std::string(kCacheDirGuest) + "/" + n;
+    if (trap::volume_backing_refs(backing_guest.c_str()) > 0) continue;
+    std::string p = std::string(root) + "/" + n;
+    struct stat st;
+    if (lstat(p.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+    std::string meta = p + ".meta";
+    struct stat mst;
+    time_t mt = (lstat(meta.c_str(), &mst) == 0) ? mst.st_mtime : st.st_mtime;
+    entries.push_back({n, mt});
+  }
+  closedir(d);
+  if (entries.size() + 1 <= kMaxCacheEntries) return;
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    return a.mtime > b.mtime;
+  });
+  for (size_t i = kMaxCacheEntries - 1; i < entries.size(); ++i) {
+    std::string backing_guest = std::string(kCacheDirGuest) + "/" + entries[i].key;
+    if (trap::volume_backing_refs(backing_guest.c_str()) > 0) continue;
+    std::string p = std::string(root) + "/" + entries[i].key;
+    remove_tree(p.c_str());
+    unlink((p + ".meta").c_str());
+  }
+}
+
+int ensure_cached_volume(const char* img_host, const char* img_guest, const std::string& key,
+                         std::string* backing_guest, std::string* name, uint64_t* size,
+                         uint64_t* free, std::string* error) {
+  char root[path::kMax];
+  if (!cache_root_path(root, sizeof root, true)) {
+    *error = "cannot create CoreSimulator cache directory";
+    return d::EIO_;
+  }
+  int lock = lock_cache(root);
+  if (lock < 0) {
+    *error = "cannot lock CoreSimulator cache directory";
+    return d::EIO_;
+  }
+  std::string dst = std::string(root) + "/" + key;
+  std::string meta = dst + ".meta";
+  struct stat st;
+  if (lstat(dst.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && read_cache_meta(meta, name, size, free)) {
+    utimensat(AT_FDCWD, meta.c_str(), nullptr, 0);
+    unlock_cache(lock);
+    *backing_guest = std::string(kCacheDirGuest) + "/" + key;
+    logf("ikernel: disk image cache hit %s -> %s (shared backing)", key.c_str(), name->c_str());
+    return 0;
+  }
+  std::string unpack_staging = std::string(root) + "/.staging-" + std::to_string(static_cast<int>(getpid()));
+  remove_tree(unpack_staging.c_str());
+  logf("ikernel: disk image %s: unpacking into shared cache %s", img_guest, key.c_str());
+  int e = unpack(img_host, unpack_staging.c_str(), name, size, free, error);
+  if (e) {
+    remove_tree(unpack_staging.c_str());
+    unlock_cache(lock);
+    logf("ikernel: disk image %s: %s", img_guest, error->c_str());
+    return e;
+  }
+  if (trap::volume_backing_refs((std::string(kCacheDirGuest) + "/" + key).c_str()) > 0) {
+    // Another process just mounted this backing key; keep the live backing intact.
+    remove_tree(unpack_staging.c_str());
+    unlock_cache(lock);
+    *backing_guest = std::string(kCacheDirGuest) + "/" + key;
+    return 0;
+  }
+  save_cache_meta(key, *name, *size, *free);
+  remove_tree(dst.c_str());
+  if (rename(unpack_staging.c_str(), dst.c_str()) != 0) {
+    int re = errno;
+    remove_tree(unpack_staging.c_str());
+    unlock_cache(lock);
+    *error = std::string("cannot publish cached disk image: ") + strerror(re);
+    return d::err(re);
+  }
+  prune_cache(root, key);
+  unlock_cache(lock);
+  *backing_guest = std::string(kCacheDirGuest) + "/" + key;
+  return 0;
+}
+
+bool csv_has_option(const char* opts, const char* want) {
+  if (!opts || !want) return false;
+  size_t wlen = strlen(want);
+  const char* p = opts;
+  while (*p) {
+    const char* comma = strchr(p, ',');
+    size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
+    if (len == wlen && strncmp(p, want, wlen) == 0) return true;
+    if (!comma) break;
+    p = comma + 1;
+  }
+  return false;
 }
 
 }  // namespace
@@ -385,7 +615,7 @@ bool volumes_child(const char* guest) {
 const char* g_fwprep = nullptr;
 
 [[gnu::noinline]] int attach(const char* image, const char* mount_point, bool browse, char* on, size_t on_cap, char* error,
-           size_t error_cap) {
+           size_t error_cap, const char* from_override, std::string* vol_name_out) {
   char img_host[path::kMax], img_guest[path::kMax];
   error[0] = 0;
   if (int e = path::resolve(image, true, img_host, img_guest)) {
@@ -402,14 +632,115 @@ const char* g_fwprep = nullptr;
     snprintf(error, error_cap, "%s: not a disk image", image);
     return d::EINVAL_;
   }
-  if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) return 0;
+  bool cacheable = false;
   if (mount_point) {
-    // Only in /Volumes (a reboot's cleanup knows no other place): refused before unpacking.
+    // Only in /Volumes or /Library/Developer/CoreSimulator/: refused before unpacking.
     char mp_host[path::kMax], mp_guest[path::kMax];
-    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !volumes_child(mp_guest)) {
+    if (path::resolve(mount_point, false, mp_host, mp_guest) != 0 || !allowed_mount_point(mp_guest)) {
       snprintf(error, error_cap, "%s: disk images attach in /Volumes only", mount_point);
       return d::EINVAL_;
     }
+    cacheable = core_simulator_mount_point(mp_guest);
+    char existing[path::kMax] = {};
+    if (trap::volume_of_image(st.st_dev, st.st_ino, existing, sizeof existing) &&
+        strcmp(existing, mp_guest) == 0) {
+      snprintf(on, on_cap, "%s", existing);
+      return 0;
+    }
+  } else if (trap::volume_of_image(st.st_dev, st.st_ino, on, on_cap)) {
+    return 0;
+  }
+
+  if (cacheable) {
+    std::string cache_key = cache_key_for(img_host, st);
+    std::string backing_guest, name, msg;
+    uint64_t size = 0, free = 0;
+    int e = ensure_cached_volume(img_host, img_guest, cache_key, &backing_guest, &name, &size, &free, &msg);
+    if (e) {
+      snprintf(error, error_cap, "%s", msg.c_str());
+      return e;
+    }
+    for (char& c : name)
+      if (c == '/') c = ':';
+    if (vol_name_out) *vol_name_out = name;
+    char token[2 * kTokenBytes + 1];
+    if (!make_token(token, sizeof token)) {
+      snprintf(error, error_cap, "the volume cannot be marked for its removal at the next boot");
+      return d::EIO_;
+    }
+    std::string from(kSourceMax, '\0');
+    if (from_override && from_override[0]) snprintf(from.data(), from.size(), "%s", from_override);
+    else mount_source(name.c_str(), from.data(), from.size());
+    int list = lock_list();
+    if (list < 0) {
+      snprintf(error, error_cap, "the list of attached volumes cannot be locked");
+      return d::EIO_;
+    }
+    char unused_host[path::kMax], canonical[path::kMax];
+    if (path::resolve(mount_point, false, unused_host, canonical) != 0 || !allowed_mount_point(canonical)) {
+      unlock_list(list);
+      snprintf(error, error_cap, "%s: disk images attach in /Volumes only", mount_point);
+      return d::EINVAL_;
+    }
+    if (strlen(canonical) >= kMountPointMax) {
+      unlock_list(list);
+      snprintf(error, error_cap, "the volume's name is too long");
+      return d::ENAMETOOLONG_;
+    }
+    if (trap::is_volume(canonical)) {
+      unlock_list(list);
+      snprintf(error, error_cap, "%s: mount point not available", canonical);
+      return d::EBUSY_;
+    }
+    // Build host path directly from root + canonical (never redirected via g_volume_to_host).
+    size_t rl = path::root_len();
+    while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+    std::string target_host = std::string(path::root(), rl) + canonical;
+    int pk = place_kind(target_host.c_str());
+    if (pk < 0) {
+      unlock_list(list);
+      snprintf(error, error_cap, "%s: mount point not available", canonical);
+      return d::EBUSY_;
+    }
+    bool created = false;
+    if (pk == 0) {
+      if (mkdir(target_host.c_str(), 0755) != 0) {
+        int me = errno;
+        unlock_list(list);
+        snprintf(error, error_cap, "%s: %s", canonical, strerror(me));
+        return d::err(me);
+      }
+      created = true;
+    }
+    if (lsetxattr(target_host.c_str(), kMarkAttr, token, strlen(token), 0) != 0 ||
+        !update_list(list, token, target_host.c_str(), false)) {
+      lremovexattr(target_host.c_str(), kMarkAttr);
+      if (created) rmdir(target_host.c_str());
+      unlock_list(list);
+      snprintf(error, error_cap, "the volume cannot be listed for its removal at the next boot");
+      return d::EIO_;
+    }
+    int32_t fsid;
+    {
+      trap::VolumePlaces places;
+      fsid = trap::add_volume(canonical, from.c_str(), name.c_str(), kVolumeFlags | (browse ? 0 : kDontBrowse),
+                              img_guest, st.st_dev, st.st_ino, size, free, true, token,
+                              backing_guest.c_str());
+    }
+    if (fsid < 0) {
+      update_list(list, nullptr, target_host.c_str(), true);
+      lremovexattr(target_host.c_str(), kMarkAttr);
+      if (created) rmdir(target_host.c_str());
+      unlock_list(list);
+      snprintf(error, error_cap, "%s", fsid == -2 ? "mount point not available" : "too many disk images attached");
+      return d::EBUSY_;
+    }
+    trap::publish_volume(fsid);
+    unlock_list(list);
+    logf("ikernel: disk image %s attached at %s (shared backing %s)", img_guest, canonical,
+         backing_guest.c_str());
+    snprintf(on, on_cap, "%s", canonical);
+    return 0;
   }
 
   char volumes[path::kMax];
@@ -437,6 +768,7 @@ const char* g_fwprep = nullptr;
   }
   for (char& c : name)
     if (c == '/') c = ':';
+  if (vol_name_out) *vol_name_out = name;
   // The volume's folder marked as this attachment's (kMarkAttr), for a boot to know it.
   char token[2 * kTokenBytes + 1];
   if (!make_token(token, sizeof token) || lsetxattr(staging, kMarkAttr, token, strlen(token), 0) != 0) {
@@ -445,10 +777,13 @@ const char* g_fwprep = nullptr;
     return d::EIO_;
   }
 
-  // f_mntfromname: the name %-escaped, cut at a whole character (mount_source). On the heap:
-  // this runs on the signal stack.
+  // f_mntfromname: explicit device node for mount_apfs, or the name %-escaped (mount_source).
   std::string from(kSourceMax, '\0');
-  mount_source(name.c_str(), from.data(), from.size());
+  if (from_override && from_override[0]) {
+    snprintf(from.data(), from.size(), "%s", from_override);
+  } else {
+    mount_source(name.c_str(), from.data(), from.size());
+  }
 
   // Where: the mount point asked for (made, or an empty folder), or /Volumes/NAME, NAME 1, ...
   // All under the list's lock (lock_list). A place is listed (a boot removes it if this is cut
@@ -479,8 +814,9 @@ const char* g_fwprep = nullptr;
     }
     char canonical[path::kMax];
     if (path::resolve(target_guest, false, target_host, canonical) != 0) continue;
-    // Only in /Volumes: what is mounted elsewhere would be left behind by a reboot's cleanup.
-    if (!volumes_child(canonical)) break;
+    // Only in /Volumes or /Library/Developer/CoreSimulator/: what is mounted elsewhere would
+    // be left behind by a reboot's cleanup.
+    if (!allowed_mount_point(canonical)) break;
     if (trap::is_volume(canonical)) continue;
     if (strlen(canonical) >= kMountPointMax) {
       failure = "the volume's name is too long";
@@ -546,6 +882,47 @@ const char* g_fwprep = nullptr;
 }
 
 [[gnu::noinline]] int detach(const char* on, bool force) {
+  char backing_guest[kMountPointMax] = {};
+  if (trap::volume_backing(on, backing_guest, sizeof backing_guest)) {
+    size_t rl = path::root_len();
+    while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+    std::string mp_host = std::string(path::root(), rl) + on;
+    std::string backing_host = std::string(path::root(), rl) + backing_guest;
+    int list = lock_list();
+    if (list < 0) return d::EIO_;
+    if (!trap::is_volume(on)) {
+      unlock_list(list);
+      return d::EINVAL_;
+    }
+    int refs = trap::volume_backing_refs(backing_guest);
+    if (refs <= 1 && !force) {
+      trap::VolumeAccess eject(backing_host.c_str(), trap::VolumeAccess::Kind::Eject);
+      if (!eject || in_use(backing_host.c_str())) {
+        unlock_list(list);
+        logf("ikernel: disk image volume %s busy: not detached", on);
+        return d::EBUSY_;
+      }
+    }
+    trap::remove_volume(on);
+    lremovexattr(mp_host.c_str(), kMarkAttr);
+    rmdir(mp_host.c_str());
+    update_list(list, nullptr, mp_host.c_str(), true);
+    unlock_list(list);
+    char cache_root[path::kMax];
+    if (cache_root_path(cache_root, sizeof cache_root, false)) {
+      int cl = lock_cache(cache_root);
+      if (cl >= 0) {
+        std::string meta = backing_host + ".meta";
+        utimensat(AT_FDCWD, meta.c_str(), nullptr, 0);
+        const char* slash = strrchr(backing_guest, '/');
+        prune_cache(cache_root, slash ? slash + 1 : "");
+        unlock_cache(cl);
+      }
+    }
+    logf("ikernel: disk image volume %s detached (backing kept cached)", on);
+    return 0;
+  }
+
   char host[path::kMax];
   if (path::resolve(on, false, host) != 0) return d::EINVAL_;
   // All under the list's lock (lock_list): what is mounted at `on`, whether it is busy, its
@@ -589,8 +966,12 @@ const char* g_fwprep = nullptr;
   // A name of this process's taken by an eject an earlier process of this pid left (killed
   // before it deleted its folder): the next one.
   for (int tries = 0; tries < 64; ++tries) {
-    snprintf(slash + 1, room, "%s%d-%u", kDetachPrefix, static_cast<int>(getpid()),
-             detaches.fetch_add(1, std::memory_order_relaxed));
+    int n = snprintf(slash + 1, room, "%s%d-%u", kDetachPrefix, static_cast<int>(getpid()),
+                     detaches.fetch_add(1, std::memory_order_relaxed));
+    if (n < 0 || static_cast<size_t>(n) >= room) {
+      e = ENAMETOOLONG;
+      break;
+    }
     e = rename(host, gone) == 0 ? 0 : errno;
     if (e != EEXIST && e != ENOTEMPTY && e != ENOTDIR) break;
   }
@@ -645,7 +1026,7 @@ std::string info(bool plist) {
   }
   for (int i = 0; i < n; ++i) {
     const trap::AttachedVolume& v = vols[i];
-    int disk = 4 + (v.fsid - 0x1000010);
+    int disk = v.disk;
     std::string d = "/dev/disk" + std::to_string(disk);
     if (plist) {
       out += "\t\t<dict>\n\t\t\t<key>image-path</key>\n\t\t\t<string>" + xml_escape(v.image) +
@@ -673,8 +1054,72 @@ std::string info(bool plist) {
   return out;
 }
 
+// diskarbitrationd's probes of the internal disk's APFS volumes, which no tool here can read
+// (there is no /dev/rdisk): "apfs.util -p disk0s1s1 removable readonly" (the volume's name,
+// FSUR_RECOGNIZED), "apfs.util -k disk0s1s1" (its UUID, FSUR_IO_SUCCESS) and "fsck_apfs -q
+// /dev/rdisk0s1s1" (clean). The verb is the option; the target, the BSD name.
+const char* apfs_probe(const char* exe, const char* const* argv) {
+  const char* base = strrchr(exe, '/');
+  base = base ? base + 1 : exe;
+  bool util = strcmp(base, "apfs.util") == 0, fsck = strcmp(base, "fsck_apfs") == 0;
+  if (!(util || fsck) || !argv[0] || !argv[1] || !argv[2]) return nullptr;
+  if (util ? strcmp(argv[1], "-p") && strcmp(argv[1], "-k") : strcmp(argv[1], "-q") || argv[3]) return nullptr;
+  const char* dev = argv[2];
+  if (!strncmp(dev, "/dev/", 5)) dev += 5;
+  if (!strncmp(dev, "rdisk", 5)) ++dev;
+  return iokit::apfs_volume(dev, nullptr, nullptr) ? dev : nullptr;
+}
+
 [[gnu::noinline]] bool plan_exec(const char* exe, const char* const* argv, ExecRequest& request) {
-  if (!d::g_macos_ssv || strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
+  if (!d::g_macos_ssv) return false;
+  if (const char* dev = apfs_probe(exe, argv)) {
+    request = {};
+    request.verb = argv[1];
+    request.target = dev;
+    return true;
+  }
+  if (strcmp(exe, "/sbin/mount_apfs") == 0) {
+    bool browse = true;
+    const char* dev = nullptr;
+    const char* mp = nullptr;
+    for (int i = 1; argv[i]; ++i) {
+      const char* a = argv[i];
+      if (a[0] == '-' && a[1]) {
+        if (strcmp(a, "-o") == 0 && argv[i + 1]) {
+          if (csv_has_option(argv[++i], "nobrowse")) browse = false;
+        } else if ((strcmp(a, "-s") == 0 || strcmp(a, "-t") == 0 || strcmp(a, "-u") == 0 ||
+                    strcmp(a, "-g") == 0 || strcmp(a, "-m") == 0) &&
+                   argv[i + 1]) {
+          ++i;
+        }
+      } else if (!dev) {
+        dev = a;
+      } else if (!mp) {
+        mp = a;
+      }
+    }
+    if (dev && mp) {
+      const char* bsd = dev;
+      if (!strncmp(bsd, "/dev/", 5)) bsd += 5;
+      if (!strncmp(bsd, "rdisk", 5)) ++bsd;
+      std::string img_guest;
+      int slot = -1;
+      if (iokit::disk_image_for_bsd(bsd, &img_guest, &slot)) {
+        request = {};
+        request.verb = "mount_apfs";
+        request.target = dev;
+        request.dev_path = dev;
+        request.mount_point = mp;
+        request.attaching = true;
+        request.browse = browse;
+        request.mount_apfs = true;
+        request.disk_slot = slot;
+        return true;
+      }
+    }
+    return false;
+  }
+  if (strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   if (!argv[0] || !argv[1]) return false;
   std::string verb = argv[1];
   bool attaching = verb == "attach" || verb == "mount";
@@ -712,13 +1157,49 @@ std::string info(bool plist) {
   }
   if (!target) return false;
 
-  request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force};
+  request = {};
+  request.verb = argv[1];
+  request.target = target;
+  request.mount_point = mount_point;
+  request.mount_root = mount_root;
+  request.attaching = attaching;
+  request.plist = plist;
+  request.quiet = quiet;
+  request.browse = browse;
+  request.force = force;
   return true;
 }
 
 [[gnu::noinline]] char** run_exec(const ExecRequest& request) {
-  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force] = request;
+  auto [verb, target, mount_point, mount_root, dev_path, attaching, plist, quiet, browse, force,
+        mount_apfs, disk_slot] = request;
+  if (mount_apfs) {
+    const char* bsd = dev_path ? dev_path : target;
+    if (!strncmp(bsd, "/dev/", 5)) bsd += 5;
+    if (!strncmp(bsd, "rdisk", 5)) ++bsd;
+    std::string img_guest;
+    int slot = disk_slot;
+    if (!iokit::disk_image_for_bsd(bsd, &img_guest, &slot))
+      return answer("", std::string("mount_apfs: volume ") + bsd + " not found\n", 1, nullptr);
+    char on[path::kMax], msg[1024];
+    std::string vol_name;
+    int e = attach(img_guest.c_str(), mount_point, browse, on, sizeof on, msg, sizeof msg,
+                   dev_path, &vol_name);
+    if (e) {
+      return answer("", std::string("mount_apfs: volume could not be mounted: ") + msg + "\n", 1,
+                    nullptr);
+    }
+    if (!vol_name.empty()) iokit::set_disk_image_volume_name(slot, vol_name.c_str());
+    return answer("", "", 0, "com.apple.system.kernel.mount");
+  }
   if (strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
+  if (verb[0] == '-') {  // apfs_probe
+    std::string name, uuid;
+    iokit::apfs_volume(target, &name, &uuid);
+    if (strcmp(verb, "-p") == 0) return answer(name, "", 255, nullptr);  // FSUR_RECOGNIZED (-1)
+    if (strcmp(verb, "-k") == 0) return answer(uuid, "", 253, nullptr);  // FSUR_IO_SUCCESS (-3)
+    return answer("", "", 0, nullptr);
+  }
   std::string out, err;
   int code = 0;
   const char* notice = nullptr;
@@ -765,10 +1246,12 @@ std::string info(bool plist) {
     // By device (/dev/disk4, disk4s1: what attach printed) or by mount point.
     int dn = -1;
     if (sscanf(target, "/dev/disk%d", &dn) == 1 || sscanf(target, "disk%d", &dn) == 1) {
-      std::vector<trap::AttachedVolume> vols(kMaxListed);
-      int count = trap::list_volumes(vols.data(), kMaxListed);
-      for (int i = 0; i < count; ++i)
-        if (4 + (vols[i].fsid - 0x1000010) == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
+      if (dn >= 0) {
+        std::vector<trap::AttachedVolume> vols(kMaxListed);
+        int count = trap::list_volumes(vols.data(), kMaxListed);
+        for (int i = 0; i < count; ++i)
+          if (vols[i].disk == dn) snprintf(canonical, sizeof canonical, "%s", vols[i].on);
+      }
     } else if (path::resolve(target, false, host, canonical) != 0) {
       canonical[0] = 0;
     }
@@ -794,7 +1277,8 @@ std::string info(bool plist) {
   // A sparse bundle is a folder: its open, or that of a file in it, is the bundle's.
   char bundle[path::kMax];
   if (const char* b = strstr(host_path, ".sparsebundle"); b && (b[13] == 0 || b[13] == '/')) {
-    snprintf(bundle, sizeof bundle, "%.*s", static_cast<int>(b + 13 - host_path), host_path);
+    int blen = snprintf(bundle, sizeof bundle, "%.*s", static_cast<int>(b + 13 - host_path), host_path);
+    if (blen < 0 || static_cast<size_t>(blen) >= sizeof bundle) return;
     host_path = bundle;
   }
   if (!image_name(host_path)) return;
@@ -840,7 +1324,7 @@ void boot() {
       *sp = 0;
       const char* token = line;
       const char* p = sp + 1;
-      if (strncmp(p, path::root(), rl) != 0 || !volumes_child(p + rl) || strstr(p, "/../")) continue;
+      if (strncmp(p, path::root(), rl) != 0 || !allowed_mount_point(p + rl) || strstr(p, "/../")) continue;
       char mark[2 * kTokenBytes + 1];
       ssize_t n = lgetxattr(p, kMarkAttr, mark, sizeof mark - 1);
       if (n > 0 && static_cast<size_t>(n) == strlen(token) && memcmp(mark, token, static_cast<size_t>(n)) == 0)
@@ -853,20 +1337,37 @@ void boot() {
     unlink(lf.c_str());
   }
   // An attach (the first one included: no list yet) or an eject that a reboot cut short.
-  char volumes[path::kMax];
-  if (path::resolve("/Volumes", true, volumes) == 0) {
-    if (DIR* dir = opendir(volumes)) {
+  for (const char* dir_guest : {"/Volumes", "/Library/Developer/CoreSimulator/Volumes",
+                                "/Library/Developer/CoreSimulator/Images/mnt"}) {
+    char dhost[path::kMax];
+    if (path::resolve(dir_guest, true, dhost) == 0) {
+      if (DIR* dir = opendir(dhost)) {
+        while (dirent* e = readdir(dir)) {
+          if (strncmp(e->d_name, kAttachPrefix, strlen(kAttachPrefix)) != 0 &&
+              strncmp(e->d_name, kDetachPrefix, strlen(kDetachPrefix)) != 0)
+            continue;
+          char p[path::kMax + 256];
+          snprintf(p, sizeof p, "%s/%s", dhost, e->d_name);
+          remove_tree(p);
+        }
+        closedir(dir);
+      }
+    }
+  }
+  // Clean up any stale .staging-* unpacking directories left inside the CoreSimulator cache.
+  char cache_root[path::kMax];
+  if (cache_root_path(cache_root, sizeof cache_root, false)) {
+    if (DIR* dir = opendir(cache_root)) {
       while (dirent* e = readdir(dir)) {
-        if (strncmp(e->d_name, kAttachPrefix, strlen(kAttachPrefix)) != 0 &&
-            strncmp(e->d_name, kDetachPrefix, strlen(kDetachPrefix)) != 0)
-          continue;
+        if (strncmp(e->d_name, ".staging-", 9) != 0) continue;
         char p[path::kMax + 256];
-        snprintf(p, sizeof p, "%s/%s", volumes, e->d_name);
+        snprintf(p, sizeof p, "%s/%s", cache_root, e->d_name);
         remove_tree(p);
       }
       closedir(dir);
     }
   }
+  iokit::boot_disk_images();
 }
 
 }  // namespace idroid::diskimage

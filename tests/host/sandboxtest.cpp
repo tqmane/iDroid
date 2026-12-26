@@ -4,6 +4,10 @@
 // and verification, path canonicalization, ExtensionTable lifecycle, cross-app Data
 // container isolation, Keychains/keybags protection, and container-manager authorization.
 //   scripts/test-host.sh
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -234,6 +238,17 @@ static void test_extension_table_and_policy() {
   entitled_ctx.bypass_entitlement = true;
   check("bypass-entitled app allowed other container", !sb::should_deny_path(entitled_ctx, app_b, true));
 
+  // Read-only bypass (e.g. NotificationCenter widgetRenderer / absolute-path.read-only ["/"])
+  // allows reading other containers but still denies writing.
+  sb::PolicyContext ro_bypass_ctx = ctx;
+  ro_bypass_ctx.read_bypass_entitlement = true;
+  check("read-bypass allows reading other container",
+        !sb::should_deny_path(ro_bypass_ctx, "/private/var/mobile/Containers/Data/Application/UUID-B/Data/SystemData/t", false));
+  check("read-bypass still denies writing other container",
+        sb::should_deny_path(ro_bypass_ctx, "/private/var/mobile/Containers/Data/Application/UUID-B/Data/SystemData/t", true));
+  check("read-bypass does not grant container management",
+        !sb::may_manage_containers(501, false, false, app_a, "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter"));
+
   // Consumed read-only extension grants read (and only read) inside its subtree.
   int64_t h_ro = exts.add(sb::Access::kReadOnly, "/var/mobile/Containers/Data/Application/UUID-B/Shared");
   check("consume read-only extension", h_ro > 0 && exts.count() == 1);
@@ -276,6 +291,27 @@ static void test_extension_table_and_policy() {
   check("macOS user Library/Keychains allowed",
         !sb::should_deny_path(mac_ctx, "/Users/mobile/Library/Keychains/login.keychain-db", false));
 
+  // App Sandbox temporary-exception path entitlements: NotificationCenter's "/" (read-only and
+  // read-write) lets it read the timelines widget extensions keep in their containers' SystemData.
+  // They open other containers, not /private/var/{Keychains,keybags}; read-only stays read-only.
+  sb::ExtensionTable grants;
+  sb::PolicyContext nc_ctx = mac_ctx;
+  nc_ctx.self_container = "/Users/mobile/Library/Containers/com.apple.notificationcenterui/Data";
+  nc_ctx.grants = &grants;
+  const char* timeline =
+      "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData/com.apple.chrono/timelines/com.apple.weather/x.chrono-timeline";
+  check("no grant: another container's SystemData denied", sb::should_deny_path(nc_ctx, timeline, false));
+  check("read-only grant of / added", grants.add(sb::Access::kReadOnly, "/") > 0);
+  check("read-only / grant reads another container's SystemData", !sb::should_deny_path(nc_ctx, timeline, false));
+  check("read-only / grant does not write it", sb::should_deny_path(nc_ctx, timeline, true));
+  check("read-only / grant does not open the Keychains", sb::should_deny_path(nc_ctx, "/private/var/Keychains/keychain-2.db", false));
+  check("read-write grant of a widget's SystemData added",
+        grants.add(sb::Access::kReadWrite, "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData") > 0);
+  check("read-write grant writes inside its subtree", !sb::should_deny_path(nc_ctx, timeline, true));
+  check("read-write grant does not write outside it",
+        sb::should_deny_path(nc_ctx, "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/Library/a", true));
+  check("another process's grants open nothing to an app without them", sb::should_deny_path(mac_ctx, timeline, false));
+
   // Table exhaustion and slot reuse.
   int64_t handles[sb::kMaxExtensions];
   bool all_added = true;
@@ -296,6 +332,98 @@ static void test_extension_table_and_policy() {
   exts.clear();
   check("selective clear revokes active entry",
         exts.count() == 0 && !exts.allows(app_b, false) && !exts.release(h_one));
+
+  // ExtensionTable::grant upgrades a no-access entry and rejects invalid/inactive handles or paths.
+  int64_t h_grant = exts.add(sb::Access::kNone, nullptr);
+  check("grant rejects invalid handles (0, -1)",
+        !exts.grant(0, sb::Access::kReadWrite, app_b) &&
+            !exts.grant(-1, sb::Access::kReadWrite, app_b));
+  check("grant rejects unknown handle", !exts.grant(h_grant + 1000, sb::Access::kReadWrite, app_b));
+  check("grant rejects invalid paths",
+        !exts.grant(h_grant, sb::Access::kReadWrite, nullptr) &&
+            !exts.grant(h_grant, sb::Access::kReadWrite, "") &&
+            !exts.grant(h_grant, sb::Access::kReadWrite, "relative/path") &&
+            !exts.allows(app_b, false));
+  check("grant succeeds on active no-access entry",
+        exts.grant(h_grant, sb::Access::kReadWrite, app_b) &&
+            exts.allows(app_b, false) && exts.allows(app_b, true) && !exts.allows(app_a2, false));
+  check("release revokes granted entry",
+        exts.release(h_grant) && !exts.allows(app_b, false) && !exts.allows(app_b, true) &&
+            !exts.release(h_grant));
+  check("grant rejects released handle", !exts.grant(h_grant, sb::Access::kReadWrite, app_b));
+
+  // Long path (>511 bytes) and kMaxPathLen boundary in ExtensionTable::grant.
+  std::string long_path = std::string(app_b) + "/";
+  long_path.append(600 - long_path.size(), 'x');
+  std::string prefix_511 = long_path.substr(0, 511);
+  std::string sibling_511 = prefix_511;
+  sibling_511.back() = 'y';
+  int64_t h_long = exts.add(sb::Access::kNone, nullptr);
+  check("grant succeeds for >511-byte path without prefix leak",
+        exts.grant(h_long, sb::Access::kReadWrite, long_path.c_str()) &&
+            exts.allows(long_path.c_str(), true) && !exts.allows(prefix_511.c_str(), false) &&
+            !exts.allows(sibling_511.c_str(), false));
+  check("release revokes >511-byte granted entry",
+        exts.release(h_long) && !exts.allows(long_path.c_str(), false));
+
+  std::string too_long = std::string(app_b) + "/";
+  too_long.append(sb::kMaxPathLen - too_long.size(), 'z');
+  std::string too_long_var = "/var/mobile/Containers/Data/Application/UUID-B/";
+  too_long_var.append(sb::kMaxPathLen - 4 - too_long_var.size(), 'v');  // expands past kMaxPathLen
+  std::string expanded_var = "/private" + too_long_var;
+  std::string expanded_prefix_1023 = expanded_var.substr(0, sb::kMaxPathLen - 1);
+  std::string prefix_var_511 = expanded_var.substr(0, 511);
+  std::string prefix_var_raw_511 = too_long_var.substr(0, 511);
+  std::string sibling_var = too_long_var;
+  sibling_var.back() = 'w';
+  int64_t h_over = exts.add(sb::Access::kNone, nullptr);
+  check("grant rejects >=kMaxPathLen path without granting prefix",
+        !exts.grant(h_over, sb::Access::kReadWrite, too_long.c_str()) &&
+            !exts.allows(too_long.substr(0, sb::kMaxPathLen - 1).c_str(), false) &&
+            !exts.allows(prefix_511.c_str(), false));
+  // normalize_guest_path falls through to unexpanded /var/... when /private/var/... exceeds
+  // kMaxPathLen (pre-existing); verify no truncated prefix or sibling is ever granted.
+  (void)exts.grant(h_over, sb::Access::kReadWrite, too_long_var.c_str());
+  check("expanding /var path grants no truncated prefix or sibling",
+        !exts.allows(prefix_var_511.c_str(), false) &&
+            !exts.allows(prefix_var_raw_511.c_str(), false) &&
+            !exts.allows(expanded_prefix_1023.c_str(), false) &&
+            !exts.allows(sibling_var.c_str(), false));
+  check("release over-limit test handle", exts.release(h_over));
+}
+
+// The storage class is read from the directory itself, by path and by descriptor, whatever its
+// length (rootless_set_storage_class sets no limit).
+static void test_profile_vault_xattr() {
+  char dir[] = "/data/local/tmp/sandboxtest-vault.XXXXXX";
+  char* base = mkdtemp(dir);
+  if (!base) base = mkdtemp(strcpy(dir, "/tmp/sandboxtest-vault.XXXXXX"));
+  check("vault test directory", base != nullptr);
+  if (!base) return;
+  std::string vault = std::string(base) + "/vault", other = std::string(base) + "/other", plain = std::string(base) + "/plain";
+  mkdir(vault.c_str(), 0755);
+  mkdir(other.c_str(), 0755);
+  mkdir(plain.c_str(), 0755);
+  const std::string long_class = std::string(200, 'x') + "_sandbox_profile";
+  const char* thumbs = "com.apple.QuickLook.thumbnailcache";
+  bool set = !setxattr(vault.c_str(), "user.com.apple.rootless", long_class.data(), long_class.size(), 0) &&
+             !setxattr(other.c_str(), "user.com.apple.rootless", thumbs, strlen(thumbs), 0);
+  check("set storage classes", set);
+  if (set) {
+    check("a class longer than the first buffer is still a profile vault", sb::profile_vault(vault.c_str(), -1));
+    int vfd = open(vault.c_str(), O_RDONLY | O_DIRECTORY);
+    check("and by descriptor", vfd >= 0 && sb::profile_vault(nullptr, vfd));
+    if (vfd >= 0) close(vfd);
+    const char* shortc = "shortcuts_sandbox_profile";
+    check("the Shortcuts class is a profile vault",
+          !setxattr(vault.c_str(), "user.com.apple.rootless", shortc, strlen(shortc), 0) && sb::profile_vault(vault.c_str(), -1));
+    check("another vault is not", !sb::profile_vault(other.c_str(), -1));
+    check("a directory without a class is not", !sb::profile_vault(plain.c_str(), -1));
+  }
+  rmdir(vault.c_str());
+  rmdir(other.c_str());
+  rmdir(plain.c_str());
+  rmdir(base);
 }
 
 static void test_container_manager_auth() {
@@ -317,12 +445,123 @@ static void test_container_manager_auth() {
         !sb::may_manage_containers(501, false, false, app_a, "/usr/libexec/secinitd"));
 }
 
+static void test_write_sandbox() {
+  static constexpr char kBrewProfile[] = R"(
+(version 1)
+(debug deny)
+(allow file-write*
+    (subpath "/private/tmp")
+    (literal "/dev/null")
+    (regex #"^/private/var/folders/[^/]+/[^/]+/[C,T]/")
+    (subpath (param "WORK_DIR"))
+)
+(deny file-write*)
+(allow process-exec
+    (literal "/bin/ps")
+    (with no-sandbox)
+)
+(allow default)
+)";
+  const char* pkeys[] = {"WORK_DIR"};
+  const char* pvals[] = {"/tmp/brew-work"};
+  sb::WriteSandbox ws{};
+  check("parse Homebrew seatbelt profile",
+        ws.parse_seatbelt_profile(kBrewProfile, strlen(kBrewProfile), pkeys, pvals, 1) && ws.valid);
+  ws.active = true;
+  check("write to /opt/homebrew/bin/brew denied", !ws.allows_write("/opt/homebrew/bin/brew"));
+  check("write to /private/tmp/foo allowed", ws.allows_write("/private/tmp/foo"));
+  check("write to /tmp/foo alias allowed", ws.allows_write("/tmp/foo"));
+  check("write to /private/tmp2/foo denied", !ws.allows_write("/private/tmp2/foo"));
+  check("write to /dev/null allowed", ws.allows_write("/dev/null"));
+  check("write to /private/var/folders/vb/abc/T/x allowed",
+        ws.allows_write("/private/var/folders/vb/abc/T/x"));
+  check("write to /var/folders/vb/abc/T/x alias allowed",
+        ws.allows_write("/var/folders/vb/abc/T/x"));
+  check("write to param WORK_DIR allowed", ws.allows_write("/private/tmp/brew-work/out"));
+  check("/bin/ps marked no-sandbox", ws.is_no_sandbox_exec("/bin/ps"));
+  check("/bin/sh not marked no-sandbox", !ws.is_no_sandbox_exec("/bin/sh"));
+
+  static constexpr char kImportProfile[] = R"((import "bsd.sb")(deny file-write*)(allow file-write* (literal "/dev/null")))";
+  check("profile with import rejected",
+        !ws.parse_seatbelt_profile(kImportProfile, strlen(kImportProfile)));
+  static constexpr char kNoDenyProfile[] = R"((version 1)(allow file-write* (literal "/dev/null")))";
+  check("profile without deny file-write* rejected",
+        !ws.parse_seatbelt_profile(kNoDenyProfile, strlen(kNoDenyProfile)));
+}
+
+static void test_macos_sip_protected_paths() {
+  check("XProtect.meta.plist under /Library/Apple is SIP-protected",
+        sb::is_macos_sip_protected_path(
+            "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Resources/XProtect.meta.plist"));
+  check("/Library/Apple itself is SIP-protected", sb::is_macos_sip_protected_path("/Library/Apple"));
+  check("/System/Volumes/Data/Library/Apple is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/Library/Apple/System/Library/CoreServices/XProtect.bundle"));
+  check("/private/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/private/var/protected/xprotect/XProtect.bundle"));
+  check("/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/var/protected/xprotect/XProtect.bundle"));
+  check("/System/Volumes/Data/private/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/private/var/protected/xprotect"));
+  check("/System/Volumes/Data/var/protected/xprotect is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data/var/protected/xprotect/XProtect.bundle"));
+  check("/Library/./Apple normalized is SIP-protected",
+        sb::is_macos_sip_protected_path("/Library/./Apple/XProtect.meta.plist"));
+  check("/Library/Preferences/../Apple traversal is SIP-protected",
+        sb::is_macos_sip_protected_path("/Library/Preferences/../Apple/XProtect.meta.plist"));
+  check("/System/Volumes/Data//Library/Apple/ is SIP-protected",
+        sb::is_macos_sip_protected_path("/System/Volumes/Data//Library/Apple/"));
+  check("/private/var/protected/other is not SIP-protected",
+        !sb::is_macos_sip_protected_path("/private/var/protected/other"));
+  check("/Library/ApplePie sibling is not SIP-protected", !sb::is_macos_sip_protected_path("/Library/ApplePie"));
+  check("/Library/Preferences is not SIP-protected", !sb::is_macos_sip_protected_path("/Library/Preferences"));
+  check("/Users/darwin/Downloads is not SIP-protected",
+        !sb::is_macos_sip_protected_path("/Users/darwin/Downloads/zoomusInstallerFull.pkg"));
+  check("/Applications is not SIP-protected", !sb::is_macos_sip_protected_path("/Applications/zoom.us.app"));
+  check("SIP write denied on macOS",
+        sb::should_deny_macos_sip_write(true, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", true));
+  check("SIP read allowed on macOS",
+        !sb::should_deny_macos_sip_write(true, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", false));
+  check("SIP write not denied off macOS",
+        !sb::should_deny_macos_sip_write(false, "/Library/Apple/System/Library/CoreServices/XProtect.bundle", true));
+}
+
+static void test_approval_policy_query() {
+  check("approval query 0x10000001 cap=128",
+        sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 128));
+  check("approval query 0x10000000 cap=1",
+        sb::is_approval_policy_query(0x10000000ull, 0x1000, 0x2000, 1));
+  check("approval query 0x10000000 cap=4096",
+        sb::is_approval_policy_query(0x10000000ull, 0x1000, 0x2000, 4096));
+  check("approval query missing flag 0",
+        !sb::is_approval_policy_query(0, 0x1000, 0x2000, 128));
+  check("approval query missing flag 1",
+        !sb::is_approval_policy_query(1, 0x1000, 0x2000, 128));
+  check("approval query null buf",
+        !sb::is_approval_policy_query(0x10000001ull, 0, 0x2000, 128));
+  check("approval query null len",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0, 128));
+  check("approval query cap=0",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 0));
+  check("approval query cap=4097",
+        !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 4097));
+}
+
 int main() {
+  auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
+  check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
+  check("thumbnail cache vault stays open", !cls("com.apple.QuickLook.thumbnailcache"));
+  check("WebKit sandbox vault stays open", !cls("WebKitWebContentSandbox"));
+  check("class merely containing the word stays open", !cls("sandbox_profile_backup"));
+  check("no class", !sb::sandbox_profile_class(nullptr, 0) && !cls(""));
   test_hmac_rfc4231();
+  test_profile_vault_xattr();
   test_tokens();
   test_paths_and_containers();
   test_extension_table_and_policy();
   test_container_manager_auth();
+  test_write_sandbox();
+  test_macos_sip_protected_paths();
+  test_approval_policy_query();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

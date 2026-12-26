@@ -20,6 +20,7 @@ import java.io.FilterInputStream;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SileoBootstrapTest {
@@ -116,7 +117,7 @@ public final class SileoBootstrapTest {
     private static void download(Path tmp) throws Exception {
         byte[] a = "bootstrap".getBytes(StandardCharsets.UTF_8), b = "package".getBytes(StandardCharsets.UTF_8);
         List<SileoDownload.Item> items = SileoDownload.parse(
-                "a.tar.zst\t" + a.length + "\t" + sha256(a) + "\thttps://one.invalid/a\n"
+                "a.tar.zst\t" + a.length + "\t" + sha256(a).toUpperCase(Locale.ROOT) + "\thttps://one.invalid/a\n"
                 + "b.deb\t" + b.length + "\t" + sha256(b) + "\thttps://two.invalid/b\n");
         check(items.size() == 2 && items.get(1).url.equals("https://two.invalid/b"), "listing parsed");
         String notHex = String.join("", java.util.Collections.nCopies(64, "z"));
@@ -205,6 +206,154 @@ public final class SileoBootstrapTest {
                         tmp.resolve("truncated-tar").toFile(), SileoBootstrap::setPosixMode);
                 throw new AssertionError("truncated tar header accepted");
             } catch (java.io.EOFException expected) { }
+            // An unresolved hard-link source doesn't prevent the next regular file from unpacking.
+            Path hardLinkRoot = Files.createDirectory(tmp.resolve("hard-link-root"));
+            Files.createSymbolicLink(hardLinkRoot.resolve("source"), hardLinkRoot.resolve("missing"));
+            Path existing = Files.write(hardLinkRoot.resolve("alias"), new byte[]{7});
+            ByteArrayOutputStream hardLinkTar = new ByteArrayOutputStream();
+            writeTarEntry(hardLinkTar, "alias", 0644, (byte) '1', "source", null);
+            writeTarEntry(hardLinkTar, "later", 0644, (byte) '0', null, new byte[]{9});
+            hardLinkTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(hardLinkTar.toByteArray()),
+                    hardLinkRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(Arrays.equals(Files.readAllBytes(existing), new byte[]{7}), "unresolved link preserves destination");
+            check(Arrays.equals(Files.readAllBytes(hardLinkRoot.resolve("later")), new byte[]{9}),
+                    "later regular file extracted");
+
+            // Symlink at .new temp path must not redirect writes outside destRoot.
+            Path outsideFile = Files.write(tmp.resolve("outside.txt"), "original".getBytes(StandardCharsets.UTF_8));
+            Path symTempRoot = Files.createDirectory(tmp.resolve("sym-temp-root"));
+            ByteArrayOutputStream symTempTar = new ByteArrayOutputStream();
+            writeTarEntry(symTempTar, "evil.new", 0777, (byte) '2', "../outside.txt", null);
+            writeTarEntry(symTempTar, "evil", 0644, (byte) '0', null, "safe".getBytes(StandardCharsets.UTF_8));
+            symTempTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(symTempTar.toByteArray()),
+                    symTempRoot.toFile(), SileoBootstrap::setPosixMode);
+            check("original".equals(new String(Files.readAllBytes(outsideFile), StandardCharsets.UTF_8)),
+                    "symlink .new temp file must not overwrite target");
+            check("safe".equals(new String(Files.readAllBytes(symTempRoot.resolve("evil")), StandardCharsets.UTF_8)),
+                    "regular file written cleanly inside root");
+
+            // Existing empty directory at .new temp path must fail instead of being silently deleted.
+            Path dirTempRoot = Files.createDirectory(tmp.resolve("dir-temp-root"));
+            ByteArrayOutputStream dirTempTar = new ByteArrayOutputStream();
+            writeTarEntry(dirTempTar, "keep.new/", 0755, (byte) '5', null, null);
+            writeTarEntry(dirTempTar, "keep", 0644, (byte) '0', null, "data".getBytes(StandardCharsets.UTF_8));
+            dirTempTar.write(new byte[1024]);
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(dirTempTar.toByteArray()),
+                        dirTempRoot.toFile(), SileoBootstrap::setPosixMode);
+                throw new AssertionError("existing directory at .new temp path was overwritten");
+            } catch (IOException expected) { }
+            check(Files.isDirectory(dirTempRoot.resolve("keep.new"), LinkOption.NOFOLLOW_LINKS),
+                    "existing directory at .new temp path survived");
+
+            // Negative GNU base-256 entry size must throw IOException.
+            byte[] negHdr = new byte[512];
+            System.arraycopy("neg".getBytes(StandardCharsets.UTF_8), 0, negHdr, 0, 3);
+            for (int i = 124; i < 136; i++) negHdr[i] = (byte) 0xff;
+            negHdr[156] = '0';
+            ByteArrayOutputStream negTar = new ByteArrayOutputStream();
+            negTar.write(negHdr);
+            negTar.write(new byte[1024]);
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(negTar.toByteArray()),
+                        Files.createDirectory(tmp.resolve("neg-tar-root")).toFile(),
+                        SileoBootstrap::setPosixMode);
+                throw new AssertionError("negative tar entry size accepted");
+            } catch (IOException expected) { }
+
+            // Entry with NUL byte in PAX path is skipped cleanly.
+            Path nulRoot = Files.createDirectory(tmp.resolve("nul-tar-root"));
+            ByteArrayOutputStream nulTar = new ByteArrayOutputStream();
+            writeTarEntry(nulTar, "Pax", 0644, (byte) 'x', null, pax("path=bad\0name"));
+            writeTarEntry(nulTar, "ignored", 0644, (byte) '0', null, new byte[]{1});
+            writeTarEntry(nulTar, "good", 0644, (byte) '0', null, new byte[]{5});
+            nulTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(nulTar.toByteArray()),
+                    nulRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(!Files.exists(nulRoot.resolve("ignored")), "NUL entry skipped");
+            check(Arrays.equals(Files.readAllBytes(nulRoot.resolve("good")), new byte[]{5}),
+                    "entry after NUL path extracted");
+
+            // Rejected hard links (traversal, symlink outside root, NUL linkpath) and NUL symlinks
+            // must preserve existing destinations, avoid creating parent dirs, and keep unpacking.
+            Path badLinkRoot = Files.createDirectory(tmp.resolve("bad-link-root"));
+            Path outsideTarget = Files.write(tmp.resolve("outside-hardlink.txt"),
+                    "secret".getBytes(StandardCharsets.UTF_8));
+            Files.createSymbolicLink(badLinkRoot.resolve("ext-sym"), outsideTarget);
+            Path keepTrav = Files.write(badLinkRoot.resolve("keep-trav"), new byte[]{11});
+            Path keepExt = Files.write(badLinkRoot.resolve("keep-ext"), new byte[]{12});
+            Path keepNulHard = Files.write(badLinkRoot.resolve("keep-nul-hard"), new byte[]{13});
+            Path keepNulSym = Files.write(badLinkRoot.resolve("keep-nul-sym"), new byte[]{14});
+            ByteArrayOutputStream badLinkTar = new ByteArrayOutputStream();
+            writeTarEntry(badLinkTar, "keep-trav", 0644, (byte) '1', "../outside-hardlink.txt", null);
+            writeTarEntry(badLinkTar, "keep-ext", 0644, (byte) '1', "ext-sym", null);
+            writeTarEntry(badLinkTar, "ghost-dir/nope", 0644, (byte) '1', "ext-sym", null);
+            writeTarEntry(badLinkTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=bad\0target"));
+            writeTarEntry(badLinkTar, "keep-nul-hard", 0644, (byte) '1', "x", null);
+            writeTarEntry(badLinkTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=bad\0sym"));
+            writeTarEntry(badLinkTar, "keep-nul-sym", 0777, (byte) '2', "x", null);
+            writeTarEntry(badLinkTar, "after-bad-links", 0644, (byte) '0', null, new byte[]{15});
+            badLinkTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(badLinkTar.toByteArray()),
+                    badLinkRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(Arrays.equals(Files.readAllBytes(keepTrav), new byte[]{11}),
+                    "traversal hard link preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(keepExt), new byte[]{12}),
+                    "outside-symlink hard link preserves existing destination");
+            check(!Files.exists(badLinkRoot.resolve("ghost-dir"), LinkOption.NOFOLLOW_LINKS),
+                    "rejected hard link does not create parent directory");
+            check(Arrays.equals(Files.readAllBytes(keepNulHard), new byte[]{13}),
+                    "NUL hard linkpath preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(keepNulSym), new byte[]{14}),
+                    "NUL symlink target preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(badLinkRoot.resolve("after-bad-links")), new byte[]{15}),
+                    "entry after rejected links extracted");
+
+            // GNU base-256 12-byte sizes: reject 64-bit overflow, high-bit negatives whose lower
+            // 8 bytes look positive, and sizes whose 512-byte padding overflows long; accept valid ones.
+            byte[][] badBase256 = {
+                // 2^64 (previously truncated to 0)
+                {(byte) 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+                // negative base-256 with positive low 8 bytes (previously truncated to 5)
+                {(byte) 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5},
+                // Long.MAX_VALUE (512-byte padding overflows long)
+                {(byte) 0x80, 0, 0, 0, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff,
+                 (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff},
+            };
+            for (int idx = 0; idx < badBase256.length; idx++) {
+                byte[] bHdr = new byte[512];
+                System.arraycopy("big".getBytes(StandardCharsets.UTF_8), 0, bHdr, 0, 3);
+                System.arraycopy(badBase256[idx], 0, bHdr, 124, 12);
+                bHdr[156] = '0';
+                ByteArrayOutputStream bTar = new ByteArrayOutputStream();
+                bTar.write(bHdr);
+                bTar.write(new byte[1024]);
+                try {
+                    SileoBootstrap.extractTar(new ByteArrayInputStream(bTar.toByteArray()),
+                            Files.createDirectory(tmp.resolve("b256-bad-" + idx)).toFile(),
+                            SileoBootstrap::setPosixMode);
+                    throw new AssertionError("invalid base-256 size accepted: case " + idx);
+                } catch (IOException expected) { }
+            }
+            Path validB256Root = Files.createDirectory(tmp.resolve("b256-ok"));
+            byte[] okHdr = new byte[512];
+            System.arraycopy("ok".getBytes(StandardCharsets.UTF_8), 0, okHdr, 0, 2);
+            okHdr[124] = (byte) 0x80;
+            okHdr[135] = 4;
+            okHdr[156] = '0';
+            ByteArrayOutputStream okB256Tar = new ByteArrayOutputStream();
+            okB256Tar.write(okHdr);
+            byte[] payloadBlock = new byte[512];
+            System.arraycopy("test".getBytes(StandardCharsets.UTF_8), 0, payloadBlock, 0, 4);
+            okB256Tar.write(payloadBlock);
+            okB256Tar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(okB256Tar.toByteArray()),
+                    validB256Root.toFile(), SileoBootstrap::setPosixMode);
+            check("test".equals(new String(Files.readAllBytes(validB256Root.resolve("ok")),
+                    StandardCharsets.UTF_8)), "valid GNU base-256 size extracted");
+
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));
@@ -450,6 +599,102 @@ public final class SileoBootstrapTest {
                     "directory entry replaces symlink rather than following it");
             check(new File(tarDest, "ok/good").isFile(),
                     "tar extraction still writes safe entries after blocked escape");
+
+            // 5. Self-hardlinks, hardlinks aliased through an in-root symlinked directory, and
+            //    hardlinks whose target symlink resolves to dst must not delete the existing file;
+            //    alternating /./ prefixes normalize the same as hardlink targets.
+            File linkDest = Files.createTempDirectory(tmp, "linkdest").toFile();
+            ByteArrayOutputStream linkTar = new ByteArrayOutputStream();
+            writeTarEntry(linkTar, "/./.", 0700, (byte) '5', null, null);
+            writeTarEntry(linkTar, "/./self.txt", 0644, (byte) '0', null,
+                    "keep-self".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(linkTar, "self.txt", 0644, (byte) '1', "self.txt", null);
+            writeTarEntry(linkTar, "realdir/item.txt", 0644, (byte) '0', null,
+                    "keep-item".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(linkTar, "aliasdir", 0777, (byte) '2', "realdir", null);
+            writeTarEntry(linkTar, "aliasdir/item.txt", 0644, (byte) '1', "realdir/item.txt", null);
+            writeTarEntry(linkTar, "realdir/sym-to-item", 0777, (byte) '2', "item.txt", null);
+            writeTarEntry(linkTar, "realdir/item.txt", 0644, (byte) '1', "realdir/sym-to-item", null);
+            writeTarEntry(linkTar, "realdir/sym-replace", 0777, (byte) '2', "item.txt", null);
+            writeTarEntry(linkTar, "realdir/sym-replace", 0644, (byte) '1', "realdir/item.txt", null);
+            linkTar.write(new byte[1024]);
+            java.util.List<String> modePaths = new java.util.ArrayList<>();
+            boolean[] sawDir0700 = {false};
+            SileoBootstrap.extractTar(new ByteArrayInputStream(linkTar.toByteArray()), linkDest,
+                    (file, mode, dir) -> {
+                        modePaths.add(file.getPath());
+                        if (dir && mode == 0700) sawDir0700[0] = true;
+                        SileoBootstrap.setPosixMode(file, mode, dir);
+                    });
+            String expectedSelf = new File(linkDest, "self.txt.new").getPath();
+            check(!sawDir0700[0]
+                    && modePaths.contains(expectedSelf)
+                    && !modePaths.contains(new File(linkDest, "./self.txt.new").getPath()),
+                    "alternating /./ prefixes are normalized before resolving dst: " + modePaths);
+            check("keep-self".equals(new String(
+                    SileoBootstrap.readAll(new File(linkDest, "self.txt")), StandardCharsets.UTF_8)),
+                    "self-hardlink preserves existing file and normalizes /./ prefix");
+            check("keep-item".equals(new String(
+                    SileoBootstrap.readAll(new File(linkDest, "realdir/item.txt")), StandardCharsets.UTF_8)),
+                    "aliased and symlink-target hardlinks preserve existing file");
+            Path replaced = new File(linkDest, "realdir/sym-replace").toPath();
+            check(Files.exists(replaced, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isSymbolicLink(replaced)
+                    && Files.isSameFile(replaced, new File(linkDest, "realdir/item.txt").toPath()),
+                    "hardlink replaces a symlink leaf pointing to target without deleting target");
+
+            // 6. Procursus launchctl stanzas place Status: well below Package: and before other
+            //    packages; ensureVirtualPackages must hold Status and pin Version strictly inside
+            //    the launchctl stanza without altering neighboring packages or launchctl-* names.
+            File statusFile = tmp.resolve("procursus-status").toFile();
+            String procursusStatus =
+                    "Package: launchctl-extra\n"
+                    + "Version: 1.0\n"
+                    + "Status: install ok installed\n\n"
+                    + "Package: launchctl\n"
+                    + "Essential: yes\n"
+                    + "Priority: required\n"
+                    + "Section: System\n"
+                    + "Architecture: iphoneos-arm64\n"
+                    + "Version: 1.2.0\n"
+                    + "Depends: libiosexec1 (>= 1.3.1)\n"
+                    + "Status: install ok installed\n\n"
+                    + "Package: dpkg\n"
+                    + "Version: 1.22.0\n"
+                    + "Status: install ok installed\n";
+            Files.write(statusFile.toPath(), procursusStatus.getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.ensureVirtualPackages(statusFile);
+            String heldStatus = new String(SileoBootstrap.readAll(statusFile), StandardCharsets.UTF_8);
+            check(heldStatus.contains("Package: launchctl-extra\nVersion: 1.0\nStatus: install ok installed\n"),
+                    "launchctl-extra stanza stays untouched");
+            check(heldStatus.contains("Package: launchctl\nEssential: yes\nPriority: required\nSection: System\n"
+                    + "Architecture: iphoneos-arm64\nVersion: 99:1.2.0-idroid\nDepends: libiosexec1 (>= 1.3.1)\n"
+                    + "Status: hold ok installed\n"),
+                    "launchctl stanza with separated Status is held and pinned: " + heldStatus);
+            check(heldStatus.contains("Package: dpkg\nVersion: 1.22.0\nStatus: install ok installed\n"),
+                    "neighboring dpkg stanza stays untouched");
+            // Idempotency: re-running must not rewrite an already-held status file.
+            check(statusFile.setLastModified(1_000_000_000_000L), "set stable mtime");
+            long heldMtime = statusFile.lastModified();
+            SileoBootstrap.ensureVirtualPackages(statusFile);
+            check(statusFile.lastModified() == heldMtime
+                    && heldStatus.equals(new String(SileoBootstrap.readAll(statusFile), StandardCharsets.UTF_8)),
+                    "ensureVirtualPackages is idempotent for already-held launchctl");
+
+            // 7. Non-installed Status values (e.g. deinstall ok config-files) are not rewritten to hold,
+            //    and a blank line terminates the launchctl stanza so a following field cannot match.
+            File deinstStatus = tmp.resolve("deinst-status").toFile();
+            String deinstInput =
+                    "Package: launchctl\n"
+                    + "Version: 1.2.0\n"
+                    + "Status: deinstall ok config-files\n\n"
+                    + "Status: install ok installed\n";
+            Files.write(deinstStatus.toPath(), deinstInput.getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.ensureVirtualPackages(deinstStatus);
+            String deinstOut = new String(SileoBootstrap.readAll(deinstStatus), StandardCharsets.UTF_8);
+            check(deinstOut.contains("Package: launchctl\nVersion: 99:1.2.0-idroid\nStatus: deinstall ok config-files\n\n"
+                    + "Status: install ok installed\n"),
+                    "non-installed Status preserved and stanza ends at blank line: " + deinstOut);
 
         } finally {
             deleteTree(tmp);

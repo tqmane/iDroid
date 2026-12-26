@@ -7,8 +7,9 @@ Checks:
   1. DCO sign-off (`Signed-off-by: Name <email>`) on every commit in BASE..HEAD,
      including merge commits.
   2. SPDX-License-Identifier header (and license zone) on newly added source,
-     script, and app/res XML files in BASE...HEAD, plus newly added source files
-     inside added or modified gpu/patches/**/*.patch files.
+     script, and app/res XML files in BASE...HEAD, on a modified or renamed file
+     that no longer carries the header it had at the merge base, plus newly added
+     source files inside added or modified gpu/patches/**/*.patch files.
   3. gpu/patches/<series>/ series manifest integrity, unnumbered <slug>.patch
      filenames, and Upstream-Status: trailers across the tree.
 """
@@ -123,6 +124,8 @@ def expected_licenses(rel_path: str) -> tuple[str, ...]:
         return ("GPL-2.0-or-later OR LGPL-3.0-or-later",)
     if rel_path.startswith("tools/fwprep/aea/"):
         return ("MIT",)
+    if rel_path.startswith("tools/fwprep/lzraven/"):
+        return ("GPL-2.0-or-later",)
     return ("GPL-3.0-or-later",)
 
 
@@ -481,6 +484,33 @@ def check_diff_spdx(
             err = check_spdx_lines(entry.path, entry.path, lines, is_xml=is_xml)
             if err:
                 errors.append(err)
+
+        if code in ("M", "R") and requires_spdx(entry.path):
+            # A modified file that had a header and no longer has one lost it here.
+            # Files that never had one are left alone: most of the tree predates the rule.
+            blob = run_git(repo, ["show", f"{head}:{entry.path}"], binary=True)
+            if b"\x00" in blob[:8192]:
+                continue
+            if merge_base is None:
+                merge_base = run_git(repo, ["merge-base", base, head]).strip()
+            base_blob = run_git(repo, ["show", f"{merge_base}:{entry.old_path or entry.path}"],
+                                binary=True)
+            is_xml = PurePosixPath(entry.path).suffix.lower() == ".xml"
+            before = base_blob.decode("utf-8", errors="replace").splitlines()
+            after = blob.decode("utf-8", errors="replace").splitlines()
+            before_err = check_spdx_lines(entry.path, entry.path, before, is_xml=is_xml)
+            after_err = check_spdx_lines(entry.path, entry.path, after, is_xml=is_xml)
+            if before_err is None and after_err is not None:
+                identifier, misplaced = extract_spdx(after, is_xml=is_xml)
+                # A header that is still there but names another license, or sits outside its
+                # zone, says what is wrong with it; only a file carrying none at all lost it.
+                if identifier is not None or misplaced:
+                    errors.append(after_err)
+                else:
+                    checked_added += 1
+                    errors.append(
+                        f"{entry.path}: the SPDX-License-Identifier header was removed"
+                    )
 
         if (
             code in ("A", "M", "R", "C")

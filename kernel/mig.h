@@ -29,6 +29,7 @@ struct Request {
   uint32_t data_size = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
+  uint8_t port_disps[8] = {};
 };
 
 // Locates the inline data and the port descriptors of a request.
@@ -77,5 +78,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
 // Remaining per-process Jetsam budget in bytes (shared by TASK_VM_INFO.limit_bytes_remaining
 // and BSD syscall 534 memorystatus_available_memory / os_proc_available_memory).
 uint64_t self_limit_bytes_remaining();
+
+void before_fork();
+void after_fork(bool child);
 
 }  // namespace idroid::mig

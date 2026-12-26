@@ -17,18 +17,19 @@ Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  .../src/core/platform/resource.rs             |   6 +
- .../src/rt_platform/buffer.rs                 | 194 ++++++++++++++++--
+ .../src/rt_platform/buffer.rs                 | 180 ++++++++++++++++--
  .../src/rt_platform/command.rs                |   2 +-
- .../src/rt_platform/copied.rs                 | 124 +++++++++--
+ .../src/rt_platform/copied.rs                 | 124 ++++++++++--
  .../reims-vgpu-vulkan/src/rt_platform/heap.rs |  25 ++-
+ .../src/rt_platform/render.rs                 |   4 +-
  crates/reims-vgpu/src/graphics/decode/mod.rs  |  12 +-
- 6 files changed, 325 insertions(+), 38 deletions(-)
+ 7 files changed, 315 insertions(+), 38 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-index 4837333879136cd7e925a38effafc09cd561a685..fa913d9e3d02077443255cdbebb01f17046e7b86 100644
+index fb54ab83109b97b64ebf8233f4662d5afd59f2d8..b683b66741a85a24883b0df9c7d317ebd3054dbd 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-@@ -485,6 +485,12 @@ pub trait Heap<P: Platform>: Handle {
+@@ -538,6 +538,12 @@ pub trait Heap<P: Platform>: Handle {
      fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
          None
      }
@@ -42,10 +43,10 @@ index 4837333879136cd7e925a38effafc09cd561a685..fa913d9e3d02077443255cdbebb01f17
  
  /// `MTLSamplerState` (with `MTLSamplerStateSPI`).
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a6f9d0270 100644
+index a1b40884f791e364806ada57ad620a06d51f0816..408471d14e8efcb58da121f571487acea68f6c67 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -560,6 +560,9 @@ pub struct RtBuffer {
+@@ -626,6 +626,9 @@ pub struct RtBuffer {
      /// `didModifyRange:` named and no commit that uses it took yet, its own, which go with it
      /// (`super::copied`'s docs, "Named to a device copy"); `None` for any other.
      pending: Option<Arc<super::copied::Pending>>,
@@ -55,7 +56,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      /// The guest's object id for it, which its release's entry in the device's history names
      /// (`super::fault`).
      named: super::fault::Named,
-@@ -859,6 +862,8 @@ pub struct KnownBlocks {
+@@ -925,6 +928,8 @@ pub struct KnownBlocks {
      known: Arc<Mutex<BTreeMap<u64, rt::Block>>>,
      /// The copy each known block that is one holds, by its block.
      copies: Arc<Mutex<BTreeMap<rt::BlockId, Arc<super::copied::Copied>>>>,
@@ -64,7 +65,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      /// The host's mapping of each live dma-buf import.
      mapped: HostMappings,
      /// The pages each live copy's import holds a copy of (the module's docs, "A copy at the
-@@ -890,13 +895,19 @@ impl KnownBlocks {
+@@ -971,13 +976,19 @@ impl KnownBlocks {
      pub fn know(&self, block: rt::Block) -> Option<u64> {
          let at = block.gpu_address?;
          let copy = super::copied::of(block.id);
@@ -86,7 +87,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
          Some(at)
      }
  
-@@ -911,7 +922,8 @@ impl KnownBlocks {
+@@ -992,7 +1003,8 @@ impl KnownBlocks {
          let block = known.remove(&at);
          drop(known);
          let copy = self.copies.lock().remove(&id);
@@ -96,7 +97,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
          block
      }
  
-@@ -1256,6 +1268,7 @@ fn deferred_as(
+@@ -1354,6 +1366,7 @@ fn deferred_as(
          exported: OnceLock::new(),
          copied: None,
          pending: None,
@@ -104,7 +105,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      }))
  }
  
-@@ -1406,17 +1419,22 @@ fn made(
+@@ -1460,17 +1473,22 @@ fn made(
  
  /// The buffer's handle, of rt's buffer `rt` answering `options`.
  fn buffer(device: &RtObj<RtDevice>, rt: rt::Buffer, options: u64) -> RtObj<RtBuffer> {
@@ -130,7 +131,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      deallocator: Option<Slot>,
  ) -> RtObj<RtBuffer> {
      let pending = (copied.as_ref())
-@@ -1440,6 +1458,7 @@ pub(super) fn buffer_of(
+@@ -1494,6 +1512,7 @@ pub(super) fn buffer_of(
          exported: OnceLock::new(),
          copied,
          pending,
@@ -138,7 +139,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      })
  }
  
-@@ -1470,6 +1489,7 @@ pub(super) fn with_export(
+@@ -1524,6 +1543,7 @@ pub(super) fn with_export(
          exported: OnceLock::from(exported),
          copied: None,
          pending: None,
@@ -146,7 +147,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      })
  }
  
-@@ -1546,7 +1566,11 @@ fn in_known(
+@@ -1600,7 +1620,11 @@ fn in_known(
          // In a copy's block, the buffer holds the copy and syncs it, as the copy's own buffer
          // does (the module's docs, "A copy at the refusal point").
          Ok(made) => {
@@ -159,7 +160,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
              Some(Ok(buffer_of(device, made, o.answered, placed, None)))
          }
          Err(error) => Some(Err(rt_refused_nil(sel, &error))),
-@@ -1788,7 +1812,11 @@ fn no_copy(
+@@ -1842,7 +1866,11 @@ fn no_copy(
      if in_place {
          read_only(sel);
      }
@@ -172,7 +173,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      Ok(buffer_of(device, made, o.answered, placed, deallocator))
  }
  
-@@ -1972,6 +2000,9 @@ fn by_pointer(
+@@ -2129,6 +2157,9 @@ fn by_pointer(
      };
      match imported {
          Ok((block, _)) => {
@@ -182,7 +183,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
              crate::answer::count_kind(IMPORTS_POINTER);
              super::diag::import_path(codes.made, ImportPath::Pointer, len);
              Some((block, 0))
-@@ -2029,6 +2060,9 @@ fn unpinnable(
+@@ -2186,6 +2217,9 @@ fn unpinnable(
      };
      match imported {
          Ok((block, _)) => {
@@ -192,8 +193,8 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
              crate::answer::count_kind(IMPORTS_POINTER);
              crate::answer::count_kind(IMPORTS_FROM_FILES);
              let (path, code, said) = match &no {
-@@ -3180,10 +3214,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
-         self.rt.get().map_or(0, rt::Buffer::gpu_address)
+@@ -3584,10 +3618,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+         (self.device.known_blocks()).import_again(self.rt.get()?.block())
      }
  
 -    /// The copy of host pages it lies over (`super::copied`), where it lies over one.
@@ -211,35 +212,7 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
      }
  
      /// rt's; a deferred buffer's own, whose memory is not made.
-@@ -5219,7 +5258,13 @@ mod tests {
-         let before = counted(unbuilt);
-         let odd = [(b"420f", None), (b"444f", Some(SurfaceMatrix::P3D65))];
-         assert!(over(500, &surface(b"444f", None, 8, (2, 1))).is_none());
--        assert!(over(500, &surface(b"420f", Some(SurfaceMatrix::P3D65), 8, (2, 1))).is_none());
-+        assert!(
-+            over(
-+                500,
-+                &surface(b"420f", Some(SurfaceMatrix::P3D65), 8, (2, 1))
-+            )
-+            .is_none()
-+        );
-         for (os_type, matrix) in odd {
-             assert!(over(503, &surface(os_type, matrix, 8, (4, 2))).is_none());
-             let made = over(542, &surface(os_type, matrix, 8, (4, 2)));
-@@ -5236,7 +5281,11 @@ mod tests {
-                 );
-             }
-         }
--        assert_eq!(counted(unbuilt), before + 4, "500 twice, 503 twice, 542 never");
-+        assert_eq!(
-+            counted(unbuilt),
-+            before + 4,
-+            "500 twice, 503 twice, 542 never"
-+        );
-     }
- 
-     /// On Linux, on the GPU the test holds, where the GPU takes no pointer to a no-copy buffer's
-@@ -8674,4 +8723,123 @@ mod tests {
+@@ -9710,4 +9749,123 @@ mod tests {
              );
          }
      }
@@ -364,10 +337,10 @@ index 4c1e81a8a81b33f99f8938c3bb932666088a4e29..122b16ba37868b7a0d4ffa95adadd05a
 +    }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-index 70fcd7734d9d371934623292e4516abecef405f0..3fce7d09528c36702bc351a0974b79e89824d0d6 100644
+index c3437a0988588f0e927fc09aec1b46de4e5749e1..cc340e3987b437f0f1806ab17c457cc6404ab7de 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-@@ -1449,7 +1449,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+@@ -1548,7 +1548,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                  Some(escapes) if reads_unbound || writes_unbound => {
                      self.kept.copies().escaped(escapes, writes_unbound)
                  }
@@ -377,10 +350,10 @@ index 70fcd7734d9d371934623292e4516abecef405f0..3fce7d09528c36702bc351a0974b79e8
              let mut copies = self.kept.copies().take();
              // The ranges named to the device copies of the Managed buffers its uses name, which
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc4398babd5dd 100644
+index 0a4d0642e8dfe21e1f1e373f0a5478e4ca84a32b..5cd931cde4b5eb519abbf992133a0fd124d1de57 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -469,6 +469,72 @@ struct Entry {
+@@ -478,6 +478,72 @@ struct Entry {
      fresh: Option<Arc<Copied>>,
  }
  
@@ -453,7 +426,7 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
  /// What a copy does with the GPU's writes to it and with the CPU's to its pages (the module's
  /// docs).
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -681,11 +747,14 @@ pub(super) struct Fresh(pub(super) rt::BlockId);
+@@ -697,11 +763,14 @@ pub(super) struct Fresh(pub(super) rt::BlockId);
  
  impl Drop for Fresh {
      fn drop(&mut self) {
@@ -472,7 +445,7 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
      }
  }
  
-@@ -1012,22 +1081,29 @@ impl Used {
+@@ -1030,22 +1099,29 @@ impl Used {
          }
      }
  
@@ -512,7 +485,7 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
      }
  
      /// The copies used, taken: none is used since.
-@@ -1061,7 +1137,16 @@ fn refine_writes_with(
+@@ -1079,7 +1155,16 @@ fn refine_writes_with(
      }
  }
  
@@ -530,7 +503,7 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
  /// module's docs, "Declared to rt"): when `writes` is true, rt's `use_heap` of each one's block in
  /// a serial compute encoder with no dispatch; when false, rt's `declare_read_block` directly on
  /// `commands` (flushed before submission, no completion invalidate). Then counted
-@@ -1070,12 +1155,15 @@ fn refine_writes_with(
+@@ -1088,12 +1173,15 @@ fn refine_writes_with(
  /// open), which refuses the commit as well.
  pub(super) fn declare(
      commands: &rt::CommandBuffer,
@@ -548,7 +521,7 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
      if blocks.is_empty() {
          return Ok(());
      }
-@@ -3065,7 +3153,7 @@ mod tests {
+@@ -3286,7 +3374,7 @@ mod tests {
          escapes.add(&c2_any);
          let used = Used::default();
          used.add_ranges(&c1, true, 0, std::iter::once(0..64));
@@ -558,10 +531,10 @@ index a655f919d998e0545f6b845b09509b9909b057d5..384b3ed11d7ed3a141a0ee61465dc439
          let u1 = uses
              .iter()
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
-index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a9771d1cf0df 100644
+index a5683c78672f8a38d5f86ebb74b5e86a632d445d..36d1b56515185c21a7692b325bc2dfa3e8d2a23c 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
-@@ -147,6 +147,9 @@ pub struct RtHeap {
+@@ -148,6 +148,9 @@ pub struct RtHeap {
      /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it,
      /// or a resource of it, syncs; `None` for any other.
      copied: Option<Arc<super::copied::Copied>>,
@@ -571,7 +544,7 @@ index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a977
      /// The deallocator of a heap over the host's memory that lies in a known block, which runs
      /// as the heap goes; `None` for any other (one over rt's import of the pages runs it from the
      /// import's release: the module's docs, "Its deallocator"). Behind a lock, as the heap is
-@@ -411,6 +414,7 @@ fn heap(
+@@ -412,6 +415,7 @@ fn heap(
          device: device.clone_ref(),
          purgeable: texture::purgeable_state(),
          copied: super::copied::of(block.id),
@@ -579,7 +552,7 @@ index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a977
          block,
          deallocator: Mutex::new(deallocator),
      })
-@@ -468,7 +472,7 @@ impl RtObj<RtHeap> {
+@@ -469,7 +473,7 @@ impl RtObj<RtHeap> {
              }
              match (self.device.rt()).new_heap_buffer(self.range(), offset, length) {
                  Ok(made) => {
@@ -588,7 +561,7 @@ index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a977
                      Some(buffer::buffer_of(
                          &self.device,
                          made,
-@@ -539,7 +543,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+@@ -549,7 +553,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
                      return Ok(None);
                  }
              };
@@ -597,7 +570,7 @@ index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a977
              let buffer = buffer::buffer_of(&self.device, made, self.options, placed, None);
              Ok(Some(buffer))
          });
-@@ -619,10 +623,21 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+@@ -629,10 +633,21 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
          (self.options >> 4) & 0xf
      }
  
@@ -622,11 +595,33 @@ index ba31715a8567f5c161002335b739fbd03f01b875..8f41cc42e2b02e9d0c0b5749ebb0a977
      }
  }
  
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index c11f29f0d9f8524999fa01dd6cdff9baed5a831a..220d773f638363e0cbba1a6990cb6374db30fe05 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -2997,7 +2997,7 @@ mod tests {
+                 .new_buffer(block.id, offset.to_u64(), length.to_u64(), None)
+                 .expect("buffer in the copy");
+             let copy = copied::of(block.id).expect("a copy");
+-            super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy)), None)
++            super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy), None), None)
+         };
+         let vertex = make(0, 2 * CHUNK);
+         let result = make(RESULT, CHUNK);
+@@ -6784,7 +6784,7 @@ mod tests {
+         let _fresh = copied::Fresh(block.id);
+         let rt = (device.rt().new_buffer(block.id, 0, len, None)).expect("a buffer in the copy");
+         let copy = copied::of(block.id).expect("a copy");
+-        let out = super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy)), None);
++        let out = super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy), None), None);
+         let target = device.new_texture(
+             on,
+             &platform.texture_descriptor(&TextureDesc {
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 2828f8b40c0ffdace38a53b1a86c75b125ae2473..666977b6c7ab964042011fdad981e1a93255c218 100644
+index 44531fc5695b5c0e863c6c432addda08e40b2930..8362db63bb57d014cad1df3fdd884f15351401a1 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -5700,9 +5700,14 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -5998,9 +5998,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                  match made.heap {
                      Some(heap) => {
                          let live = self.made_as(unkept::Kind::Region, pin, heap.gpu_address());
@@ -642,7 +637,7 @@ index 2828f8b40c0ffdace38a53b1a86c75b125ae2473..666977b6c7ab964042011fdad981e1a9
                          self.store(m.obj_id, entry);
                          Ok(Ok(()))
                      }
-@@ -5768,11 +5773,16 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -6066,11 +6071,16 @@ impl<P: Platform> GraphicsDecoder<P> {
                          .map(|heap| {
                              let pin = desc.pinned_gpu_address;
                              let live = self.made_as(unkept::Kind::Pool, pin, heap.gpu_address());

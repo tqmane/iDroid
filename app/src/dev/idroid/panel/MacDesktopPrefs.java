@@ -135,14 +135,40 @@ final class MacDesktopPrefs {
         ed.apply();
     }
 
+    static int cmdKeyMap(Context c) {
+        SharedPreferences p = c.getSharedPreferences(MacControls.PREFS, Context.MODE_PRIVATE);
+        if (p.contains(MacControls.PREF_CMD_KEY_MAP)) {
+            return MacKeyMap.parseCmdKeyMap(p.getString(MacControls.PREF_CMD_KEY_MAP, null));
+        }
+        if (p.contains(MacControls.PREF_SWAP_ALT_CMD)) {
+            return p.getBoolean(MacControls.PREF_SWAP_ALT_CMD, false)
+                    ? MacKeyMap.CMD_MAP_SWAP_ALT_CMD : MacKeyMap.CMD_MAP_STANDARD;
+        }
+        return MacKeyMap.CMD_MAP_LEFT_ALT;
+    }
+
+    static void setCmdKeyMap(Context c, int mode) {
+        SharedPreferences.Editor ed = c.getSharedPreferences(MacControls.PREFS, Context.MODE_PRIVATE).edit()
+                .putString(MacControls.PREF_CMD_KEY_MAP, MacKeyMap.cmdKeyMapKey(mode))
+                .putBoolean(MacControls.PREF_SWAP_ALT_CMD, mode == MacKeyMap.CMD_MAP_SWAP_ALT_CMD);
+        if (mode != MacKeyMap.CMD_MAP_STANDARD) {
+            ed.putString(MacControls.PREF_LAST_CMD_KEY_MAP, MacKeyMap.cmdKeyMapKey(mode));
+        }
+        ed.apply();
+    }
+
+    static int lastNonStandardCmdKeyMap(Context c) {
+        SharedPreferences p = c.getSharedPreferences(MacControls.PREFS, Context.MODE_PRIVATE);
+        int mode = MacKeyMap.parseCmdKeyMap(p.getString(MacControls.PREF_LAST_CMD_KEY_MAP, null));
+        return mode == MacKeyMap.CMD_MAP_STANDARD ? MacKeyMap.CMD_MAP_LEFT_ALT : mode;
+    }
+
     static boolean swapAltCmd(Context c) {
-        return c.getSharedPreferences(MacControls.PREFS, Context.MODE_PRIVATE)
-                .getBoolean(MacControls.PREF_SWAP_ALT_CMD, false);
+        return cmdKeyMap(c) == MacKeyMap.CMD_MAP_SWAP_ALT_CMD;
     }
 
     static void setSwapAltCmd(Context c, boolean swap) {
-        c.getSharedPreferences(MacControls.PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(MacControls.PREF_SWAP_ALT_CMD, swap).apply();
+        setCmdKeyMap(c, swap ? MacKeyMap.CMD_MAP_SWAP_ALT_CMD : MacKeyMap.CMD_MAP_STANDARD);
     }
 
     static boolean isUsbDebuggingEnabled(Context c) {

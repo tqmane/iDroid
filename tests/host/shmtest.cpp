@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of shm::alloc, shm::alloc_raw, and punched-hole large-block reuse.
+// Host test of shm::alloc, shm::alloc_raw, and punched-hole large-block reuse, and of a fork while
+// another thread waits for an shm::Lock.
 //   scripts/test-host.sh
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -86,8 +91,50 @@ static void check_tail_non_resident(const void* p, size_t n, const char* what) {
   check(count_resident_pages(reinterpret_cast<void*>(page1), tail_len, page) == 0, what);
 }
 
+// The first thread of a process that waits for a lock must not leave the lock unusable in a child
+// forked meanwhile: it once measured the counter's rate there, for 20 ms, under the guard of a
+// function-local static, and the child's own first wait never ended. Runs before any other lock use.
+struct ForkWait {
+  shm::Lock lock;
+  std::atomic<int> child_runs{0};
+};
+
+static void* wait_for_lock(void* arg) {
+  shm::Hold hold(static_cast<ForkWait*>(arg)->lock);
+  return nullptr;
+}
+
+static void test_fork_beside_waiter() {
+  auto* s = shm::make<ForkWait>();
+  s->lock.lock();
+  pthread_t waiter;
+  check(pthread_create(&waiter, nullptr, wait_for_lock, s) == 0, "start a thread that waits");
+  usleep(5000);  // into its first wait, and into the 20 ms a measurement would take
+  const pid_t child = fork();
+  if (child == 0) {
+    shm::reset_after_fork();
+    s->child_runs.store(1);
+    shm::Hold hold(s->lock);  // the parent still has it: this waits too
+    _exit(0);
+  }
+  while (!s->child_runs.load()) usleep(1000);
+  usleep(50000);
+  s->lock.unlock();
+  pthread_join(waiter, nullptr);
+  int st = 0;
+  pid_t done = 0;
+  for (int i = 0; i < 300 && (done = waitpid(child, &st, WNOHANG)) == 0; ++i) usleep(10000);
+  if (done == 0) {
+    kill(child, SIGKILL);
+    waitpid(child, &st, 0);
+  }
+  check(done == child && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+        "a child forked beside a waiting thread gets the lock");
+}
+
 int main() {
   shm::init();
+  test_fork_beside_waiter();
 
   // 1. Small/medium reused blocks zero all requested bytes after dirty free (via alloc & alloc_raw).
   for (size_t n : {size_t{1}, size_t{17}, size_t{4096}, size_t{65536}, size_t{524288}}) {
@@ -110,9 +157,28 @@ int main() {
     shm::free(p4);
   }
 
+  // 1b. >=64 KiB size-class blocks punch tail pages on free and keep them non-resident on reuse.
+  constexpr size_t kMed = 200 * 1024;  // fits in the 256 KiB size class
+  const size_t page = sysconf(_SC_PAGESIZE);
+  uint8_t* m1 = static_cast<uint8_t*>(shm::alloc(kMed));
+  check(m1 != nullptr, "medium size-class fresh alloc succeeds");
+  exclude_collapse(m1, kMed);
+  memset(m1, 0xA5, kMed);
+  shm::free(m1);
+
+  uint8_t* m2 = static_cast<uint8_t*>(shm::alloc(kMed));
+  check(m2 == m1, "medium size-class reused alloc pops same block");
+  const uintptr_t med_tail_lo = (reinterpret_cast<uintptr_t>(m2) + page - 1) & ~(page - 1);
+  const uintptr_t med_tail_hi = (reinterpret_cast<uintptr_t>(m2) + kMed) & ~(page - 1);
+  check(med_tail_hi > med_tail_lo &&
+            count_resident_pages(reinterpret_cast<void*>(med_tail_lo),
+                                 static_cast<size_t>(med_tail_hi - med_tail_lo), page) == 0,
+        "medium size-class reused alloc leaves punched tail pages non-resident");
+  check(all_zero(m2, kMed), "medium size-class reused alloc reads zero across head and tail");
+  shm::free(m2);
+
   // 2. Large (>1 MiB) reused block keeps punched zero holes instead of re-faulting every page.
   constexpr size_t kBig = 2 * 1024 * 1024;
-  const size_t page = sysconf(_SC_PAGESIZE);
   uint8_t* b1 = static_cast<uint8_t*>(shm::alloc(kBig));
   check(b1 != nullptr, "large fresh alloc succeeds");
   exclude_collapse(b1, kBig);

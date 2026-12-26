@@ -41,7 +41,28 @@ public final class MacKeyMapCharTest {
         }
     }
 
+    private static void expectKeys(CharSequence text, int... expected) {
+        int next = 0;
+        for (int i = 0; i < text.length(); i++) {
+            int key = MacKeyMap.charKey(text, i);
+            if (key == 0) continue;
+            check(next < expected.length && key == expected[next], "unexpected key at index " + i);
+            next++;
+        }
+        check(next == expected.length, "missing key at position " + next);
+    }
+
     public static void main(String[] args) {
+        // A CRLF within one IME commit is one Return. Preserve blank lines and separate commits.
+        int enter = MacKeyMap.HID_RETURN;
+        expectKeys(new StringBuilder("a\r\nb"), 0x04, enter, 0x05);
+        expectKeys("\r\n\r\n", enter, enter);
+        expectKeys("\r\r\n\n", enter, enter, enter);
+        expectKeys("\r\r\n", enter, enter);
+        expectKeys("\n\r", enter, enter);
+        expectKeys("\r", enter);
+        expectKeys("\n", enter);
+
         check(CYRILLIC.length() == USAGE.length, "the two tables must be the same length");
 
         // Every letter of the Russian layout, lower and upper case.
@@ -126,6 +147,86 @@ public final class MacKeyMapCharTest {
         }
         check(MacKeyMap.textKeys(0x1b) == null && MacKeyMap.textKeys(0x7f) == null,
                 "an IME commit cannot inject Escape or Delete");
+
+        // Physical scan-code priority and packed (page << 16) | usage mapping.
+        check(MacKeyMap.hidUsage(29, 16) == ((MacKeyMap.PAGE_KEYBOARD << 16) | 0x14),
+                "scan code 16 (Q position) takes priority over Android keyCode A");
+        check(MacKeyMap.hidUsage(29, 0) == ((MacKeyMap.PAGE_KEYBOARD << 16) | 0x04),
+                "falls back to Android keyCode A when scan code is 0");
+        check(MacKeyMap.hidUsage(0, 86) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_NON_US_BACKSLASH),
+                "ISO 102nd scan code");
+        check(MacKeyMap.hidUsage(4, 1) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_ESCAPE),
+                "physical Escape scan code maps even when Android sends KEYCODE_BACK");
+        check(MacKeyMap.hidUsage(4, 158) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_ESCAPE),
+                "tablet keyboard KEY_BACK scan code 158 maps to macOS Escape");
+        check(MacKeyMap.isMacBackEscapeScanCode(1) && MacKeyMap.isMacBackEscapeScanCode(158)
+                && !MacKeyMap.isMacBackEscapeScanCode(0) && !MacKeyMap.isMacBackEscapeScanCode(0x116),
+                "isMacBackEscapeScanCode accepts only physical KEY_ESC (1) and KEY_BACK (158)");
+        check(MacKeyMap.hidUsage(204, 368) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
+                "Globe / language switch maps to consumer 0x29D");
+        check(MacKeyMap.hidUsage(0, 584) == MacKeyMap.HID_CONSUMER_NEXT_LAYOUT,
+                "KEY_KBD_LAYOUT_NEXT maps to consumer 0x29D");
+        check(MacKeyMap.hidUsage(119, 464) == MacKeyMap.HID_APPLE_FN,
+                "Apple Fn maps to vendor page 0xFF usage 0x0003");
+        check(MacKeyMap.hidUsage(84, 217) == MacKeyMap.HID_CONSUMER_SEARCH,
+                "Search maps to consumer 0x221");
+        check(MacKeyMap.hidUsage(219, 583) == MacKeyMap.HID_CONSUMER_VOICE,
+                "Assist maps to consumer 0x1CB");
+        check(MacKeyMap.hidUsage(217, 89) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_JIS_RO),
+                "JIS RO maps by scan code");
+        check(MacKeyMap.hidUsage(326, 183) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_F13),
+                "F13 maps by scan code");
+        check(MacKeyMap.hidUsage(337, 194) == ((MacKeyMap.PAGE_KEYBOARD << 16) | (MacKeyMap.HID_F13 + 11)),
+                "F24 maps by scan code");
+        check(MacKeyMap.hidUsage(144, 82) == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_KP_0),
+                "numpad 0 maps by scan code");
+        check(MacKeyMap.swapAltCmdFullUsage((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_LALT)
+                == ((MacKeyMap.PAGE_KEYBOARD << 16) | MacKeyMap.HID_LGUI),
+                "swapAltCmdFullUsage swaps keyboard Alt/GUI");
+        check(MacKeyMap.swapAltCmdFullUsage(MacKeyMap.HID_APPLE_FN) == MacKeyMap.HID_APPLE_FN,
+                "swapAltCmdFullUsage leaves non-keyboard pages untouched");
+        check(MacKeyMap.usagePage(MacKeyMap.HID_APPLE_FN) == MacKeyMap.PAGE_APPLE_VENDOR
+                && MacKeyMap.usageCode(MacKeyMap.HID_APPLE_FN) == 3,
+                "usagePage/usageCode split packed usage");
+
+        // Command key remapping modes for keyboards without a physical Meta/Cmd key.
+        int kbd = MacKeyMap.PAGE_KEYBOARD << 16;
+        check(MacKeyMap.parseCmdKeyMap(null) == MacKeyMap.CMD_MAP_LEFT_ALT,
+                "default Command key mapping is Left Alt");
+        check(MacKeyMap.parseCmdKeyMap("standard") == MacKeyMap.CMD_MAP_STANDARD, "parse standard");
+        check(MacKeyMap.parseCmdKeyMap("swap_alt") == MacKeyMap.CMD_MAP_SWAP_ALT_CMD, "parse swap_alt");
+        check(MacKeyMap.parseCmdKeyMap("caps_lock") == MacKeyMap.CMD_MAP_CAPS_LOCK, "parse caps_lock");
+        check(MacKeyMap.parseCmdKeyMap("swap_ctrl") == MacKeyMap.CMD_MAP_SWAP_CTRL_CMD, "parse swap_ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_LGUI), "LEFT_ALT maps Left Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RALT, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_RALT), "LEFT_ALT preserves Right Alt as Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | MacKeyMap.HID_LGUI), "LEFT_ALT keeps physical Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_LGUI), "SWAP_ALT_CMD maps Left Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_LALT), "SWAP_ALT_CMD maps Left GUI to Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RALT, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == (kbd | MacKeyMap.HID_RGUI), "SWAP_ALT_CMD maps Right Alt to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_CAPS_LOCK, MacKeyMap.CMD_MAP_CAPS_LOCK)
+                == (kbd | MacKeyMap.HID_LGUI), "CAPS_LOCK maps Caps Lock to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_CAPS_LOCK)
+                == (kbd | MacKeyMap.HID_LALT), "CAPS_LOCK keeps Left Alt as Option");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LCTRL, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_LGUI), "SWAP_CTRL_CMD maps Left Ctrl to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LGUI, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_LCTRL), "SWAP_CTRL_CMD maps Left GUI to Ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RCTRL, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_RGUI), "SWAP_CTRL_CMD maps Right Ctrl to Command");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_RGUI, MacKeyMap.CMD_MAP_SWAP_CTRL_CMD)
+                == (kbd | MacKeyMap.HID_RCTRL), "SWAP_CTRL_CMD maps Right GUI to Ctrl");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | MacKeyMap.HID_LALT, MacKeyMap.CMD_MAP_STANDARD)
+                == (kbd | MacKeyMap.HID_LALT), "STANDARD leaves Left Alt unchanged");
+        check(MacKeyMap.applyCmdKeyMapping(kbd | 0x04, MacKeyMap.CMD_MAP_LEFT_ALT)
+                == (kbd | 0x04), "non-modifier keys remain unchanged");
+        check(MacKeyMap.applyCmdKeyMapping(MacKeyMap.HID_APPLE_FN, MacKeyMap.CMD_MAP_SWAP_ALT_CMD)
+                == MacKeyMap.HID_APPLE_FN, "non-keyboard page remains unchanged");
 
         System.out.println("MacKeyMapCharTest: passed");
     }

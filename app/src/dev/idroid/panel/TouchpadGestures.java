@@ -70,6 +70,8 @@ final class TouchpadGestures {
     private static final int RAW_SCROLL = 2;
     private static final int RAW_PINCH = 3;
     private static final long RAW_TAP_MAX_NS = 280_000_000L;
+    static final long SINGLE_TAP_MAX_NS = 300_000_000L;
+    static final float SINGLE_TAP_SLOP_DP = 12f;
 
     private boolean swipeTracking;
     private boolean swipeBegan;
@@ -86,6 +88,10 @@ final class TouchpadGestures {
 
     private boolean pendingOrigin;
     private float pendingX, pendingY;
+
+    private boolean pendingTap;
+    private long pendingTapDownNanos;
+    private float pendingTapX, pendingTapY;
 
     private int rawMode = RAW_IDLE;
     private long rawDownNanos;
@@ -171,6 +177,7 @@ final class TouchpadGestures {
         pinchCumulativeScale = 1.0f;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
         rawMode = RAW_IDLE;
     }
 
@@ -182,6 +189,42 @@ final class TouchpadGestures {
 
     void clearPendingSwipeOrigin() {
         pendingOrigin = false;
+        pendingTap = false;
+    }
+
+    void onPendingTapDown(long nanos, float x, float y) {
+        onPendingSwipeOrigin(x, y);
+        pendingTap = true;
+        pendingTapDownNanos = nanos;
+        pendingTapX = x;
+        pendingTapY = y;
+    }
+
+    boolean isPendingTap() {
+        return pendingTap;
+    }
+
+    void onPendingTapMove(float x, float y, float density) {
+        if (!pendingTap) return;
+        float slop = SINGLE_TAP_SLOP_DP * Math.max(1f, density);
+        float dx = x - pendingTapX;
+        float dy = y - pendingTapY;
+        if (dx * dx + dy * dy > slop * slop) {
+            pendingTap = false;
+        }
+    }
+
+    boolean consumePendingTapUp(long nanos, float x, float y, float density) {
+        boolean wasPending = pendingTap;
+        pendingOrigin = false;
+        pendingTap = false;
+        if (!wasPending || nanos < pendingTapDownNanos || nanos - pendingTapDownNanos > SINGLE_TAP_MAX_NS) {
+            return false;
+        }
+        float slop = SINGLE_TAP_SLOP_DP * Math.max(1f, density);
+        float dx = x - pendingTapX;
+        float dy = y - pendingTapY;
+        return dx * dx + dy * dy <= slop * slop;
     }
 
     void cancelActive(long nanos, Sink sink) {
@@ -206,6 +249,7 @@ final class TouchpadGestures {
         } else if (action == ACTION_UP || action == ACTION_CANCEL) {
             ambiguousDown = false;
             pendingOrigin = false;
+            pendingTap = false;
         }
     }
 
@@ -227,6 +271,7 @@ final class TouchpadGestures {
         swipeLastY = y;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
     }
 
     void onSwipeMove(long nanos, float x, float y, float density, boolean naturalScroll, Sink sink) {
@@ -253,6 +298,7 @@ final class TouchpadGestures {
             }
             ambiguousDown = false;
             pendingOrigin = false;
+            pendingTap = false;
         }
         float sdx = x - swipeLastX;
         float sdy = y - swipeLastY;
@@ -276,6 +322,7 @@ final class TouchpadGestures {
         swipeBegan = false;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
     }
 
     void onPinchDown(long nanos, Sink sink) {
@@ -294,6 +341,7 @@ final class TouchpadGestures {
         pinchCumulativeScale = 1.0f;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
     }
 
     void onPinchPointerDown(long nanos, float x0, float y0, float x1, float y1, Sink sink) {
@@ -305,6 +353,7 @@ final class TouchpadGestures {
         pinchTracking = true;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
         float span = (float) Math.hypot(x1 - x0, y1 - y0);
         if (span <= MIN_PINCH_SPAN_PX) return;
         pinchInitialSpan = span;
@@ -316,6 +365,7 @@ final class TouchpadGestures {
         pinchTracking = true;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
         float span = (float) Math.hypot(x1 - x0, y1 - y0);
         if (span <= MIN_PINCH_SPAN_PX) return;
         if (pinchInitialSpan <= MIN_PINCH_SPAN_PX) {
@@ -370,6 +420,7 @@ final class TouchpadGestures {
         pinchCumulativeScale = 1.0f;
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
     }
 
     /**
@@ -394,6 +445,7 @@ final class TouchpadGestures {
         rawInitSpan = (float) Math.hypot(x1 - x0, y1 - y0);
         ambiguousDown = false;
         pendingOrigin = false;
+        pendingTap = false;
     }
 
     void onRawTwoFingerMove(long nanos, float x0, float y0, float x1, float y1,

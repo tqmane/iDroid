@@ -10,15 +10,16 @@ format and runtime versions, and the Vulkan driver version.
 
 Upstream-Status: Inappropriate [iDroid's Android port]
 Signed-off-by: DongGUAPeng0145 <126958811+DongGUAPeng0145@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- .../src/rt_platform/device.rs                 | 23 +++++++++++++++++++
- 1 file changed, 23 insertions(+)
+ .../src/rt_platform/device.rs                 | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..6b5a706dd6b836ee33ce73ded6064054e57921bc 100644
+index 6da6d327e5434ae083d0ada70a3d2929737f5086..c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -3928,6 +3928,29 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+@@ -4221,6 +4221,31 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
          true
      }
  
@@ -39,7 +40,9 @@ index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..6b5a706dd6b836ee33ce73ded6064054
 +        // SAFETY: the instance and physical device are rt's, read only, while the device lives.
 +        let driver = unsafe {
 +            let raw = self.rt.raw();
-+            (raw.instance).get_physical_device_properties(raw.physical_device).driver_version
++            (raw.instance)
++                .get_physical_device_properties(raw.physical_device)
++                .driver_version
 +        };
 +        out.extend_from_slice(&driver.to_le_bytes());
 +        Some(out)
