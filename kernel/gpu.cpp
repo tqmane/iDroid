@@ -266,6 +266,7 @@ std::vector<int> g_plain_all;  // includes sockets being connected or waiting fo
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
+std::atomic<int> g_ram_fd_atomic{-1};
 uint64_t g_ram_size = 0;
 bool g_ram_polling = false;  // protected by g_ram_lock, negotiated with the RAM fd
 dev_t g_ram_dev;
@@ -981,6 +982,7 @@ void reset() {
   g_window = 0;  // vm::reset dropped it
   {
     std::lock_guard<std::mutex> rhold(g_ram_lock);
+    g_ram_fd_atomic.store(-1, std::memory_order_release);
     if (g_ram_fd >= 0) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
@@ -1019,6 +1021,7 @@ void reset_after_fork() {
   // Exec can also reach here without before_fork. Drop low slots before
   // file actions, closing only a descriptor that still names our backing.
   if (g_ram_fd < fileport::kPrivate) {
+    g_ram_fd_atomic.store(-1, std::memory_order_release);
     if (owns_low_ram_fd()) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
@@ -1296,6 +1299,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
   if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
+    g_ram_fd_atomic.store(-1, std::memory_order_release);
     g_ram_fd = -1;
     g_ram_size = 0;
   }
@@ -1325,6 +1329,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
         g_ram_size = rp.out[0];
         g_ram_polling = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfacePolling);
         g_ram_fd = backing;
+        g_ram_fd_atomic.store(backing, std::memory_order_release);
       } else if (file >= 0) {
         ::close(file);
       }
@@ -1336,6 +1341,10 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_size;
   if (polling) *polling = g_ram_polling;
   return true;
+}
+
+int surface_ram_fd_if_open() {
+  return g_ram_fd_atomic.load(std::memory_order_acquire);
 }
 
 void surface_publish(uint32_t id) { any_call(gpulink::kSurfacePublish, {id}); }

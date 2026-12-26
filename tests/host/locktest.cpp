@@ -904,11 +904,20 @@ int main() {
              steady_swap82.shed ? 1 : 0, steady_swap82.reported_level, steady_swap82.effective_pct);
       failures++;
     }
-    // 1.7 GB free with swap 82% used: trims early at Warning (15) with eff < 12.
-    const proc::ShedAction swap82 = proc::plan_runtime_shed(15811252, 1700000, 12582908, 2264923, 4);
-    if (!swap82.shed || swap82.reported_level != 15 || swap82.effective_pct >= 12) {
-      printf("plan_runtime_shed(16 GB, 1.7 GB avail, swap 82%%): FAILED (shed=%d lvl=%d eff=%ld)\n",
-             swap82.shed ? 1 : 0, swap82.reported_level, swap82.effective_pct);
+    // 1.7 GB free with swap 82% used and few active widgets: keeps Warning (20) without
+    // triggering a widget kill-respawn storm on ZRAM-heavy Android devices.
+    const proc::ShedAction swap82_few = proc::plan_runtime_shed(15811252, 1700000, 12582908, 2264923, 4);
+    if (swap82_few.shed || swap82_few.reported_level < 20 || swap82_few.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.7 GB avail, swap 82%%, 4 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             swap82_few.shed ? 1 : 0, swap82_few.reported_level, swap82_few.effective_pct);
+      failures++;
+    }
+    // 1.7 GB free with swap 82% used and excess widgets (> 16): trims excess at Warning (15)
+    // while keeping interactive extensions spared (eff >= 12).
+    const proc::ShedAction swap82_many = proc::plan_runtime_shed(15811252, 1700000, 12582908, 2264923, 20);
+    if (!swap82_many.shed || swap82_many.reported_level != 15 || swap82_many.effective_pct < 12) {
+      printf("plan_runtime_shed(16 GB, 1.7 GB avail, swap 82%%, 20 appex): FAILED (shed=%d lvl=%d eff=%ld)\n",
+             swap82_many.shed ? 1 : 0, swap82_many.reported_level, swap82_many.effective_pct);
       failures++;
     }
     // 1.7 GB free with swap 86% used: sheds daemons severely at Critical (10) with eff < 6.

@@ -95,4 +95,19 @@ void bump_seed(uint32_t id);
 // writer's unlock.
 void cpu_writes(uint32_t id);
 
+// For memobj::make_entry (e.g. SimRenderServer sharing an IOSurface's pixel pages with an iOS
+// Simulator process via mach_make_memory_entry_64 + mach_vm_map): finds a live local IOSurface
+// mapping covering [addr, addr + len), takes one global reference on it (caller releases with
+// release_global), and returns its id, whether it resides in GPU surface RAM, and the byte
+// offset of `addr` within its backing file (surface RAM or ios-<id>).
+bool lookup_local_range(uint64_t addr, uint64_t len, uint32_t* id_out, bool* in_ram_out,
+                        uint64_t* file_off_out);
+void release_global(uint32_t id);
+// Opens (or borrows, when in_ram is true) the backing file descriptor of surface `id`.
+// Sets *close_fd_out = false for the process-wide surface RAM fd (caller must NOT close it).
+int open_backing_fd(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out,
+                    uint64_t* max_size_out = nullptr);
+// Async-signal-safe variant for remote fault realization (uses an already-opened surface RAM fd).
+int open_backing_fd_signal_safe(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out);
+
 }  // namespace idroid::iosurface

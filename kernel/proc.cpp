@@ -258,6 +258,7 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int64_t start_steady_ns;        // steady_clock ns when this process started (for jetsam grace)
   int64_t start_sec;              // wall-clock time when this process started (p_starttime / pbi_start_tvsec)
   int32_t start_usec;             // microseconds part of start_sec
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
@@ -885,6 +886,9 @@ uint8_t tweak_daemon(const char* gpath) {
 
 void set_start_time(Proc& p) {
   p.start_abstime = commpage::absolute_time();
+  p.start_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
   struct timeval tv{};
   if (gettimeofday(&tv, nullptr) == 0) {
     p.start_sec = static_cast<int64_t>(tv.tv_sec);
@@ -2343,7 +2347,15 @@ ShedAction plan_runtime_shed(long total_kb, long avail_kb, long swap_total_kb, l
         return {10, std::min(pct, levels.severe_pct - 1), true};
       }
       if (swap_used_pct >= 80) {
-        return {15, std::min(pct, levels.interactive_pct - 1), true};
+        // Android tablets/phones with 12+ GB ZRAM routinely sit at 80-84% swap utilization
+        // while still holding 1.4-2.0 GB MemAvailable. Unconditionally shedding when only a
+        // handful of active widgets are running causes chronod kill-respawn storms that leave
+        // Simulator / desktop widgets stuck as blank placeholders. Trim only excess widgets.
+        constexpr int kSwap80WidgetCap = 16;
+        if (tier0_appex_count <= kSwap80WidgetCap) {
+          return {static_cast<int32_t>(std::max<long>(pct, 20)), eff, false};
+        }
+        return {15, eff, true};
       }
     }
     const int gentle_cap = avail_kb >= 2000L * 1024 ? 44 : 24;
@@ -2473,43 +2485,65 @@ void shed_under_pressure() {
     int32_t pid;
     int32_t host;
     int tier;
+    bool busy;
+    int64_t start_ns;
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
+  constexpr int64_t kAppexGraceNs = 30LL * 1000000000LL;
   int n = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, act.effective_pct, levels, p.dirty.busy(now));
+      const bool busy = p.dirty.busy(now);
+      const int tier = shed_tier(p.path, act.effective_pct, levels, busy);
       if (tier < 0) continue;
+      // During non-severe trimming, spare freshly launched or actively transacting widget
+      // extensions so chronod can finish generating timelines instead of entering a kill loop.
+      if (!severe && tier == 0 &&
+          (busy || (p.start_steady_ns > 0 && now - p.start_steady_ns < kAppexGraceNs))) {
+        continue;
+      }
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
+      victims[n].busy = busy;
+      victims[n].start_ns = p.start_steady_ns;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
   }
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension, PosterBoard the poster on screen): ShedHistory says how soon the same
-  // path may go again. Recorded only after a successful kill.
+  std::sort(victims, victims + n, [](const Victim& a, const Victim& b) {
+    if (a.tier != b.tier) return a.tier < b.tier;
+    if (a.busy != b.busy) return !a.busy && b.busy;
+    return a.start_ns < b.start_ns;
+  });
+  // A batch a tick, lowest tier first, oldest idle extensions before newer ones. Shed processes
+  // come back (chronod respawns a shed widget extension, PosterBoard the poster on screen):
+  // ShedHistory says how soon the same path may go again. Recorded only after a successful kill.
   static ShedHistory history;
+  const long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
+                                ? (swap_total_kb - swap_free_kb)
+                                : 0;
+  const long swap_used_pct = swap_total_kb > 0 ? (swap_used_kb * 100 / swap_total_kb) : 0;
   const bool gentle_trim = !severe && avail_kb >= 1350L * 1024;
   const int raw_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  const int gentle_target = avail_kb >= 2000L * 1024 ? 40 : 24;
-  const int budget = severe ? 16 : (gentle_trim ? std::min(4, std::max(1, early_appex - gentle_target)) : std::max(1, raw_budget));
+  const int gentle_target = avail_kb >= 2000L * 1024 ? 40 : (swap_used_pct >= 80 ? 16 : 24);
+  const int budget = severe
+                         ? 16
+                         : (gentle_trim ? std::clamp(early_appex - gentle_target, 0, 4)
+                                        : std::max(1, raw_budget));
   int killed = 0;
-  for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
-      if (victims[i].tier != tier) continue;
-      if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (!shed_picked(victims[i].pid, victims[i].host, tier, act.effective_pct, levels, now)) continue;
-      ++killed;
-      history.shed(victims[i].path, now);
-      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
-           victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
-           tier == 2 ? ", at work" : "");
-    }
+  for (int i = 0; i < n && killed < budget; ++i) {
+    const int tier = victims[i].tier;
+    if (!history.may_shed(victims[i].path, now, severe)) continue;
+    if (!shed_picked(victims[i].pid, victims[i].host, tier, act.effective_pct, levels, now)) continue;
+    ++killed;
+    history.shed(victims[i].path, now);
+    logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
+         victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
+         tier == 2 ? ", at work" : "");
   }
 }
 

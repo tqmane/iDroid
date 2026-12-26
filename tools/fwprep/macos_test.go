@@ -697,7 +697,7 @@ func TestApplyMacLaunchdPruningPropagatesStampInvalidationError(t *testing.T) {
 	}
 }
 
-func TestPruneMacLaunchdStripsMobileActivationEvents(t *testing.T) {
+func TestPruneMacLaunchdDisablesMobileActivation(t *testing.T) {
 	root := t.TempDir()
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
@@ -754,31 +754,11 @@ func TestPruneMacLaunchdStripsMobileActivationEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := out["LaunchDaemons"].(map[string]any)
-	gotJob := lds["/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist"].(map[string]any)
-	if gotJob == nil {
-		t.Fatal("mobileactivationd entry was deleted instead of stripped")
+	if _, exists := lds["/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist"]; exists {
+		t.Fatal("mobileactivationd entry should be removed from launchd.plist")
 	}
-	if gotJob["MachServices"] == nil {
-		t.Fatal("mobileactivationd MachServices were removed")
-	}
-	for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
-		if _, exists := gotJob[k]; exists {
-			t.Fatalf("mobileactivationd still has %s", k)
-		}
-	}
-	// Verify on-disk plist was also rewritten without auto-start keys.
-	diskBytes, err := os.ReadFile(filepath.Join(ldDir, "com.apple.mobileactivationd.plist"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var diskJob map[string]any
-	if _, err := plist.Unmarshal(diskBytes, &diskJob); err != nil {
-		t.Fatal(err)
-	}
-	for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
-		if _, exists := diskJob[k]; exists {
-			t.Fatalf("on-disk mobileactivationd.plist still has %s", k)
-		}
+	if _, err := os.Stat(filepath.Join(ldDir, "com.apple.mobileactivationd.plist")); !os.IsNotExist(err) {
+		t.Fatalf("on-disk mobileactivationd.plist should be removed, got err=%v", err)
 	}
 }
 

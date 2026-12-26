@@ -143,6 +143,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_size;
   return true;
 }
+int surface_ram_fd_if_open() { return g_ram_fd; }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
 bool surface_gone(uint32_t id) {
@@ -2846,6 +2847,34 @@ int main() {
       if (none_p != MAP_FAILED) munmap(none_p, pg);
       if (ro_p != MAP_FAILED) munmap(ro_p, pg);
       if (rw_p != MAP_FAILED) munmap(rw_p, pg);
+
+      // lookup_local_range + open_backing_fd for file-backed surface (memobj zero-copy sharing).
+      {
+        uint64_t pix_addr = 0, st_addr = 0;
+        memcpy(&pix_addr, made.data() + 0x00, 8);
+        memcpy(&st_addr, made.data() + 0x08, 8);
+        uint32_t found_id = 0;
+        bool found_ram = true;
+        uint64_t found_off = 0;
+        check(iosurface::lookup_local_range(pix_addr, vm::kPage, &found_id, &found_ram, &found_off) &&
+                  found_id == id && !found_ram && found_off == vm::kPage,
+              "lookup_local_range finds file-backed surface pixel range");
+        bool close_fd = false;
+        uint64_t max_sz = 0;
+        int bfd = iosurface::open_backing_fd(found_id, found_ram, false, &close_fd, &max_sz);
+        check(bfd >= 0 && close_fd && max_sz >= 2 * vm::kPage,
+              "open_backing_fd opens file-backed surface with close_fd=true");
+        if (bfd >= 0) {
+          uint8_t mark = 0x5c;
+          *reinterpret_cast<volatile uint8_t*>(pix_addr + 17) = mark;
+          uint8_t got = 0;
+          check(pread(bfd, &got, 1, static_cast<off_t>(found_off + 17)) == 1 && got == mark,
+                "open_backing_fd shares live pixels with mapped IOSurface");
+          close(bfd);
+        }
+        iosurface::release_global(found_id);
+      }
+
       const uint64_t rel[6] = {id};
       iosurface::trap(5, rel);
       iosurface::trap(5, rel);

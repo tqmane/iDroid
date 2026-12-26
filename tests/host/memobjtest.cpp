@@ -16,9 +16,13 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <ucontext.h>
 #include <unistd.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
@@ -101,6 +106,70 @@ namespace path {
 static char g_shm_dir[256];
 const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
+
+namespace iosurface {
+struct MockSurface {
+  uint32_t id = 0;
+  uint64_t addr = 0;
+  uint64_t len = 0;
+  bool in_ram = false;
+  uint64_t file_off = 0;
+  int fd = -1;
+  uint64_t max_size = 0;
+  int global_refs = 0;
+  int cpu_reads_calls = 0;
+};
+static MockSurface g_mock_surface{};
+
+bool lookup_local_range(uint64_t addr, uint64_t len, uint32_t* id_out, bool* in_ram_out,
+                        uint64_t* file_off_out) {
+  auto& m = g_mock_surface;
+  if (!m.id || !len || addr < m.addr || len > m.len || addr - m.addr > m.len - len) return false;
+  ++m.global_refs;
+  if (id_out) *id_out = m.id;
+  if (in_ram_out) *in_ram_out = m.in_ram;
+  if (file_off_out) *file_off_out = m.file_off + (addr - m.addr);
+  return true;
+}
+
+void release_global(uint32_t id) {
+  if (g_mock_surface.id == id && g_mock_surface.global_refs > 0) --g_mock_surface.global_refs;
+}
+
+int open_backing_fd(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out,
+                    uint64_t* max_size_out) {
+  auto& m = g_mock_surface;
+  if (m.id != id || m.in_ram != in_ram) return -1;
+  if (in_ram) {
+    if (m.fd < 0) return -1;
+    if (close_fd_out) *close_fd_out = false;
+    if (max_size_out) *max_size_out = m.max_size;
+    return m.fd;
+  }
+  char p[320];
+  snprintf(p, sizeof p, "%s/ios-%u", path::shm_dir(), id);
+  int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+  if (fd < 0) return -1;
+  if (close_fd_out) *close_fd_out = true;
+  if (max_size_out) {
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+      close(fd);
+      return -1;
+    }
+    *max_size_out = static_cast<uint64_t>(st.st_size);
+  }
+  return fd;
+}
+
+int open_backing_fd_signal_safe(uint32_t id, bool in_ram, bool rdonly, bool* close_fd_out) {
+  return open_backing_fd(id, in_ram, rdonly, close_fd_out, nullptr);
+}
+
+void cpu_reads(uint32_t id) {
+  if (g_mock_surface.id == id) ++g_mock_surface.cpu_reads_calls;
+}
+}  // namespace iosurface
 
 namespace proc {
 static int (*g_host_pids_hook)(int32_t* out, int cap) = nullptr;
@@ -2882,6 +2951,152 @@ int main() {
               de == 0 && db == 0,
           "async collector: threshold GC runs on background thread and reclaims orphan entries");
     if (p2) ipc::port_deallocate(p2);
+  }
+
+  // IOSurface-backed zero-copy memory entry sharing (SimRenderServer -> Simulator):
+  // make_entry(VM_SHARE) over an in-RAM IOSurface mapping (/memfd:idroid-surfaces) must
+  // share the original backing pages directly without copying, replacing the caller's VMA,
+  // or closing the borrowed surface RAM fd, and release its global surface ref once unmapped.
+  {
+    const int ram_fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+    check(ram_fd >= 0 && ftruncate(ram_fd, static_cast<off_t>(8 * vm::kPage)) == 0,
+          "iosurface share: allocate mock surface RAM memfd");
+    if (ram_fd >= 0) {
+      const uint64_t surf_off = 2 * vm::kPage;
+      const uint64_t surf_len = 2 * vm::kPage;
+      const uint64_t producer = 0x400900000ull;
+      const uint64_t consumer = 0x400940000ull;
+      const uint64_t sub_consumer = 0x400980000ull;
+      void* pm = mmap(reinterpret_cast<void*>(producer), surf_len, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, ram_fd, static_cast<off_t>(surf_off));
+      check(pm != MAP_FAILED, "iosurface share: map mock surface in producer");
+      if (pm != MAP_FAILED) {
+        vm::mark(producer, surf_len, true);
+        memobj::bump_maps_gen(producer, producer + surf_len);
+        iosurface::g_mock_surface = {
+            /*id=*/77,
+            /*addr=*/producer,
+            /*len=*/surf_len,
+            /*in_ram=*/true,
+            /*file_off=*/surf_off,
+            /*fd=*/ram_fd,
+            /*max_size=*/8 * vm::kPage,
+            /*global_refs=*/1,
+            /*cpu_reads_calls=*/0,
+        };
+        auto* pbytes = reinterpret_cast<volatile uint8_t*>(producer);
+        pbytes[0] = 0x11;
+        pbytes[vm::kPage + 5] = 0x22;
+
+        uint64_t msz = surf_len;
+        uint32_t port1 = 0, port2 = 0, sub_port = 0;
+        check(memobj::make_entry(&msz, producer, PROT_READ | PROT_WRITE, 0, &port1) == 0 &&
+                  port1 != 0 && msz == surf_len && iosurface::g_mock_surface.global_refs == 2,
+              "iosurface share: make_entry creates surface-backed entry and retains global ref");
+
+        // Second identical make_entry reuses the existing surface entry without extra global ref.
+        uint64_t msz2 = surf_len;
+        check(memobj::make_entry(&msz2, producer, PROT_READ | PROT_WRITE, 0, &port2) == 0 &&
+                  port2 != 0 && iosurface::g_mock_surface.global_refs == 2,
+              "iosurface share: duplicate make_entry reuses existing surface entry");
+
+        // Sub-range make_entry over second page creates a view on the same surface entry.
+        uint64_t sub_sz = vm::kPage;
+        check(memobj::make_entry(&sub_sz, producer + vm::kPage, PROT_READ | PROT_WRITE, 0,
+                                 &sub_port) == 0 &&
+                  sub_port != 0 && iosurface::g_mock_surface.global_refs == 2,
+              "iosurface share: sub-range make_entry reuses surface entry as view");
+
+        uint64_t eid1 = 0, sub_eid = 0;
+        check(ipc::kobject_of(port1, &eid1) == mig::Kobj::kMemEntry &&
+                  ipc::kobject_of(sub_port, &sub_eid) == mig::Kobj::kMemEntry,
+              "iosurface share: extract memobj entry ids");
+        eid1 = memobj::entry_index(eid1);
+        sub_eid = memobj::entry_index(sub_eid);
+
+        uint64_t cmap = consumer;
+        check(memobj::map_entry(eid1, &cmap, surf_len, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0 &&
+                  cmap == consumer,
+              "iosurface share: map_entry maps surface RAM directly into consumer");
+        uint64_t smap = sub_consumer;
+        check(memobj::map_entry(sub_eid, &smap, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0 &&
+                  smap == sub_consumer,
+              "iosurface share: sub-range map_entry maps second page of surface");
+
+        // Borrowed surface RAM fd must still be open after map_entry.
+        struct stat ram_st{};
+        check(fstat(ram_fd, &ram_st) == 0,
+              "iosurface share: map_entry does not close borrowed surface RAM fd");
+
+        auto* cbytes = reinterpret_cast<volatile uint8_t*>(consumer);
+        auto* sbytes = reinterpret_cast<volatile uint8_t*>(sub_consumer);
+        check(cbytes[0] == 0x11 && cbytes[vm::kPage + 5] == 0x22 && sbytes[5] == 0x22,
+              "iosurface share: consumer observes producer writes");
+        cbytes[0] = 0x77;
+        sbytes[5] = 0x88;
+        uint8_t backing_b0 = 0, backing_b1 = 0;
+        check(pbytes[0] == 0x77 && pbytes[vm::kPage + 5] == 0x88 &&
+                  pread(ram_fd, &backing_b0, 1, static_cast<off_t>(surf_off)) == 1 &&
+                  pread(ram_fd, &backing_b1, 1, static_cast<off_t>(surf_off + vm::kPage + 5)) == 1 &&
+                  backing_b0 == 0x77 && backing_b1 == 0x88,
+              "iosurface share: consumer writes propagate coherently to producer and surface RAM");
+
+        // VM_COPY over an IOSurface calls cpu_reads to flush GPU writes before copying.
+        uint64_t csz = vm::kPage;
+        uint32_t cport = 0;
+        check(memobj::make_entry(&csz, producer, PROT_READ | 0x200000u /*VM_COPY*/, 0, &cport) == 0 &&
+                  iosurface::g_mock_surface.cpu_reads_calls == 1,
+              "iosurface share: VM_COPY calls cpu_reads before copying surface pixels");
+        if (cport) ipc::port_deallocate(cport);
+
+        // Dropping ports while still mapped must NOT prematurely release the global surface ref.
+        ipc::port_deallocate(port1);
+        ipc::port_deallocate(port2);
+        ipc::port_deallocate(sub_port);
+        memobj::start_collector();
+        uint32_t trigger_p = 0;
+        uint64_t trigger_sz = 33ull << 20;
+        if (memobj::make_entry(&trigger_sz, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p) == 0)
+          ipc::port_deallocate(trigger_p);
+        uint32_t trigger_p2 = 0;
+        uint64_t trigger_sz2 = vm::kPage;
+        if (memobj::make_entry(&trigger_sz2, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p2) == 0)
+          ipc::port_deallocate(trigger_p2);
+        for (int w = 0; w < 100; ++w) {
+          int32_t de = 0;
+          int64_t db = 0;
+          memobj::dead_counters(&de, &db);
+          if (db < static_cast<int64_t>(32ll << 20)) break;
+          usleep(5000);
+        }
+        check(iosurface::g_mock_surface.global_refs == 2,
+              "iosurface share: collector keeps surface ref while still mapped");
+
+        // Once all mappings of that surface RAM range are unmapped, collector releases the ref.
+        vm::release(producer, surf_len);
+        vm::release(consumer, surf_len);
+        vm::release(sub_consumer, vm::kPage);
+        uint32_t trigger_p3 = 0;
+        uint64_t trigger_sz3 = 33ull << 20;
+        if (memobj::make_entry(&trigger_sz3, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p3) == 0)
+          ipc::port_deallocate(trigger_p3);
+        uint32_t trigger_p4 = 0;
+        uint64_t trigger_sz4 = vm::kPage;
+        if (memobj::make_entry(&trigger_sz4, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &trigger_p4) == 0)
+          ipc::port_deallocate(trigger_p4);
+        for (int w = 0; w < 200; ++w) {
+          if (iosurface::g_mock_surface.global_refs == 1) break;
+          usleep(5000);
+        }
+        memobj::stop_collector();
+        check(iosurface::g_mock_surface.global_refs == 1,
+              "iosurface share: collector releases global surface ref after all mappings unmap");
+        iosurface::g_mock_surface = {};
+      }
+      close(ram_fd);
+    }
   }
 
   cleanup_dir(path::g_shm_dir);

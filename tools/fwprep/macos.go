@@ -786,6 +786,9 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
 	"com.apple.fairplaydeviceidentityd":          true,
+	// Without hardware SEP/OIC activation data, mobileactivationd hits an unconditional
+	// SIGTRAP ("Failed to retrieve OIC: 2") on every on-demand launch, causing crash loops.
+	"com.apple.mobileactivationd":                true,
 	"com.apple.usbmuxd":                          true,
 	"com.apple.AirPlayXPCHelper":                 true,
 	"com.apple.GameController.gamecontrollerd":   true,
@@ -946,7 +949,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-24\n"
+const macLaunchdPruneVersion = "mac-25\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -955,7 +958,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-24+app\n"
+		return "mac-25+app\n"
 	}
 	return macLaunchdPruneVersion
 }
