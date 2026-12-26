@@ -2653,6 +2653,7 @@ static void test_credential_manager() {
     expect("absent macOS preboot env var", acm_call(conn, env_req(var), 128, reply, logged),
            static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
   }
+  g_test_mac = true;
   expect("pool info env var 69", acm_call(conn, env_req(69), 128, reply, logged), 0);
   expect("pool info size is 28", static_cast<int32_t>(reply.size()), 28);
   if (reply.size() == 28) {
@@ -2789,6 +2790,7 @@ static void test_credential_manager() {
     expect("get stored env var", acm_call(conn, env_req(99), 64, reply, logged), 0);
     expect("stored env var matches", reply == env_val, 1);
   }
+  g_test_mac = false;
 
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);

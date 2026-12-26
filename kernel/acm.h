@@ -493,16 +493,16 @@ inline const char* policy_name(const void* request, size_t size) {
   return memchr(name, 0, size - kName) ? name : nullptr;
 }
 
-// True where the request holds a name and it is one of the device owner's or admin's
-// policies (DeviceOwnerAuthentication*, DeviceAdminAuthentication*); other policies are
-// not answered here.
-inline bool device_owner_policy(const void* request, size_t size) {
+// True where the request holds a name and it is one of the device owner's policies
+// (DeviceOwnerAuthentication*, or on macOS also DeviceAdminAuthentication*); other policies
+// are not answered here.
+inline bool device_owner_policy(const void* request, size_t size, bool allow_admin = false) {
   const char* name = policy_name(request, size);
   if (!name) return false;
   constexpr char kOwnerPrefix[] = "DeviceOwnerAuthentication";
   constexpr char kAdminPrefix[] = "DeviceAdminAuthentication";
   return !strncmp(name, kOwnerPrefix, sizeof kOwnerPrefix - 1) ||
-         !strncmp(name, kAdminPrefix, sizeof kAdminPrefix - 1);
+         (allow_admin && !strncmp(name, kAdminPrefix, sizeof kAdminPrefix - 1));
 }
 
 // GetEnvironmentVariable (command 0x19): header (8 bytes) followed by the variable's u32

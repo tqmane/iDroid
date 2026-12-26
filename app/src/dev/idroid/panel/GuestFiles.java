@@ -82,6 +82,7 @@ final class GuestFiles {
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         new File(root, "usr/libexec/idroid-locationd").delete();
+        new File(root, "usr/libexec/libidroid-anisette.dylib").delete();
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE

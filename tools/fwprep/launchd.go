@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v42\n"
+const launchdPruneVersion = "p1-2-v43\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -58,7 +58,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.fairplayd.A2",
 	"com.apple.lskdd",
 	"com.apple.lskdP7d",
-	"com.apple.fairplaydeviceidentityd",
 	"com.apple.alwaysonexclavesd",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
@@ -193,11 +192,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// Store / TV / Books / GameCenter / Wallet / Finance.
-	// Note: Apple Account / iCloud daemons (in accountServiceLabels) are kept on-demand
-	// (with RunAtLoad/KeepAlive/LaunchEvents stripped) so Apple Account / iCloud sign-in works.
+	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
 	"com.apple.backupd",
+	"com.apple.ind",
 	"com.apple.ndoagent",
+	"com.apple.devicecheckd",
+	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
 	"com.apple.itunescloudd",
@@ -224,6 +224,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
 	"com.apple.ManagedSettingsAgent",
+	"com.apple.familycircled",
 	"com.apple.askpermissiond",
 	"com.apple.appmanagedfeaturesd",
 
@@ -280,11 +281,6 @@ var accountServiceLabels = []string{
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
 	"com.apple.icloud.searchpartyd",
-	"com.apple.ind",
-	"com.apple.devicecheckd",
-	"com.apple.homed",
-	"com.apple.familycircled",
-	"com.apple.amsengagementd",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them

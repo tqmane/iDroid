@@ -1459,26 +1459,26 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
-  // Publish com_apple_driver_FairPlayIOKit and AvpFairPlay so FairPlay/Absinthe daemons
-  // (adid, absd, fairplayd) can open their user clients against our virtual SEP layer.
-  auto ensure_service = [&](const char* name, const char* uc_cls) {
-    for (const auto& nd : g_nodes) {
-      if (nd.cls == name) return;
-    }
-    Node svc;
-    svc.name = svc.cls = name;
-    svc.chain = {name, "IOService", "IORegistryEntry", "OSObject"};
-    svc.props.t = Value::kDict;
-    svc.props.dict = {{"IOClass", str(name)},
-                      {"IOProviderClass", str("IOResources")},
-                      {"IOUserClientClass", str(uc_cls)}};
-    publish(std::move(svc));
-  };
-  ensure_service("com_apple_driver_FairPlayIOKit", "com_apple_driver_FairPlayIOKitUserClient");
-  ensure_service("AvpFairPlay", "AvpFairPlayUserClient");
-  ensure_service("AvpFairPlayDriver", "AvpFairPlayUserClient");
-
   if (identity::mac()) {
+    // Publish com_apple_driver_FairPlayIOKit and AvpFairPlay on macOS so FairPlay/Absinthe
+    // daemons can open their user clients against our virtual SEP layer.
+    auto ensure_service = [&](const char* name, const char* uc_cls) {
+      for (const auto& nd : g_nodes) {
+        if (nd.cls == name) return;
+      }
+      Node svc;
+      svc.name = svc.cls = name;
+      svc.chain = {name, "IOService", "IORegistryEntry", "OSObject"};
+      svc.props.t = Value::kDict;
+      svc.props.dict = {{"IOClass", str(name)},
+                        {"IOProviderClass", str("IOResources")},
+                        {"IOUserClientClass", str(uc_cls)}};
+      publish(std::move(svc));
+    };
+    ensure_service("com_apple_driver_FairPlayIOKit", "com_apple_driver_FairPlayIOKitUserClient");
+    ensure_service("AvpFairPlay", "AvpFairPlayUserClient");
+    ensure_service("AvpFairPlayDriver", "AvpFairPlayUserClient");
+
     Node disk;
     disk.name = disk.cls = "IOBlockStorageDriver";
     disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
@@ -2731,13 +2731,15 @@ void configure_platform() {
       }
     }
   }
-  for (auto& n : g_nodes) {
-    if ((n.planes & 2) && n.name == "product" && !n.props.get("udid-version")) {
-      uint32_t ver = 2;
-      Value v;
-      v.t = Value::kData;
-      v.s.assign(reinterpret_cast<const char*>(&ver), sizeof ver);
-      set_prop(n.props, "udid-version", v);
+  if (is_mac) {
+    for (auto& n : g_nodes) {
+      if ((n.planes & 2) && n.name == "product" && !n.props.get("udid-version")) {
+        uint32_t ver = 2;
+        Value v;
+        v.t = Value::kData;
+        v.s.assign(reinterpret_cast<const char*>(&ver), sizeof ver);
+        set_prop(n.props, "udid-version", v);
+      }
     }
   }
 
@@ -8004,9 +8006,9 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit" ||
-         cls == "AvpFairPlay" || cls == "AvpFairPlayDriver" ||
-         cls == "com_apple_filesystems_lifs";
+         cls == "IOHIDSystem" || cls == "com_apple_filesystems_lifs" ||
+         (identity::mac() && (cls == "com_apple_driver_FairPlayIOKit" ||
+                              cls == "AvpFairPlay" || cls == "AvpFairPlayDriver"));
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -8347,7 +8349,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<uint64_t> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (log_on(Log::kMissing) && sep::is_traced_daemon(g_exe_path)) {
+      if (identity::mac() && log_on(Log::kMissing) && sep::is_traced_daemon(g_exe_path)) {
         const char* base = strrchr(g_exe_path, '/');
         logf("ikernel: SEP match(%s pid %d) %s -> %zu",
              base ? base + 1 : g_exe_path, proc::self_pid(), describe(m).c_str(), found.size());
@@ -8960,10 +8962,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         s.daemon_pid = proc::self_pid();
         s.daemon_host_pid = getpid();
       }
-      if (g_nodes[node].cls == "com_apple_driver_FairPlayIOKit" ||
-          g_nodes[node].cls == "AvpFairPlay" ||
-          g_nodes[node].cls == "AvpFairPlayDriver" ||
-          g_nodes[node].cls == "AppleSEPManager") {
+      if (identity::mac() &&
+          (g_nodes[node].cls == "com_apple_driver_FairPlayIOKit" ||
+           g_nodes[node].cls == "AvpFairPlay" ||
+           g_nodes[node].cls == "AvpFairPlayDriver" ||
+           g_nodes[node].cls == "AppleSEPManager")) {
         static std::atomic<uint32_t> sep_open_log{0};
         if (log_on(Log::kMissing) || sep_open_log.fetch_add(1, std::memory_order_relaxed) < 16) {
           const char* base = strrchr(g_exe_path, '/');
@@ -9885,6 +9888,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
+      } else if (cls == "AppleKeyStore" && !identity::mac() && selector == 7 && scalar_out >= 1) {
+        // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
+        // has been unlocked since boot 4. A phone without a passcode: its keybag is open
+        // from boot on (what waits for "first unlock" goes ahead).
+        oscal[0] = 2 | 4;
       } else if (cls == "AppleKeyStore" && selector == 10) {
         // aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class.
         const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
@@ -9911,9 +9919,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                           reinterpret_cast<const uint8_t*>(inband.data()),
                                           inband.size(), plain);
         if (r) {
-          // Existing Data volumes created before aks.key (e.g. Duo/Mac) may still hold
-          // keychain metadatakeys wrapped under vSEP's sep.key. Fall back only for non-akpu classes.
-          if (r == aks::kReturnBadArgument &&
+          // Existing macOS Data volumes created before aks.key may still hold keychain
+          // metadatakeys wrapped under vSEP's sep.key. Fall back only on macOS for non-akpu classes.
+          if (identity::mac() && r == aks::kReturnBadArgument &&
               aks::check_key_class(static_cast<int64_t>(cls_wanted), aks::kReturnBadArgument) ==
                   aks::kReturnSuccess &&
               sep::is_initialized()) {
@@ -9932,6 +9940,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes.assign(plain.begin(), plain.end());
           aks::crypto::secure_zero(plain.data(), plain.size());
         }
+      } else if (cls == "AppleKeyStore" && !identity::mac() && (selector == 17 || selector == 35)) {
+        // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
+        // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
+        // sls 0, which SpringBoard takes for a device with a passcode, and cancelling Settings >
+        // General > Shut Down then shows the passcode keypad.
+        // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
+        // MobileKeyBag reads the integer "sls" as the device lock state. On a device
+        // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
+        constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = sizeof state;
+        memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
@@ -9947,10 +9971,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
         const bool vsep_legacy_decrypt =
-            r == aks::kReturnDecodeError &&
+            identity::mac() && r == aks::kReturnDecodeError &&
             aks::is_vsep_ref_key_decrypt_request(reinterpret_cast<const uint8_t*>(inband.data()),
                                                  inband.size());
-        if ((r == kIOReturnUnsupported || vsep_legacy_decrypt) && sep::is_initialized()) {
+        if (identity::mac() && (r == kIOReturnUnsupported || vsep_legacy_decrypt) && sep::is_initialized()) {
           int32_t sr = 0;
           sep::aks_method(cn.type, selector, scalars, inband, scalar_out, &inband_out,
                           ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
@@ -9985,13 +10009,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             inband_out = static_cast<uint32_t>(resp.size());
           }
         }
-      } else if (cls == "AppleKeyStore") {
+      } else if (cls == "AppleKeyStore" && identity::mac()) {
         int32_t sr = 0;
         sep::aks_method(cn.type, selector, scalars, inband, scalar_out, &inband_out,
                         ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
         if (sr) { out.ret = sr; return true; }
-      } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay" ||
-                 cls == "AvpFairPlayDriver" || cls == "AppleSEPManager") {
+      } else if (identity::mac() &&
+                 (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay" ||
+                  cls == "AvpFairPlayDriver" || cls == "AppleSEPManager")) {
         int32_t sr = 0;
         sep::fairplay_or_sep_method(cls, cn.type, selector, scalars, inband, scalar_out,
                                     &inband_out, ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
@@ -10134,6 +10159,108 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
         } else if (selector > 1) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+      } else if (cls == "AppleCredentialManager" && !identity::mac()) {
+        // Upstream iOS/iPadOS AppleCredentialManager implementation.
+        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
+             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
+        if (selector == 2 && scalar_out >= 1) {
+          oscal[0] = 0;
+        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4) &&
+                   (static_cast<uint8_t>(inband[4]) == 0x24 || static_cast<uint8_t>(inband[4]) == 0x34)) {
+          if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
+          inband_out = 21;
+          obytes.assign(21, 0);
+          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+        } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
+          switch (static_cast<uint8_t>(inband[4])) {
+            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              inband_out = 0;
+              break;
+            case 0x12: case 0x25: {
+              bool non_zero = false;
+              if (!acm::external_form_request(inband.data(), inband.size(), non_zero)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t need = static_cast<uint8_t>(inband[4]) == 0x25 ? 9u : 5u;
+              if (inband_out < need) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = need;
+              obytes.assign(inband_out, 0);
+              const uint32_t valid = non_zero ? 1u : 0u;
+              memcpy(obytes.data(), &valid, 4);
+              if (need == 9u && non_zero) {
+                const uint32_t tracking = 1u;
+                memcpy(obytes.data() + 5, &tracking, 4);
+              }
+              break;
+            }
+            case 0x19:
+              if (acm::absent_env_variable(inband.data(), inband.size())) {
+                out.ret = kIOReturnNotFound;
+                return true;
+              }
+              [[fallthrough]];
+            case 0x29:
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            case 0x03: {
+              if (!acm::device_owner_policy(inband.data(), inband.size(), false)) {
+                out.ret = kIOReturnUnsupported;
+                return true;
+              }
+              if (inband_out < sizeof acm::kUnsatisfiedPasscode) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = sizeof acm::kUnsatisfiedPasscode;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
+              break;
+            }
+            case 0x0b: case 0x20: {
+              const uint8_t cmd = static_cast<uint8_t>(inband[4]);
+              const auto verdict = acm::verify_acl_constraint(inband.data(), inband.size(), cmd == 0x20);
+              if (verdict == acm::AclVerdict::kInvalid) {
+                ILOG(kMissing, "ACM command %#x: invalid ACL request (%zu bytes)", cmd, inband.size());
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t* words = acm::kUnsatisfiedPasscode;
+              uint32_t bytes = static_cast<uint32_t>(sizeof acm::kUnsatisfiedPasscode);
+              if (verdict == acm::AclVerdict::kSatisfied) {
+                words = acm::kSatisfiedEmpty;
+                bytes = static_cast<uint32_t>(sizeof acm::kSatisfiedEmpty);
+              } else if (verdict == acm::AclVerdict::kUnsatisfiedDenied) {
+                words = acm::kUnsatisfiedEmpty;
+                bytes = static_cast<uint32_t>(sizeof acm::kUnsatisfiedEmpty);
+              }
+              if (inband_out < bytes) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = bytes;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), words, inband_out);
+              break;
+            }
+            case 0x33: {
+              uint32_t length = 0;
+              if (!acm::sep_control(inband.data(), inband.size(), length)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (inband_out < 4 + length) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4 + length;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), &length, 4);
+              break;
+            }
+            default:
+              logf("ikernel: ACM unsupported command %#x (in %zu, out %u)",
+                   static_cast<uint8_t>(inband[4]), inband.size(), inband_out);
+              out.ret = kIOReturnUnsupported;
+              return true;
+          }
+        } else {
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -10406,7 +10533,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 }
               }
               const char* pname = acm::policy_name(inband.data(), inband.size());
-              const bool supported = acm::device_owner_policy(inband.data(), inband.size());
+              const bool supported = acm::device_owner_policy(inband.data(), inband.size(), true);
               ILOG(kMissing, "ACM verify policy '%s' auth=%d supported=%d",
                    pname ? pname : "<invalid>", authenticated ? 1 : 0, supported ? 1 : 0);
               if (authenticated) {

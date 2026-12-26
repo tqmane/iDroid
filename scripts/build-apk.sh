@@ -253,7 +253,7 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
               build/guest-installer/idroid-airdrop.dylib \
               build/guest-installer/idroid-status-bar.dylib \
               build/guest-dns/idroid-dns build/guest-location/idroid-location build/guest-sh/idroid-sh \
-              build/guest-anisette/libidroid-anisette.dylib build/guest-prefloader/libidroid-prefloader.dylib; do
+              build/guest-prefloader/libidroid-prefloader.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

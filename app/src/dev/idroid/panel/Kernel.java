@@ -184,8 +184,8 @@ final class Kernel {
         AndroidFolder.start(c, Device.current(c));
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
-            if (!AuthHost.listening()) {
-                AuthHost.start(c, home(c), effectiveSerial(c), current == Device.MAC);
+            if (current == Device.MAC && !AuthHost.listening()) {
+                AuthHost.start(c, home(c), effectiveSerial(c), true);
             }
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current.ios() || current == Device.MAC) && video == null)
@@ -462,7 +462,9 @@ final class Kernel {
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
-            AuthHost.start(c, home, bootSerial, device == Device.MAC);
+            if (device == Device.MAC) {
+                AuthHost.start(c, home, bootSerial, true);
+            }
             LogShare.beforeBoot(home);
             Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
             ProcessBuilder builder = new ProcessBuilder(cmd);

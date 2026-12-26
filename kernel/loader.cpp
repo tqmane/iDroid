@@ -1589,7 +1589,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
       uint32_t at = 0, len = 0;
       if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
-        if (e == 80 /* EAUTH */ &&
+        if (e == 80 /* EAUTH */ && identity::mac() &&
             fairplay::open_for_binary(host, base, header.cputype, header.cpusubtype, at, len,
                                       &fp_session)) {
           has_fp = true;

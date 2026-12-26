@@ -1476,8 +1476,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     iokit::note_springboard_exec();
   }
   apply_managed_tweaks(resolved, &envp, &nenv);
-  {
-    self().anisette_injected = false;
+  self().anisette_injected = false;
+  if (identity::mac()) {
     int insert_idx = -1;
     for (int i = 0; i < nenv; ++i) {
       if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
@@ -1491,33 +1491,6 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     };
     auto is_anisette_target = [](const char* p) -> bool {
       static const char* const kTargets[] = {
-          "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
-          "/Applications/Preferences.app/Preferences",
-          "/Applications/AuthKitUIService.app/AuthKitUIService",
-          "/Applications/AppleIDSetupUIService.app/AppleIDSetupUIService",
-          "/Applications/AccountAuthenticationDialog.app/AccountAuthenticationDialog",
-          "/Applications/AMSUIAuthenticationViewService.app/AMSUIAuthenticationViewService",
-          "/Applications/AppStore.app/AppStore",
-          "/System/Library/Frameworks/Accounts.framework/accountsd",
-          "/usr/libexec/appleaccountd",
-          "/System/Library/PrivateFrameworks/CoreCDP.framework/cdpd",
-          "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
-          "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsengagementd",
-          "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
-          "/System/Library/PrivateFrameworks/AppStoreComponents.framework/Support/appstorecomponentsd",
-          "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
-          "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
-          "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
-          "/System/Library/Frameworks/Security.framework/XPCServices/TrustedPeersHelper.xpc/TrustedPeersHelper",
-          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd",
-          "/System/Library/CoreServices/FollowUpUI.app/FollowUpUI",
-          "/System/Library/PrivateFrameworks/AppleAccountUI.framework/PlugIns/AAUIFollowUpExtension.appex/AAUIFollowUpExtension",
-          "/System/Library/PrivateFrameworks/AuthKitUI.framework/PlugIns/AKFollowUpExtension.appex/AKFollowUpExtension",
-          "/System/Library/PrivateFrameworks/CoreCDPUI.framework/PlugIns/CDPFollowUpExtension.appex/CDPFollowUpExtension",
-          "/System/Library/PrivateFrameworks/iCloudNotification.framework/ind",
-          "/usr/libexec/appleidsetupd",
-          "/usr/libexec/findmydeviced",
-          "/System/Library/PrivateFrameworks/FamilyCircle.framework/familycircled",
           // macOS 27.2.1 AuthKit, iCloud, Apple Account, and App Store paths.
           "/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd",
           "/System/Library/Frameworks/Accounts.framework/Versions/A/Support/accountsd",
@@ -1543,15 +1516,6 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
       };
       for (const char* t : kTargets) {
         if (strcmp(p, t) == 0) return true;
-      }
-      // System apps relocated into Bundle/Application containers on modern iOS.
-      const size_t len = strlen(p);
-      static const char* const kSuffixes[] = {
-          "/AppStore.app/AppStore",
-      };
-      for (const char* sfx : kSuffixes) {
-        const size_t slen = strlen(sfx);
-        if (len >= slen && strcmp(p + len - slen, sfx) == 0) return true;
       }
       return false;
     };

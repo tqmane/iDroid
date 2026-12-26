@@ -419,7 +419,7 @@ int main(int argc, char** argv) {
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards
-  {
+  if (identity::mac()) {
     const auto& id = identity::get();
     const auto& sb = identity::smbios();
     logf("ikernel: boot %s (%s, %s %s) panel %ux%u@%uppi refresh %dHz gpu %s serial %s uuid %s prog %s",
@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
          gpu_host ? "host" : (gpu_record ? "record" : "cpu"), sb.serial, sb.uuid_str, program);
   }
   sensors::init();  // the same for location fixes
-  sep::init();      // persistent software virtual SEP keys before first fork
+  if (identity::mac()) sep::init();  // persistent software virtual SEP keys before first fork (macOS only)
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
   if (wifi_socket) wifi::enable();

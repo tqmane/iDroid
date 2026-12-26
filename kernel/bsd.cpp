@@ -1379,9 +1379,9 @@ Sys do_mmap(const uint64_t* a) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
       // Decrypt FairPlay-encrypted dylibs/frameworks strictly inside this MAP_PRIVATE copy
-      // before TSD rewrite and mprotect(PROT_READ|PROT_EXEC).
+      // before TSD rewrite and mprotect(PROT_READ|PROT_EXEC) (macOS only).
       uint8_t mhdr[macho::kHeaderSize];
-      if (in_file >= macho::kHeaderSize &&
+      if (identity::mac() && in_file >= macho::kHeaderSize &&
           pread(fd, mhdr, sizeof mhdr, static_cast<off_t>(off)) == static_cast<ssize_t>(sizeof mhdr)) {
         const macho::Header mh = macho::parse_header(mhdr);
         if (mh.magic == macho::kMagic64 && mh.cputype == macho::kCpuTypeArm64 &&
@@ -4453,7 +4453,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t cryptid = static_cast<uint32_t>(a[2]);
       if (cryptid == 0 || cryptid == 0x10 || len == 0) return Sys::ok(0);
       if (cryptid != 1) return Sys::fail(d::EINVAL_);
-      if (fairplay::is_decrypted_range(addr, len)) return Sys::ok(0);
+      if (identity::mac() && fairplay::is_decrypted_range(addr, len)) return Sys::ok(0);
       ILOG(kVm, "mremap_encrypted %#llx+%#llx cryptid=%u denied (EAUTH)",
            (unsigned long long)addr, (unsigned long long)len, cryptid);
       return Sys::fail(80 /* EAUTH */);
