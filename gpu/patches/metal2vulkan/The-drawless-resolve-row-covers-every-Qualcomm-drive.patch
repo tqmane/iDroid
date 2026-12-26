@@ -20,10 +20,10 @@ Signed-off-by: tqmane <nomu78@iwink.jp>
  5 files changed, 26 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index f854441220e3c9642fdf47520b0b5e0726650046..722afc1aaf2c07104d15c5052274f74dc2594695 100644
+index 87bda7da2f0eed9528a864a737990e26849c8345..ffeedea8bfac68b96f3386a9e695e18fa7919930 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -9344,11 +9344,13 @@ cache is answered compile-required on both.
+@@ -9350,11 +9350,13 @@ cache is answered compile-required on both.
    ran so on lavapipe, the RX 550, the RX 7900 XTX, the Iris Xe and the RTX 2080, and through a
    plane's stand-in, which only NVIDIA's driver makes a pass take, on the RTX 2080. A late change of
    whether to resolve still gets `RenderPassKind::LateStore`.
