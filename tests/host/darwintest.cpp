@@ -37,6 +37,7 @@ namespace path {
 const char* root() { return g_root; }
 size_t root_len() { return strlen(g_root); }
 bool is_immutable(const char*) { return false; }
+bool is_android_storage_host_path(const char*) { return false; }
 }  // namespace path
 
 namespace proc {
