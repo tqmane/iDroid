@@ -1306,14 +1306,6 @@ static void prepBootstrapOnce(void) {
 
       // Repair duplicate trigger lines and virtual package stanzas before prep_bootstrap.sh
       // invokes dpkg so modstatdb_open never aborts with exit code 2.
-      NSString* dpkgCfgDir = @"/private/var/jb/etc/dpkg/dpkg.cfg.d";
-      NSString* dpkgLogCfg = [dpkgCfgDir stringByAppendingPathComponent:@"idroid-log"];
-      if (![fm fileExistsAtPath:dpkgLogCfg]) {
-        [fm createDirectoryAtPath:dpkgCfgDir withIntermediateDirectories:YES attributes:nil error:nil];
-        [@"log /var/jb/var/log/dpkg.log\n" writeToFile:dpkgLogCfg atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        chmod(dpkgLogCfg.fileSystemRepresentation, 0644);
-      }
-
       repairDpkgStatusVirtualPackages();
       repairSileoDpkgTriggers();
 
