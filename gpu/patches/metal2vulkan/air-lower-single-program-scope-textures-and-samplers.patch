@@ -1,10 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tqmane <nomu78@iwink.jp>
-Date: Wed, 23 Dec 2026 19:22:51 +0900
+Date: Sat, 26 Dec 2026 17:27:49 +0900
 Subject: [PATCH] air: lower single program-scope textures and samplers to
  entry parameters
 
-MSL 3.2 allows single-slot `[[texture(n)]]` and `[[sampler(n)]]` bindings at program scope (such as MercuryPosterExtension's `V68::Sky::frag` on iPhone19,4 iOS 27.2.1 24B91034). Lower constant-space loads of their device/constant handles into appended entry parameters alongside program-scope buffers, and bump SEMANTICS_VERSION so stale cached refusals are invalidated.
+MSL 3.2 allows single-slot \[[texture(n)]]\ and \[[sampler(n)]]\ bindings at program scope (such as MercuryPosterExtension's \V68::Sky::frag\ on iPhone19,4 iOS 27.2.1 24B91034). Lower constant-space loads of their device/constant handles into appended entry parameters alongside program-scope buffers, and bump SEMANTICS_VERSION (2532 -> 2533) so stale cached refusals are invalidated.
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
@@ -234,15 +234,15 @@ index 168e62ae71319b46940bb94f0a632b8e85e28ef5..9fa2a545fa06fb24c2053587070d2f0a
 +    assert_eq!(e.module.parts().globals.len(), 0, "{}", body_text(&e));
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb..ca88216705d0bf9fb3b06505cae226979e566dcf 100644
+index ea157c169faf6c3ea61ee4613ac9788d04843482..4ea531d10575fc9fef78e3b20e1bc133a61a3ada 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2531;
-+pub const SEMANTICS_VERSION: u32 = 2532;
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2533;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

@@ -113,6 +113,8 @@ int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;
 }
+int pgid_of(int32_t pid) { return pid; }
+int signal_process(int32_t, int) { return 0; }
 bool path_of(int32_t pid, char* out, size_t cap) {
   if (pid == 100) {
     snprintf(out, cap, "/Applications/TestApp.app/TestApp");
@@ -214,6 +216,11 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 int32_t volume_dev(const char*, bool*) { return -1; }
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!src) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (g_fail_copy_out || !dst) return false;
   memcpy(reinterpret_cast<void*>(dst), src, n);

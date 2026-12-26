@@ -1,13 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tqmane <nomu78@iwink.jp>
-Date: Fri, 25 Dec 2026 22:30:50 +0900
+Date: Sat, 26 Dec 2026 17:28:22 +0900
 Subject: [PATCH] The drawless resolve row covers every Qualcomm driver
 
 The row started at 0x8034a003 (Adreno 840). On an Adreno 830 (Qualcomm 512.800.x, OPD2415), VectorKit's drawless Load + MultisampleResolve pass in Apple Maps and MKMapSnapshotter likewise leaves the resolve target all black.
 
 Cover every Qualcomm proprietary driver version, matching InputAttachmentReads and RasterOrderWrites.
 
-RUNTIME_VERSION 2713.
+RUNTIME_VERSION 2718.
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
@@ -15,9 +15,9 @@ Signed-off-by: tqmane <nomu78@iwink.jp>
  crates/metal2vulkan-runtime/README.md         | 10 ++++----
  .../metal2vulkan-runtime/src/driver_bugs.rs   | 10 +++++---
  crates/metal2vulkan-runtime/src/floor.rs      |  6 ++---
- .../src/tests/driver_bugs.rs                  | 24 ++++++++-----------
+ .../src/tests/driver_bugs.rs                  | 23 ++++++++-----------
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
- 5 files changed, 27 insertions(+), 25 deletions(-)
+ 5 files changed, 26 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index f854441220e3c9642fdf47520b0b5e0726650046..722afc1aaf2c07104d15c5052274f74dc2594695 100644
@@ -42,10 +42,10 @@ index f854441220e3c9642fdf47520b0b5e0726650046..722afc1aaf2c07104d15c5052274f74d
    owed. Its usual barriers take the images to transfer layouts and back, keeping the general
    layout where it is already in use. A resolve image's copy into the buffer follows as usual.
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index a95988813347770ee3deb8118086972726afdb07..935923d6c7ea574e9d15cc37557971327d6c2d61 100644
+index 20fe17a140f65e0a558e73d778a66ca1b221d03f..cddb4c2588119c3cfed1154315bcd0c12c1587f8 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -260,12 +260,16 @@ const ROWS: &[Row] = rows! {
+@@ -270,12 +270,16 @@ const ROWS: &[Row] = rows! {
      // Qualcomm's driver: a rendering that loads the samples and ends
      // without a draw leaves the resolve target unchanged. On an Adreno 840
      // at 0x8034a003 all 4,096 texels kept the old magenta. A separate image
@@ -64,12 +64,12 @@ index a95988813347770ee3deb8118086972726afdb07..935923d6c7ea574e9d15cc3755797132
 +        versions: 0..,
          repro: "crates/metal2vulkan-devtools/examples/drawless_resolve_repro.rs",
      },
-     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // Qualcomm's proprietary driver: pool allocations made with
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 541b1c9770bd6aeb285dfd842a420615193bf8de..0c14519545eca701452355ed41d2f4a555230cd0 100644
+index 8b608a39c88e46cc23401591eabdac7c0467d8a2..420f0f060a9a7c4f2f363dbd5f0b9aa422a6783d 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1459,9 +1459,9 @@ pub enum DriverBug {
+@@ -1458,9 +1458,9 @@ pub enum DriverBug {
      /// attachment read can miss an earlier colour write even across a by-region barrier. A pass
      /// that reads such an input references it again in a second subpass that records no draws.
      InputAttachmentReads,
@@ -83,22 +83,22 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..0c14519545eca701452355ed41d2f4a5
      DrawlessResolve,
      /// Single-sample 2D colour `OPTIMAL` images compressed with AFBC produce persistent 16×16
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..7d9db8217d05ddecd46109a55c5e62d329a481e9 100644
+index 3f8c1f4608a85c5c76f6bdf84eede03b9bab0139..8e6c1f27a5c0a5bbedda1514a9e2e766d19ff1b6 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -78,9 +78,8 @@ const MESA_KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
  /// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV and the
  /// capture-replay rows on NVIDIA's proprietary driver and Intel's for Windows, each at every
  /// version; the multisample stencil copy row on Intel's for Windows from [`INTEL_101_2140`] on; the
--/// raster-order writes and input attachment reads rows on Qualcomm's and the indirect patch
--/// instances row on KosmicKrisp, each at every version, and the drawless resolve row on
--/// Qualcomm's from [`QUALCOMM_512_842_3`].
-+/// raster-order writes, input attachment reads, and drawless resolve rows on Qualcomm's and the
-+/// indirect patch instances row on KosmicKrisp, each at every version.
+-/// raster-order writes, input attachment reads, and capture-replay rows on Qualcomm's and the
+-/// indirect patch instances row on KosmicKrisp, each at every version, and the drawless resolve
+-/// row on Qualcomm's from [`QUALCOMM_512_842_3`].
++/// raster-order writes, input attachment reads, drawless resolve, and capture-replay rows on
++/// Qualcomm's and the indirect patch instances row on KosmicKrisp, each at every version.
  fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
      match driver {
          vk::DriverId::NVIDIA_PROPRIETARY => &[DriverBug::CaptureReplay],
-@@ -95,14 +94,10 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+@@ -95,15 +94,10 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
              &[DriverBug::PipelineLibraries]
          }
          vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
@@ -106,15 +106,16 @@ index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..7d9db8217d05ddecd46109a55c5e62d3
 -            DriverBug::RasterOrderWrites,
 -            DriverBug::InputAttachmentReads,
 -            DriverBug::DrawlessResolve,
+-            DriverBug::CaptureReplay,
 -        ],
          vk::DriverId::QUALCOMM_PROPRIETARY => &[
              DriverBug::RasterOrderWrites,
              DriverBug::InputAttachmentReads,
 +            DriverBug::DrawlessResolve,
+             DriverBug::CaptureReplay,
          ],
          MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
-         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
-@@ -127,9 +122,9 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+@@ -129,9 +123,9 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
  /// drives the same cards under Linux. The multisample stencil copy row applies to Intel's driver for
  /// Windows at 101.2140, where part of a stencil was copied, and at every version past it, its range
  /// being open at the end, at none below it, which are not measured, and to no other driver ID. The
@@ -127,17 +128,15 @@ index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..7d9db8217d05ddecd46109a55c5e62d3
  /// The indirect patch instances row applies to KosmicKrisp at Mesa 26.3.1, where a later
  /// instance's patches ran on an earlier one's control points, and at every version below and past
  /// it, and not to MoltenVK's ID, which drives the same GPUs.
-@@ -275,7 +270,8 @@ fn mali_optimal_color_afbc_bug_range() {
-         applying_to(vk::DriverId::QUALCOMM_PROPRIETARY, 0x0c40_1000, b""),
+@@ -296,6 +290,7 @@ fn mali_optimal_color_afbc_bug_range() {
          vec![
              DriverBug::RasterOrderWrites,
--            DriverBug::InputAttachmentReads
-+            DriverBug::InputAttachmentReads,
+             DriverBug::InputAttachmentReads,
 +            DriverBug::DrawlessResolve,
+             DriverBug::CaptureReplay,
          ]
      );
- }
-@@ -381,8 +377,8 @@ fn applying_reads_vulkan12_driver_info_exact() {
+@@ -433,8 +428,8 @@ fn applying_reads_vulkan12_driver_info_exact() {
  /// graphics pipeline libraries where Vulkan names AMD's open-source or proprietary driver, the
  /// linear plane pitch row where it names RADV, the capture-replay row and no capture and replay
  /// where it names NVIDIA's proprietary driver or Intel's for Windows, the raster-order writes row
@@ -149,15 +148,15 @@ index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..7d9db8217d05ddecd46109a55c5e62d3
  /// on affected r49p1 builds, and both PowerVR rows on build 6967606.
  #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index ca88216705d0bf9fb3b06505cae226979e566dcf..361fd834a2979ed9b5b246f4876381ff7a59f36f 100644
+index 4ea531d10575fc9fef78e3b20e1bc133a61a3ada..c8327487e0f1349a4461cc9de66e4389e99da1ef 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2712;
-+pub const RUNTIME_VERSION: u32 = 2713;
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
