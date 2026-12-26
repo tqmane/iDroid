@@ -49,6 +49,7 @@ struct Vma {
   bool file_backed = false;
   bool device = false;
   bool special = false;
+  bool memfd = false;
 };
 
 struct Config {
@@ -126,12 +127,13 @@ inline std::vector<Vma> parse_smaps(const char* text, uint64_t min_vma_swap_kb =
               cur.device = true;
             } else if (path_len >= 7 && memcmp(s, "/memfd:", 7) == 0) {
               cur.file_backed = false;  // shmem-backed; sparse, needs pagemap to avoid zero-alloc
+              cur.memfd = true;
             } else if (s[0] == '/') {
               cur.file_backed = true;
             } else if ((path_len >= 6 && memcmp(s, "[vvar]", 6) == 0) ||
                        (path_len >= 6 && memcmp(s, "[vdso]", 6) == 0) ||
                        (path_len >= 10 && memcmp(s, "[vsyscall]", 10) == 0) ||
-                       (path_len >= 10 && memcmp(s, "[uprobes]", 9) == 0)) {
+                       (path_len >= 9 && memcmp(s, "[uprobes]", 9) == 0)) {
               cur.special = true;
             }
           }
@@ -194,7 +196,7 @@ inline void collect_swap_runs(uint64_t chunk_va, const uint64_t* entries, size_t
 // Whether a VMA is safe to populate in the fallback path (when /proc/self/pagemap is unreadable):
 // only dense private anonymous VMAs of bounded size, never sparse memfds or huge arenas.
 inline bool fallback_eligible(const Vma& v, const Config& cfg) {
-  if (!v.readable || v.device || v.special || v.shared || v.file_backed) return false;
+  if (!v.readable || v.device || v.special || v.shared || v.file_backed || v.memfd) return false;
   if (v.size_kb == 0 || v.size_kb > cfg.fallback_max_vma_kb) return false;
   if (v.swap_kb < cfg.min_vma_swap_kb) return false;
   const uint64_t used_kb = v.rss_kb + v.swap_kb;

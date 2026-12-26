@@ -340,6 +340,21 @@ int main() {
                 memcmp(attr_buf, &want_flags, 2) == 0);
       check("an incomplete psa_apptype leaves the inherited type alone",
             proc::read_spawn_attr(fa_addr, 39, attr_buf, proc_type) == 0 && proc_type == 0);
+      uint16_t jflags = 0x8030;  // POSIX_SPAWN_JETSAM_SET | RELAUNCH_HIGH
+      int32_t jprio = 90;
+      memcpy(fa_bytes + 64, &jflags, sizeof jflags);
+      memcpy(fa_bytes + 68, &jprio, sizeof jprio);
+      uint16_t got_jflags = 0;
+      int32_t got_jprio = 0;
+      check("spawn attr reads psa_jetsam_flags and psa_priority at +64/+68",
+            proc::read_spawn_attr(fa_addr, 72, attr_buf, proc_type, &got_jflags, &got_jprio) == 0 &&
+                got_jflags == jflags && got_jprio == jprio && proc_type == 0x200);
+      check("short spawn attr (<72) leaves jetsam flags and priority zero",
+            proc::read_spawn_attr(fa_addr, 68, attr_buf, proc_type, &got_jflags, &got_jprio) == 0 &&
+                got_jflags == 0 && got_jprio == 0);
+      check("jetsam fields crossing the guard page return EFAULT",
+            proc::read_spawn_attr(guard_addr - 68, 72, attr_buf, proc_type, &got_jflags,
+                                  &got_jprio) == darwin::EFAULT_);
       auto set_hdr = [&](int count) {
         memset(fa_bytes, 0, vm::kPage);
         memcpy(fa_bytes, &count, 4);

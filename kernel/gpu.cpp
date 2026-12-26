@@ -1255,14 +1255,17 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return gpulink::swap_reply(result == 0, out);
 }
 
-void frame_thread(bool compositor) {
-  if (g_host.empty()) return;
+bool frame_thread(bool compositor, bool launch) {
+  if (g_host.empty()) return false;
   // A connection of its own: the display's is the swap thread's alone, and this is asked once
   // a thread.
   const int fd = dial();
-  if (fd < 0) return;
-  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
+  if (fd < 0) return false;
+  const uint64_t kind = compositor ? 1ull : launch ? 2ull : 0ull;
+  const int32_t r =
+      plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), kind});
   ::close(fd);
+  return r == 0;
 }
 
 void set_display_size(uint32_t width, uint32_t height) {

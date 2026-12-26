@@ -858,10 +858,12 @@ class Host {
         case gpulink::kSurfaceGone:
           rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
           break;
-        case gpulink::kFrameThread:
+        case gpulink::kFrameThread: {
+          const uint64_t kind = rq.scalars_in > 1 ? rq.in[1] : 0;
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
-                                   rq.scalars_in > 1 && rq.in[1] == 1);
+                                   kind == 1, kind == 2);
           break;
+        }
         case gpulink::kDisplaySize: {
           if (!display_out_) {
             rp.result = kIOReturnUnsupported;
@@ -1606,15 +1608,16 @@ class Host {
   }
 
   // A thread of iOS's that carries the frame (kFrameThread), the caller's own, `compositor`
-  // where it gives the compositor's swaps: it joins the frame hint (frame_hint.hpp).
-  int32_t frame_thread(int fd, int32_t tid, bool compositor) {
+  // where it gives the compositor's swaps and `launch` where a foreground app is starting cold:
+  // it joins the frame hint (frame_hint.hpp).
+  int32_t frame_thread(int fd, int32_t tid, bool compositor, bool launch = false) {
     ucred cred = {};
     socklen_t len = sizeof cred;
     char task[64];
     if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
     snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
     if (access(task, F_OK) != 0) return kIOReturnBadArgument;
-    if (g_frame_hint) frame_hint_.add_guest(tid, compositor);
+    if (g_frame_hint) frame_hint_.add_guest(tid, compositor, launch);
     return kIOReturnSuccess;
   }
 

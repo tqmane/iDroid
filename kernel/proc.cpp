@@ -12,10 +12,12 @@
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "launch_boost.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
 #include "mig.h"
+#include "readahead.h"
 #include "torch.h"
 #include "wifi.h"
 
@@ -129,8 +131,10 @@ namespace {
 namespace d = idroid::darwin;
 enum : uint32_t { kIdle, kStarting, kStarted };
 std::atomic<uint32_t> g_reaper{kIdle};
+bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+  loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
@@ -174,8 +178,10 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   int saved_errno;
   {
     auto placement = home_cores::before_clone();
+    launch_boost::CloneGuard boost_guard;
     child = ::fork();
     saved_errno = errno;
+    boost_guard.after_fork(child == 0);
   }
   vm::share_after_fork();
   vm::after_fork();
@@ -189,7 +195,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     bluetooth::audio::reset_after_fork();
     trap::reset_fd_slots_after_fork();
     path::fork_child();
+    readahead::reset_launch_window();
     g_reaper.store(kIdle, std::memory_order_relaxed);
+    g_frame_thread_sent = false;
   }
   gpu::after_fork(child == 0);
   if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
@@ -287,6 +295,7 @@ struct Proc {
   int32_t start_usec;             // microseconds part of start_sec
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   DirtyState dirty;               // whether it is at work, as it says itself (jetsam spares it)
+  MemoryStatus memstat;           // jetsam priority, assertions, managed flag, relaunch behavior
   TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
@@ -1459,6 +1468,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   ipc::set_reclaim_buffer(0, 0);
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
+  launch_boost::end();
+  g_frame_thread_sent = false;
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
   if (strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
@@ -1608,6 +1619,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   gpu::reset();
+  loader::stop_cache_prefetch();
+  readahead::reset_launch_window();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   sysv_shm::release(self_pid());
   iosurface::reset();
@@ -1764,6 +1777,14 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   r.pc = dyld.entry;
   r.sp = sp;
   wait_task_hold();  // pid_suspend while this process was being made
+  if (readahead::should_prefetch_app(resolved, spawned_as_app())) {
+    readahead::begin_launch_window();
+    loader::start_cache_prefetch();
+  }
+  if (launch_boost::should_boost(resolved, spawned_as_app())) {
+    launch_boost::begin_with(cpu_topo::info());
+    if (gpu::frame_thread(false, true)) g_frame_thread_sent = true;
+  }
   idroid_enter_guest_regs(&r.x[0]);
 }
 
@@ -1784,6 +1805,8 @@ static std::atomic<int> g_ending{0};
 static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
+bool frame_thread_sent() { return g_frame_thread_sent; }
 
 bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 
@@ -2525,13 +2548,17 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
   return p;
 }
 
-bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns) {
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns,
+                               const MemoryStatus& memstat) {
   if (!path || !*path) return false;
   if (!(dirty.flags & DirtyState::kTracked)) return false;
   if (dirty.flags & DirtyState::kLaunching) return false;
   if (dirty.dirty()) return false;
-  if (dirty.clean_at_ns <= 0 || now_ns < dirty.clean_at_ns ||
-      (now_ns - dirty.clean_at_ns) < DirtyState::kIdleAfterNs) {
+  if (memstat.has_assertion()) return false;
+  if ((dirty.flags & DirtyState::kIdleExit) && !memstat.in_idle_band()) return false;
+  const int64_t idle_at_ns = std::max(dirty.clean_at_ns, memstat.idle_since_ns);
+  if (dirty.clean_at_ns <= 0 || idle_at_ns <= 0 || now_ns < idle_at_ns ||
+      (now_ns - idle_at_ns) < DirtyState::kIdleAfterNs) {
     return false;
   }
   if (is_protected_daemon(path)) return false;
@@ -2542,33 +2569,47 @@ bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_
 }
 
 IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
-                                bool /*is_mac*/) {
+                                bool is_mac) {
   IdleExitPolicy p{};
+  // XNU disables the long-idle reaper on macOS (MEMORYSTATUS_REAPER_ENABLED_DEFAULT = FALSE).
+  if (is_mac) return p;
   constexpr int64_t kSec = 1000000000LL;
   // Let boot and initial migrations settle before proactive idle-exit begins.
   if (uptime_ns < 90 * kSec) return p;
+  // XNU's long-idle reaper defaults to 300 s (MEMORYSTATUS_REAPER_MIN_AGE_SECS_DEFAULT) below
+  // its ~16% available-page threshold and rescans every 30 s. On ZRAM-backed Android hosts,
+  // kswapd keeps MemAvailable well above 16% while idle boot daemons accumulate >1 GiB of
+  // swap, so we gate by live process count and use 120 s foreground (240 s for kDefer) / 30 s
+  // background (matching XNU's rescan interval) to reclaim one-shot daemons before ZRAM swells.
   if (hidden_for_ns >= 15 * kSec && live_procs > 65) {
-    p.min_idle_ns = 20 * kSec;
+    p.min_idle_ns = 30 * kSec;
     p.budget = 3;
   } else if (live_procs > 80) {
-    p.min_idle_ns = 60 * kSec;
+    p.min_idle_ns = 120 * kSec;
     p.budget = 2;
   }
   return p;
 }
 
-bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, int64_t now_ns,
-                           int64_t min_idle_ns, bool allow_early_appex) {
+bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
+                           int64_t now_ns, int64_t min_idle_ns, bool allow_early_appex) {
   if (!path || !*path || min_idle_ns <= 0) return false;
   if (!(dirty.flags & DirtyState::kTracked)) return false;
   if (!(dirty.flags & DirtyState::kIdleExit)) return false;
   if (dirty.flags & DirtyState::kLaunching) return false;
   if (dirty.dirty()) return false;
+  // Match XNU: only processes currently in JETSAM_PRIORITY_IDLE (not promoted via
+  // memorystatus_control, RunningBoard assertions, or elevated inactive band) and with
+  // LOW/UNKNOWN relaunch behavior (MEMORYSTATUS_REAPER_REAP_RELAUNCH_MASK_DEFAULT) are
+  // eligible for proactive idle-exit.
+  if (!memstat.in_idle_band() || memstat.has_assertion() || !memstat.relaunch_reapable())
+    return false;
   const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
   const bool deferred = (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) != 0;
   const int64_t need_idle = deferred ? base_idle * 2 : base_idle;
-  if (dirty.clean_at_ns <= 0 || now_ns < dirty.clean_at_ns ||
-      (now_ns - dirty.clean_at_ns) < need_idle) {
+  const int64_t idle_at_ns = std::max(dirty.clean_at_ns, memstat.idle_since_ns);
+  if (dirty.clean_at_ns <= 0 || idle_at_ns <= 0 || now_ns < idle_at_ns ||
+      (now_ns - idle_at_ns) < need_idle) {
     return false;
   }
   if (is_protected_daemon(path)) return false;
@@ -2576,16 +2617,35 @@ bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, int64_t no
   if (gp.find(".appex/") != std::string_view::npos)
     return allow_early_appex && is_early_shed_appex(path);
   if (gp.find(".app/") != std::string_view::npos) return false;
-  if (!gp.starts_with("/usr/libexec/") && !gp.starts_with("/System/Library/")) return false;
-  // Persistent UI/SpringBoard session peers reconnect immediately when killed; spare them from
-  // proactive idle-exit (emergency low-memory jetsam still handles them below severe_pct).
-  const size_t slash = gp.rfind('/');
-  const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
-  static constexpr std::string_view kUiSessionPeers[] = {
-      "chronod", "usernotificationsd", "mediaremoted", "liveactivitiesd", "systemstatusd", "sleepd",
-  };
-  for (std::string_view k : kUiSessionPeers)
-    if (base == k) return false;
+  return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
+}
+
+bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
+                                    const MemoryStatus& memstat, bool held, int64_t held_since_ns,
+                                    int64_t now_ns, int64_t min_idle_ns) {
+  if (!path || !*path || min_idle_ns <= 0) return false;
+  if (!held || held_since_ns <= 0) return false;
+  if (!memstat.managed()) return false;
+  // Require RunningBoard to have explicitly demoted the extension to JETSAM_PRIORITY_IDLE
+  // with no active assertion, and honor XNU's LOW/UNKNOWN relaunch mask.
+  if (!(memstat.state & MemoryStatus::kEffectiveInit) ||
+      memstat.effective_priority != MemoryStatus::kPrioIdle || memstat.idle_since_ns <= 0 ||
+      memstat.has_assertion() || !memstat.relaunch_reapable()) {
+    return false;
+  }
+  int64_t idle_at_ns = std::max(held_since_ns, memstat.idle_since_ns);
+  const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
+  int64_t need_idle = base_idle;
+  if (dirty.flags & DirtyState::kTracked) {
+    if ((dirty.flags & DirtyState::kLaunching) || dirty.dirty() || dirty.clean_at_ns <= 0)
+      return false;
+    idle_at_ns = std::max(idle_at_ns, dirty.clean_at_ns);
+    if (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) need_idle = base_idle * 2;
+  }
+  if (now_ns < idle_at_ns || (now_ns - idle_at_ns) < need_idle) return false;
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") == std::string_view::npos || is_webkit_helper(gp)) return false;
   return true;
 }
 
@@ -2744,7 +2804,8 @@ bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& 
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
   int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
-  if (still < 0 && allow_idle_daemon && is_early_shed_idle_daemon(p->path, p->dirty, now)) {
+  if (still < 0 && allow_idle_daemon &&
+      is_early_shed_idle_daemon(p->path, p->dirty, now, p->memstat)) {
     still = 1;
   }
   if (still < 0 || still > tier) return false;
@@ -2776,7 +2837,13 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  if (!is_reapable_idle_exit(p->path, p->dirty, now, min_idle_ns, allow_early_appex)) return false;
+  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+  const bool ok =
+      is_reapable_idle_exit(p->path, p->dirty, p->memstat, now, min_idle_ns, allow_early_appex) ||
+      (allow_early_appex &&
+       is_reapable_idle_managed_appex(p->path, p->dirty, p->memstat, held, p->held_since_ns, now,
+                                      min_idle_ns));
+  if (!ok) return false;
   const int32_t before = p->killed_by;
   p->killed_by = kKilledByJetsam;
   if (::kill(host, SIGKILL) == 0) return true;
@@ -2898,7 +2965,8 @@ void shed_under_pressure() {
       const bool busy = p.dirty.busy(now);
       int tier = shed_tier(p.path, act.effective_pct, levels, busy);
       bool from_swap_policy = false;
-      if (tier < 0 && sp.shed_idle_daemons && is_early_shed_idle_daemon(p.path, p.dirty, now)) {
+      if (tier < 0 && sp.shed_idle_daemons &&
+          is_early_shed_idle_daemon(p.path, p.dirty, now, p.memstat)) {
         tier = 1;
         from_swap_policy = true;
       }
@@ -2918,16 +2986,28 @@ void shed_under_pressure() {
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
-      if (iep.budget > 0 &&
-          is_reapable_idle_exit(p.path, p.dirty, now, iep.min_idle_ns, !is_mac)) {
-        idle_cands[nidle].pid = p.pid;
-        idle_cands[nidle].host = p.host_pid;
-        idle_cands[nidle].tier = 0;
-        idle_cands[nidle].busy = false;
-        idle_cands[nidle].from_swap_policy = false;
-        idle_cands[nidle].stamp_ns = p.dirty.clean_at_ns;
-        snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
-        ++nidle;
+      if (iep.budget > 0) {
+        if (is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 0;
+          idle_cands[nidle].from_swap_policy = false;
+          idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        } else if (!is_mac &&
+                   is_reapable_idle_managed_appex(p.path, p.dirty, p.memstat, held,
+                                                  p.held_since_ns, now, iep.min_idle_ns)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 1;
+          idle_cands[nidle].from_swap_policy = false;
+          int64_t stamp = std::max(p.held_since_ns, p.memstat.idle_since_ns);
+          if (p.dirty.flags & DirtyState::kTracked) stamp = std::max(stamp, p.dirty.clean_at_ns);
+          idle_cands[nidle].stamp_ns = stamp;
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        }
       }
     }
   }
@@ -3038,9 +3118,10 @@ void shed_under_pressure() {
       ++idle_killed;
       idle_history.reaped(idle_cands[i].path, now);
       history.shed(idle_cands[i].path, now);
-      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s clean",
+      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s %s",
            idle_cands[i].pid, idle_cands[i].path, idle_cands[i].host,
-           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL));
+           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL),
+           idle_cands[i].tier ? "suspended" : "clean");
     }
   }
 }
@@ -3087,20 +3168,34 @@ int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>*
 
 }  // namespace
 
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type,
+                    uint16_t* jetsam_flags, int32_t* jetsam_priority) {
   constexpr uint64_t kMinAttr = 16;
   proc_type = 0;
+  if (jetsam_flags) *jetsam_flags = 0;
+  if (jetsam_priority) *jetsam_priority = 0;
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  // XNU bsd/sys/spawn_internal.h: psa_apptype follows psa_binprefs and psa_pcontrol.
+  // XNU bsd/sys/spawn_internal.h (_posix_spawnattr):
+  //   +36 psa_apptype (4), +64 psa_jetsam_flags (2), +68 psa_priority (4).
   constexpr size_t kAppType = 36;
-  uint8_t buf[kAppType + sizeof(proc_type)];
-  const bool has_type = attr_size >= sizeof buf;
-  if (!attr || !trap::copy_in(buf, attr, has_type ? sizeof buf : kMinAttr)) return d::EFAULT_;
+  constexpr size_t kJetsamFlags = 64;
+  constexpr size_t kJetsamPriority = 68;
+  constexpr size_t kWithType = kAppType + sizeof(proc_type);
+  constexpr size_t kWithJetsam = kJetsamPriority + sizeof(int32_t);
+  uint8_t buf[kWithJetsam];
+  const bool has_jetsam = attr_size >= kWithJetsam;
+  const bool has_type = attr_size >= kWithType;
+  const size_t want = has_jetsam ? kWithJetsam : (has_type ? kWithType : kMinAttr);
+  if (!attr || !trap::copy_in(buf, attr, want)) return d::EFAULT_;
   memcpy(out, buf, kMinAttr);
   if (has_type) {
     memcpy(&proc_type, buf + kAppType, sizeof proc_type);
     proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
+  }
+  if (has_jetsam) {
+    if (jetsam_flags) memcpy(jetsam_flags, buf + kJetsamFlags, sizeof(uint16_t));
+    if (jetsam_priority) memcpy(jetsam_priority, buf + kJetsamPriority, sizeof(int32_t));
   }
   return 0;
 }
@@ -3502,6 +3597,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   uint32_t spawn_proc_type = 0;
+  uint16_t spawn_jetsam_flags = 0;
+  int32_t spawn_jetsam_priority = 0;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -3510,7 +3607,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     fa = desc[3];
     pa = desc[5];
     uint8_t attr_buf[16] = {};
-    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type, &spawn_jetsam_flags,
+                                &spawn_jetsam_priority))
+      return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -3760,6 +3859,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       self().has_container.store(true, std::memory_order_release);
     }
     if (spawn_darwin_role) set_darwin_role_of_pid(pid, static_cast<int32_t>(spawn_darwin_role));
+    if (spawn_jetsam_flags || spawn_proc_type == 0x0700) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      shm::Hold h(g->lock);
+      self().memstat.apply_spawn(spawn_jetsam_flags, spawn_jetsam_priority, spawn_proc_type,
+                                 self().dirty, now_ns);
+    }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
@@ -3820,6 +3927,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
     p.spawn_pending = p.suspended_spawn || want_setpgroup;
+    const int64_t spawn_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+    p.memstat.apply_spawn(spawn_jetsam_flags, spawn_jetsam_priority, spawn_proc_type, p.dirty,
+                          spawn_now_ns);
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
@@ -5670,10 +5782,12 @@ trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
     case DirtyState::kTrack:
       if (p != &self() && p->ppid != self().pid && cred().euid != 0) return trap::Sys::fail(d::EPERM_);
       error = p->dirty.track(arg, now);
+      if (error == 0) p->memstat.on_dirty_transition(p->dirty, now);
       break;
     case DirtyState::kSet:
       if (!may_signal_locked(*p, cred(), 9 /* SIGKILL */)) return trap::Sys::fail(d::EPERM_);
       error = p->dirty.set(p == &self(), arg != 0, now);
+      if (error == 0) p->memstat.on_dirty_transition(p->dirty, now);
       break;
     case DirtyState::kGet:
       return trap::Sys::ok(p->dirty.get());
@@ -5685,6 +5799,263 @@ trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
       break;  // XNU answers a flavor it does not know with success
   }
   return error ? trap::Sys::fail(error) : trap::Sys::ok();
+}
+
+bool MemoryStatus::normalize_priority(int32_t in, int32_t& out) {
+  if (in == kPrioDefaultAlias) {
+    out = kPrioDefault;
+    return true;
+  }
+  if (in == kPrioIdleHead) {
+    out = kPrioIdle;
+    return true;
+  }
+  if (in > kPrioIdle && in <= kPrioAgingBand2) {
+    out = kPrioIdle;
+    return true;
+  }
+  if (in < 0 || in > kPrioMax) return false;
+  out = in;
+  return true;
+}
+
+void MemoryStatus::apply_effective(int32_t target, const DirtyState& dirty, int64_t now_ns,
+                                   bool allow_elevated) {
+  // XNU overrides JETSAM_PRIORITY_IDLE to BACKGROUND when a process is neither a clean
+  // idle-exit daemon nor a managed process without assertions (kern_memorystatus.c).
+  const bool clean_idle_exit = (dirty.flags & DirtyState::kTracked) &&
+                               (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty();
+  if (target == kPrioIdle && !clean_idle_exit && !(managed() && !has_assertion())) {
+    target = kPrioBackground;
+  }
+  if (allow_elevated && elevated_inactive() && target <= kPrioElevatedInactive) {
+    target = kPrioElevatedInactive;
+  }
+  const bool was_init = (state & kEffectiveInit) != 0;
+  const int32_t prev = was_init ? effective_priority : kPrioDefault;
+  state |= kEffectiveInit;
+  effective_priority = target;
+  if (target == kPrioIdle && (!was_init || prev != kPrioIdle)) {
+    idle_since_ns = now_ns;
+  }
+}
+
+int MemoryStatus::set_priority(int32_t priority, uint64_t data, bool is_assertion,
+                               const DirtyState& dirty, int64_t now_ns, bool is_effective) {
+  int32_t norm = 0;
+  if (!normalize_priority(priority, norm)) return d::EINVAL_;
+  if (is_effective && (state & kPriorityUpdated)) return d::EALREADY_;
+  const bool no_aging =
+      (priority == kPrioIdleHead) || (priority > kPrioIdle && priority <= kPrioAgingBand2);
+  state |= kPriorityUpdated;
+  user_data = data;
+  const bool tracked_active = (dirty.flags & DirtyState::kTracked) &&
+                              (dirty.dirty() || !(dirty.flags & DirtyState::kIdleExit));
+  int32_t target = norm;
+  if (is_assertion) {
+    if (norm != kPrioIdle) {
+      state |= kPriorityAssertion;
+      assertion_priority = norm;
+    } else {
+      state &= ~kPriorityAssertion;
+      assertion_priority = kPrioIdle;
+    }
+    if (tracked_active) {
+      target = std::max(assertion_priority, effective_requested_priority());
+    }
+  } else {
+    requested_priority = norm;
+    if (has_assertion()) target = std::max(target, assertion_priority);
+  }
+  apply_effective(target, dirty, now_ns, /*allow_elevated=*/!no_aging);
+  return 0;
+}
+
+void MemoryStatus::on_dirty_transition(const DirtyState& dirty, int64_t now_ns) {
+  int32_t target = ((dirty.flags & DirtyState::kTracked) &&
+                    (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty())
+                       ? kPrioIdle
+                       : effective_requested_priority();
+  if (has_assertion()) target = std::max(target, assertion_priority);
+  apply_effective(target, dirty, now_ns, /*allow_elevated=*/true);
+}
+
+void MemoryStatus::set_managed(bool on) {
+  if (on) state |= kManaged;
+  else state &= ~kManaged;
+}
+
+void MemoryStatus::set_elevated_inactive(bool on, bool effective_now, const DirtyState& dirty,
+                                         int64_t now_ns) {
+  if (on == elevated_inactive()) return;
+  const bool eff_idle = !(state & kEffectiveInit) && (dirty.flags & DirtyState::kTracked) &&
+                        (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty();
+  const int32_t cur = eff_idle ? kPrioIdle : current_effective_priority();
+  if (on) {
+    state |= kElevatedInactive;
+    if (effective_now && cur < kPrioElevatedInactive) {
+      apply_effective(kPrioElevatedInactive, dirty, now_ns, /*allow_elevated=*/true);
+    }
+  } else {
+    state &= ~kElevatedInactive;
+    if (effective_now && cur == kPrioElevatedInactive) {
+      const int32_t target = has_assertion() ? assertion_priority : kPrioIdle;
+      apply_effective(target, dirty, now_ns, /*allow_elevated=*/false);
+    }
+  }
+}
+
+void MemoryStatus::apply_spawn(uint16_t jetsam_flags, int32_t priority, uint32_t proc_type,
+                               const DirtyState& dirty, int64_t now_ns) {
+  // POSIX_SPAWN_PROC_TYPE_DRIVER (0x0700) overrides jetsam priority to DRIVER_APPLE (150).
+  if (proc_type == 0x0700) priority = kPrioDriverApple;
+  if (jetsam_flags & kSpawnJetsamSet) {
+    (void)set_priority(priority, 0, /*is_assertion=*/false, dirty, now_ns,
+                       (jetsam_flags & kSpawnJetsamUseEffective) != 0);
+  }
+  switch (jetsam_flags & kSpawnRelaunchMask) {
+    case kSpawnRelaunchLow: relaunch_flags = kRelaunchLow; break;
+    case kSpawnRelaunchMed: relaunch_flags = kRelaunchMed; break;
+    case kSpawnRelaunchHigh: relaunch_flags = kRelaunchHigh; break;
+    default: break;
+  }
+}
+
+trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64_t buffer,
+                               uint64_t buffersize) {
+  auto may_control = []() -> bool {
+    if (cred().euid == 0) return true;
+    char value[16] = {};
+    return trap::entitlement(self().path, "com.apple.private.memorystatus", value, sizeof value);
+  };
+  auto now_ns = []() -> int64_t {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  // XNU arm64 memorystatus_priority_properties_t (bsd/sys/kern_memorystatus.h).
+  struct PriorityProperties {
+    int32_t priority;
+    uint32_t pad;
+    uint64_t user_data;
+  };
+  static_assert(sizeof(PriorityProperties) == 16 && offsetof(PriorityProperties, user_data) == 8);
+  // XNU arm64 memorystatus_properties_entry_v1_t (bsd/sys/kern_memorystatus.h).
+  struct GroupEntryV1 {
+    int32_t version;
+    int32_t pid;
+    int32_t priority;
+    int32_t use_probability;
+    uint64_t user_data;
+    int32_t limit;
+    uint32_t state;
+    char proc_name[17];
+    char pad1[3];
+  };
+  static_assert(sizeof(GroupEntryV1) == 56 && offsetof(GroupEntryV1, user_data) == 16 &&
+                offsetof(GroupEntryV1, state) == 28);
+
+  auto lookup = [](int32_t target) -> Proc* {
+    Proc* p = target == self().pid ? &self() : by_pid(target);
+    return (p && !p->exited) ? p : nullptr;
+  };
+  switch (cmd) {
+    case MemoryStatus::kCmdGetPriorityList:
+    case MemoryStatus::kCmdGetJetsamSnapshot:
+      return trap::Sys::ok(0);
+
+    case MemoryStatus::kCmdSetPriorityProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0 || !buffer || buffersize != sizeof(PriorityProperties))
+        return trap::Sys::fail(d::EINVAL_);
+      if (flags & ~MemoryStatus::kFlagSetPriorityAssertion)
+        return trap::Sys::fail(d::EINVAL_);
+      PriorityProperties props{};
+      if (!trap::copy_in(&props, buffer, sizeof props)) return trap::Sys::fail(d::EFAULT_);
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      if (p->pid == 1) return trap::Sys::fail(d::EPERM_);
+      const bool is_assertion = (flags & MemoryStatus::kFlagSetPriorityAssertion) != 0;
+      if (is_assertion && !p->memstat.managed()) return trap::Sys::fail(d::EPERM_);
+      const int err =
+          p->memstat.set_priority(props.priority, props.user_data, is_assertion, p->dirty, now);
+      return err ? trap::Sys::fail(err) : trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdElevatedInactiveEnable:
+    case MemoryStatus::kCmdElevatedInactiveDisable: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      if (p->pid == 1) return trap::Sys::fail(d::EPERM_);
+      p->memstat.set_elevated_inactive(cmd == MemoryStatus::kCmdElevatedInactiveEnable,
+                                       flags != 0, p->dirty, now);
+      return trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdSetProcessIsManaged: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      p->memstat.set_managed(flags != 0);
+      return trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdGetProcessIsManaged: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      return trap::Sys::ok(p->memstat.managed() ? 1 : 0);
+    }
+
+    case MemoryStatus::kCmdGrpSetProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      // Match XNU: test the priority bitmask and give it precedence when combined with other bits.
+      if (!(flags & MemoryStatus::kFlagGrpSetPriority)) {
+        ILOG(kTrap, "  memorystatus_control grp flags %#x size %llu", flags,
+             static_cast<unsigned long long>(buffersize));
+        return trap::Sys::ok(0);
+      }
+      constexpr uint64_t kMaxBuf = 65536;
+      if (!buffer || buffersize == 0 || buffersize > kMaxBuf ||
+          (buffersize % sizeof(GroupEntryV1)) != 0) {
+        return trap::Sys::fail(d::EINVAL_);
+      }
+      const size_t count = static_cast<size_t>(buffersize / sizeof(GroupEntryV1));
+      std::vector<GroupEntryV1> entries(count);
+      if (!trap::copy_in(entries.data(), buffer, static_cast<size_t>(buffersize)))
+        return trap::Sys::fail(d::EFAULT_);
+      if (entries[0].version != 1) return trap::Sys::fail(d::EINVAL_);
+      for (const auto& e : entries) {
+        int32_t norm = 0;
+        if (!MemoryStatus::normalize_priority(e.priority, norm))
+          return trap::Sys::fail(d::EINVAL_);
+      }
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      for (const auto& e : entries) {
+        if (e.pid <= 1) continue;
+        Proc* p = by_pid(e.pid);
+        if (!p || p->exited) continue;
+        (void)p->memstat.set_priority(e.priority, e.user_data, /*is_assertion=*/false, p->dirty,
+                                      now);
+      }
+      return trap::Sys::ok(0);
+    }
+
+    default:
+      ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, pid);
+      return trap::Sys::ok(0);
+  }
 }
 
 bool task_role_of_pid(int32_t pid, int32_t* role) {

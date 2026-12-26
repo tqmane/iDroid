@@ -4,6 +4,7 @@
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -120,6 +121,17 @@ extern bool (*g_volume_host_to_guest)(const char* host, char* guest);
 bool to_host(const char* guest, char* host);
 // Converts an absolute host path (inside root or android_storage) to its guest path.
 bool host_to_guest(const char* host_path, char* guest_out);
+// Installs a cross-process shared generation counter for the system path cache (optional;
+// falls back to a process-local counter in standalone tests).
+void init_shared_cache_gen(std::atomic<uint32_t>* shared_gen);
+// Maps a root-anchored shared generation page beside root() so independent ikernel
+// invocations sharing the same root (such as --scratch beside a booted guest) invalidate
+// each other's system path caches; falls back to fallback_gen if the parent is not writable.
+bool init_root_cache_gen(std::atomic<uint32_t>* fallback_gen = nullptr);
+// Invalidates cached system path components across all processes sharing the generation counter.
+void invalidate_sys_cache();
+// Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
+void maybe_invalidate_sys_cache_host(const char* host_path);
 
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {

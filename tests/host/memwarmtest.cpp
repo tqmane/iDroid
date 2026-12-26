@@ -82,6 +82,25 @@ void test_parse_smaps() {
     check(vmas[2].lo == 0x7c10eb3000ULL && vmas[2].swap_kb == 512 && !vmas[2].shared && vmas[2].file_backed,
           "private file-backed shared library VMA included as file_backed");
   }
+
+  const char* extra_smaps =
+      "7e00000000-7e00020000 rw-p 00000000 00:01 100 /memfd:private-sparse (deleted)\n"
+      "Size:              128 kB\n"
+      "Rss:                64 kB\n"
+      "Swap:               64 kB\n"
+      "7f00010000-7f00011000 r-xp 00000000 00:00 0 [uprobes]\n"
+      "Size:                4 kB\n"
+      "Rss:                 4 kB\n"
+      "Swap:               64 kB\n";
+  const auto extra = idroid::swap_warm::parse_smaps(extra_smaps, 64);
+  check(extra.size() == 1, "parse_smaps excludes exact [uprobes] and keeps private /memfd: for pagemap");
+  if (extra.size() == 1) {
+    check(extra[0].memfd && !extra[0].shared && !extra[0].file_backed,
+          "private /memfd: VMA is tagged memfd=true");
+    idroid::swap_warm::Config cfg{};
+    check(!idroid::swap_warm::fallback_eligible(extra[0], cfg),
+          "private /memfd: VMA is rejected by fallback_eligible");
+  }
 }
 
 void test_collect_swap_runs() {
