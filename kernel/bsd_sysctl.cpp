@@ -170,6 +170,7 @@ const Entry kEntries[] = {
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
     {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() ? "26B131" : identity::get().os_build); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
+    {"kern.iossupportversion", {0}, [] { return str("27.2"); }},
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
@@ -300,6 +301,7 @@ constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 bool entry_visible(const Entry& e) {
+  if (!loader::is_macos() && strcmp(e.name, "kern.iossupportversion") == 0) return false;
   return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
 }
 

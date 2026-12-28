@@ -51,6 +51,9 @@ final class GuestFiles {
             boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            File fairplay = new File(root, "private/var/idroid/fairplay");
+            fairplay.mkdirs();
+            chmodBestEffort(fairplay, 0700);
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             appCryptex(c, root, device);

@@ -954,7 +954,10 @@ bool open_for_binary(const char* host_path, uint64_t slice_offset,
   (void)slice_offset;
   if (!host_path || !*host_path || !out || cryptsize == 0) return false;
   auto creds = load_credentials_cached();
-  if (creds.empty()) return false;
+  if (creds.empty()) {
+    logf("fairplay: no credentials loaded for %s", host_path);
+    return false;
+  }
 
   std::string hp(host_path);
   size_t slash = hp.find_last_of('/');
@@ -977,16 +980,31 @@ bool open_for_binary(const char* host_path, uint64_t slice_offset,
   }
 
   std::vector<uint8_t> sinf_buf, supf_buf;
+  bool found_pair = false;
   for (const auto& sc_dir : candidates) {
     if (read_file_vec(sc_dir + "/" + base + ".sinf", sinf_buf, 1024 * 1024) &&
         read_file_vec(sc_dir + "/" + base + ".supf", supf_buf, 64 * 1024 * 1024)) {
+      found_pair = true;
       if (init_session_from_buffers(sinf_buf.data(), sinf_buf.size(),
                                     supf_buf.data(), supf_buf.size(),
                                     creds, cpu_type, cpu_subtype,
                                     cryptoff, cryptsize, out)) {
         return true;
       }
+      Sinf sinf;
+      if (parse_sinf(sinf_buf.data(), sinf_buf.size(), &sinf)) {
+        logf("fairplay: init failed for %s (user=0x%08x key=%u creds=%zu sinf=%zu supf=%zu cpu=0x%x/0x%x off=0x%x size=0x%x)",
+             host_path, sinf.user_id, sinf.key_id, creds.size(), sinf_buf.size(), supf_buf.size(),
+             cpu_type, cpu_subtype, cryptoff, cryptsize);
+      } else {
+        logf("fairplay: sinf parse failed for %s (sinf=%zu supf=%zu creds=%zu)",
+             host_path, sinf_buf.size(), supf_buf.size(), creds.size());
+      }
     }
+  }
+  if (!found_pair) {
+    logf("fairplay: missing SC_Info/%s.{sinf,supf} for %s (creds=%zu)",
+         base.c_str(), host_path, creds.size());
   }
   return false;
 }
