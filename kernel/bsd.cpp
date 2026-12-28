@@ -147,6 +147,7 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
+  if (path::lookup_fd_guest_alias(fd, host, out)) return true;
   if (path::host_to_guest(host, out) || path::strip_root(host, out)) return true;
   // A host device the guest opened through /dev (ptmx, a PTY slave, tty,
   // null, ...): its guest name is the same, except a slave is ttysNNN.
@@ -214,7 +215,7 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 
 int at_path_str(int64_t dirfd, const char* gpth, bool follow, char* host_out,
                 struct stat* st_out = nullptr, bool* have_st = nullptr,
-                bool no_link_anywhere = false) {
+                bool no_link_anywhere = false, char* guest_out = nullptr) {
   if (have_st) *have_st = false;
   char base[path::kMax];
   const char* b = nullptr;
@@ -222,9 +223,9 @@ int at_path_str(int64_t dirfd, const char* gpth, bool follow, char* host_out,
     if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
     b = base;
   }
-  if (st_out && have_st && !no_link_anywhere)
+  if (st_out && have_st && !no_link_anywhere && !guest_out)
     return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
-  return path::resolve(gpth, follow, host_out, nullptr, b, no_link_anywhere);
+  return path::resolve(gpth, follow, host_out, guest_out, b, no_link_anywhere);
 }
 
 // Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
@@ -944,9 +945,10 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
 Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   char gpth[path::kMax];
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
-  char host_path[path::kMax];
+  char host_path[path::kMax], guest_canon[path::kMax] = {};
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path_str(dirfd, gpth, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path_str(dirfd, gpth, follow, host_path, nullptr, nullptr, false, guest_canon))
+    return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -1126,6 +1128,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
+  if (fd >= 0) {
+    if (guest_canon[0] && is_nullfs_redirected(guest_canon))
+      path::set_fd_guest_alias(fd, guest_canon, host_path);
+    else
+      path::clear_fd_guest_alias(fd);
+  }
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
@@ -1519,6 +1527,7 @@ Sys duplicated(int from, int to, bool clofork = false) {
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
+    path::dup_fd_guest_alias(from, to);
   }
   return host(to);
 }
@@ -3863,6 +3872,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
         fsevents::forget(fd);  // the number can be another file's again
         dev_synth_drop(fd);
+        path::clear_fd_guest_alias(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       Sys r = host(close_guest_slot(fd));

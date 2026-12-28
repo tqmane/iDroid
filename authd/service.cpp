@@ -6,6 +6,7 @@
 #include <apple_auth/store_core.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,30 @@ static constexpr int64_t kProvSlotTtlMs = 120000LL;
 static constexpr size_t kMaxProvSlots = 16;
 static constexpr int64_t kKbcSlotTtlMs = 600000LL;
 static constexpr size_t kMaxKbcSlots = 32;
+static constexpr size_t kMaxPendingKbsyncs = 32;
+static constexpr size_t kPendingKbsyncRecSize = 8 + 6 + 52;  // dsid + hw6 + logical52
+
+static void put_le32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+static void put_le64(uint8_t* p, uint64_t v) {
+  for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+}
+
+static uint64_t get_le64(const uint8_t* p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8);
+  return v;
+}
+
+static void secure_zero_bytes(void* ptr, size_t len) {
+  volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+  for (size_t i = 0; i < len; ++i) p[i] = 0;
+}
 
 static std::string make_uuid_v4_upper(const uint8_t bytes[16]) {
   uint8_t b[16];
@@ -79,6 +104,7 @@ bool AuthService::init(std::string* err_out) {
     std::lock_guard<std::mutex> lock(mu_);
     ensure_identity_locked();
     load_profiles_locked();
+    load_pending_kbsyncs_locked();
   }
 
   if (!cfg_.corefp_dir.empty()) {
@@ -764,6 +790,39 @@ ApiResponse AuthService::handle_prov_finish(uint64_t dsid, bool is_store_amd, ui
   }
 }
 
+void AuthService::load_pending_kbsyncs_locked() {
+  pending_kbsyncs_.clear();
+  std::vector<uint8_t> raw;
+  if (!read_file_bytes(pending_kbsyncs_path(), raw, kMaxPendingKbsyncs * kPendingKbsyncRecSize + 64))
+    return;
+  if (raw.empty() || (raw.size() % kPendingKbsyncRecSize) != 0) return;
+  size_t cnt = raw.size() / kPendingKbsyncRecSize;
+  if (cnt > kMaxPendingKbsyncs) cnt = kMaxPendingKbsyncs;
+  for (size_t i = 0; i < cnt; ++i) {
+    const uint8_t* rec = raw.data() + i * kPendingKbsyncRecSize;
+    PendingKbsync pk;
+    pk.dsid = get_le64(rec);
+    memcpy(pk.hw6.data(), rec + 8, 6);
+    memcpy(pk.logical.data(), rec + 14, 52);
+    pk.created_ms = monotonic_ms();
+    if (pk.dsid != 0) pending_kbsyncs_.push_back(pk);
+  }
+  secure_zero_bytes(raw.data(), raw.size());
+}
+
+void AuthService::save_pending_kbsyncs_locked() {
+  std::vector<uint8_t> out(pending_kbsyncs_.size() * kPendingKbsyncRecSize);
+  for (size_t i = 0; i < pending_kbsyncs_.size(); ++i) {
+    const auto& pk = pending_kbsyncs_[i];
+    uint8_t* rec = out.data() + i * kPendingKbsyncRecSize;
+    put_le64(rec, pk.dsid);
+    memcpy(rec + 8, pk.hw6.data(), 6);
+    memcpy(rec + 14, pk.logical.data(), 52);
+  }
+  (void)write_file_atomic(pending_kbsyncs_path(), out.data(), out.size(), 0600);
+  if (!out.empty()) secure_zero_bytes(out.data(), out.size());
+}
+
 ApiResponse AuthService::handle_kbsync(uint64_t dsid, uint32_t tx_type,
                                        const std::string& hw_hex_opt) {
   (void)tx_type;
@@ -779,8 +838,23 @@ ApiResponse AuthService::handle_kbsync(uint64_t dsid, uint32_t tx_type,
   }
 
   try {
-    auto pkt = apple_auth::generate_kbsync(dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
-    std::string b64 = base64_encode(pkt.data(), pkt.size());
+    auto pair = apple_auth::generate_kbsync_pair(
+        dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
+    if (hw_bytes.size() == 6) {
+      std::lock_guard<std::mutex> lock(mu_);
+      PendingKbsync pk;
+      pk.dsid = dsid;
+      memcpy(pk.hw6.data(), hw_bytes.data(), 6);
+      pk.logical = pair.logical;
+      pk.created_ms = monotonic_ms();
+      if (pending_kbsyncs_.size() >= kMaxPendingKbsyncs) {
+        pending_kbsyncs_.erase(pending_kbsyncs_.begin());
+      }
+      pending_kbsyncs_.push_back(pk);
+      save_pending_kbsyncs_locked();
+    }
+    secure_zero_bytes(pair.logical.data(), pair.logical.size());
+    std::string b64 = base64_encode(pair.packet.data(), pair.packet.size());
     std::string out = "{\"ok\":true,\"backend\":\"apple-auth\",\"data\":\"" + b64 +
                       "\",\"kbsync\":\"" + b64 + "\"}";
     return {200, std::move(out)};
@@ -795,6 +869,71 @@ ApiResponse AuthService::handle_kbsync_import(const std::string& body) {
   std::string b64 = req.get_string("data");
   std::vector<uint8_t> raw;
   if (b64.empty() || !base64_decode(b64, raw) || raw.empty()) return json_err(400, "invalid_data");
+
+  uint64_t hint_dsid = 0;
+  int64_t dv = 0;
+  if ((req.get_int("account_id", &dv) || req.get_int("dsid", &dv)) && dv > 0) {
+    hint_dsid = static_cast<uint64_t>(dv);
+  }
+
+  // Build candidate list: matching DSID first (newest->oldest), then remaining (newest->oldest).
+  std::vector<PendingKbsync> candidates;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = pending_kbsyncs_.rbegin(); it != pending_kbsyncs_.rend(); ++it) {
+      if (hint_dsid != 0 && it->dsid == hint_dsid) candidates.push_back(*it);
+    }
+    for (auto it = pending_kbsyncs_.rbegin(); it != pending_kbsyncs_.rend(); ++it) {
+      if (hint_dsid == 0 || it->dsid != hint_dsid) candidates.push_back(*it);
+    }
+  }
+
+  std::string last_err;
+  for (const auto& c : candidates) {
+    try {
+      auto res = apple_auth::extract_fairplay_keys(
+          c.dsid, apple_auth::ByteView(raw.data(), raw.size()), c.logical, c.hw6);
+      if (res.keys.empty()) continue;
+
+      const std::string fp_dir =
+          cfg_.fairplay_dir.empty() ? (cfg_.state_dir + "/fairplay") : cfg_.fairplay_dir;
+      (void)mkdir_p(fp_dir, 0700);
+      size_t wrote = 0;
+      for (auto& k : res.keys) {
+        std::vector<uint8_t> blob(4184, 0);
+        memcpy(blob.data(), "FPSENR2\0", 8);
+        put_le32(blob.data() + 8, 2u);
+        put_le32(blob.data() + 12, 4184u);
+        put_le32(blob.data() + 48, res.user);
+        put_le32(blob.data() + 52, k.key_id);
+        memcpy(blob.data() + 56, k.model.data(), 16);
+        // [72..88) whitening stays all zeros; [88..4184) is 16x256 identity table.
+        for (size_t row = 0; row < 16; ++row) {
+          for (size_t v = 0; v < 256; ++v) {
+            blob[88 + row * 256 + v] = static_cast<uint8_t>(v);
+          }
+        }
+        char fname[64];
+        snprintf(fname, sizeof fname, "fp_%08x_%u.fpauth", res.user, k.key_id);
+        std::string dst = fp_dir + "/" + fname;
+        if (write_file_atomic(dst, blob.data(), blob.size(), 0600)) {
+          ++wrote;
+        }
+        secure_zero_bytes(blob.data(), blob.size());
+        secure_zero_bytes(k.model.data(), k.model.size());
+      }
+      fprintf(stderr, "[idroidauthd] FairPlay keybag decoded OK: user=0x%08x keys=%zu wrote=%zu dir=%s\n",
+              res.user, res.keys.size(), wrote, fp_dir.c_str());
+      return {200, "{\"ok\":true,\"backend\":\"apple-auth\",\"fairplay_keys\":" +
+                       std::to_string(wrote) + "}"};
+    } catch (const std::exception& e) {
+      last_err = e.what();
+    }
+  }
+  if (!candidates.empty() && !last_err.empty()) {
+    fprintf(stderr, "[idroidauthd] FairPlay keybag decode miss (%zu B, %zu pending): %s\n",
+            raw.size(), candidates.size(), last_err.c_str());
+  }
 
   if (corefp_.has_keybag()) {
     std::string fp_err;

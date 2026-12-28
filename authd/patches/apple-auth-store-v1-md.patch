@@ -115,3 +115,94 @@ diff --git a/src/adi/core.cpp b/src/adi/core.cpp
              const auto& response = parameters.response;
              const auto fields = detail::read_provisioning_challenge_fields(input);
              const auto material = detail::decode_provisioning_spim_material(fields.encrypted_material,
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -69,6 +69,9 @@
+     src/crypto/srp.cpp
+     src/sap/session.cpp
+     src/sap/certificate.cpp
++    src/fairplay/keybag.cpp
++    src/fairplay/sidb.cpp
++    src/fairplay/sidb_outer.cpp
+     ${apple_auth_store_core})
+ add_library(apple_auth::core ALIAS apple_auth)
+ set_target_properties(apple_auth PROPERTIES EXPORT_NAME core VERSION ${PROJECT_VERSION} SOVERSION 0
+--- a/include/apple_auth/store_core.hpp
++++ b/include/apple_auth/store_core.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <apple_auth/core.hpp>
++#include <vector>
+ 
+ namespace apple_auth {
+ 
+@@ -19,6 +20,22 @@
+ APPLE_AUTH_EXPORT Bytes generate_kbsync(std::uint64_t dsid,
+                                         ByteView hardware,
+                                         ByteView entropy = {});
++
++struct FairPlayModelKey {
++    std::uint32_t key_id{};
++    Block model{};
++};
++
++struct FairPlayKeybagKeys {
++    std::uint32_t user{};
++    std::vector<FairPlayModelKey> keys;
++};
++
++APPLE_AUTH_EXPORT FairPlayKeybagKeys
++extract_fairplay_keys(std::uint64_t dsid,
++                      ByteView keybag,
++                      std::span<const std::uint8_t, 52> logical,
++                      std::span<const std::uint8_t, 6> hardware);
+ 
+ // Removes the download transport layer, preserving FairPlay-encrypted content.
+ // Call with consecutive chunks of 32768 bytes; only the last chunk may be shorter.
+--- a/src/store/core.cpp
++++ b/src/store/core.cpp
+@@ -1,4 +1,6 @@
+ #include "crypto/protocol.hpp"
++#include "fairplay/keybag.hpp"
++#include "fairplay/sidb.hpp"
+ #include "store/kbsync/fresh.hpp"
+ #include "store/transport.hpp"
+ #include <apple_auth/store_core.hpp>
+@@ -45,6 +47,37 @@
+ 
+ Bytes generate_kbsync(std::uint64_t dsid, ByteView hardware, ByteView entropy) {
+     return generate_kbsync_pair(dsid, hardware, entropy).packet;
++}
++
++FairPlayKeybagKeys extract_fairplay_keys(std::uint64_t dsid,
++                                         ByteView keybag,
++                                         std::span<const std::uint8_t, 52> logical,
++                                         std::span<const std::uint8_t, 6> hardware) {
++    crypto::require(dsid != 0 && !keybag.empty(), "Invalid FairPlay keybag input");
++    auto sidb = fairplaydetail::import_keybag(keybag, logical, hardware, dsid);
++    struct WipeSidb {
++        Bytes& v;
++        ~WipeSidb() { crypto::wipe(v.data(), v.size()); }
++    } wipe_sidb{sidb};
++    auto decoded = fairplaydetail::decode_sidb(sidb, hardware);
++    struct WipeDecoded {
++        fairplaydetail::SidbAccount& v;
++        ~WipeDecoded() {
++            for (auto& k : v.keys) {
++                crypto::wipe(k.model.data(), k.model.size());
++            }
++        }
++    } wipe_decoded{decoded};
++    FairPlayKeybagKeys out;
++    out.user = decoded.user;
++    out.keys.reserve(decoded.keys.size());
++    for (const auto& k : decoded.keys) {
++        FairPlayModelKey mk;
++        mk.key_id = k.id;
++        mk.model = k.model;
++        out.keys.push_back(mk);
++    }
++    return out;
+ }
+ 
+ namespace {

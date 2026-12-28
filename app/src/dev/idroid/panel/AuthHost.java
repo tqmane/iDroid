@@ -82,6 +82,13 @@ final class AuthHost {
             cmd.add("--extra-ca");
             cmd.add(extraCa.getPath());
         }
+        if (mac) {
+            File fpDir = new File(home, "root/private/var/idroid/fairplay");
+            fpDir.mkdirs();
+            try { Os.chmod(fpDir.getPath(), 0700); } catch (ErrnoException ignored) { }
+            cmd.add("--fairplay-dir");
+            cmd.add(fpDir.getPath());
+        }
         migrateLegacyAnisetteConf(new File(home, "root/private/var/idroid/anisette.conf"));
 
         File log = new File(home, "authd.log");

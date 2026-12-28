@@ -738,12 +738,14 @@ var macCoreDaemons = map[string]bool{
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line
 // Tools that xcode-select and Homebrew install) fails as "could not be verified".
-// com.apple.fairplayd is kept on demand so wrapped iOS/iPadOS App Store apps and appinstalld
-// can resolve com.apple.fairplayd and com.apple.fpsd instead of failing with error 3 / -42184.
+// com.apple.fairplayd stays disabled: without physical FairPlay SEP hardware, fairplayd
+// fails ComAppleDriverFairPlayIOKit calls (sel=22/23/21) and respawns in a loop, stalling
+// appstoreagent downloads and installs.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
 	"com.apple.watchdogd":                        true,
+	"com.apple.fairplayd":                        true,
 	"com.apple.AppleQEMUGuestAgent":              true,
 	"com.apple.analyticsd":                       true,
 	"com.apple.osanalytics.osanalyticshelper":    true,
@@ -950,7 +952,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-26\n"
+const macLaunchdPruneVersion = "mac-27\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -959,7 +961,7 @@ func hasMacAppCryptex(root string) bool {
 
 func macLaunchdPruneStamp(root string) string {
 	if hasMacAppCryptex(root) {
-		return "mac-26+app\n"
+		return "mac-27+app\n"
 	}
 	return macLaunchdPruneVersion
 }

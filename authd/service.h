@@ -7,6 +7,7 @@
 
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@ struct AuthConfig {
   std::string serial;
   std::string corefp_dir;
   std::string extra_ca_path;
+  std::string fairplay_dir;
   std::string device_class = "mac";  // "mac" or "ios"
   bool offline = false;
 };
@@ -59,9 +61,19 @@ class AuthService {
     int64_t last_used_ms = 0;
   };
 
+  struct PendingKbsync {
+    uint64_t dsid = 0;
+    std::array<uint8_t, 6> hw6{};
+    std::array<uint8_t, 52> logical{};
+    int64_t created_ms = 0;
+  };
+
   void ensure_identity_locked();
   bool save_meta_locked();
   void load_profiles_locked();
+  void load_pending_kbsyncs_locked();
+  void save_pending_kbsyncs_locked();
+  std::string pending_kbsyncs_path() const { return cfg_.state_dir + "/kbsync_pending.bin"; }
   std::string client_info() const;
 
   std::string gsa_prof_path() const { return cfg_.state_dir + "/gsa/adi.pb"; }
@@ -116,6 +128,7 @@ class AuthService {
 
   std::vector<ProvSlot> prov_slots_;
   uint32_t next_sid_ = 1;
+  std::vector<PendingKbsync> pending_kbsyncs_;
   std::map<uint64_t, TransportSlot> kbc_slots_;
   uint64_t next_kbc_slot_id_ = 1;
   int64_t gsa_backoff_until_ms_ = 0;

@@ -96,11 +96,11 @@ int main() {
   }
   check(threw_bad_spim, "Store MD arbitrary dsid reaches SPIM check");
 
-  // 6. generate_kbsync returns non-empty packet.
+  // 6. generate_kbsync_pair returns non-empty packet and 52B logical payload.
   const std::vector<uint8_t> hw6 = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
-  auto kb = apple_auth::generate_kbsync(
+  auto kbp = apple_auth::generate_kbsync_pair(
       123456789ULL, apple_auth::ByteView(hw6.data(), hw6.size()));
-  check(!kb.empty(), "generate_kbsync non-empty");
+  check(!kbp.packet.empty() && kbp.logical.size() == 52, "generate_kbsync_pair non-empty");
 
   // 7. AuthService HTTP routing (offline).
   char tmpl[] = "/tmp/idroidauthd-test-XXXXXX";
@@ -193,6 +193,12 @@ int main() {
     check(kb_r.status == 200 && parse_json_object(kb_r.json, kjo) &&
               kjo.get_bool("ok", false) && !kjo.get_string("data").empty(),
           "POST /kbsync");
+
+    auto kbi_r = svc.handle_request("POST", "/kbsync/import", R"({"data":"AQIDBA=="})");
+    JsonObject kijo;
+    check(kbi_r.status == 200 && parse_json_object(kbi_r.json, kijo) &&
+              kijo.get_bool("ok", false) && kijo.get_string("backend") == "accepted",
+          "POST /kbsync/import invalid keybag fallback");
 
     auto er1 = svc.handle_request("POST", "/store/erase", "");
     auto er2 = svc.handle_request("DELETE", "/md?dsid=123456789", "");

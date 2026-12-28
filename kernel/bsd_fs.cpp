@@ -73,9 +73,11 @@ struct Mount {
   uint32_t flags;
   int32_t fsid;
 };
-constexpr int32_t kApfsType = 0x1a, kDevfsType = 0x13;
+constexpr int32_t kApfsType = 0x1a, kDevfsType = 0x13, kNullfsType = 0x1b;
 int32_t mount_type(const Mount& m) {
-  return !strcmp(m.type, "apfs") ? kApfsType : kDevfsType;
+  if (!strcmp(m.type, "apfs")) return kApfsType;
+  if (!strcmp(m.type, "nullfs")) return kNullfsType;
+  return kDevfsType;
 }
 // MNT_RDONLY 0x1, NOSUID 0x8, NODEV 0x10, LOCAL 0x1000, ROOTFS 0x4000, DOVOLFS 0x8000,
 // DONTBROWSE 0x100000, JOURNALED 0x800000, SNAPSHOT 0x40000000
@@ -143,9 +145,20 @@ struct Volume {
   uint64_t image_dev, image_ino;  // the image file it came from
   uint64_t size, free;            // the volume's, as the image has it
 };
+// Shared-memory table of XNU nullfs translocation mounts (SecTranslocateCreateGeneric).
+constexpr int kMaxNullfs = 32;
+struct NullfsMount {
+  bool used;
+  uint32_t flags;
+  int32_t fsid;
+  char on[256];
+  char from[1024];
+  char base[256];
+  char target[512];  // <on>/d/<base>
+};
 struct Volumes {
   shm::Lock lock;
-  std::atomic<uint32_t> gen;  // changes with every attach and detach
+  std::atomic<uint32_t> gen;  // changes with every attach, detach, and nullfs mount/unmount
   std::atomic<int> count;
   // Reservations (pending slots): while there are any, active_mounts settles the stale ones
   // (an attach killed after placing its folder) before taking its copy.
@@ -157,8 +170,10 @@ struct Volumes {
   std::atomic<int> hidden;
   uint64_t next_generation;
   uint32_t next_fsid;
+  uint32_t next_nullfs_fsid;
   kevent::FsEvents fs_events;
   Volume v[kMaxVolumes];
+  NullfsMount nf[kMaxNullfs];
 };
 Volumes* g_volumes = nullptr;
 
@@ -171,10 +186,17 @@ struct VolumeCopy {
   uint8_t uuid[16];
   uint64_t size, free;
 };
-constexpr int kMaxMounts = 8 + kMaxVolumes;
+struct NullfsCopy {
+  char on[sizeof NullfsMount::on];
+  char from[sizeof NullfsMount::from];
+  char base[sizeof NullfsMount::base];
+  char target[sizeof NullfsMount::target];
+};
+constexpr int kMaxMounts = 8 + kMaxVolumes + kMaxNullfs;
 thread_local Mount t_mounts[kMaxMounts];
 thread_local VolumeCopy t_volumes[kMaxVolumes];
-thread_local int t_nmounts = -1, t_nvolumes = 0;
+thread_local NullfsCopy t_nullfs[kMaxNullfs];
+thread_local int t_nmounts = -1, t_nvolumes = 0, t_nnullfs = 0;
 thread_local uint32_t t_mounts_gen;
 thread_local bool t_mounts_ssv;
 
@@ -186,13 +208,14 @@ const Mount* active_mounts(int* count) {
                               : static_cast<int>(sizeof kMounts / sizeof kMounts[0]);
   if (!g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0) {
     t_nvolumes = 0;
+    t_nnullfs = 0;
     *count = nfixed;
     return fixed;
   }
   if (g_volumes->pending.load(std::memory_order_acquire) > 0) settle_stale_locked();
   uint32_t gen = g_volumes->gen.load(std::memory_order_acquire);
   if (t_nmounts < 0 || t_mounts_gen != gen || t_mounts_ssv != d::g_macos_ssv) {
-    int n = 0, nv = 0;
+    int n = 0, nv = 0, nnf = 0;
     for (; n < nfixed; ++n) t_mounts[n] = fixed[n];
     shm::Hold h(g_volumes->lock);
     for (const Volume& v : g_volumes->v) {
@@ -207,8 +230,18 @@ const Mount* active_mounts(int* count) {
       c.free = v.free;
       t_mounts[n++] = {c.on, "apfs", c.from, v.flags, v.fsid};
     }
+    for (const NullfsMount& nf : g_volumes->nf) {
+      if (!nf.used || n >= kMaxMounts || nnf >= kMaxNullfs) continue;
+      NullfsCopy& nc = t_nullfs[nnf++];
+      memcpy(nc.on, nf.on, sizeof nc.on);
+      memcpy(nc.from, nf.from, sizeof nc.from);
+      memcpy(nc.base, nf.base, sizeof nc.base);
+      memcpy(nc.target, nf.target, sizeof nc.target);
+      t_mounts[n++] = {nc.on, "nullfs", nc.from, nf.flags, nf.fsid};
+    }
     t_nmounts = n;
     t_nvolumes = nv;
+    t_nnullfs = nnf;
     t_mounts_gen = g_volumes->gen.load(std::memory_order_acquire);
     t_mounts_ssv = d::g_macos_ssv;
   }
@@ -1474,12 +1507,12 @@ Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64
     return error ? Sys::fail(error) : Sys::ok();
   };
   if (n == 3 && name[2] == 1) {  // VFS_MAXTYPENUM: exclusive upper bound
-    constexpr int32_t limit = kApfsType + 1;
+    constexpr int32_t limit = kNullfsType + 1;
     return reply(&limit, sizeof limit);
   }
   if (n != 4 || name[2] != 2) return Sys::fail(d::ENOENT_);  // VFS_CONF
   const int32_t type = name[3];
-  if (type != kApfsType && type != kDevfsType) return Sys::fail(d::ENOTSUP_);
+  if (type != kApfsType && type != kDevfsType && type != kNullfsType) return Sys::fail(d::ENOTSUP_);
 
   struct VfsConf {
     uint32_t reserved1;
@@ -1488,11 +1521,11 @@ Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64
     uint32_t reserved2, reserved3;
   } conf{};
   static_assert(sizeof(VfsConf) == 40);
-  const bool apfs = type == kApfsType;
-  strcpy(conf.name, apfs ? "apfs" : "devfs");
+  const char* fstype = type == kApfsType ? "apfs" : (type == kNullfsType ? "nullfs" : "devfs");
+  strcpy(conf.name, fstype);
   conf.type = type;
   // vfc_flags, not the flags of any individual mount (getvfsbyname on macOS 27.3).
-  conf.flags = apfs ? 0x1000 : 0x04000000;  // MNT_LOCAL / MNT_MULTILABEL
+  conf.flags = type == kDevfsType ? 0x04000000 : 0x1000;  // MNT_MULTILABEL / MNT_LOCAL
   int count;
   const Mount* mounts = active_mounts(&count);
   conf.mounts = std::count_if(mounts, mounts + count, [&](const Mount& m) { return mount_type(m) == type; });
@@ -2510,6 +2543,33 @@ bool volume_to_host(const char* guest, char* host) {
     memcpy(host + rl + blen, suffix, slen + 1);
     return true;
   }
+  for (int i = 0; i < t_nnullfs; ++i) {
+    const NullfsCopy& nc = t_nullfs[i];
+    size_t tlen = 0;
+    if (!path_prefix_match(guest, nc.target, &tlen)) continue;
+    const char* suffix = guest + tlen;
+    const size_t flen = strlen(nc.from);
+    const size_t slen = strlen(suffix);
+    if (rl + flen + slen + 1 > path::kMax) return false;
+    memcpy(host, path::root(), rl);
+    memcpy(host + rl, nc.from, flen);
+    memcpy(host + rl + flen, suffix, slen + 1);
+    return true;
+  }
+  return false;
+}
+
+bool is_nullfs_redirected(const char* guest) {
+  if (!g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0 ||
+      !guest || guest[0] != '/') {
+    return false;
+  }
+  VolMapGuard guard;
+  int n_mounts = 0;
+  active_mounts(&n_mounts);
+  for (int i = 0; i < t_nnullfs; ++i) {
+    if (path_prefix_match(guest, t_nullfs[i].target)) return true;
+  }
   return false;
 }
 
@@ -3053,6 +3113,12 @@ const char* firmlink_mount(const char* guest) {
           (!guest[len] || guest[len] == '/'))
         return nullptr;
     }
+    for (int i = 0; i < t_nnullfs; ++i) {
+      size_t len = strlen(t_nullfs[i].on);
+      if (len > 1 && !strncmp(guest, t_nullfs[i].on, len) &&
+          (!guest[len] || guest[len] == '/'))
+        return nullptr;
+    }
   }
   for (const char* root : {
            "/Users",
@@ -3272,6 +3338,180 @@ Sys named_sem_unlink(const char* nm) {
   if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);
   return host(unlink(hp));
 }
+
+namespace {
+
+bool direct_host_path(const char* guest, char* out, size_t cap) {
+  if (!guest || guest[0] != '/') return false;
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  size_t gl = strlen(guest);
+  if (rl + gl + 1 > cap) return false;
+  memcpy(out, path::root(), rl);
+  memcpy(out + rl, guest, gl + 1);
+  return true;
+}
+
+bool mount_nullfs(const char* mount_on, uint32_t mflags, uint64_t data_addr, Sys* out) {
+  if (!g_volumes) { *out = Sys::fail(d::ENOTSUP_); return true; }
+  if (!mount_on || mount_on[0] != '/' || mount_on[1] == '\0') {
+    *out = Sys::fail(d::EINVAL_);
+    return true;
+  }
+  if (strlen(mount_on) >= sizeof(NullfsMount::on)) {
+    *out = Sys::fail(d::ENAMETOOLONG_);
+    return true;
+  }
+  uint64_t conf_flags = 0;
+  if (!data_addr || !copy_in(&conf_flags, data_addr, sizeof conf_flags)) {
+    *out = Sys::fail(d::EFAULT_);
+    return true;
+  }
+  (void)conf_flags;
+  char src_raw[kDarwinPathMax];
+  if (int e = copy_in_path(data_addr + sizeof conf_flags, src_raw)) {
+    *out = Sys::fail(e);
+    return true;
+  }
+  char src_host[path::kMax], src_canon[path::kMax];
+  if (int e = path::resolve(src_raw, true, src_host, src_canon)) {
+    *out = Sys::fail(e);
+    return true;
+  }
+  struct stat src_st{};
+  if (stat(src_host, &src_st) != 0) {
+    *out = Sys::fail(d::err(errno));
+    return true;
+  }
+  if (!strcmp(src_canon, "/") || strlen(src_canon) >= sizeof(NullfsMount::from)) {
+    *out = Sys::fail(strlen(src_canon) >= sizeof(NullfsMount::from) ? d::ENAMETOOLONG_ : d::EINVAL_);
+    return true;
+  }
+  const char* slash = strrchr(src_canon, '/');
+  const char* base = slash ? slash + 1 : src_canon;
+  if (!base[0] || !strcmp(base, ".") || !strcmp(base, "..")) {
+    *out = Sys::fail(d::EINVAL_);
+    return true;
+  }
+  if (strlen(base) >= sizeof(NullfsMount::base)) {
+    *out = Sys::fail(d::ENAMETOOLONG_);
+    return true;
+  }
+  char target[sizeof(NullfsMount::target)];
+  int tlen = snprintf(target, sizeof target, "%s/d/%s", mount_on, base);
+  if (tlen <= 0 || static_cast<size_t>(tlen) >= sizeof target) {
+    *out = Sys::fail(d::ENAMETOOLONG_);
+    return true;
+  }
+  char mp_host[path::kMax], d_host[path::kMax], ph_host[path::kMax];
+  if (!direct_host_path(mount_on, mp_host, sizeof mp_host)) {
+    *out = Sys::fail(d::ENAMETOOLONG_);
+    return true;
+  }
+  struct stat mp_st{};
+  if (stat(mp_host, &mp_st) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+  if (!S_ISDIR(mp_st.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
+  if (snprintf(d_host, sizeof d_host, "%s/d", mp_host) >= static_cast<int>(sizeof d_host) ||
+      snprintf(ph_host, sizeof ph_host, "%s/d/%s", mp_host, base) >= static_cast<int>(sizeof ph_host)) {
+    *out = Sys::fail(d::ENAMETOOLONG_);
+    return true;
+  }
+
+  int32_t new_fsid = 0;
+  {
+    shm::Hold h(g_volumes->lock);
+    int slot = -1;
+    for (int i = 0; i < kMaxNullfs; ++i) {
+      if (g_volumes->nf[i].used && !strcmp(g_volumes->nf[i].on, mount_on)) {
+        *out = Sys::fail(d::EBUSY_);
+        return true;
+      }
+      if (!g_volumes->nf[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+      *out = Sys::fail(d::ENOSPC_);
+      return true;
+    }
+    if (mkdir(d_host, 0755) != 0 && errno != EEXIST) {
+      *out = Sys::fail(d::err(errno));
+      return true;
+    }
+    if (S_ISDIR(src_st.st_mode)) {
+      if (mkdir(ph_host, 0755) != 0 && errno != EEXIST) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+    } else {
+      int pfd = open(ph_host, O_CREAT | O_RDONLY | O_CLOEXEC, 0644);
+      if (pfd < 0) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+      close(pfd);
+    }
+    if (g_volumes->next_nullfs_fsid < 0x3000010u || g_volumes->next_nullfs_fsid > 0x3ffffffu)
+      g_volumes->next_nullfs_fsid = 0x3000010u;
+    for (;;) {
+      uint32_t cand = g_volumes->next_nullfs_fsid++;
+      if (g_volumes->next_nullfs_fsid < 0x3000010u || g_volumes->next_nullfs_fsid > 0x3ffffffu)
+        g_volumes->next_nullfs_fsid = 0x3000010u;
+      bool in_use = false;
+      for (const NullfsMount& o : g_volumes->nf)
+        if (o.used && static_cast<uint32_t>(o.fsid) == cand) { in_use = true; break; }
+      if (!in_use) { new_fsid = static_cast<int32_t>(cand); break; }
+    }
+    NullfsMount& nf = g_volumes->nf[slot];
+    nf.flags = mflags | 0x1u /*MNT_RDONLY*/ | 0x1000u /*MNT_LOCAL*/ | 0x100000u /*MNT_DONTBROWSE*/;
+    nf.fsid = new_fsid;
+    snprintf(nf.on, sizeof nf.on, "%s", mount_on);
+    snprintf(nf.from, sizeof nf.from, "%s", src_canon);
+    snprintf(nf.base, sizeof nf.base, "%s", base);
+    snprintf(nf.target, sizeof nf.target, "%s", target);
+    nf.used = true;
+    g_volumes->gen.fetch_add(1, std::memory_order_release);
+  }
+  logf("ikernel: nullfs mount %s -> %s (base=%s fsid=0x%x)", mount_on, src_canon, base,
+       static_cast<unsigned>(new_fsid));
+  *out = Sys::ok();
+  return true;
+}
+
+bool unmount_nullfs(const char* guest, uint64_t /*flags*/, Sys* out) {
+  if (!g_volumes || !guest || !guest[0]) return false;
+  char hp[path::kMax], canon[path::kMax];
+  if (path::resolve(guest, true, hp, canon) != 0) return false;
+  char on[sizeof(NullfsMount::on)] = {};
+  char base[sizeof(NullfsMount::base)] = {};
+  bool found = false;
+  {
+    shm::Hold h(g_volumes->lock);
+    for (NullfsMount& nf : g_volumes->nf) {
+      if (nf.used && !strcmp(nf.on, canon)) {
+        snprintf(on, sizeof on, "%s", nf.on);
+        snprintf(base, sizeof base, "%s", nf.base);
+        nf.used = false;
+        g_volumes->gen.fetch_add(1, std::memory_order_release);
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) return false;
+  char mp_host[path::kMax], d_host[path::kMax], ph_host[path::kMax];
+  if (direct_host_path(on, mp_host, sizeof mp_host)) {
+    if (snprintf(ph_host, sizeof ph_host, "%s/d/%s", mp_host, base) < static_cast<int>(sizeof ph_host)) {
+      if (rmdir(ph_host) != 0 && errno == ENOTDIR) unlink(ph_host);
+    }
+    if (snprintf(d_host, sizeof d_host, "%s/d", mp_host) < static_cast<int>(sizeof d_host)) {
+      rmdir(d_host);
+    }
+  }
+  logf("ikernel: nullfs unmount %s", on);
+  *out = Sys::ok();
+  return true;
+}
+
+}  // namespace
 
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
@@ -4465,11 +4705,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_mount) {
         if ((e = copy_in_str(a[0], mtype, sizeof mtype))) { *out = Sys::fail(e); return true; }
         if ((e = copy_in_path(a[1], gpath))) { *out = Sys::fail(e); return true; }
+        if (!strcmp(mtype, "nullfs")) {
+          char hp[path::kMax], canon[path::kMax];
+          if ((e = path::resolve(gpath, true, hp, canon))) { *out = Sys::fail(e); return true; }
+          return mount_nullfs(canon, static_cast<uint32_t>(a[2]), a[3], out);
+        }
+      } else if (n == B_fmount) {
+        if ((e = copy_in_str(a[0], mtype, sizeof mtype))) { *out = Sys::fail(e); return true; }
+        if ((e = fd_guest_path(static_cast<int>(a[1]), gpath))) { *out = Sys::fail(e); return true; }
+        if (!strcmp(mtype, "nullfs"))
+          return mount_nullfs(gpath, static_cast<uint32_t>(a[2]), a[3], out);
       } else if (n == B_unmount) {
         if ((e = copy_in_path(a[0], gpath))) { *out = Sys::fail(e); return true; }
+        if (unmount_nullfs(gpath, a[1], out)) return true;
         // unmount(2) of an attached disk image's volume (Finder's eject, umount, diskutil):
         // it goes, and its files with it (kernel/diskimage.cpp).
         if (unmount_attached(gpath, a[1], out)) return true;
+      } else if (n == B_funmount) {
+        if (fd_guest_path(static_cast<int>(a[0]), gpath) == 0 && unmount_nullfs(gpath, a[1], out))
+          return true;
       }
       // diskarbitrationd's automount of the internal disk's other APFS volumes (VM, Recovery,
       // Update, xART...) under /Volumes: nothing would be there but an empty folder in Finder.

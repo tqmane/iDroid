@@ -4490,6 +4490,11 @@ static BOOL requestRemoteKbsyncImport(NSData *data) {
 static NSData *invokeKeybagSyncWithLock(IMP origImp, id self, SEL _cmd, id accountID,
                                         NSUInteger txType, const char *label, NSError **error) {
 #if TARGET_OS_OSX
+  NSData *kb = requestRemoteKbsync(accountID, txType);
+  if (kb.length > 0) {
+    if (error) *error = nil;
+    return kb;
+  }
   if (origImp) {
     NSData *orig = nil;
     NSError *localErr = nil;
@@ -4526,13 +4531,8 @@ static NSData *invokeKeybagSyncWithLock(IMP origImp, id self, SEL _cmd, id accou
       }
       if (retryErr) localErr = retryErr;
     }
-    alog(@"AMSKeybag local CoreFP %s fail tx=%lu err=%@ -> authd fallback",
+    alog(@"AMSKeybag local CoreFP %s fail tx=%lu err=%@",
          label, (unsigned long)txType, formatErrChain(localErr));
-  }
-  NSData *kb = requestRemoteKbsync(accountID, txType);
-  if (kb.length > 0) {
-    if (error) *error = nil;
-    return kb;
   }
   if (error) *error = nil;
   return [NSData data];
@@ -4572,6 +4572,10 @@ static NSData *hooked_amsKeybagKybSync(id self, SEL _cmd, id accountID, NSUInteg
 
 static BOOL invokeKeybagImportWithLock(IMP origImp, id self, SEL _cmd, NSData *data, NSError **error) {
 #if TARGET_OS_OSX
+  if (requestRemoteKbsyncImport(data)) {
+    if (error) *error = nil;
+    return YES;
+  }
   if (origImp) {
     BOOL ok = NO;
     NSError *localErr = nil;
@@ -4588,7 +4592,6 @@ static BOOL invokeKeybagImportWithLock(IMP origImp, id self, SEL _cmd, NSData *d
       return YES;
     }
   }
-  (void)requestRemoteKbsyncImport(data);
   if (error) *error = nil;
   return YES;
 #else

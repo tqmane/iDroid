@@ -186,6 +186,8 @@ int main(int argc, char** argv) {
       cfg.corefp_dir = argv[++i];
     } else if (arg == "--extra-ca" && i + 1 < argc) {
       cfg.extra_ca_path = argv[++i];
+    } else if (arg == "--fairplay-dir" && i + 1 < argc) {
+      cfg.fairplay_dir = argv[++i];
     } else if (arg == "--device-class" && i + 1 < argc) {
       cfg.device_class = argv[++i];
     } else {
@@ -195,7 +197,8 @@ int main(int argc, char** argv) {
   }
   if (cfg.state_dir.empty() || port <= 0 || port > 65535) {
     fprintf(stderr, "usage: idroidauthd --state-dir DIR [--port 6969] [--serial S] "
-                    "[--corefp-dir DIR] [--extra-ca PATH] [--device-class mac|ios]\n");
+                    "[--corefp-dir DIR] [--extra-ca PATH] [--fairplay-dir DIR] "
+                    "[--device-class mac|ios]\n");
     return 2;
   }
 

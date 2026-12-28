@@ -12,6 +12,7 @@
 #endif
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -42,6 +43,14 @@ char g_cwd[kMax] = "/";
 // A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
 // process's. Relative paths the thread names are taken from it while it has one.
 thread_local std::string t_cwd;
+
+struct FdAlias {
+  std::string guest;
+  std::string host;
+};
+std::mutex g_alias_mu;
+std::atomic<uint32_t> g_alias_count{0};
+std::unordered_map<int, FdAlias> g_fd_aliases;
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -575,6 +584,49 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   return 0;
 }
 
+void set_fd_guest_alias(int fd, const char* guest_path, const char* host_path) {
+  if (fd < 0 || !guest_path || !host_path || !*guest_path || !*host_path) return;
+  std::lock_guard<std::mutex> lock(g_alias_mu);
+  g_fd_aliases[fd] = FdAlias{guest_path, host_path};
+  g_alias_count.store(static_cast<uint32_t>(g_fd_aliases.size()), std::memory_order_release);
+}
+
+void dup_fd_guest_alias(int from_fd, int to_fd) {
+  if (to_fd < 0 || from_fd == to_fd) return;
+  if (g_alias_count.load(std::memory_order_acquire) == 0) return;
+  std::lock_guard<std::mutex> lock(g_alias_mu);
+  auto it = g_fd_aliases.find(from_fd);
+  if (it != g_fd_aliases.end()) {
+    g_fd_aliases[to_fd] = it->second;
+  } else {
+    g_fd_aliases.erase(to_fd);
+  }
+  g_alias_count.store(static_cast<uint32_t>(g_fd_aliases.size()), std::memory_order_release);
+}
+
+void clear_fd_guest_alias(int fd) {
+  if (fd < 0 || g_alias_count.load(std::memory_order_acquire) == 0) return;
+  std::lock_guard<std::mutex> lock(g_alias_mu);
+  g_fd_aliases.erase(fd);
+  g_alias_count.store(static_cast<uint32_t>(g_fd_aliases.size()), std::memory_order_release);
+}
+
+bool lookup_fd_guest_alias(int fd, const char* host_path, char* guest_out) {
+  if (fd < 0 || !host_path || !guest_out || g_alias_count.load(std::memory_order_acquire) == 0)
+    return false;
+  std::lock_guard<std::mutex> lock(g_alias_mu);
+  auto it = g_fd_aliases.find(fd);
+  if (it == g_fd_aliases.end()) return false;
+  const std::string& eh = it->second.host;
+  std::string_view hp(host_path);
+  constexpr std::string_view kDel = " (deleted)";
+  const bool match = (hp == eh) ||
+                     (hp.size() == eh.size() + kDel.size() && hp.starts_with(eh) && hp.ends_with(kDel));
+  if (!match || it->second.guest.size() >= kMax) return false;
+  memcpy(guest_out, it->second.guest.data(), it->second.guest.size() + 1);
+  return true;
+}
+
 int fd_guest_path(int fd, char* out, char* sealed_host) {
   char proc[64], host[kMax];
   format_proc_self_fd(proc, sizeof proc, fd);
@@ -582,6 +634,10 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   if (n <= 0) return darwin::EBADF_;
   if (n == sizeof host) return darwin::ENAMETOOLONG_;
   host[n] = 0;
+  if (lookup_fd_guest_alias(fd, host, out)) {
+    if (sealed_host) sealed_host[0] = 0;
+    return 0;
+  }
   const bool rooted = host_to_guest(host, out);
   if (!rooted) strcpy(out, host);
   if (sealed_host) {

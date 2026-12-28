@@ -163,6 +163,11 @@ int chdir_fd(int fd, bool thread = false);
 // As seen through /proc/self/fd. If supplied, sealed_host receives the
 // canonical host path only for a sealed system entry. Empty otherwise.
 int fd_guest_path(int fd, char* out, char* sealed_host = nullptr);
+// Per-process fd -> translocated guest path aliases for nullfs-redirected opens.
+void set_fd_guest_alias(int fd, const char* guest_path, const char* host_path);
+void dup_fd_guest_alias(int from_fd, int to_fd);
+void clear_fd_guest_alias(int fd);
+bool lookup_fd_guest_alias(int fd, const char* host_path, char* guest_out);
 // The calling thread goes back to the process's working directory (__pthread_fchdir(-1)).
 void thread_cwd_clear();
 // In a child just forked: the forking thread's own directory becomes the process's.

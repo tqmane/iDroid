@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the native local Apple authentication daemon (authd/) against pinned
-# MIT apple-auth v0.1.5 (with arbitrary-DSID Store V1 MD patch) and Mbed TLS 3.6.2.
+# MIT apple-auth v0.1.6 (with arbitrary-DSID Store V1 MD + FairPlay keybag patch) and Mbed TLS 3.6.2.
 #   scripts/build-authd.sh android   -> build/authd/idroidauthd (+ LICENSES.txt)
 #   scripts/build-authd.sh host      -> build/authd-host/idroidauthd
 #   scripts/build-authd.sh test      -> build & run build/authd-host/authd_test
@@ -15,9 +15,9 @@ case "$MODE" in
   *) echo "usage: scripts/build-authd.sh [android|host|test]" >&2; exit 1 ;;
 esac
 
-APPLE_AUTH_VER="0.1.5"
+APPLE_AUTH_VER="0.1.6"
 APPLE_AUTH_URL="https://github.com/apple-auth/apple-auth/archive/refs/tags/v${APPLE_AUTH_VER}.tar.gz"
-APPLE_AUTH_SHA256="10fa2af096562bc5501ec56873de69c488c475790250dd41bbfcf48f7934c195"
+APPLE_AUTH_SHA256="d749d2d9e086c4bdd56d3682c57eca5676453bf2b092d1ddaa76fe64fd97e703"
 
 MBEDTLS_VER="3.6.2"
 MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VER}/mbedtls-${MBEDTLS_VER}.tar.bz2"
