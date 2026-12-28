@@ -58,19 +58,18 @@ static NSData* jbDigest(NSData* data) {
   return [NSData dataWithBytes:bytes length:sizeof bytes];
 }
 
-static inline NSData* jbFingerprintExcluding(NSString* path, NSString* excludedTopEntry) {
+static NSData* jbFingerprint(NSString* path) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSArray* entries = [fm contentsOfDirectoryAtPath:path error:nil];
   if (!entries) return nil;
   NSMutableData* tree = [NSMutableData data];
   for (NSString* name in [entries sortedArrayUsingSelector:@selector(compare:)]) {
-    if (excludedTopEntry && [name isEqualToString:excludedTopEntry]) continue;
     @autoreleasepool {
       NSString* child = [path stringByAppendingPathComponent:name];
       struct stat st;
       if (lstat(child.fileSystemRepresentation, &st)) return nil;
       NSData* digest = nil;
-      if (S_ISDIR(st.st_mode)) digest = jbFingerprintExcluding(child, nil);
+      if (S_ISDIR(st.st_mode)) digest = jbFingerprint(child);
       else if (S_ISLNK(st.st_mode))
         digest = jbDigest([[fm destinationOfSymbolicLinkAtPath:child error:nil] dataUsingEncoding:NSUTF8StringEncoding]);
       else if (S_ISREG(st.st_mode))
@@ -82,10 +81,6 @@ static inline NSData* jbFingerprintExcluding(NSString* path, NSString* excludedT
     }
   }
   return jbDigest(tree);
-}
-
-static inline NSData* jbFingerprint(NSString* path) {
-  return jbFingerprintExcluding(path, nil);
 }
 
 // Restart between the backup rename and publication. Prefer restoring an absent
@@ -220,7 +215,7 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
         preservePrevious();
         continue;
       }
-      NSData* fingerprint = jbFingerprintExcluding(srcApp, isSileo ? @"giveMeRoot" : nil);
+      NSData* fingerprint = jbFingerprint(srcApp);
       if (!fingerprint) {
         preservePrevious();
         continue;
