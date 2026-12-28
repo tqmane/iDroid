@@ -92,6 +92,10 @@ const char* boot_session_uuid() {
   return g_boot_session_uuid;
 }
 
+bool is_macos_host() {
+  return (identity::mac() || loader::is_macos()) && !d::g_simulator_process;
+}
+
 const Entry kHwOptionalEntries[] = {
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
@@ -151,7 +155,7 @@ const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
-    {"kern.version", {1, 4}, [] { return str(loader::is_macos()
+    {"kern.version", {1, 4}, [] { return str(is_macos_host()
         ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
         : identity::get().kern_version); }},
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
@@ -160,7 +164,7 @@ const Entry kEntries[] = {
     {"kern.ipc.maxsockbuf", {0}, [] { return i32(d::kSbMax); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
-    {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
+    {"kern.hostname", {1, 10}, [] { return str(is_macos_host() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
     {"kern.clockrate", {1, 12}, [] { return Value{T::kOpaque, nullptr, 0, &kClockInfo, sizeof kClockInfo}; }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
@@ -168,7 +172,7 @@ const Entry kEntries[] = {
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() ? "26B131" : identity::get().os_build); }},
+    {"kern.osversion", {1, 65}, [] { return str(is_macos_host() ? "26B131" : identity::get().os_build); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.iossupportversion", {0}, [] { return str("27.2"); }},
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
@@ -208,8 +212,8 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str(loader::is_macos() ? "J313AP" : identity::get().board); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+    {"hw.target", {0}, [] { return str(is_macos_host() ? "J313AP" : identity::get().board); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return str(is_macos_host() ? "J313" : identity::get().target_type); }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -218,8 +222,8 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
-    {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
-    {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
+    {"hw.machine", {6, 1}, [] { return str(is_macos_host() ? "arm64" : identity::get().machine); }},
+    {"hw.model", {6, 2}, [] { return str(is_macos_host() ? "MacBookAir10,1" : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -235,7 +239,7 @@ const Entry kEntries[] = {
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
     {"hw.cpusubtype", {0}, [] { return i32(identity::duo() ? 12 : 2); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
-    {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
+    {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(is_macos_host() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
@@ -243,8 +247,8 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
-    {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
-    {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
+    {"hw.targettype", {0}, [] { return str(is_macos_host() ? "J313" : identity::get().target_type); }},
+    {"hw.product", {0}, [] { return str(is_macos_host() ? "MacBookAir10,1" : identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(cpu_topo::info().heterogeneous ? 2 : 1); }},
     {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
@@ -286,7 +290,7 @@ const Entry kEntries[] = {
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},
-    {"machdep.cpu.brand_string", {0}, [] { return str(loader::is_macos() ? "Apple M1" : "Apple Silicon"); }},
+    {"machdep.cpu.brand_string", {0}, [] { return str(is_macos_host() ? "Apple M1" : "Apple Silicon"); }},
     {"machdep.cpu.features", {0}, [] { return str(""); }},
     {"machdep.cpu.leaf7_features", {0}, [] { return str(""); }},
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
@@ -301,7 +305,7 @@ constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 bool entry_visible(const Entry& e) {
-  if (!loader::is_macos() && strcmp(e.name, "kern.iossupportversion") == 0) return false;
+  if (!is_macos_host() && strcmp(e.name, "kern.iossupportversion") == 0) return false;
   return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
 }
 

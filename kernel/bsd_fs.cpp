@@ -1174,7 +1174,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
       case 0x2: o.put32(static_cast<uint32_t>(report_dev)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {report_dev, !strcmp(mnt.type, "apfs") ? 0x1a : 0x13}; o.put(f, 8); break; }
+      case 0x4: { int32_t f[2] = {report_dev, mount_type(mnt)}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
@@ -1236,7 +1236,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     for (int b : kVolOrder) {
       if (!(rv & (1u << b))) continue;
       switch (1u << b) {
-        case 0x1: o.put32(0x1a); break;
+        case 0x1: o.put32(static_cast<uint32_t>(mount_type(mnt))); break;
         case 0x2: o.put32(0x4244); break;
         case 0x4: o.put64(total); break;
         case 0x8: o.put64(freeb); break;
@@ -1305,7 +1305,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80000:
           o.put32((d::g_macos_ssv && mnt.fsid == kMacData.fsid) ? 0x1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u);
           break;  // MOUNTEXTFLAGS
-        case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
+        case 0x100000: o.ref(mnt.type, static_cast<uint32_t>(strlen(mnt.type) + 1)); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
         case 0x800000: {  // SPACEUSED
@@ -3237,12 +3237,28 @@ bool identity_matches(int32_t fsid, const char* host_path) {
   return firmlink_mount(host_path + rl) != nullptr;
 }
 
+int32_t volume_dev_guest(const char* guest_path, bool* at_root) {
+  if (at_root) *at_root = false;
+  if (!guest_path || guest_path[0] != '/') return -1;
+  const Mount& m = identity_mount(guest_path);
+  if (at_root) *at_root = !strcmp(guest_path, m.on);
+  return m.fsid;
+}
+
+bool has_nullfs_mounts() {
+  int count = 0;
+  (void)active_mounts(&count);
+  return t_nnullfs > 0;
+}
+
 int32_t volume_dev(int fd) {
-  char proc[64], host_path[path::kMax];
+  char proc[64], host_path[path::kMax], guest_alias[path::kMax];
   path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return -1;
   host_path[n] = 0;
+  if (path::lookup_fd_guest_alias(fd, host_path, guest_alias))
+    return volume_dev_guest(guest_alias);
   return volume_dev(host_path);
 }
 

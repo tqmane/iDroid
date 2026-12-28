@@ -253,6 +253,7 @@ struct Proc {
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
+  uint32_t platform;              // LC_BUILD_VERSION platform of the process's executable
   char path[path::kMax];
   ExecImage image;                // the file the executable was mapped from (see proc.h)
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
@@ -1601,6 +1602,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     on_exit(127 << 8);
     _exit(127);
   }
+  if (exe.platform) {
+    shm::Hold h(g->lock);
+    self().platform = exe.platform;
+  }
   {
     char host_path[path::kMax], canonical_path[path::kMax];
     if (path::resolve(resolved, true, host_path, canonical_path) == 0) {
@@ -2044,6 +2049,7 @@ int32_t register_host_child(int32_t host_pid) {
   p.host_pid = host_pid;
   p.host_pgid = self().host_pgid;
   p.cred = self().cred;
+  p.platform = self().platform;
   p.persona = self().persona;
   p.asid = self().asid ? self().asid : 100000;
   p.responsible_pid = inherited_responsible_pid();
@@ -3881,6 +3887,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.sid = self().sid ? self().sid : kProcessGroup;
     p.host_pgid = self().host_pgid;
     p.cred = self().cred;
+    p.platform = self().platform;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.responsible_pid = spawn_disclaim ? 0 : inherited_responsible_pid();
@@ -4182,6 +4189,7 @@ trap::Sys fork() {
     p.sid = self().sid ? self().sid : kProcessGroup;
     p.host_pgid = self().host_pgid;
     p.cred = self().cred;
+    p.platform = self().platform;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.responsible_pid = inherited_responsible_pid();
@@ -5649,6 +5657,12 @@ int32_t ppid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p ? p->ppid : -1;
+}
+
+uint32_t platform_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p ? p->platform : 0;
 }
 
 namespace {

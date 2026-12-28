@@ -1165,15 +1165,18 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
 }
 
 // Match ATTR_CMN_FILEID on each mount, including a root found by openbyid_np.
-void stat_volume(const char* host, d::stat64_* st) {
+void stat_volume(const char* host, d::stat64_* st, const char* guest = nullptr) {
   bool root;
-  if (int32_t dev = volume_dev(host, &root); dev >= 0) {
+  int32_t dev = (guest && guest[0] == '/') ? volume_dev_guest(guest, &root)
+                                           : volume_dev(host, &root);
+  if (dev >= 0) {
     st->dev = dev;
     if (root && S_ISDIR(st->mode)) st->ino = 2;
   }
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr,
+            const char* guest_path = nullptr) {
   if (!vm::range_in_guest(out, sizeof(d::stat64_))) return Sys::fail(d::EFAULT_);
   struct stat st;
   int r;
@@ -1210,7 +1213,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
                          d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
     dst.birthtime = {sec, nsec};
-  stat_volume(host_path, &dst);
+  stat_volume(host_path, &dst, guest_path);
   return copy_out(out, &dst, sizeof dst) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
@@ -4043,24 +4046,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // A symbolic link opened with O_SYMLINK is on its volume too: lstat says so, and
       // copyfile refuses a link whose fstat and lstat differ ("changed behind our feet").
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        if (hp) stat_volume(hp, &dst);
-        else if (int32_t dev = volume_dev(fd); dev >= 0) dst.dev = dev;
+        if (hp) {
+          char guest_alias[path::kMax];
+          if (path::lookup_fd_guest_alias(fd, hp, guest_alias))
+            stat_volume(hp, &dst, guest_alias);
+          else
+            stat_volume(hp, &dst);
+        } else if (int32_t dev = volume_dev(fd); dev >= 0) {
+          dst.dev = dev;
+        }
       }
       return copy_out(a[1], &dst, sizeof dst) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
       // file's ACL. No file here has one: its size comes back 0.
-      char gpth[path::kMax], hp[path::kMax];
+      char gpth[path::kMax], hp[path::kMax], guest_canon[path::kMax] = {};
       if (int e = copy_in_str(a[0], gpth, sizeof gpth)) return Sys::fail(e);
       bool follow = n == B_stat64 || n == B_stat64_extended;
       struct stat st;
       bool have_st = false;
-      if (int e = follow ? path::resolve_stat(gpth, true, hp, &st, &have_st)
-                         : path::resolve(gpth, false, hp))
+      const bool need_guest = has_nullfs_mounts();
+      if (int e = (follow && !need_guest) ? path::resolve_stat(gpth, true, hp, &st, &have_st)
+                                          : path::resolve(gpth, follow, hp, need_guest ? guest_canon : nullptr))
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
+      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr, guest_canon[0] ? guest_canon : nullptr);
       uint64_t zero = 0;
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
           !copy_out(a[3], &zero, sizeof zero))
@@ -4094,13 +4105,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       bool follow = as_dir || !(a[3] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
       struct stat st;
       bool have_st = false;
+      char guest_canon[path::kMax] = {};
+      const bool need_guest = has_nullfs_mounts();
       if (int e = at_path_str(static_cast<int64_t>(a[0]), gpth, follow, hp,
-                              follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
+                              (follow && !need_guest) ? &st : nullptr,
+                              (follow && !need_guest) ? &have_st : nullptr,
+                              no_links, need_guest ? guest_canon : nullptr))
         return Sys::fail(e);
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      return do_stat(hp, follow, a[2], have_st ? &st : nullptr, guest_canon[0] ? guest_canon : nullptr);
     }
     case B_access: case B_faccessat: {
       char asked[path::kMax], hp[path::kMax];

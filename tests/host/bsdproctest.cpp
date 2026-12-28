@@ -109,6 +109,11 @@ int ppid_of(int32_t pid) {
   if (pid == 200) return 100;
   return 0;
 }
+uint32_t platform_of(int32_t pid) {
+  if (pid == 100) return 2;
+  if (pid == 200) return 1;
+  return 0;
+}
 int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;
@@ -351,6 +356,9 @@ void test_pidinfo() {
 
   uint32_t plat = 0;
   check(!call_proc(2, 100, 30, 0, &plat, sizeof plat).err && plat == 2, "PROC_PIDPLATFORMINFO returns platform");
+  plat = 0;
+  check(!call_proc(2, 200, 30, 0, &plat, sizeof plat).err && plat == 1,
+        "PROC_PIDPLATFORMINFO returns target pid platform");
 
   uint64_t coal[5] = {};
   check(!call_proc(2, 100, 20, 0, coal, sizeof coal).err && coal[0] == 11 && coal[1] == 22,

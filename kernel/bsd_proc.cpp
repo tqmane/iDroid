@@ -567,7 +567,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return copy_out(buf, cap, b, sizeof b);
         }
         case 30: {  // PROC_PIDPLATFORMINFO: the platform the binary was built for
-          uint32_t platform = loader::g_platform;
+          uint32_t platform = proc::platform_of(pid);
+          if (!platform && pid == caller) platform = loader::g_platform;
           return copy_out(buf, cap, &platform, 4);
         }
         case 20: {  // PROC_PIDCOALITIONINFO: resource and jetsam coalition ids, then reserved
