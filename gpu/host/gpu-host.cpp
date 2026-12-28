@@ -2059,7 +2059,7 @@ class Host {
         const auto& prev = *std::prev(next);
         if (prev.first + prev.second == lo) lo = prev.first;
       }
-      if (lo >= limit) continue;
+      if (lo >= limit) return;
       hi = std::min(hi, limit);
       spans[n++] = {lo, hi};
     };
