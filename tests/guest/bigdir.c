@@ -113,11 +113,18 @@ static int renamed_hint(const char* dir) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   int fd = syscall(SYS_openbyid_np, &fs, &ino, O_RDONLY);
+  int fd_clo = syscall(SYS_openbyid_np, &fs, &ino, O_RDONLY | O_CLOEXEC);
 #pragma clang diagnostic pop
-  if (fd < 0) return 0;
+  if (fd < 0 || fd_clo < 0) {
+    if (fd >= 0) close(fd);
+    if (fd_clo >= 0) close(fd_clo);
+    return 0;
+  }
   struct stat st;
-  int ok = !fstat(fd, &st) && st.st_ino == r.ino;
+  int ok = !fstat(fd, &st) && st.st_ino == r.ino &&
+           fcntl(fd, F_GETFD) == 0 && fcntl(fd_clo, F_GETFD) == FD_CLOEXEC;
   close(fd);
+  close(fd_clo);
   return ok;
 }
 

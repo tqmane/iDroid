@@ -69,7 +69,7 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh scripts/build-anisette.sh scripts/build-prefloader.sh scripts/build-sh.sh \
+            scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh scripts/build-anisette.sh scripts/build-prefloader.sh scripts/build-sh.sh scripts/build-hooks.sh scripts/build-daemon.sh \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
@@ -105,7 +105,7 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge, location, cellular, Anisette and shell
+      - name: Guest hooks, unified daemon, camera provider, mirroring encoder, speaker driver, cellular, Anisette, shell and helpers
         run: |
           scripts/build-camera.sh
           scripts/build-airplay.sh
@@ -118,6 +118,8 @@ jobs:
           scripts/build-anisette.sh
           scripts/build-prefloader.sh
           scripts/build-sh.sh
+          scripts/build-hooks.sh
+          scripts/build-daemon.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -131,7 +133,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location guest-cellular guest-stopwatch guest-anisette guest-prefloader guest-sh \
+            guest-location guest-cellular guest-stopwatch guest-anisette guest-prefloader guest-sh guest-hooks guest-daemon \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -363,6 +365,12 @@ jobs:
           for lib in libidroidauthd.so libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
+          done
+          for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
+                       assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
+            grep -q "$asset\$" build/apk-contents.txt ||
+              { echo "::error::APK has no $asset"; exit 1; }
           done
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}

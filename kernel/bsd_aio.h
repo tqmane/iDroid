@@ -74,7 +74,8 @@ struct Ops {
 };
 
 // Dispatches Darwin BSD syscalls 313..320 and 421. Returns true when handled.
-bool call(int num, const uint64_t* a, trap::Sys* out, const Ops& ops);
+bool call(int num, const uint64_t* a, trap::Sys* out, const Ops& ops,
+          idroid::ThreadHost* th = nullptr);
 
 // Discards all tracked requests and resets lock state (in a forked child or on exec).
 void reset();

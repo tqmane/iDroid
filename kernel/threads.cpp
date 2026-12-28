@@ -223,6 +223,16 @@ void* host_thread_main(void* arg) {
     fill_startup_regs(th, s.regs);
   }
   thread_startup_enter(th);
+  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
+  // count is up before anyone can find the thread by its port, so whoever does finds it suspended,
+  // and no thread_resume runs beside this. A thread the live table has no room for cannot be found,
+  // so it could never be resumed: it starts at once (as every thread did before), rather than wait
+  // for ever.
+  const bool hold = s.suspended && thread_registered(th);
+  if (hold) {
+    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  }
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -248,15 +258,6 @@ void* host_thread_main(void* arg) {
   }
   th->tsd = s.regs.x18;
   store_thread_port(s.regs.x18, th->thread_port);
-  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
-  // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
-  // the live table has no room for cannot be found, so it could never be resumed: it starts at
-  // once (as every thread did before), rather than wait for ever.
-  const bool hold = s.suspended && thread_registered(th);
-  if (hold) {
-    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-  }
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();

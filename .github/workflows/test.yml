@@ -113,7 +113,7 @@ jobs:
                 guest=true; bench=true ;;
               tools/fwprep/*|scripts/build-fwprep.sh)
                 fwprep=true; guest=true ;;
-              tests/guest/*|tests/abi/*|guest/panel/*|guest/location/host-fix.h|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
+              tests/guest/*|tests/abi/*|guest/panel/*|guest/hooks/*|guest/daemon/*|guest/location/host-fix.h|scripts/build-guest.sh|scripts/build-hooks.sh|scripts/build-daemon.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
@@ -210,8 +210,8 @@ jobs:
             app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java \
             app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java \
             app/src/dev/idroid/panel/RealPath.java \
-            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java app/src/dev/idroid/panel/Pin.java tests/host/PinTest.java \
-            tests/host/SileoBootstrapTest.java tests/android/SileoDownloadTest.java \
+            app/src/dev/idroid/panel/PackageBootstrap.java app/src/dev/idroid/panel/PackageDownload.java app/src/dev/idroid/panel/Pin.java tests/host/PinTest.java \
+            tests/host/PackageBootstrapTest.java tests/android/PackageDownloadTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/IconCache.java tests/android/IconCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
@@ -272,8 +272,9 @@ jobs:
             app/src/dev/idroid/panel/SafeAreaInsets.java tests/android/SafeAreaInsetsTest.java \
             app/src/dev/idroid/panel/BatteryPrompt.java tests/android/BatteryPromptTest.java \
             app/src/dev/idroid/panel/LockScreen.java tests/android/LockScreenTest.java \
+            app/src/dev/idroid/panel/ColorTransformState.java tests/android/ColorTransformStateTest.java \
             app/src/dev/idroid/panel/CellularMapping.java tests/android/CellularMappingTest.java
-          for cls in SileoBootstrapTest SileoDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+          for cls in PackageBootstrapTest PackageDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
@@ -286,7 +287,7 @@ jobs:
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest \
-                     TouchpadGesturesTest SafeAreaInsetsTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest PinTest; do
+                     TouchpadGesturesTest SafeAreaInsetsTest LockScreenTest ColorTransformStateTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest PinTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
           # Against small stand-ins for Android's classes, which are kept out of the other tests.
@@ -303,10 +304,13 @@ jobs:
           PRIV_CP="$ANDROID_JAR:build/host/hidden-classes:build/host/java-classes"
           for rj in app/libs/runtime/*.jar; do PRIV_CP="$PRIV_CP:$rj"; done
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
+            app/src/dev/idroid/panel/DaemonClient.java \
+            tests/host/DaemonClientTest.java \
             app/src/dev/idroid/panel/PrivilegeBinderProvider.java \
             app/src/dev/idroid/panel/PrivilegeRootServer.java \
             app/src/dev/idroid/panel/HostPrivilege.java \
             tests/android/HostPrivilegeTest.java
+          java -cp "$PRIV_CP" dev.idroid.panel.DaemonClientTest
           java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
 
   build-ikernel:
@@ -505,7 +509,7 @@ jobs:
       # includes a file from elsewhere needs that file named here.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' guest/location/host-fix.h guest/panel \
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi tests/host/hookstests.c guest/hooks guest/daemon/Daemon guest/daemon/Tests 'guest/installer/*.h' guest/location/host-fix.h guest/panel \
             scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py)
           [ -n "$INPUTS" ]
           echo "key=guest-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -526,12 +530,16 @@ jobs:
       - name: Xcode
         run: |
           echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
-      - name: Installer transaction tests (macOS)
+      - name: Installer transaction, guest hooks, and daemon logic tests (macOS)
         run: |
           mkdir -p build/host
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/installtxn.m -o build/host/install-transaction
           build/host/install-transaction
+          xcrun --sdk macosx clang -Wall -Werror \
+            tests/host/hookstests.c guest/hooks/RootHideLoaderLinks.c -o build/host/hookstests
+          build/host/hookstests
+          /bin/zsh guest/daemon/Tests/run-logic-tests.sh
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh

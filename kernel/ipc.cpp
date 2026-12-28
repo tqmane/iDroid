@@ -23,9 +23,14 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "pthread_cancel.h"
 #include "shm.h"
 #include "threads.h"
 #include "vm.h"
+
+namespace idroid::kcdata {
+void port_gone(uint64_t slot) __attribute__((weak));
+}
 
 namespace idroid::ipc {
 namespace {
@@ -1013,6 +1018,7 @@ bool handle_object(mig::Kobj k) {
     case mig::Kobj::kAuditSession:
     case mig::Kobj::kTaskInfo:
     case mig::Kobj::kProcessorSet:
+    case mig::Kobj::kKcdata:
       return true;
   }
   return false;
@@ -1051,6 +1057,7 @@ void drop_send(uint32_t id) {
     }
     if (p.used && p.kind == Kind::kKobj && handle_object(p.kobj)) {
       if (p.kobj == mig::Kobj::kMemEntry && p.alive) memobj::port_gone(p.kobj_data);
+      if (p.kobj == mig::Kobj::kKcdata && p.alive && kcdata::port_gone) kcdata::port_gone(p.kobj_data);
       if ((p.kobj == mig::Kobj::kIoSurface || p.kobj == mig::Kobj::kFileport) && p.alive) {
         uint64_t handle = p.kobj == mig::Kobj::kFileport ? GoneHandles::kFileport | p.kobj_data
                                                          : static_cast<uint32_t>(p.kobj_data);
@@ -1986,11 +1993,24 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
   m->reply.port = 0;
   m->reply.gen = 0;
   note_inserted_right(meta, reply_port, reply_right, meta.reply_name);
-  const uint32_t voucher_port = m->voucher_port;
+  uint32_t voucher_port = m->voucher_port;
   m->voucher_port = 0;
   if (voucher_port) {
     if (options & 0x800u /*MACH_RCV_VOUCHER*/) {
-      meta.voucher_name = insert_live(voucher_port, R_SEND);
+      const uint32_t sent = static_cast<uint32_t>(g->ports[voucher_port].kobj_data);
+      const uint32_t persona = trap::received_persona(sent);
+      if (persona != sent) {  // not one this task may take on: its own, in a voucher of its own
+        drop_send(voucher_port);
+        // With no port left it gets no voucher, and so stays in its own persona too.
+        voucher_port = try_alloc_port(Kind::kKobj);
+        if (voucher_port) {
+          Port& v = g->ports[voucher_port];
+          v.kobj = mig::Kobj::kVoucher;
+          v.kobj_data = persona;
+          v.srights = 1;
+        }
+      }
+      if (voucher_port) meta.voucher_name = insert_live(voucher_port, R_SEND);
       note_inserted_right(meta, voucher_port, R_SEND, meta.voucher_name);
     } else {
       drop_send(voucher_port);
@@ -3048,6 +3068,59 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
   return 0;
 }
 
+bool has_corpse_backtrace_handler() {
+  if (!g) return false;
+  IpcHold h;
+  constexpr uint32_t kExcCorpseNotify = 13;
+  const ExcAction& ex = g->host_exc[kExcCorpseNotify];
+  return ex.port_key != 0 && port_for_key(ex.port_key) != 0 &&
+         (static_cast<uint32_t>(ex.behavior) & kMachExcBacktracePreferred) != 0;
+}
+
+bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1) {
+  if (!g || !kcdata_slot) return false;
+  IpcHold h;
+  constexpr uint32_t kExcCorpseNotify = 13;
+  const ExcAction& ex = g->host_exc[kExcCorpseNotify];
+  const uint32_t dest_id = ex.port_key ? port_for_key(ex.port_key) : 0;
+  if (!dest_id || !(static_cast<uint32_t>(ex.behavior) & kMachExcBacktracePreferred)) return false;
+
+  const uint32_t kc_id = try_alloc_port(Kind::kKobj);
+  if (!kc_id) return false;
+  Port& kp = g->ports[kc_id];
+  kp.kobj = mig::Kobj::kKcdata;
+  kp.kobj_data = kcdata_slot;
+  kp.owner_task = -1;
+  kp.srights = 1;  // owned by the queued descriptor below
+
+  Msg* m = shm::make<Msg>();
+  m->id = 2409;  // mach_exception_raise_backtrace
+  m->from_kernel = true;
+  m->complex = true;
+  m->dest_right = R_SEND;
+  m->dest_send_port = dest_id;
+  m->dest_send_gen = g->ports[dest_id].gen;
+  g->ports[dest_id].srights++;
+  m->ndesc = 1;
+  m->descs = shm::make<Desc>(1);
+  m->descs[0] = {};
+  m->descs[0].type = 0;  // MACH_MSG_PORT_DESCRIPTOR
+  m->descs[0].right = R_SEND;
+  m->descs[0].port = kc_id;
+  m->descs[0].port_gen = kp.gen;
+  m->init_body(32);
+  static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+  const int32_t exc = static_cast<int32_t>(kExcCorpseNotify);
+  const uint32_t code_cnt = 2;
+  memcpy(m->body + 0, kNdr, 8);
+  memcpy(m->body + 8, &exc, 4);
+  memcpy(m->body + 12, &code_cnt, 4);
+  memcpy(m->body + 16, &code0, 8);
+  memcpy(m->body + 24, &code1, 8);
+  enqueue(dest_id, m);
+  return true;
+}
+
 int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name) {
   if (!thread_key) return 4;  // KERN_INVALID_ARGUMENT
   IpcHold h;
@@ -3310,7 +3383,8 @@ uint64_t semaphore_signal(uint32_t name, bool all) {
   return 0;
 }
 
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name) {
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name,
+                        ThreadHost* cancel_th) {
   auto now = [] {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -3360,17 +3434,27 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
         return 0;
       }
       if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
-      if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
+      if (interrupted || (cancel_th && pthread_cancel::should_cancel_active(&cancel_th->cancel_flags)))
+        return 14;  // KERN_ABORTED: interrupted by signal or pthread cancellation
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
+    if (cancel_th) {
+      __atomic_store_n(&cancel_th->location_wait, &p->seq, __ATOMIC_SEQ_CST);
+      if (pthread_cancel::should_cancel_active(&cancel_th->cancel_flags)) {
+        __atomic_store_n(&cancel_th->location_wait, nullptr, __ATOMIC_RELEASE);
+        p->waiters.fetch_sub(1, std::memory_order_relaxed);
+        return 14;  // KERN_ABORTED
+      }
+    }
     shm::wait(&p->seq, seq, left, &interrupted);
+    if (cancel_th) __atomic_store_n(&cancel_th->location_wait, nullptr, __ATOMIC_RELEASE);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
-    // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
-    // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
-    // been signaled or destroyed by then is there an answer to look for first; what comes
-    // after the interruption is for the other waiters.
+    // A signal (a POSIX one or pthread cancel) ends the wait, as it does XNU's abortable one:
+    // the caller gets KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the
+    // semaphore had been signaled or destroyed by then is there an answer to look for first; what
+    // comes after the interruption is for the other waiters.
     if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
 }

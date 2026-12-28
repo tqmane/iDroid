@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../../kernel/acm.h"
+#include "../../kernel/acm_password.h"
 #include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
 #include "../../kernel/carplay_touch.h"
@@ -42,12 +43,28 @@
 #include "../../kernel/iosurface.h"
 #include "../../kernel/log.h"
 #include "../../kernel/mig.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
+#include "admin_record.h"
+
+// Objects made and not yet deleted.
+static std::atomic<long> g_live_objects;
+void* operator new(size_t size) {
+  void* p = malloc(size ? size : 1);
+  if (!p) abort();
+  ++g_live_objects;
+  return p;
+}
+void operator delete(void* p) noexcept {
+  if (p) --g_live_objects;
+  free(p);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
@@ -141,7 +158,7 @@ Transfers& transfers() {
   static Transfers t{};
   return t;
 }
-bool g_sileo_enabled = true;  // the packages' IOKit services are published
+bool g_packages_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
 bool path_of(int32_t, char*, size_t) { return false; }
 }  // namespace proc
@@ -252,6 +269,19 @@ int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   return n;
 }
 bool frame_thread(bool, bool) { return false; }
+std::mutex g_color_stub_lock;
+int color_matrix_calls = 0;
+uint64_t last_color_gen = 0;
+float last_color_matrix[9] = {};
+std::vector<std::pair<uint64_t, float>> color_gen_history;
+bool color_matrix(const float m[9], uint64_t generation) {
+  std::lock_guard<std::mutex> hold(g_color_stub_lock);
+  ++color_matrix_calls;
+  last_color_gen = generation;
+  memcpy(last_color_matrix, m, sizeof last_color_matrix);
+  color_gen_history.emplace_back(generation, m[8]);
+  return true;
+}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -280,7 +310,14 @@ void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
-void color_matrix(const float[9]) {}
+static int g_hostlink_color_calls = 0;
+static float g_hostlink_last_color[9] = {};
+static std::vector<float> g_hostlink_color_b_history;
+void color_matrix(const float m[9]) {
+  ++g_hostlink_color_calls;
+  memcpy(g_hostlink_last_color, m, sizeof g_hostlink_last_color);
+  g_hostlink_color_b_history.push_back(m[8]);
+}
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
 static bool g_sensor_rate_seen[hostlink::kSensors + 1] = {};
 void sensor_interval(Sensor s, uint32_t us) {
@@ -2579,10 +2616,8 @@ static void test_aks_ref_key_dispatch() {
 // Linux machine that runs this static binary does not have.
 static const char* g_scratch;
 
-// io_connect_method with a struct in and room for `room` bytes out, with the log taken: the
-// request's body must not be in it, and a reply never exceeds the room.
-static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room,
-                        std::string& reply, std::string& logged) {
+// io_connect_method with a struct in and room for `room` bytes out.
+static bool acm_serve(uint64_t conn, const std::string& command, uint32_t room, mig::ReplySpec& out) {
   std::string rq_data;
   put32(rq_data, 0);  // selector
   put32(rq_data, 0);  // no scalars
@@ -2599,6 +2634,13 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   rq.data = rq.body = reinterpret_cast<const uint8_t*>(rq_data.data());
   rq.data_size = static_cast<uint32_t>(rq_data.size());
   rq.size = 24 + rq.data_size;
+  return iokit::serve(mig::Kobj::kIoConnect, rq, out);
+}
+
+// The same with the log taken: the request's body must not be in it, and a reply never exceeds
+// the room.
+static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room,
+                        std::string& reply, std::string& logged) {
   mig::ReplySpec out;
   char name[path::kMax];
   snprintf(name, sizeof name, "%s/log.XXXXXX", g_scratch);
@@ -2610,7 +2652,7 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   const uint32_t saved_mask = g_log_mask;
   dup2(fileno(capture), kLogFd);
   g_log_mask = static_cast<uint32_t>(Log::kMissing);
-  const bool served = iokit::serve(mig::Kobj::kIoConnect, rq, out);
+  const bool served = acm_serve(conn, command, room, out);
   g_log_mask = saved_mask;
   dup2(saved_fd, kLogFd);
   close(saved_fd);
@@ -2621,6 +2663,146 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   fclose(capture);
   reply.assign(out.payload.begin(), out.payload.end());
   return served ? out.ret : 0x7fffffff;
+}
+
+// On a Mac the service is there too (the authorization sheet needs it), its contexts have a
+// seed, and what is not satisfied names no passcode (kernel/acm_password.h).
+static void test_mac_credential_manager() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  put32(type, 0);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, ask_port(2804, mig::Kobj::kIoObject, 0, match));
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open a Mac's credential manager", node != ~0ull && conn != ~0ull, 1);
+  if (node == ~0ull || conn == ~0ull) return;
+  std::string reply, logged;
+  auto command = [](uint8_t id) { return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3); };
+  expect("create a context", acm_call(conn, command(0x24), 21, reply, logged), 0);
+  const std::string context = reply.substr(4, 16);
+  std::string seed = command(0x29) + context;
+  put32(seed, 0x0d);
+  seed.push_back(0);
+  expect("its seed", acm_call(conn, seed, 128, reply, logged), 0);
+  expect("of 32 bytes", u32At(reply, 0), 32);
+  std::string pool = command(0x19);
+  put32(pool, 0x45);
+  expect("the pool of contexts", acm_call(conn, pool, 18, reply, logged), 0);
+  expect("has room", static_cast<uint8_t>(reply[4]), 32);
+  const std::string policy = command(0x03) + context + std::string("DeviceOwnerAuthentication\0", 26);
+  expect("a policy without a password", acm_call(conn, policy, 64, reply, logged), 0);
+  expect("is not satisfied and names no requirement",
+         u32At(reply, 0) == 64 && reply.substr(4, 64) == std::string(64, '\0'), 1);
+
+  // An administrator, whose password is "correct horse" (admin_record.h).
+  std::string dir = g_scratch;
+  for (const char* part : {"/private", "/var", "/db", "/dslocal", "/nodes", "/Default"})
+    mkdir((dir += part).c_str(), 0755);
+  auto record = [&](const char* folder, const char* name, const char* hex) {
+    mkdir((dir + folder).c_str(), 0755);
+    const auto bytes = unhex(hex);
+    FILE* f = fopen((dir + folder + name).c_str(), "wb");
+    const bool written = f && fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    if (f) fclose(f);
+    return written;
+  };
+  expect("a Mac's local accounts",
+         record("/groups", "/admin.plist", kGroup) && record("/users", "/user.plist", kRecord), 1);
+  // Its seed and the context's id seal a password as the sheet's client does.
+  const std::string seed_bytes = [&] {
+    acm_call(conn, seed, 128, reply, logged);
+    return inbandFrom(reply);
+  }();
+  auto give = [&](const std::string& password) {
+    uint8_t key[32];
+    acm::transport_key(reinterpret_cast<const uint8_t*>(seed_bytes.data()),
+                       reinterpret_cast<const uint8_t*>(context.data()), key);
+    std::string sealed(1 + 16 + password.size() + 16, '\x5a');
+    sealed[0] = 2;
+    uint8_t* at = reinterpret_cast<uint8_t*>(sealed.data());
+    aks::crypto::aes256_gcm(key, at + 1, 16, reinterpret_cast<const uint8_t*>(password.data()),
+                            password.size(), false, at + 17, at + 17 + password.size());
+    std::string request = command(0x28) + context;
+    put32(request, 7);
+    put32(request, static_cast<uint32_t>(sealed.size()));
+    return request + sealed;
+  };
+  auto satisfied = [&] {
+    std::string answer, ignored;
+    return acm_call(conn, policy, 64, answer, ignored) == 0 && u32At(answer, 4) == 1;
+  };
+  // Whatever its length, a password leaves the same lines in the log.
+  std::string first;
+  for (const char* wrong : {"x", "a wrong one", "a wrong one, and so long that no line could hide it"}) {
+    expect("a wrong password", acm_call(conn, give(wrong), 0, reply, logged), 0);
+    expect("satisfies nothing", satisfied(), 0);
+    expect("is logged as refused", logged.find("refuses a password") != std::string::npos, 1);
+    if (first.empty()) first = logged;
+    expect("and its length is not", logged == first, 1);
+  }
+  expect("an administrator's", acm_call(conn, give("correct horse"), 0, reply, logged), 0);
+  expect("satisfies the policy", satisfied(), 1);
+  expect("no descriptor is left pending", trap::g_pending_opens.empty(), 1);
+  std::string back = command(0x29) + context, shorter, longer;
+  put32(back, 7);
+  back.push_back(0);
+  expect("it is read back", acm_call(conn, back, 128, reply, shorter), 0);
+  expect("sealed", u32At(reply, 0), 33 + 13);
+  expect("with no size in the log either",
+         acm_call(conn, back, 256, reply, longer) == 0 && shorter == longer, 1);
+
+  // The contexts are of the program that made them. A child has none of its parent's, also
+  // where another thread of the parent's was at them as it forked.
+  auto child_starts_empty = [&] {
+    fflush(stdout);
+    trap::g_open_lock.lock();  // as proc::fork does (open_before_fork)
+    pid_t child = fork();
+    if (child == 0) trap::g_pending_opens.clear();
+    trap::g_open_lock.unlock();
+    if (child == 0) {
+      alarm(10);  // for a lock no one here gives back
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      if (satisfied()) _exit(1);
+      std::string answer, ignored;
+      // It can make its own.
+      if (acm_call(conn, command(0x24), 21, answer, ignored) != 0) _exit(2);
+      std::string own = command(0x29) + answer.substr(4, 16);
+      put32(own, 0x0d);
+      own.push_back(0);
+      _exit(acm_call(conn, own, 128, answer, ignored) == 0 && u32At(answer, 0) == 32 ? 0 : 3);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child ? status : -1;
+  };
+  expect("a child has none of its parent's contexts", child_starts_empty(), 0);
+  std::atomic<bool> stop{false};
+  std::thread busy([&] {
+    const std::string wrong = give("wrong");
+    while (!stop) {
+      mig::ReplySpec out;
+      acm_serve(conn, wrong, 0, out);
+    }
+  });
+  int statuses = 0;
+  for (int i = 0; i < 20; ++i) statuses |= child_starts_empty();
+  stop = true;
+  busy.join();
+  expect("nor waits for a thread of its parent's", statuses, 0);
+  acm_call(conn, give("correct horse"), 0, reply, logged);
+  expect("the parent keeps its own", satisfied(), 1);
+  // As execve and POSIX_SPAWN_SETEXEC do for the image they start.
+  iokit::forget_credentials();
+  expect("a new image has none", satisfied(), 0);
+  // One image after another in the same process leaves nothing behind.
+  auto next_image = [&] {
+    mig::ReplySpec out;
+    acm_serve(conn, command(0x24), 21, out);
+    iokit::forget_credentials();
+  };
+  next_image();
+  const long live = g_live_objects;
+  for (int i = 0; i < 100; ++i) next_image();
+  expect("nor is anything of theirs kept", g_live_objects - live < 50, 1);
 }
 
 static void test_credential_manager() {
@@ -3778,6 +3960,8 @@ int main() {
     pid_t child = fork();
     if (child == 0) {
       g_test_mac = true;
+      g_scratch = root;
+      test_mac_credential_manager();
       auto find_bsd = [](const char* bsd) {
         std::string m;
         putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
@@ -4037,6 +4221,51 @@ int main() {
     put64(want, 0);  // OOL output size
     expect("GetDisplaySize", ask(2865, static_cast<uint32_t>(fb_conn), req, &payload, mig::Kobj::kIoConnect), 0);
     expect("padded method reply with scalars", payload == want, 1);
+  }
+
+  // Selector 55 (IOMobileFramebufferSetMatrix) converts S31.32 fixed-point values and forwards
+  // the 3x3 matrix to both the panel link and the GPU host.
+  {
+    gpu::color_matrix_calls = 0;
+    gpu::last_color_gen = 0;
+    gpu::color_gen_history.clear();
+    hostlink::g_hostlink_color_calls = 0;
+    hostlink::g_hostlink_color_b_history.clear();
+    memset(gpu::last_color_matrix, 0, sizeof gpu::last_color_matrix);
+    memset(hostlink::g_hostlink_last_color, 0, sizeof hostlink::g_hostlink_last_color);
+    const double expected[9] = {1.0, 0.0, 0.0, 0.0, 0.875, 0.0, 0.0, 0.0, 0.625};
+    auto make_set_matrix_req = [&](const double mat[9]) {
+      std::string inband(72, '\0');
+      for (int i = 0; i < 9; ++i) {
+        const int64_t fp = static_cast<int64_t>(mat[i] * 4294967296.0);
+        memcpy(&inband[8 * i], &fp, 8);
+      }
+      std::string req;
+      put32(req, 55);  // SetMatrix
+      put32(req, 1);   // 1 input scalar
+      put64(req, 9);   // 9 elements
+      put32(req, 72);  // 72-byte in-band matrix
+      req.append(inband);
+      put64(req, 0); put64(req, 0);  // OOL input
+      put32(req, 0); put32(req, 0);  // in-band and scalar output counts
+      put64(req, 0);                 // OOL output
+      return req;
+    };
+    expect("IOMobileFramebufferSetMatrix",
+           ask(2865, static_cast<uint32_t>(fb_conn), make_set_matrix_req(expected), &payload, mig::Kobj::kIoConnect), 0);
+    bool match = gpu::color_matrix_calls == 1 && hostlink::g_hostlink_color_calls == 1 && gpu::last_color_gen > 0;
+    for (int i = 0; i < 9 && match; ++i) {
+      const float want_f = static_cast<float>(expected[i]);
+      if (gpu::last_color_matrix[i] != want_f || hostlink::g_hostlink_last_color[i] != want_f)
+        match = false;
+    }
+    expect("SetMatrix forwards converted 3x3 matrix with nonzero generation to both hostlink and gpu", match, 1);
+    const uint64_t first_gen = gpu::last_color_gen;
+    const double expected2[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    expect("IOMobileFramebufferSetMatrix second call",
+           ask(2865, static_cast<uint32_t>(fb_conn), make_set_matrix_req(expected2), &payload, mig::Kobj::kIoConnect), 0);
+    expect("SetMatrix assigns strictly increasing generations across calls",
+           gpu::last_color_gen > first_gen && hostlink::g_hostlink_color_b_history.size() == 2, 1);
   }
 
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {

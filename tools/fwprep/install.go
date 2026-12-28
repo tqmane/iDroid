@@ -384,6 +384,12 @@ func install(args []string) error {
 			return err
 		}
 	}
+	// From here on the app takes the root as it is, and the images go, below or by the app: a
+	// phone that restarts on its own soon after must not have a root of empty files and
+	// nothing to make it from again.
+	if err := syncRoot(*root); err != nil {
+		return err
+	}
 	if !*keep && !*local {
 		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage, fw.ota} {
 			if name == "" {

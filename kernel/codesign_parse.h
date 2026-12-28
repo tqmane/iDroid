@@ -585,6 +585,23 @@ inline bool is_system_binary_path(const char* guest_path) {
   return has_dir("/bin", 4) || has_dir("/sbin", 5);
 }
 
+inline bool is_roothide_dir_name(std::string_view name) {
+  if (name.size() != 24 || !name.starts_with(".jbroot-")) return false;
+  uint64_t val = 0;
+  for (size_t i = 8; i < 24; ++i) {
+    char c = name[i];
+    uint8_t nib = 0;
+    if (c >= '0' && c <= '9') nib = static_cast<uint8_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') nib = static_cast<uint8_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') nib = static_cast<uint8_t>(c - 'A' + 10);
+    else return false;
+    val = (val << 4) | nib;
+  }
+  uint8_t check = 0;
+  for (int b = 1; b <= 7; ++b) check ^= static_cast<uint8_t>(val >> (b * 8));
+  return check == static_cast<uint8_t>(val);
+}
+
 // A missing Team ID alone cannot distinguish a migrated system app from a
 // repackaged third-party app. In iOS bundle containers also check the signing
 // identifier. A false CS_PLATFORM_BINARY changes Foundation's archive decoding.
@@ -592,9 +609,18 @@ inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
   if (is_system_binary_path(guest_path)) return true;
   if (sig.team[0]) return false;
   const std::string_view path(guest_path ? guest_path : "");
-  if (path.starts_with("/private/var/containers/Bundle/Application/") ||
-      path.starts_with("/var/containers/Bundle/Application/"))
+  auto check_bundle_container = [&](std::string_view prefix) -> bool {
+    if (!path.starts_with(prefix)) return false;
+    std::string_view rest = path.substr(prefix.size());
+    // RootHide bootstrap roots live inside Bundle/Application/.jbroot-<16hex>/ and
+    // should behave identically to rootless /var/jb/ (platform binary when ad-hoc).
+    if (rest.size() > 24 && rest[24] == '/' && is_roothide_dir_name(rest.substr(0, 24))) return true;
     return std::string_view(sig.ident).starts_with("com.apple.");
+  };
+  if (path.starts_with("/private/var/containers/Bundle/Application/"))
+    return check_bundle_container("/private/var/containers/Bundle/Application/");
+  if (path.starts_with("/var/containers/Bundle/Application/"))
+    return check_bundle_container("/var/containers/Bundle/Application/");
   return true;
 }
 

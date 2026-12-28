@@ -1837,8 +1837,14 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id, true);
       return 0;
     }
-    case 8:  // remove bridged values
-      return 0;
+    case 8:  // remove bridged values (id, out): clear YCbCr matrix / primaries / transfer (0xe0)
+      // When WebKit.GPU recycles a 420v IOSurface after WindowServer retagged byte 59
+      // (chg=0x40, e.g. 1 -> 2), leaving the stale color tags causes CoreVideo to skip
+      // rewriting them and VideoMediaSampleRenderer to fail with -12743
+      // (kCMSampleBufferError_InvalidMediaFormat). Clearing bytes 58..60 lets CoreVideo
+      // repopulate the decoded frame's colorimetry while keeping bytes 56, 61..63, 92..99,
+      // 100 (non-premultiplied alpha), and KV attachments intact.
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, 0xe0));
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
       return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:

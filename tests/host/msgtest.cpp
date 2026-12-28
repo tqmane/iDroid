@@ -134,6 +134,9 @@ int32_t audit_auid_of(int32_t asid) {
   ++queries;
   return asid == 100011 ? 71 : -1;
 }
+// bsd_misc.cpp's answer: 0 = whatever was sent (a process that may take on any persona).
+uint32_t g_only_persona = 0;
+uint32_t received_persona(uint32_t sent) { return g_only_persona ? g_only_persona : sent; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
@@ -4787,6 +4790,37 @@ int main(int argc, char** argv) {
           "voucher: MOVE_SEND arrives intact with refcount 1");
     check(ipc::port_deallocate(hdr[4]) == 0, "voucher: deallocate moved voucher");
 
+    // A receiver that may not take on the sender's persona gets its own, in another voucher;
+    // the sender's stays as it is.
+    trap::g_only_persona = 1000;
+    check(send_v(dest, 19, 19 /*COPY_SEND*/, v1) == ipc::MACH_MSG_SUCCESS &&
+              recv_v(dest, 0x800, hdr) == ipc::MACH_MSG_SUCCESS && hdr[4] != 0 && hdr[4] != v1 &&
+              ((hdr[0] >> 16) & 0x1F) == 17 &&
+              ipc::kobject_of(hdr[4], &kdata) == mig::Kobj::kVoucher && kdata == 1000 &&
+              ipc::port_get_refs(ipc::current_task(), hdr[4], 0, &refs) == 0 && refs == 1 &&
+              ipc::kobject_of(v1, &kdata) == mig::Kobj::kVoucher && kdata == 1001 &&
+              ipc::port_get_refs(ipc::current_task(), v1, 0, &refs) == 0 && refs == 1,
+          "voucher: receiver that may not adopt the persona gets its own");
+    check(ipc::port_deallocate(hdr[4]) == 0, "voucher: deallocate redeemed voucher");
+    // Neither voucher leaves its port behind, whether the message is delivered or its copyout
+    // fails: more rounds than there are ports (65536).
+    bool redeemed = true;
+    for (int i = 0; i < 70000 && redeemed; ++i) {
+      uint8_t buf[256] = {};
+      uint32_t size = 0;
+      const bool fault = i & 1;
+      redeemed = send_v(dest, 19, 17 /*MOVE_SEND*/, ipc::kobject_port(mig::Kobj::kVoucher, 1001)) ==
+                 ipc::MACH_MSG_SUCCESS;
+      g_guest_write_fail_after = fault ? 0 : -1;
+      const uint64_t r = ipc::receive_into(dest, 2 | 0x800, reinterpret_cast<uint64_t>(buf), sizeof buf, &size);
+      g_guest_write_fail_after = -1;
+      memcpy(hdr, buf, sizeof hdr);
+      redeemed = redeemed && (fault ? r == ipc::MACH_RCV_INVALID_DATA
+                                    : r == ipc::MACH_MSG_SUCCESS && ipc::port_deallocate(hdr[4]) == 0);
+    }
+    check(redeemed, "voucher: redeemed vouchers leave no ports");
+    trap::g_only_persona = 0;
+
     // Receiving without MACH_RCV_VOUCHER strips the voucher and releases its ref.
     uint32_t v3 = ipc::kobject_port(mig::Kobj::kVoucher, 1003);
     check(v3 != 0 && send_v(dest, 19, 17 /*MOVE_SEND*/, v3) == ipc::MACH_MSG_SUCCESS &&
@@ -5001,6 +5035,19 @@ int main(int argc, char** argv) {
     for (uint32_t n : dead) ipc::port_mod_refs(n, 4, -1);
     dead.clear();
 
+    // Queued before the ports run out: a message whose voucher the sender keeps.
+    const uint32_t vport = ipc::port_allocate(1), voucher = ipc::kobject_port(mig::Kobj::kVoucher, 1001);
+    uint32_t vmsg[6] = {20 /*MAKE_SEND*/ | (19 /*COPY_SEND*/ << 16), 24, vport, 0, voucher, 0x5151};
+    ipc::MsgArgs va{};
+    va.options = 1;
+    va.bits = vmsg[0];
+    va.send_size = sizeof vmsg;
+    va.remote = vport;
+    va.voucher = voucher;
+    va.id = vmsg[5];
+    va.buf = reinterpret_cast<uint64_t>(vmsg);
+    check(vport && voucher && ipc::mach_msg(ctx, va) == 0, "full tables: a message with a voucher is queued");
+
     // Ports are fewer than names: fill this task's names with sets, then a child's, until the
     // table itself is full.
     const int32_t cpid = 614;
@@ -5030,6 +5077,15 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 100 && mine == 6; ++i) ipc::port_allocate(1, &mine);
     check(mine == 6 || mine == 3, "ports used up: asked again and again, the same answer");
     check(ipc::mk_timer_create() == 0, "ports used up: a timer is MACH_PORT_NULL");
+    // A receiver that needs a voucher of its own gets none, and is in its own persona without.
+    uint8_t vrcv[256] = {};
+    uint32_t vsize = 0, vhdr[6] = {};
+    trap::g_only_persona = 1000;
+    const uint64_t vr = ipc::receive_into(vport, 2 | 0x800 /*MACH_RCV_VOUCHER*/, reinterpret_cast<uint64_t>(vrcv), sizeof vrcv, &vsize);
+    trap::g_only_persona = 0;
+    memcpy(vhdr, vrcv, sizeof vhdr);
+    check(vr == 0 && vhdr[5] == 0x5151 && vhdr[4] == 0 && ((vhdr[0] >> 16) & 0x1F) == 0,
+          "ports used up: a voucher the receiver may not adopt is dropped, no abort");
     // Give back ports that are known to be there, from the child if it holds some and from this
     // task otherwise (this one may have filled the table itself), and the child can have a port again.
     int freed = 0;

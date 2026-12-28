@@ -13,13 +13,13 @@ Add a row to the page it belongs to, beside its peers.
 
 | Page | Examples | When to show it |
 | --- | --- | --- |
-| Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch |
+| Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, package manager (Irisin), delete a system | All devices. Safe mode and the package manager only on iPhone, charger only on Watch |
 | Display and graphics (`display`) | Interface size, Immersive, rendering quality, Dynamic Island, Lock Screen, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, Immersive, quality, Dynamic Island and the Lock Screen only on iPhone. Driver choices only in builds carrying a bundled Mesa driver (Turnip or PanVK) |
 | Navigation and input (`controls`) | Quick actions, floating button, picture in picture, Android bars, iPad zoom, Mac touch input | iPhone, iPad and Mac. Check PiP support and the Android version for the respective controls |
 | Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder, extract Mac apps, Mac Downloads | iPhone, iPad, Mac and Apple TV. Clipboard only on iPhone. Mac only shows DMG extraction and Downloads. Apple TV only shows Install an IPA and install history |
 | Hardware and permissions (`hardware`) | Camera, microphone, system sound effects, background playback, location permission, mobile signal, local network, battery optimization | All devices (battery optimization on all devices; camera, microphone, sound effects and mobile signal only on iPhone; background playback and location on iPhone and iPad; local network on Android 17+) |
 | Language (`language`) | App language, guest system language | All devices. Guest language only on iPhone and iPad |
-| Feedback and diagnostics (`support`) | Feedback, share logs, network check, developer diagnostics | All devices. Network check and app crash reports only on iPhone and iPad |
+| Feedback and diagnostics (`support`) | Feedback, share logs, network check, rebuild app icons, repair permissions, developer diagnostics | All devices. Network check, rebuild app icons, repair permissions and app crash reports only on iPhone and iPad |
 | About and updates (`about`) | Version, updates, beta builds, project links, licenses | All devices |
 
 **Desktop on a computer** (Mac) and **Shut down all instances** stay on the first page.
@@ -103,6 +103,23 @@ For example, a translation of the information button goes in
   preferences passed to the guest by `Locales.apply` and `fwprep locale`: App language
   changes only the app, while the separate Guest system language row defaults to
   Follow Android and is the explicit guest override.
+
+## The website
+
+A page in `site/` holds its English and its Chinese. Other languages have some of the
+pages, made from the English ones with the translations in `site/_lang/`: Russian has
+the home page, the download page and the install guide (`site/_lang/ru.txt`, pairs of an
+`en:` and a `ru:` line).
+
+- Change English in `site/` freely. A text whose English changed is shown in English in
+  the other language until its entry is updated. `scripts/build-site.py` names every text
+  without a translation and every entry no page uses any more.
+- A translation keeps the tags and links of its English. Use the app's words for the
+  app's own buttons and settings (`app/res/values-ru/`).
+- To translate another page, add its path to `CATALOGS` in `scripts/build-site.py`, build,
+  and translate the texts the build names.
+- To add a language, add it to `CATALOGS` and the tables beside it, to `day` (how a date
+  is written) and as `site/_lang/LANGUAGE.txt`. Look at the pages on a narrow phone too.
 
 ## Checks
 

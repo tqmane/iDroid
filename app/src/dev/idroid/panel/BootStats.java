@@ -57,7 +57,7 @@ final class BootStats {
         if ("--keyboard".equals(arg) || "--mouse".equals(arg) || "--gamepad".equals(arg)) return 7;
         if ("--direct-lookup".equals(arg) || "--carplay-bluetooth".equals(arg) || "--carplay".equals(arg)
                 || "--no-carplay".equals(arg)) return 1;
-        return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
+        return "--no-qos-nice".equals(arg) || "--packages".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
                 || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
@@ -103,7 +103,7 @@ final class BootStats {
         return enabled && i == args.size();
     }
 
-    /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
+    /** Keep developer arguments intact while excluding package flags on guests without bootstrap support. */
     static java.util.List<String> withoutPhonePackageFlags(java.util.List<String> args) {
         java.util.List<String> result = new java.util.ArrayList<>();
         for (int i = 0; i < args.size(); ) {
@@ -113,7 +113,7 @@ final class BootStats {
                 result.addAll(args.subList(i, args.size()));
                 break;
             }
-            if ("--sileo".equals(option) || "--tweaks".equals(option)) continue;
+            if ("--packages".equals(option) || "--tweaks".equals(option)) continue;
             result.add(option);
             int width = optionWidth(option);
             for (int n = 1; n < width && i < args.size(); ++n) result.add(args.get(i++));

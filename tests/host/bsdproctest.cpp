@@ -3,8 +3,8 @@
 // Host test of proc_info / proc_info_extended_id (kernel/bsd_proc.cpp):
 // LISTPIDS, PIDINFO (bsdinfo, shortbsdinfo, pathinfo, uniqid, platform, coalition,
 // taskinfo, listfds, vnodepathinfo), PIDFDINFO (vnode, pipe, socket error),
-// PIDRUSAGE (flavors 0..6), LISTCOALITIONS, TERMINATE, DIRTYCONTROL, SET_DYLD_IMAGES,
-// permission checks, truncation, and EFAULT handling.
+// PIDRUSAGE (flavors 0..6), LISTCOALITIONS, TERMINATE, the calls that take an audit token
+// (SIGNAL, TERMINATE and their DELEGATE forms), DIRTYCONTROL, SET_DYLD_IMAGES, permission checks, truncation, and EFAULT handling.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <signal.h>
@@ -32,6 +32,7 @@
 
 namespace idroid {
 
+char g_exe_path[1024] = "/sbin/launchd";
 uint32_t g_log_mask = 0;
 void logf(const char*, ...) {}
 
@@ -45,7 +46,9 @@ static proc::Cred g_caller_cred{501, 501, 501, 501, 501, 501};
 static int32_t g_self_pid = 100;
 static bool g_fail_copy_out = false;
 static bool g_may_signal = true;
+static bool g_entitled = false;
 static int g_terminated_pid = 0;
+static int g_killed_pid = 0, g_killed_sig = 0;
 static int g_dirty_pid = 0, g_dirty_flavor = 0;
 static uint32_t g_dirty_arg = 0;
 static uint64_t g_dyld_addr = 0;
@@ -114,6 +117,7 @@ uint32_t platform_of(int32_t pid) {
   if (pid == 200) return 1;
   return 0;
 }
+int32_t pgid_of(int32_t pid) { return pid; }
 int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;
@@ -200,6 +204,11 @@ int terminate_process(int32_t pid) {
   g_terminated_pid = pid;
   return 0;
 }
+trap::Sys kill(trap::Ctx&, const uint64_t* a) {
+  g_killed_pid = static_cast<int>(a[0]);
+  g_killed_sig = static_cast<int>(a[1]);
+  return g_may_signal ? trap::Sys::ok() : trap::Sys::fail(darwin::EPERM_);
+}
 trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
   g_dirty_pid = pid;
   g_dirty_flavor = flavor;
@@ -221,8 +230,11 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 int32_t volume_dev(const char*, bool*) { return -1; }
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+bool entitlement(const char* path, const char* key, char*, size_t) {
+  return g_entitled && !strcmp(path, "/sbin/launchd") && !strcmp(key, "com.apple.private.delegate-signals");
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
-  if (!src) return false;
+  if (src < 4096) return false;
   memcpy(dst, reinterpret_cast<const void*>(src), n);
   return true;
 }
@@ -468,6 +480,54 @@ void test_rusage_coalitions_and_misc() {
   check(call_proc(99, 0, 0, 0, nullptr, 0).err == d::ENOTSUP_, "unknown proc_info call returns ENOTSUP");
 }
 
+void test_audit_tokens() {
+  enum { kSignal = 0x11, kTerminate = 0x12, kDelegateSignal = 0x13, kDelegateTerminate = 0x14 };
+  struct Token { uint32_t val[8]; };
+  auto token = [](uint32_t pid) { return Token{{0, 0, 0, 0, 0, pid, 0, 1}}; };
+  Token self = token(100), other = token(200), gone = token(999), stale = token(200);
+  stale.val[7] = 2;
+  g_terminated_pid = g_killed_pid = 0;
+
+  auto r = call_proc(kSignal, 0, 15, 0, &other, sizeof other);
+  check(!r.err && r.v0 == 0 && g_killed_pid == 200 && g_killed_sig == 15, "SIGNAL_AUDITTOKEN sends the signal");
+  g_killed_pid = 0;
+  check(call_proc(kSignal, 0, 15, 0, nullptr, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN no buffer");
+  check(call_proc(kSignal, 0, 15, 0, &other, 31).err == d::EINVAL_, "SIGNAL_AUDITTOKEN size");
+  check(call_proc(kSignal, 0, 15, 0, reinterpret_cast<void*>(8), 32).err == d::EFAULT_, "SIGNAL_AUDITTOKEN EFAULT");
+  check(call_proc(kSignal, 0, 0, 0, &other, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN signal 0");
+  check(call_proc(kSignal, 0, 32, 0, &other, sizeof other).err == d::EINVAL_, "SIGNAL_AUDITTOKEN signal 32");
+  check(call_proc(kSignal, 0, 15, 0, &gone, sizeof gone).err == d::ESRCH_, "SIGNAL_AUDITTOKEN unknown pid");
+  check(call_proc(kSignal, 0, 15, 0, &stale, sizeof stale).err == d::ESRCH_, "SIGNAL_AUDITTOKEN other idversion");
+  check(g_killed_pid == 0, "a refused SIGNAL_AUDITTOKEN sends nothing");
+
+  check(call_proc(kTerminate, 0, 0, 0, &self, sizeof self).err == d::EPERM_, "TERMINATE_AUDITTOKEN self");
+  check(call_proc(kTerminate, 0, 0, 0, &stale, sizeof stale).err == d::ESRCH_, "TERMINATE_AUDITTOKEN other idversion");
+  g_may_signal = false;
+  check(call_proc(kTerminate, 0, 0, 0, &other, sizeof other).err == d::EPERM_, "TERMINATE_AUDITTOKEN denied");
+  g_may_signal = true;
+  check(g_terminated_pid == 0, "a refused TERMINATE_AUDITTOKEN ends nothing");
+  r = call_proc(kTerminate, 0, 0, 0, &other, sizeof other);
+  check(!r.err && r.v0 == SIGKILL && g_terminated_pid == 200, "TERMINATE_AUDITTOKEN returns its signal");
+
+  // The process that asked, then the target.
+  g_terminated_pid = 0;
+  Token pair[2] = {self, other}, asked_by_gone[2] = {gone, other}, of_gone[2] = {self, gone};
+  check(call_proc(kDelegateSignal, 0, 15, 0, pair, sizeof pair).err == d::EPERM_, "DELEGATE_SIGNAL needs the entitlement");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, pair, sizeof pair).err == d::EPERM_,
+        "DELEGATE_TERMINATE needs the entitlement");
+  check(g_killed_pid == 0 && g_terminated_pid == 0, "a refused delegate call does nothing");
+  g_entitled = true;
+  check(call_proc(kDelegateSignal, 0, 15, 0, pair, sizeof(Token)).err == d::EINVAL_, "DELEGATE_SIGNAL takes two tokens");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, asked_by_gone, sizeof pair).err == d::ESRCH_,
+        "DELEGATE_TERMINATE for a process that is gone");
+  check(call_proc(kDelegateTerminate, 0, 0, 0, of_gone, sizeof pair).err == d::ESRCH_, "DELEGATE_TERMINATE unknown pid");
+  r = call_proc(kDelegateSignal, 0, 1, 0, pair, sizeof pair);
+  check(!r.err && r.v0 == 0 && g_killed_pid == 200 && g_killed_sig == 1, "DELEGATE_SIGNAL signals the target");
+  r = call_proc(kDelegateTerminate, 0, 0, 0, pair, sizeof pair);
+  check(!r.err && r.v0 == SIGKILL && g_terminated_pid == 200, "DELEGATE_TERMINATE ends the target");
+  g_entitled = false;
+}
+
 }  // namespace
 
 int main() {
@@ -476,6 +536,7 @@ int main() {
   test_pidinfo();
   test_fdinfo();
   test_rusage_coalitions_and_misc();
+  test_audit_tokens();
   if (g_failures) {
     fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

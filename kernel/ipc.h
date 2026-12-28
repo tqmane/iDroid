@@ -79,6 +79,10 @@ int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_p
 int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
+// Lightweight corpse exception delivery (host_exc[EXC_CORPSE_NOTIFY] with
+// MACH_EXCEPTION_BACKTRACE_PREFERRED -> mach_exception_raise_backtrace).
+bool has_corpse_backtrace_handler();
+bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1);
 
 // Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
 // thread_{get,set}_mach_voucher, and persona GET/INFO).
@@ -92,7 +96,11 @@ uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
+// `cancel_th`: when non-null (cancelable __semwait_signal), aborts with KERN_ABORTED if
+// marked canceled before or during the wait.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns,
+                        std::optional<uint32_t> signal_name = std::nullopt,
+                        idroid::ThreadHost* cancel_th = nullptr);
 // How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
 int semaphore_waiters(uint32_t name);
 

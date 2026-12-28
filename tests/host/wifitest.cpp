@@ -9,6 +9,7 @@
 //    data-link "en" unit 0, effective en0 IPv4 transitions (VPN/handover), and Wi-Fi
 //    loss with cellular active.
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -798,6 +799,16 @@ void test_scans_and_commands() {
         "second AP matches GuestAP2 despite mid-iteration IDWS update");
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "SCAN_RESULT returns EIO after last AP");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "deferred mid-iteration batch emits SCAN_DONE after active table drains");
+  std::fill(scan.begin(), scan.end(), 0);
+  check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err &&
+            scan[0x60] == 7 && memcmp(scan.data() + 0x61, "LaterAP", 7) == 0,
+        "deferred mid-iteration batch enumerated without another SCAN_REQ");
+  check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
+        "deferred mid-iteration batch drains cleanly to EIO");
+  check(!recv_kev(fd_80211, &msg, 60),
+        "no extra SCAN_DONE when draining real table with no newer batch");
 
   // 4. Next SCAN_REQ adopts the single-AP batch (ap3); IDWS updates arriving before the first
   //    SCAN_RESULT and between the last result and EIO must keep the snapshot pinned.
@@ -817,6 +828,8 @@ void test_scans_and_commands() {
   check(!recv_kev(fd_80211, &msg, 60), "no duplicate SCAN_DONE when IDWS arrives before EIO");
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "single-AP SCAN_RESULT still terminates with EIO despite IDWS before EIO");
+  check(recv_kev(fd_80211, &msg, 200) && msg.event_code == 10,
+        "deferred pre-EIO batch emits SCAN_DONE after single-AP table drains");
 
   // 5. Following EIO, the next SCAN_REQ snapshots the newest cached batch (ap2).
   check(!a80211_set(10, nullptr, 0).err, "post-EIO SCAN_REQ succeeds");
@@ -826,8 +839,15 @@ void test_scans_and_commands() {
   check(!a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err &&
             scan[0x60] == 8 && memcmp(scan.data() + 0x61, "GuestAP2", 8) == 0,
         "post-EIO SCAN_REQ enumerates latest GuestAP2 batch");
+  // Non-empty update superseded by an empty batch before EIO must not emit SCAN_DONE.
+  check(send_framed_scans(pair[1], 5, {ap1}), "send non-empty IDWS during drain");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  check(send_framed_scans(pair[1], 6, {}), "supersede deferred batch with empty IDWS");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "post-EIO SCAN_RESULT drains cleanly to EIO");
+  check(!recv_kev(fd_80211, &msg, 60),
+        "empty batch superseding deferred batch suppresses SCAN_DONE");
 
   close(pair[1]);
   session.join();
@@ -1434,6 +1454,49 @@ void test_idle_bssid_noise_suppressed() {
   close(fd);
 }
 
+void test_kev_socket_cloexec_and_fork() {
+  int fd = wifi::open_kev_socket();
+  check(fd >= 0, "open_kev_socket succeeds for cloexec check");
+  if (fd < 0) return;
+
+  // Guest-facing endpoint must match XNU PF_SYSTEM SYSPROTO_EVENT (F_GETFD == 0).
+  int guest_fl = fcntl(fd, F_GETFD);
+  check(guest_fl == 0, "open_kev_socket guest endpoint has F_GETFD == 0");
+
+  // Private writer peer (>= 920) must keep FD_CLOEXEC and be reported internal.
+  int peer_fd = -1;
+  for (int cand = 920; cand < 1024; ++cand) {
+    if (wifi::is_internal_fd(cand)) {
+      peer_fd = cand;
+      break;
+    }
+  }
+  check(peer_fd >= 920, "open_kev_socket private writer peer is registered internal");
+  check(peer_fd >= 0 && fcntl(peer_fd, F_GETFD) == FD_CLOEXEC,
+        "open_kev_socket private writer peer keeps FD_CLOEXEC");
+
+  // Across fork, the guest endpoint remains open with F_GETFD == 0 while the
+  // internal writer peer is closed in the child.
+  wifi::before_fork();
+  pid_t child = fork();
+  wifi::after_fork(child == 0);
+  check(child >= 0, "fork for kev inheritance check");
+  if (child == 0) {
+    int cfl = fcntl(fd, F_GETFD);
+    int pfl = peer_fd >= 0 ? fcntl(peer_fd, F_GETFD) : -1;
+    int perr = peer_fd >= 0 ? errno : EBADF;
+    _exit((cfl == 0 && pfl < 0 && perr == EBADF) ? 0 : 1);
+  }
+  if (child > 0) {
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "fork child inherits kev guest endpoint with F_GETFD == 0 and closes internal peer");
+  }
+
+  wifi::on_fd_closed(fd);
+  close(fd);
+}
+
 }  // namespace
 
 int main() {
@@ -1449,6 +1512,7 @@ int main() {
   test_bad_guest_pointers();
   test_kev_filter_and_concurrency();
   test_idle_bssid_noise_suppressed();
+  test_kev_socket_cloexec_and_fork();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

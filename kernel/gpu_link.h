@@ -137,8 +137,31 @@ enum Op : uint32_t {
   // A CPU published surface in[0] while still writing it. Invalidate a clean
   // device copy only; this is not a lock or a request for the GPU's pixels.
   kSurfacePublish = 20,
-  kDisplaySize = 21,
+  // A fire-and-forget client call (same fields as kMethod, no reply packet). Only sent
+  // when the host advertised kOpenOneWay in kOpen's reply, on the client's dedicated
+  // ordered socket so it executes in strict FIFO order ahead of later client calls.
+  kMethodNoReply = 21,
+  // Upgrades an already-open/attached client connection to a v1 shared-memory SPSC RPC ring
+  // (kernel/gpu_shm_rpc.h, ShmRpc): replies with out[0] = ring mapping bytes and SCM_RIGHTS
+  // memfd, then serves kMethod / kMethodNoReply records from that mapping while keeping the
+  // socket open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
+  kAttachShmRpc = 22,
+  // Upgrades an already-open/attached client connection to a v2 shared-memory SPSC RPC ring
+  // with Shared pool write-protection watch bitmaps (kernel/gpu_shm_rpc.h, ShmRpcWatch).
+  // Only sent when kOpen advertised kOpenShmRpcWatch; older hosts only advertise kOpenShmRpc
+  // and continue to use kAttachShmRpc (v1).
+  kAttachShmRpcWatch = 23,
+  // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
+  // row-major as uint32_t bit patterns in in[0..8]). Applied by the host's display presenter on
+  // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
+  // Older hosts return kIOReturnUnsupported. Of no client.
+  kDisplayColor = 24,
+  // Dynamically resizes the active display output (multi-display guest such as iPhone Duo).
+  kDisplaySize = 25,
 };
+inline constexpr uint64_t kOpenOneWay = 1u;
+inline constexpr uint64_t kOpenShmRpc = 2u;
+inline constexpr uint64_t kOpenShmRpcWatch = 4u;
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
@@ -218,8 +241,13 @@ struct Reply {
   uint32_t reserved;
   uint64_t client;
   uint64_t key;
-  // A block of the region the client now holds, to map at its window's base + the offset;
-  // a size of 0 is none.
+  // A block to map into the guest process; a size of 0 is none.
+  // - For region-backed calls (Alloc, SurfaceBlock): region offset in the client's kOpen region fd,
+  //   mapped at g_window + map_offset.
+  // - For Shared pool takes (kMethod, selector kRgfxAccelMethodPoolTake = 16): byte offset inside
+  //   the dma-buf fd passed via SCM_RIGHTS on that reply, mapped into a fresh guest VA (returned
+  //   to the guest in out[0]). The guest returns the block via kRgfxAccelMethodPoolGive = 17 after
+  //   ikernel unmaps it.
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];

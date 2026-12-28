@@ -260,6 +260,7 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
 // XNU bsd/sys/proc_info_private.h defines the 64-byte delegate payload as
 //   struct proc_delegated_signal_info { audit_token_t instigator; audit_token_t target; };
 // whereas the 32-byte non-delegate payload carries only the target audit_token_t.
+// Kept for tests/host/procsignaltest.cpp; proc_info() dispatches through signal_by_token().
 Sys proc_info_signal_audittoken(int call, int32_t caller, int flavor, uint64_t buf, uint64_t cap) {
   const bool is_delegate = (call == 19 || call == 20);
   const bool is_signal = (call == 17 || call == 19);
@@ -290,8 +291,47 @@ Sys proc_info_signal_audittoken(int call, int32_t caller, int flavor, uint64_t b
   return Sys::ok(SIGKILL);
 }
 
+// Ends a process for its launchd (libproc's proc_terminate): XNU chooses SIGKILL for a
+// tracked, clean process and SIGTERM otherwise, sends the signal, and returns it as
+// proc_info's result. Here it is SIGKILL for every process, as launchd expects for the
+// prelogin jobs (proc::terminate_process).
+static Sys terminate(int32_t pid) {
+  if (pid == proc::self_pid()) return Sys::fail(d::EPERM_);
+  // XNU finds the process before checking whether the caller may signal it.
+  if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
+  if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
+  if (int error = proc::terminate_process(pid)) return Sys::fail(error);
+  return Sys::ok(SIGKILL);
+}
+
+// The calls that name their process by audit token (libproc's proc_signal_with_audittoken,
+// proc_terminate_with_audittoken, proc_signal_delegate and proc_terminate_delegate). The buffer
+// is the target's token; of a delegate call, the token of the process that asked for the signal
+// and then the target's. launchd ends a job it unloads or boots out with such a call.
+static Sys signal_by_token(Ctx& c, int call, int sig, uint64_t buf, uint64_t cap) {
+  using Token = uint32_t[8];  // audit_token_t: [5] is the pid, [7] its idversion
+  const bool delegate = call == 0x13 || call == 0x14;
+  const bool ends = call == 0x12 || call == 0x14;
+  char value[16];
+  if (delegate && !entitlement(g_exe_path, "com.apple.private.delegate-signals", value, sizeof value))
+    return Sys::fail(d::EPERM_);
+  const size_t count = delegate ? 2 : 1;
+  Token tokens[2];
+  if (!buf || cap != count * sizeof(Token)) return Sys::fail(d::EINVAL_);
+  if (!copy_in(tokens, buf, count * sizeof(Token))) return Sys::fail(d::EFAULT_);
+  if (!ends && (sig <= 0 || sig >= 32)) return Sys::fail(d::EINVAL_);
+  // Every process has idversion 1 here, as in the tokens Mach messages carry.
+  for (size_t i = 0; i < count; ++i)
+    if (static_cast<int32_t>(tokens[i][5]) <= 0 || tokens[i][7] != 1 ||
+        proc::host_pid_of(static_cast<int32_t>(tokens[i][5])) <= 0)
+      return Sys::fail(d::ESRCH_);
+  const uint32_t pid = tokens[count - 1][5];
+  if (ends) return terminate(static_cast<int32_t>(pid));
+  const uint64_t k[3] = {pid, static_cast<uint64_t>(sig), 1};
+  return proc::kill(c, k);
+}
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-Sys proc_info(Ctx&, const uint64_t* a) {
+Sys proc_info(Ctx& c, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
   int pid = static_cast<int>(a[1]);
   int flavor = static_cast<int>(a[2]);
@@ -346,7 +386,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           uint32_t nfiles = visible_fd_count(pid, caller);
           memcpy(b + 96, &nfiles, 4);
         }
-        uint32_t pgid = proc::pgid_of(self);
+        int32_t target_pgid = proc::pgid_of(self);
+        uint32_t pgid = static_cast<uint32_t>(target_pgid > 0 ? target_pgid : self);
         memcpy(b + 100, &pgid, 4);
         // pbi_start_tvsec and pbi_start_tvusec: when the process started.
         int64_t sec;
@@ -733,26 +774,16 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (fit && !idroid::trap::copy_out(buf, entries, fit)) return Sys::fail(d::EFAULT_);
       return Sys::ok(fit);
     }
-    case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
-      // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
-      // signal, and returns it as proc_info's result. Here it is SIGKILL for every process,
-      // as launchd expects for the prelogin jobs (proc::terminate_process).
+    case 7:  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
       if (pid <= 0) return Sys::fail(d::EINVAL_);
-      if (pid == caller) return Sys::fail(d::EPERM_);
-      // XNU finds the process before checking whether the caller may signal it.
-      if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
-      if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
-      int error = proc::terminate_process(pid);
-      if (error) return Sys::fail(error);
-      return Sys::ok(SIGKILL);
-    }
+      return terminate(pid);
+    case 0x11:  // PROC_INFO_CALL_SIGNAL_AUDITTOKEN: flavor is the signal
+    case 0x12:  // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+    case 0x13:  // PROC_INFO_CALL_DELEGATE_SIGNAL: flavor is the signal
+    case 0x14:  // PROC_INFO_CALL_DELEGATE_TERMINATE
+      return signal_by_token(c, call, flavor, buf, cap);
     case 8:   // PROC_INFO_CALL_DIRTYCONTROL
       return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
-    case 17:  // PROC_INFO_CALL_SIGNAL_AUDITTOKEN
-    case 18:  // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
-    case 19:  // PROC_INFO_CALL_DELEGATE_SIGNAL
-    case 20:  // PROC_INFO_CALL_DELEGATE_TERMINATE
-      return proc_info_signal_audittoken(call, caller, flavor, buf, cap);
     case 5:   // SETCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();

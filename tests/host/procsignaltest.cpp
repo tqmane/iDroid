@@ -12,6 +12,7 @@
 #include <new>
 
 static bool g_grant_memstat_entitlement = false;
+static bool g_mac = false;
 
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
@@ -19,6 +20,9 @@ bool guest_signal_deliver_uncaught(int) { return false; }
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
+namespace identity {
+bool mac() { return g_mac; }
+}  // namespace identity
 }  // namespace idroid
 
 namespace idroid::trap {
@@ -30,6 +34,10 @@ bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!src || src == kBadGuestAddr) return false;
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
   return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 }  // namespace idroid::trap
 
@@ -44,6 +52,22 @@ extern "C" int __wrap_kill(pid_t pid, int sig) {
   target = pid;
   signo = sig;
   return 0;
+}
+
+// The clock and the memory of the host that shed_under_pressure() sees, while fake_now is set.
+static int64_t fake_now;
+static char fake_meminfo[160];
+extern "C" int __real_clock_gettime(clockid_t id, timespec* t);
+extern "C" int __wrap_clock_gettime(clockid_t id, timespec* t) {
+  if (!fake_now) return __real_clock_gettime(id, t);
+  *t = {static_cast<time_t>(fake_now / 1000000000), static_cast<long>(fake_now % 1000000000)};
+  return 0;
+}
+extern "C" FILE* __real_fopen(const char* path, const char* mode);
+extern "C" FILE* __wrap_fopen(const char* path, const char* mode) {
+  if (fake_now && !strcmp(path, "/proc/meminfo"))
+    return fmemopen(fake_meminfo, strlen(fake_meminfo), "r");
+  return __real_fopen(path, mode);
 }
 
 int main() {
@@ -381,6 +405,103 @@ int main() {
       return 1;
     }
     puts("ok jetsam leaves a daemon that went to work after it was picked");
+  }
+
+  // With much swap in use, an idle daemon is shed once. One that launchd starts again at once is
+  // left alone after that, until memory itself is low.
+  {
+    using D = p::DirtyState;
+    constexpr int64_t kSec = 1000000000LL;
+    const auto dirty_before = child.dirty;
+    const auto memstat_before = child.memstat;
+    const int64_t start = 1000000 * kSec;
+    auto host_memory = [&](long avail_pct, long swap_free_kb = 4677402) {  // 8 GB, 50% of it in swap
+      snprintf(fake_meminfo, sizeof fake_meminfo,
+               "MemTotal: 7422412 kB\nMemAvailable: %ld kB\nSwapTotal: 8388608 kB\nSwapFree: %ld kB\n",
+               7422412 * avail_pct / 100 + 1, swap_free_kb);
+    };
+    // The daemon starts at `at`, works for `busy` s and is idle from then on.
+    auto started = [&](int64_t at, int busy = 0) {
+      child.killed_by = 0;
+      child.dirty = {};
+      child.dirty.track(D::kTracked | D::kIdleExit, at);
+      if (busy) {
+        child.dirty.set(true, true, at);
+        child.dirty.set(true, false, at + busy * kSec);
+      }
+    };
+    // Seconds [from, to): the daemon comes back `back` s after each kill. Returns the kills.
+    auto run = [&](int from, int to, int back, int busy = 0) {
+      calls = 0;
+      for (int s = from; s < to; ++s) {
+        fake_now = start + s * kSec;
+        const int before = calls;
+        p::shed_under_pressure();
+        if (calls != before) started(fake_now + back * kSec, busy);
+      }
+      return calls;
+    };
+    child.memstat = {};
+    snprintf(child.path, sizeof child.path, "/usr/libexec/remindd");
+    started(start);
+    host_memory(18);
+    const int grace = run(0, 60, 5), high_swap = run(60, 1260, 5);
+    host_memory(10);  // low, not yet severe (under 9% with this much memory)
+    const int low = run(1260, 1261, 5);
+    g_mac = true;
+    const int low_mac = run(1290, 1291, 5);
+    g_mac = false;
+    host_memory(5);
+    const int severe = run(1320, 1321, 5);
+    // One that is asked for again only much later is not held to be in use.
+    host_memory(18);
+    snprintf(child.path, sizeof child.path, "/usr/libexec/dmd");
+    started(start + 1330 * kSec);
+    const int later = run(1350, 1750, 310);
+    // One that comes straight back is in use even if its first work takes more than five minutes.
+    snprintf(child.path, sizeof child.path, "/usr/libexec/searchpartyd");
+    started(start + 1750 * kSec);
+    const int busy = run(1770, 2770, 5, 305);
+    // Idle-exit and the shedding for swap use share what they know. With more than 80 processes
+    // idle-exit runs too: what it ended and what came straight back is not shed for swap use,
+    for (int i = 100; i < 190; ++i) {
+      table.procs[i].used = true;
+      table.procs[i].pid = table.procs[i].host_pid = 100000 + i;
+    }
+    host_memory(40, 8388608);
+    snprintf(child.path, sizeof child.path, "/usr/libexec/routined");
+    started(start + 2770 * kSec);
+    const int idle_exit = run(2771, 2900, 5);
+    host_memory(18);
+    const int then_swap = run(2900, 3300, 5);
+    // and the other way round.
+    snprintf(child.path, sizeof child.path, "/usr/libexec/duetexpertd");
+    started(start + 3300 * kSec);
+    const int swap = run(3301, 3315, 5);
+    host_memory(40, 8388608);
+    const int then_idle_exit = run(3315, 3900, 5);
+    for (int i = 100; i < 190; ++i) {
+      table.procs[i].used = false;
+      table.procs[i].pid = table.procs[i].host_pid = 0;
+    }
+    fake_now = 0;
+    child.dirty = dirty_before;
+    child.memstat = memstat_before;
+    child.killed_by = 0;
+    child.path[0] = 0;
+    calls = 0;
+    if (grace || high_swap != 1 || low != 1 || low_mac != 1 || severe != 1 || later != 2 || table.lock.s_.load()) {
+      fprintf(stderr, "high swap: %d kills in the boot grace, %d of a daemon in use, %d with low memory, %d on a Mac, %d at severe, %d of a rare one\n",
+              grace, high_swap, low, low_mac, severe, later);
+      return 1;
+    }
+    puts("ok jetsam sheds a daemon that comes straight back only once for high swap use");
+    if (busy != 1 || idle_exit != 1 || then_swap || swap != 1 || then_idle_exit) {
+      fprintf(stderr, "in use: %d kills of one that is busy at first, %d by idle-exit and %d for swap use after it, %d for swap use and %d by idle-exit after it\n",
+              busy, idle_exit, then_swap, swap, then_idle_exit);
+      return 1;
+    }
+    puts("ok jetsam knows such a daemon by its start, and idle-exit and swap use spare the same ones");
   }
 
   // pid_suspend holds a running process once (XNU refuses a second), and pid_resume ends the

@@ -8,6 +8,9 @@
 // sets it on its panel layer and says when it is off the screen; then the image goes back to
 // the queue. Nothing reads or copies a pixel here.
 //
+// Where the driver can, and it is not PanVK (presents_ring), the library draws into a ring of
+// its own buffers instead and hands them to `present_ahb`, past the reader and its queue.
+//
 // The app listens on a socket this process (adb's shell user) may not connect to, so a relay
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
@@ -67,7 +70,6 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
-
   // Dynamically replaces the AImageReader and Vulkan swapchain window when a multi-display
   // guest (e.g. iPhone Duo folding between 1878x2670 and 1398x2034) switches active scanout size.
   bool resize(uint32_t width, uint32_t height) {
@@ -93,6 +95,23 @@ class DisplayOut {
     say_("the display: failed to resize image reader %ux%u -> %ux%u", prev_w, prev_h, width, height);
     return false;
   }
+  RvgAndroidAhbSink ahb_sink() {
+    RvgAndroidAhbSink sink = {};
+    sink.struct_size = sizeof sink;
+    sink.ctx = this;
+    sink.width = width_;
+    sink.height = height_;
+    sink.usage = panvk_
+        ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+           AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+        : (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+           AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
+    sink.max_images = static_cast<uint32_t>(kImages);
+    // Without `present` the library draws into the reader's window.
+    sink.present = presents_ring() ? &DisplayOut::present_ahb_trampoline : nullptr;
+    sink.retire_ring = &DisplayOut::retire_ahb_ring_trampoline;
+    return sink;
+  }
   int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
 
   // Whether the app shows what is presented now.
@@ -109,8 +128,12 @@ class DisplayOut {
     pace_.set_release_callback(fn, ctx, admit);
   }
 
-  // Registers an optional callback invoked whenever `showing_` transitions between true and false.
-  using ShowingFn = void (*)(void* ctx, bool showing);
+  // Whether the connected app suppresses SurfaceFlinger ColorTransform when GPU frames carry
+  // kDisplayColorApplied.
+  bool defers_color() const { return defers_color_.load(std::memory_order_acquire); }
+
+  // Registers an optional callback invoked whenever `showing_` or `defers_color_` changes.
+  using ShowingFn = void (*)(void* ctx, bool showing, bool defers_color);
   void set_showing_callback(ShowingFn fn, void* ctx) {
     std::lock_guard<std::mutex> hold(lock_);
     showing_cb_ = fn;
@@ -135,14 +158,15 @@ class DisplayOut {
   // present makes is the swap's, and take_shown tells of the swap once that frame is on the glass.
   // `not_before_ns`, where nonzero, is the time the screen is not to show that frame before
   // (CLOCK_MONOTONIC), which goes to the app with it.
-  void note_presented(uint32_t swap, uint64_t not_before_ns = 0) {
+  void note_presented(uint32_t swap, uint64_t not_before_ns = 0,
+                      const DisplayColorState& color = {}) {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     if (hidden_) {
       hidden_ = false;
       sync_gate_locked();
     }
-    if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
+    if (swap) presents_.posted(swap, mono_ns(), not_before_ns, color);
   }
 
   // The present of `swap` makes no frame (the device refused it).
@@ -184,6 +208,7 @@ class DisplayOut {
     std::lock_guard<std::mutex> hold(lock_);
     if (hidden_) return;
     hidden_ = true;
+    sent_color_valid_ = false;
     sync_gate_locked();
     if (link_ < 0 || !showing_) return;
     DisplayPacket p = {kDisplayFrame, 0, 0, 0, 0};
@@ -191,6 +216,18 @@ class DisplayOut {
   }
 
  private:
+  // Whether the library presents its own buffers. Not with PanVK: a frame's fence is waited for
+  // on the CPU there (poll_panvk_fence_locked), and for the ring that is on the window's render
+  // thread, which then draws nothing until the GPU has finished the frame. On Malis with
+  // two queues the driver waits as well, before it gives the fence out, so polling elsewhere
+  // would not free the thread. The reader waits on its own thread. IDROID_PRESENT_RING=1 or 0
+  // takes the ring or the reader regardless.
+  bool presents_ring() const {
+    const char* asked = getenv("IDROID_PRESENT_RING");
+    if (asked && *asked) return strcmp(asked, "0") != 0;
+    return !panvk_;
+  }
+
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
@@ -291,10 +328,10 @@ class DisplayOut {
     for (AHardwareBuffer* b : buffers) AHardwareBuffer_release(b);
   }
 
-  std::vector<AHardwareBuffer*> take_fallback_buffers_locked(AImageReader* source) {
+  std::vector<AHardwareBuffer*> take_fallback_buffers_locked(const void* owner) {
     std::vector<AHardwareBuffer*> drop;
     for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
-      if (!source || it->first.first == source) {
+      if (!owner || it->first.first == owner) {
         sent_.erase(it->second);
         drop.push_back(it->first.second);
         it = fallback_ids_.erase(it);
@@ -319,12 +356,13 @@ class DisplayOut {
     if (release) AHardwareBuffer_release(release);
   }
 
-  // Without platform IDs, retain each live buffer until its reader removes it or
-  // the link ends. A recycled address must never reuse an ID the app may have cached.
-  uint64_t buffer_id_locked(AImageReader* source, AHardwareBuffer* buffer) {
+  // Without platform IDs, retain each live buffer until its owner removes it (reader callback
+  // or direct AHB ring teardown) or the link ends. A recycled address must never reuse an ID
+  // the app may have cached.
+  uint64_t buffer_id_locked(const void* owner, AHardwareBuffer* buffer) {
     uint64_t id = 0;
     if (get_id_) return get_id_(buffer, &id) == 0 ? id : 0;
-    const auto key = std::make_pair(source, buffer);
+    const auto key = std::make_pair(owner, buffer);
     auto it = fallback_ids_.find(key);
     if (it != fallback_ids_.end()) return it->second;
     AHardwareBuffer_acquire(buffer);
@@ -332,6 +370,216 @@ class DisplayOut {
     if (next_fallback_id_ == 0) next_fallback_id_ = 1;
     fallback_ids_.emplace(key, id);
     return id;
+  }
+
+  struct HeldAhb {
+    AHardwareBuffer* buffer = nullptr;
+    RvgAndroidAhbReleaseFn release_cb = nullptr;
+    void* release_ctx = nullptr;
+  };
+
+  static void present_ahb_trampoline(void* ctx, const void* ring_token, void* ahb, int32_t acquire_fence,
+                                     int64_t queued_ns, RvgAndroidAhbReleaseFn release_cb, void* release_ctx) {
+    static_cast<DisplayOut*>(ctx)->present_ahb(ring_token, static_cast<AHardwareBuffer*>(ahb), acquire_fence,
+                                               queued_ns, release_cb, release_ctx);
+  }
+
+  static void retire_ahb_ring_trampoline(void* ctx, const void* ring_token) {
+    static_cast<DisplayOut*>(ctx)->retire_ahb_ring(ring_token);
+  }
+
+  void retire_ahb_ring(const void* ring_token) {
+    if (!ring_token) return;
+    std::vector<AHardwareBuffer*> drop;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      drop = take_fallback_buffers_locked(ring_token);
+    }
+    release_buffers(drop);
+  }
+
+  // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
+  // wait here without holding lock_ so release-fence feedback and presents stay unblocked,
+  // then publish without a fence only once the fence has signalled. Use a 500 ms monotonic
+  // deadline so heavy 3D frames on 2-core Mali-G57 do not drop while wedged fences still time out.
+  // Returns true on success (closing and clearing `fence`) or when no poll is needed; returns
+  // false on timeout/error while leaving `fence` intact for caller cleanup.
+  bool poll_panvk_fence_locked(std::unique_lock<std::mutex>& hold, int& fence) {
+    if (!panvk_ || fence < 0) return true;
+    ++panvk_polling_;
+    hold.unlock();
+    constexpr auto kPanvkFenceTimeout = std::chrono::milliseconds(500);
+    const auto deadline = std::chrono::steady_clock::now() + kPanvkFenceTimeout;
+    pollfd p = {fence, POLLIN, 0};
+    int waited = 0;
+    for (;;) {
+      const auto now_tp = std::chrono::steady_clock::now();
+      if (now_tp >= deadline) {
+        waited = 0;
+        break;
+      }
+      const auto rem = std::chrono::ceil<std::chrono::milliseconds>(deadline - now_tp);
+      p.revents = 0;
+      waited = poll(&p, 1, static_cast<int>(rem.count()));
+      if (waited < 0 && errno == EINTR) continue;
+      break;
+    }
+    hold.lock();
+    --panvk_polling_;
+    image_released_.notify_all();
+    if (waited <= 0 || !(p.revents & POLLIN)) {
+      if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
+      return false;
+    }
+    close(fence);
+    fence = -1;
+    return true;
+  }
+
+  // Sends `kDisplayBuffer` (if unseen on this link), optional `kDisplayFrameTime`, optional
+  // `kDisplayFrameColor`, and `kDisplayFrame` (with `fence` via `SCM_RIGHTS`). On failure shuts
+  // down `link_` and leaves `fence` intact for caller cleanup; on success closes `fence`.
+  bool send_frame_locked(uint64_t id, AHardwareBuffer* buffer, int fence, uint32_t swap, uint64_t not_before_ns,
+                         bool sure, const DisplayColorState& frame_color, uint32_t* out_seq, bool* out_awaited,
+                         uint64_t* out_sent_ns) {
+    bool ok = true;
+    if (!sent_.count(id)) {
+      AHardwareBuffer_Desc d = {};
+      AHardwareBuffer_describe(buffer, &d);
+      DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
+                         d.height};
+      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
+           AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
+      if (ok) sent_.insert(id);
+    }
+    const uint32_t seq = ++seq_;
+    // An app that says when a frame is on the glass is asked of every swap's frame, so that the
+    // swaps are told of in their frames' order (swap_images.hpp, FrameSwaps); the time it gives
+    // is the swap's only where the image is its present's for certain.
+    const bool awaited = swap && tells_glass_times_;
+    uint64_t sent_ns = 0;
+    // The frame's time goes ahead of it, to an app that keeps frames to their times.
+    if (ok && not_before_ns && paces_frames_) {
+      DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
+                         static_cast<uint32_t>(not_before_ns >> 32), 0};
+      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+    }
+    if (ok) {
+      const bool color_applied = defers_color_.load(std::memory_order_acquire) && frame_color.applied;
+      if (color_applied) {
+        if (!sent_color_valid_ || memcmp(sent_color_, frame_color.matrix, sizeof sent_color_) != 0) {
+          DisplayColorPacket cp = {};
+          cp.magic = kDisplayFrameColor;
+          memcpy(cp.m, frame_color.matrix, sizeof cp.m);
+          ok = send(link_, &cp, sizeof cp, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof cp);
+          if (ok) {
+            memcpy(sent_color_, frame_color.matrix, sizeof sent_color_);
+            sent_color_valid_ = true;
+          }
+        }
+      } else {
+        sent_color_valid_ = false;
+      }
+      if (ok) {
+        DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
+                           (fence >= 0 ? kDisplayAcquireFence : 0u) |
+                               (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
+                               (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
+                               (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
+                               (color_applied ? kDisplayColorApplied : 0u)};
+        iovec iov = {&p, sizeof p};
+        msghdr msg = {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        if (fence >= 0) {
+          msg.msg_control = control;
+          msg.msg_controllen = sizeof control;
+          cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+          cm->cmsg_level = SOL_SOCKET;
+          cm->cmsg_type = SCM_RIGHTS;
+          cm->cmsg_len = CMSG_LEN(sizeof(int));
+          memcpy(CMSG_DATA(cm), &fence, sizeof(int));
+        }
+        if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
+        ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      }
+    }
+    if (!ok) {
+      // An IDBF header may have arrived without its handle. Restart the packet stream.
+      shutdown(link_, SHUT_RDWR);
+      return false;
+    }
+    if (fence >= 0) close(fence);
+    *out_seq = seq;
+    *out_awaited = awaited;
+    *out_sent_ns = sent_ns;
+    return true;
+  }
+
+  void record_sent_frame_locked(uint32_t seq, uint32_t swap, bool awaited, bool sure, uint64_t sent_ns) {
+    // The swap is told of once the app says its frame is on the glass, in the frames' order:
+    // with the screen's time where the image is its present's for certain, and with none where
+    // it is not. Where the app does not say, at once and with no time.
+    if (awaited) {
+      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure, sent_ns)) shown_locked({unseen, 0, 0});
+    } else if (swap) {
+      shown_locked({swap, 0, 0});
+    }
+    ++frames_;
+    const double t = now();
+    if (!since_) since_ = t;
+    if (t - since_ >= 1.0) {
+      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
+           "for release, %zu held)",
+           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size() + held_ahb_.size());
+      reset_counts_locked(t);
+    }
+  }
+
+  // Direct AHB presentation path from `RtAhbSwapchain` (bypasses `AImageReader` and
+  // `BufferQueueProducer::queueBuffer()`). Ownership of `fence` transfers here; `release_cb` is
+  // guaranteed to be invoked exactly once outside `lock_`.
+  void present_ahb(const void* ring_token, AHardwareBuffer* buffer, int fence, int64_t queued_ns,
+                   RvgAndroidAhbReleaseFn release_cb, void* release_ctx) {
+    std::unique_lock<std::mutex> hold(lock_);
+    uint64_t not_before_ns = 0;
+    bool sure = false;
+    DisplayColorState frame_color;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure, &frame_color);
+    if (!poll_panvk_fence_locked(hold, fence)) {
+      ++dropped_;
+      hold.unlock();
+      release_cb(release_ctx, fence, false);
+      return;
+    }
+    if (link_ < 0 || retired_ || !showing_ || hidden_ || !buffer) {
+      ++dropped_;
+      hold.unlock();
+      release_cb(release_ctx, fence, false);
+      return;
+    }
+    const uint64_t id = buffer_id_locked(ring_token, buffer);
+    if (!id) {
+      // A transient platform error must not mix native and generated IDs.
+      if (++failures_ <= 5) say_("the display: cannot get a buffer ID");
+      ++dropped_;
+      hold.unlock();
+      release_cb(release_ctx, fence, false);
+      return;
+    }
+    uint32_t seq = 0;
+    bool awaited = false;
+    uint64_t sent_ns = 0;
+    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
+      ++dropped_;
+      hold.unlock();
+      release_cb(release_ctx, fence, false);
+      return;
+    }
+    AHardwareBuffer_acquire(buffer);
+    held_ahb_[seq] = {buffer, release_cb, release_ctx};
+    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
   }
 
   // The reader's thread: a frame the library presented.
@@ -361,46 +609,17 @@ class DisplayOut {
     AImage_getTimestamp(image, &queued_ns);
     uint64_t not_before_ns = 0;
     bool sure = false;
-    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
-    // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
-    // wait here without holding lock_ so release-fence feedback and presents stay unblocked,
-    // then publish without a fence only once the fence has signalled. Use a 500 ms monotonic
-    // deadline so heavy 3D frames on 2-core Mali-G57 do not drop while wedged fences still time out.
-    if (panvk_ && fence >= 0) {
-      ++panvk_polling_;
-      hold.unlock();
-      constexpr auto kPanvkFenceTimeout = std::chrono::milliseconds(500);
-      const auto deadline = std::chrono::steady_clock::now() + kPanvkFenceTimeout;
-      pollfd p = {fence, POLLIN, 0};
-      int waited = 0;
-      for (;;) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          waited = 0;
-          break;
-        }
-        const auto rem = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-        p.revents = 0;
-        waited = poll(&p, 1, static_cast<int>(rem.count()));
-        if (waited < 0 && errno == EINTR) continue;
-        break;
-      }
-      hold.lock();
-      --panvk_polling_;
-      image_released_.notify_all();
-      if (waited <= 0 || !(p.revents & POLLIN)) {
-        if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
-        AImage_deleteAsync(image, fence);
-        ++dropped_;
-        return;
-      }
-      close(fence);
-      fence = -1;
-      if (source != next_reader_ && (source != reader_ || retired_)) {
-        AImage_deleteAsync(image, fence);
-        ++dropped_;
-        return;
-      }
+    DisplayColorState frame_color;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure, &frame_color);
+    if (!poll_panvk_fence_locked(hold, fence)) {
+      AImage_deleteAsync(image, fence);
+      ++dropped_;
+      return;
+    }
+    if (source != next_reader_ && (source != reader_ || retired_)) {
+      AImage_deleteAsync(image, fence);
+      ++dropped_;
+      return;
     }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
@@ -416,77 +635,16 @@ class DisplayOut {
       ++dropped_;
       return;
     }
-    bool ok = true;
-    if (!sent_.count(id)) {
-      AHardwareBuffer_Desc d = {};
-      AHardwareBuffer_describe(buffer, &d);
-      DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
-                         d.height};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
-           AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
-    }
-    const uint32_t seq = ++seq_;
-    // An app that says when a frame is on the glass is asked of every swap's frame, so that the
-    // swaps are told of in their frames' order (swap_images.hpp, FrameSwaps); the time it gives
-    // is the swap's only where the image is its present's for certain.
-    const bool awaited = swap && tells_glass_times_;
+    uint32_t seq = 0;
+    bool awaited = false;
     uint64_t sent_ns = 0;
-    // The frame's time goes ahead of it, to an app that keeps frames to their times.
-    if (ok && not_before_ns && paces_frames_) {
-      DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
-                         static_cast<uint32_t>(not_before_ns >> 32), 0};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
-    }
-    if (ok) {
-      DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
-                         (fence >= 0 ? kDisplayAcquireFence : 0u) |
-                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u)};
-      iovec iov = {&p, sizeof p};
-      msghdr msg = {};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-      if (fence >= 0) {
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof control;
-        cmsghdr* cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &fence, sizeof(int));
-      }
-      if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
-      ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
-    }
-    if (!ok) {
-      // An IDBF header may have arrived without its handle. Restart the packet stream.
-      shutdown(link_, SHUT_RDWR);
+    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
-    if (fence >= 0) close(fence);
     held_[seq] = image;
-    // The swap is told of once the app says its frame is on the glass, in the frames' order:
-    // with the screen's time where the image is its present's for certain, and with none where
-    // it is not. Where the app does not say, at once and with no time.
-    if (awaited) {
-      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure, sent_ns)) shown_locked({unseen, 0, 0});
-    } else if (swap) {
-      shown_locked({swap, 0, 0});
-    }
-    ++frames_;
-    const double t = now();
-    if (!since_) since_ = t;
-    if (t - since_ >= 1.0) {
-      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-          "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      reset_counts_locked(t);
-    }
+    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
   }
 
   void sync_gate_locked() {
@@ -598,6 +756,9 @@ class DisplayOut {
         ShowingFn notify_fn = nullptr;
         void* notify_ctx = nullptr;
         bool notify_showing = false;
+        bool notify_defers_color = false;
+        HeldAhb released_ahb = {};
+        int released_ahb_fence = -1;
         {
           std::lock_guard<std::mutex> hold(lock_);
           if (released) {
@@ -608,6 +769,15 @@ class DisplayOut {
               held_.erase(it);
               image_released_.notify_one();
               ++released_;
+            } else {
+              auto ahb_it = held_ahb_.find(p.a);
+              if (ahb_it != held_ahb_.end()) {
+                released_ahb = ahb_it->second;
+                released_ahb_fence = fence;
+                fence = -1;
+                held_ahb_.erase(ahb_it);
+                ++released_;
+              }
             }
           } else if (p.magic == kDisplaySlack) {
             budget_seq_ = p.a;
@@ -632,21 +802,26 @@ class DisplayOut {
             // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
             const bool compatible = p.c == kDisplayVersion;
             const bool showing = compatible && p.a != 0;
+            const bool defers_color = compatible && (p.d & kDisplayDefersColor) != 0;
             const bool changed = showing != showing_;
+            const bool defers_changed = defers_color != defers_color_.load(std::memory_order_relaxed);
             if (changed) say_("the display: the app %s", showing ? "shows it" : "has no surface");
             // Losing the layer does not release submitted images. The app can still acknowledge them.
             release_fences_ = compatible && p.b != 0;
             tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
             paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
+            defers_color_.store(defers_color, std::memory_order_release);
             // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
             if (showing && !showing_) reset_counts_locked(0);
+            if (!showing || changed || !defers_color) sent_color_valid_ = false;
             showing_ = showing;
             hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
             sync_gate_locked();
-            if (changed && showing_cb_) {
+            if ((changed || defers_changed) && showing_cb_) {
               notify_fn = showing_cb_;
               notify_ctx = showing_ctx_;
               notify_showing = showing;
+              notify_defers_color = defers_color;
             }
           } else if (p.magic == kDisplayRefresh) {
             int64_t period_ns = 0;
@@ -658,19 +833,25 @@ class DisplayOut {
             }
           }
         }
-        if (notify_fn) notify_fn(notify_ctx, notify_showing);
+        if (released_ahb.release_cb) {
+          released_ahb.release_cb(released_ahb.release_ctx, released_ahb_fence, false);
+          AHardwareBuffer_release(released_ahb.buffer);
+        }
+        if (notify_fn) notify_fn(notify_ctx, notify_showing, notify_defers_color);
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
       shutdown(socket_fd, SHUT_RDWR);
       std::vector<AHardwareBuffer*> drop;
+      std::vector<HeldAhb> dropped_ahb;
       bool retired;
       ShowingFn disconnect_fn = nullptr;
       void* disconnect_ctx = nullptr;
       {
         std::lock_guard<std::mutex> hold(lock_);
-        if (showing_) {
-          say_("the display: the app is gone");
+        const bool had_defers = defers_color_.exchange(false, std::memory_order_release);
+        if (showing_ || had_defers) {
+          if (showing_) say_("the display: the app is gone");
           disconnect_fn = showing_cb_;
           disconnect_ctx = showing_ctx_;
         }
@@ -683,15 +864,24 @@ class DisplayOut {
         budget_ = ready_age_ = 0;
         tells_glass_times_ = false;
         paces_frames_ = false;
+        sent_color_valid_ = false;
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
-        // Keep unresolved images acquired while this producer still owns the queue.
-        retired = retired_ = !held_.empty();
+        dropped_ahb.reserve(held_ahb_.size());
+        for (auto& kv : held_ahb_) dropped_ahb.push_back(kv.second);
+        held_ahb_.clear();
+        // Keep unresolved images acquired while this producer still owns the queue, and retire
+        // any direct AHB ring whose buffers may still be scanning out on SurfaceFlinger.
+        retired = retired_ = !held_.empty() || !dropped_ahb.empty();
         sync_gate_locked();
         image_released_.notify_one();
       }
-      if (disconnect_fn) disconnect_fn(disconnect_ctx, false);
+      for (const HeldAhb& entry : dropped_ahb) {
+        entry.release_cb(entry.release_ctx, -1, true);
+        AHardwareBuffer_release(entry.buffer);
+      }
+      if (disconnect_fn) disconnect_fn(disconnect_ctx, false, false);
       release_buffers(drop);
       close(socket_fd);
       if (pid > 0 && !wait_relay(pid)) return;
@@ -711,8 +901,11 @@ class DisplayOut {
   DisplayGate gate_;
   DisplayPace pace_;
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
+  std::atomic<bool> defers_color_{false};      // app advertised kDisplayDefersColor in 'IDSH'
 
   std::mutex lock_;  // all below
+  bool sent_color_valid_ = false;              // IDFC has been sent on the current connection/surface
+  float sent_color_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;
@@ -731,9 +924,10 @@ class DisplayOut {
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
   std::set<uint64_t> sent_;          // the buffers this link's app knows
-  std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
+  std::map<std::pair<const void*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence (AImageReader path)
+  std::map<uint32_t, HeldAhb> held_ahb_;  // the frames the app has, by sequence (direct AHB path)
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.

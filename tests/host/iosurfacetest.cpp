@@ -1180,6 +1180,22 @@ int main() {
       check(take(id, 0x3fffff) == 0 && at[56] == 0 && at[57] == 0, "all of them taken away");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
 
+      // Trap 8 (remove bridged values) clears the CoreVideo color tags (bytes 58..60, mask 0xe0)
+      // while leaving neighboring bulk fields (56, 61..63, 92..99, 100) intact.
+      {
+        const uint64_t t8_args[6] = {id, 0};
+        const uint64_t t8_bad[6] = {id + 1, 0};
+        check(set(9, 0x8 | 0xe0 | 0x300 | 0x400 | 0x2000 | 0x4000) == 0, "set color and neighboring bulk fields");
+        check(static_cast<uint32_t>(iosurface::trap(8, t8_args)) == 0 &&
+                  at[58] == 0 && at[59] == 0 && at[60] == 0 &&
+                  at[56] == 9 && at[61] == 9 && at[62] == 9 && at[63] == 9 &&
+                  at[92] == 9 && at[100] == 9,
+              "trap 8 clears bytes 58..60 without disturbing neighboring bulk fields");
+        check(static_cast<uint32_t>(iosurface::trap(8, t8_bad)) != 0,
+              "trap 8 rejects a surface that does not exist");
+        check(take(id, 0x3fffff) == 0, "clear bulk fields after trap 8 check");
+      }
+
       // Key-value attachments (selectors 9, 10, 11) coexist with bulk attachments (method 27 / trap 9)
       // and clean up ios-<id>-kv when the surface's last reference is dropped.
       auto push_u32 = [](std::string& s, uint32_t w) {

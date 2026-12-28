@@ -22,10 +22,10 @@
 // refuses keychain calls from a client whose entitlements name no access group
 // (errSecMissingEntitlement).
 //
-// When the optional Procursus/Sileo rootless bootstrap (/private/var/jb) is installed,
-// this daemon also synchronizes /private/var/jb/Applications/*.app bundles into
-// containermanagerd + LaunchServices and exposes a peer-authenticated package service
-// (/private/var/idroid/pkgd.sock) for Sileo's giveMeRoot helper (idroid-pkgclient).
+// When the optional rootless bootstrap (/private/var/jb: Procursus and Irisin) is on, this
+// daemon also synchronizes /private/var/jb/Applications/*.app bundles into containermanagerd
+// + LaunchServices: when it starts, and when the FIFO is written (Irisin's icli does, and the
+// bootstrap's uicache command as PackageBootstrap.java makes it).
 //
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
@@ -45,16 +45,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern int proc_pidpath(int pid, void* buffer, uint32_t buffersize);
-extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize);
-extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buffersize);
 
 #include "adhoc_sign.h"
 #include "clipboard_restore.h"
@@ -62,7 +56,6 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buf
 #import "install_registration.h"
 #import "jb_sync.h"
 #import "network_check.h"
-#include "pkg_spawn.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -96,7 +89,6 @@ static NSString* const kTransactions = @"/private/var/mobile/Library/iDroidInsta
 static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 static NSString* const kJBApps = @"/private/var/jb/Applications";
 static NSString* const kJBRegisteredApps = @"/private/var/idroid/jb-apps.plist";
-static NSString* const kPkgClientBinary = @"/usr/libexec/idroid-pkgclient";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -120,25 +112,19 @@ static dispatch_queue_t orientationLockQueue(void) {
 }
 
 static BOOL gSpringBoardReady = NO;
-static volatile int gBootScanReady = 0;
 static int gLastOrientationLock = -1;
 static BOOL gBootOrientationPending;
-
-static void wakeInstallerLoop(char token) {
-  NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
-  int wfd = open(wake.fileSystemRepresentation, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-  if (wfd >= 0) {
-    (void)write(wfd, &token, 1);
-    close(wfd);
-  }
-}
 
 // SpringBoard's accessibility server holds the orientation lock. Its client keeps the
 // connection it first made: once SpringBoard has started again (a respring), it answers
 // "unlocked" whatever the lock is, and what it is told goes nowhere. So each question and
 // command runs in a process of its own (this program with kOrientationHelper), which
 // connects afresh.
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+static const char kSelf[] = "/usr/libexec/idroid-daemon";
+#else
 static const char kSelf[] = "/usr/libexec/idroid-installd";
+#endif
 static const char kOrientationHelper[] = "--orientation-lock";
 
 // The helper: `what` is "query", "lock" or "unlock". Exits 1 locked, 0 unlocked, 2 no answer.
@@ -157,11 +143,16 @@ static int orientationLockHelper(const char *what) {
   return [server isOrientationLocked] ? 1 : 0;
 }
 
+// tvOS SDK marks posix_spawn unavailable even though libSystem exports it.
+extern int idroid_posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                              const posix_spawnattr_t *, char *const[], char *const[])
+    __asm__("_posix_spawn");
+
 // Runs the helper: 1 locked, 0 unlocked, -1 no answer (killed after 5 s).
 static int runOrientationHelper(const char *what) {
   char *argv[] = {(char *)kSelf, (char *)kOrientationHelper, (char *)what, NULL};
   pid_t pid;
-  int err = posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
+  int err = idroid_posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
   if (err != 0) {
     NSLog(@"orientation-lock helper: %s", strerror(err));
     return -1;
@@ -237,8 +228,6 @@ static void watchHome(void) {
       NSLog(@"%s: %s", kHomeReady, strerror(errno));
     else {
       NSLog(@"the Home Screen is up");
-      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
-      wakeInstallerLoop('W');
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
         publishOrientationLock(YES);  // a new SpringBoard: what it has now
@@ -296,8 +285,7 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
 
 // Register a bundle's app-group entitlement with containermanagerd so LaunchServices
 // rebuilds populate LSBundleRecord.groupContainerURLs (required by FileProvider).
-static BOOL registerAppGroups(NSString* ident, uint64_t dataClass, NSString* parentID, NSArray<NSString*>* groupIDs) {
-  if (!ident.length || !groupIDs.count) return YES;
+static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* parentID, NSString* groupID) {
   static uint64_t (*setCS)(const char*, void*, void*);
   static void* (*cfToXpc)(CFTypeRef);
   static void (*xpcRel)(void*);
@@ -309,7 +297,7 @@ static BOOL registerAppGroups(NSString* ident, uint64_t dataClass, NSString* par
   if (!setCS || !cfToXpc || !xpcRel) return NO;
   NSDictionary* csInfo = @{
     @"com.apple.MobileContainerManager.Entitlements": @{
-      @"com.apple.security.application-groups": groupIDs,
+      @"com.apple.security.application-groups": @[groupID],
     },
   };
   NSMutableDictionary* opts = [NSMutableDictionary dictionaryWithObject:@(dataClass)
@@ -327,96 +315,6 @@ static BOOL registerAppGroups(NSString* ident, uint64_t dataClass, NSString* par
   xpcRel(xOpts);
   if (status != 1) NSLog(@"container_set_code_signing_info_for_identifier(%@) failed: %llu", ident, status);
   return status == 1;
-}
-
-static NSArray<NSString*>* extractBinaryAppGroups(NSString* binaryPath) {
-  NSData* d = [NSData dataWithContentsOfFile:binaryPath options:NSDataReadingMappedIfSafe error:nil];
-  if (d.length < sizeof(struct mach_header_64)) return @[];
-  const uint8_t* base = (const uint8_t*)d.bytes;
-  uint64_t sliceOff = 0, sliceLen = d.length;
-  uint32_t magic = *(const uint32_t*)base;
-  if (magic == FAT_CIGAM) {
-    uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
-    const struct fat_arch* a = (const struct fat_arch*)(base + sizeof(struct fat_header));
-    BOOL found = NO;
-    for (uint32_t i = 0; i < n && (const uint8_t*)(a + i + 1) <= base + d.length; ++i) {
-      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64) {
-        sliceOff = OSSwapBigToHostInt32(a[i].offset);
-        sliceLen = OSSwapBigToHostInt32(a[i].size);
-        found = YES;
-        break;
-      }
-    }
-    if (!found || sliceOff > d.length || sliceLen > d.length - sliceOff) return @[];
-  } else if (magic != MH_MAGIC_64) {
-    return @[];
-  }
-  if (sliceLen < sizeof(struct mach_header_64)) return @[];
-  const uint8_t* slice = base + sliceOff;
-  const struct mach_header_64* mh = (const struct mach_header_64*)slice;
-  if (mh->cputype != CPU_TYPE_ARM64 || sizeof(*mh) + (uint64_t)mh->sizeofcmds > sliceLen) return @[];
-  uint64_t at = sizeof(*mh), end = sizeof(*mh) + (uint64_t)mh->sizeofcmds;
-  uint32_t csOff = 0, csSize = 0;
-  for (uint32_t i = 0; i < mh->ncmds && at + sizeof(struct load_command) <= end; ++i) {
-    const struct load_command* lc = (const struct load_command*)(slice + at);
-    if (lc->cmdsize < sizeof(*lc) || at + lc->cmdsize > end) break;
-    if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
-      const struct linkedit_data_command* cs = (const struct linkedit_data_command*)lc;
-      csOff = cs->dataoff;
-      csSize = cs->datasize;
-      break;
-    }
-    at += lc->cmdsize;
-  }
-  if (!csSize || csOff > sliceLen || csSize > sliceLen - csOff || csSize < 12u) return @[];
-  const uint8_t* sb = slice + csOff;
-  if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return @[];
-  uint32_t sbLen = adhoc_be32(sb + 4), count = adhoc_be32(sb + 8);
-  if (sbLen < 12u || sbLen > csSize || count > 64u || 12u + (uint64_t)count * 8u > sbLen) return @[];
-  for (uint32_t i = 0; i < count; ++i) {
-    uint32_t type = adhoc_be32(sb + 12u + (size_t)i * 8u);
-    uint32_t boff = adhoc_be32(sb + 16u + (size_t)i * 8u);
-    if (type != ADHOC_CSSLOT_ENTITLEMENTS || boff > sbLen || sbLen - boff < 8u) continue;
-    uint32_t bmagic = adhoc_be32(sb + boff), blen = adhoc_be32(sb + boff + 4);
-    if (bmagic != ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS || blen < 8u || blen > sbLen - boff) break;
-    NSData* xml = [NSData dataWithBytesNoCopy:(void*)(sb + boff + 8u) length:(blen - 8u) freeWhenDone:NO];
-    NSDictionary* ents = [NSPropertyListSerialization propertyListWithData:xml
-                                                                   options:NSPropertyListImmutable
-                                                                    format:NULL
-                                                                     error:nil];
-    if (![ents isKindOfClass:NSDictionary.class]) break;
-    id rawGroups = ents[@"com.apple.security.application-groups"];
-    if (![rawGroups isKindOfClass:NSArray.class]) break;
-    NSMutableArray<NSString*>* out = [NSMutableArray array];
-    for (id g in (NSArray*)rawGroups) {
-      if ([g isKindOfClass:NSString.class] && ((NSString*)g).length > 0 && ![out containsObject:g])
-        [out addObject:g];
-    }
-    return out;
-  }
-  return @[];
-}
-
-static BOOL shouldInspectForSigning(NSString* rel) {
-  if ([rel hasPrefix:@"_CodeSignature/"] || [rel containsString:@"/_CodeSignature/"] ||
-      [rel hasPrefix:@"SC_Info/"] || [rel containsString:@"/SC_Info/"]) {
-    return NO;
-  }
-  NSString* ext = rel.pathExtension.lowercaseString;
-  if (!ext.length) return YES;
-  static NSSet<NSString*>* skipExts;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    skipExts = [NSSet setWithArray:@[
-      @"png", @"jpg", @"jpeg", @"gif", @"webp", @"heic", @"ico", @"svg", @"pdf",
-      @"car", @"nib", @"storyboardc", @"plist", @"strings", @"stringsdict", @"xcprivacy",
-      @"json", @"js", @"jsbundle", @"hbc", @"map", @"html", @"htm", @"css", @"xml",
-      @"txt", @"md", @"rtf", @"ttf", @"otf", @"woff", @"woff2",
-      @"mp3", @"m4a", @"wav", @"caf", @"aac", @"ogg", @"flac", @"mp4", @"mov", @"m4v",
-      @"sqlite", @"db", @"mom", @"omo", @"pem", @"cer", @"der", @"mobileprovision", @"entitlements"
-    ]];
-  });
-  return ![skipExts containsObject:ext];
 }
 
 // Android stores a job record before publishing the payload. Preserve alerts for
@@ -475,22 +373,15 @@ static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
 // own name. The main executable of an app or app extension bundle gets the team and
 // keychain entitlements.
-static enum AdhocSignResult signBinaryLocked(NSString* path, NSDictionary<NSString*, id>* readonlyCache,
-                                             NSMutableDictionary<NSString*, id>* mutableCache,
-                                             BOOL allowResign) {
+static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
+                                         BOOL allowResign) {
   NSString* dir = path.stringByDeletingLastPathComponent;
-  NSDictionary* info = nil;
-  if (readonlyCache) {
-    id cached = readonlyCache[dir];
-    info = [cached isKindOfClass:NSDictionary.class] ? (NSDictionary*)cached : nil;
-  } else {
-    info = bundleInfo(dir, mutableCache);
-  }
+  NSDictionary* info = bundleInfo(dir, cache);
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
   id exe = info[@"CFBundleExecutable"];
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
               ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
-  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign, allowResign ? true : false};
+  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
   uint8_t *xml = NULL, *der = NULL;
   if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
                                       &sign.ents_der_len))
@@ -503,11 +394,6 @@ static enum AdhocSignResult signBinaryLocked(NSString* path, NSDictionary<NSStri
   if (main && result == ADHOC_SIGN_SIGNED)
     NSLog(@"%@: signed with the keychain access group %s.%@", path.lastPathComponent, kSideloadTeam, ident);
   return result;
-}
-
-static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
-                                       BOOL allowResign) {
-  return signBinaryLocked(path, nil, cache, allowResign);
 }
 
 static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSString* path, BOOL required, NSDictionary* info) {
@@ -708,129 +594,49 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   if ([shown isKindOfClass:NSString.class]) *name = shown;
   NSString* problem = executableProblem([app stringByAppendingPathComponent:exe]);
   if (problem) return problem;
-  NSString* mainExePath = [app stringByAppendingPathComponent:exe];
-  NSMutableArray<NSString*>* mainAppGroups = [extractBinaryAppGroups(mainExePath) mutableCopy];
   chmod(app.fileSystemRepresentation, 0755);
   NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
   NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
   infoCache[app] = info;
-  NSMutableArray<NSString*>* signCandidates = [NSMutableArray array];
-  NSMutableArray<NSString*>* appexDirs = [NSMutableArray array];
-  for (NSString* rel in entries) {
-    @autoreleasepool {
-      NSString* full = [app stringByAppendingPathComponent:rel];
-      struct stat st;
-      if (lstat(full.fileSystemRepresentation, &st) != 0) continue;
-      if (S_ISDIR(st.st_mode)) {
-        chmod(full.fileSystemRepresentation, 0755);
-        if ([rel.pathExtension isEqualToString:@"appex"]) [appexDirs addObject:full];
-        continue;
-      }
-      if (!S_ISREG(st.st_mode)) continue;
-      if (!shouldInspectForSigning(rel)) continue;
-      chmod(full.fileSystemRepresentation, 0755);
-      (void)bundleInfo(full.stringByDeletingLastPathComponent, infoCache);
-      [signCandidates addObject:rel];
-    }
-  }
-  NSMutableDictionary<NSString*, NSArray<NSString*>*>* preAppexGroups = [NSMutableDictionary dictionary];
-  for (NSString* extDir in appexDirs) {
-    NSDictionary* extInfo = bundleInfo(extDir, infoCache);
-    NSString* extID = extInfo[@"CFBundleIdentifier"];
-    NSString* extExe = extInfo[@"CFBundleExecutable"];
-    if ([extID isKindOfClass:NSString.class] && extID.length &&
-        [extExe isKindOfClass:NSString.class] && extExe.length) {
-      preAppexGroups[extID] = extractBinaryAppGroups([extDir stringByAppendingPathComponent:extExe]);
-    }
-  }
-
-  __block unsigned signedCount = 0;
-  __block NSString* signError = nil;
-  __block pthread_mutex_t errMu = PTHREAD_MUTEX_INITIALIZER;
+  unsigned signedCount = 0;
+  NSString* signError = nil;
   // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
-  NSDictionary<NSString*, id>* frozenCache = [infoCache copy];
-  dispatch_apply(signCandidates.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+  for (NSString* rel in entries) {
     @autoreleasepool {
-      pthread_mutex_lock(&errMu);
-      BOOL aborted = (signError != nil);
-      pthread_mutex_unlock(&errMu);
-      if (aborted) return;
-      NSString* rel = signCandidates[idx];
       NSString* full = [app stringByAppendingPathComponent:rel];
-      enum AdhocSignResult sr = signBinaryLocked(full, frozenCache, nil, allowResign);
+      chmod(full.fileSystemRepresentation, 0755);
+      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign);
       if (sr == ADHOC_SIGN_SIGNED) {
-        __atomic_fetch_add(&signedCount, 1u, __ATOMIC_RELAXED);
+        ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
-        pthread_mutex_lock(&errMu);
-        if (!signError) {
-          NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
-          signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
-        }
-        pthread_mutex_unlock(&errMu);
+        NSLog(@"%@: failed to ad-hoc sign %@", bundleID, rel);
+        signError = [NSString stringWithFormat:@"Could not ad-hoc sign %@.", rel];
+        break;
       }
     }
-  });
-  pthread_mutex_destroy(&errMu);
+  }
   if (signError) return signError;
-  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u Mach-O binaries", bundleID, signedCount);
+  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
 
   report(@"moving", nil);
   NSError* err = nil;
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
   if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
-
-  // Provision shared App Group containers and embedded PlugIn (.appex) containers for both
-  // bundled helpers (dev.idroid.install) and third-party sideloaded IPAs (e.g. Discord).
-  for (NSString* g in extractBinaryAppGroups(mainExePath)) {
-    if (![mainAppGroups containsObject:g]) [mainAppGroups addObject:g];
-  }
-  if ([bundleID isEqual:@"dev.idroid.install"] &&
-      ![mainAppGroups containsObject:@"group.dev.idroid.install.folder"]) {
-    [mainAppGroups addObject:@"group.dev.idroid.install.folder"];
-  }
-  NSMutableSet<NSString*>* createdGroups = [NSMutableSet set];
-  for (NSString* groupID in mainAppGroups) {
-    if ([createdGroups containsObject:groupID]) continue;
-    [createdGroups addObject:groupID];
-    if (!container(@"MCMSharedDataContainer", groupID, &err))
-      NSLog(@"%@: cannot create shared group %@: %@", bundleID, groupID, err.localizedDescription);
-  }
-  if (mainAppGroups.count > 0) {
-    (void)registerAppGroups(bundleID, 2 /* app data */, nil, mainAppGroups);
-  }
-  for (NSString* extDir in appexDirs) {
-    NSDictionary* extInfo = bundleInfo(extDir, infoCache);
-    NSString* extID = extInfo[@"CFBundleIdentifier"];
-    NSString* extExe = extInfo[@"CFBundleExecutable"];
-    if (![extID isKindOfClass:NSString.class] || !extID.length) continue;
-    if (!container(@"MCMPluginKitPluginDataContainer", extID, &err)) {
-      NSLog(@"%@: cannot create plugin container %@: %@", bundleID, extID, err.localizedDescription);
-      continue;
-    }
-    NSMutableArray<NSString*>* extGroups = [NSMutableArray array];
-    if (preAppexGroups[extID]) [extGroups addObjectsFromArray:preAppexGroups[extID]];
-    if ([extExe isKindOfClass:NSString.class] && extExe.length) {
-      for (NSString* g in extractBinaryAppGroups([extDir stringByAppendingPathComponent:extExe])) {
-        if (![extGroups containsObject:g]) [extGroups addObject:g];
-      }
-    }
-    if ([extID isEqual:@"dev.idroid.install.folder"] &&
-        ![extGroups containsObject:@"group.dev.idroid.install.folder"]) {
-      [extGroups addObject:@"group.dev.idroid.install.folder"];
-    }
-    for (NSString* groupID in extGroups) {
-      if (![createdGroups containsObject:groupID]) {
-        [createdGroups addObject:groupID];
-        if (!container(@"MCMSharedDataContainer", groupID, &err))
-          NSLog(@"%@: cannot create plugin shared group %@: %@", extID, groupID, err.localizedDescription);
-      }
-    }
-    if (extGroups.count > 0) {
-      (void)registerAppGroups(extID, 4 /* plugin data */, bundleID, extGroups);
-    }
+  // Our install path skips MobileInstallation's provisioning of the document group.
+  if ([bundleID isEqual:@"dev.idroid.install"]) {
+    NSString* groupID = @"group.dev.idroid.install.folder";
+    NSString* extID = @"dev.idroid.install.folder";
+    NSURL* groupURL = container(@"MCMSharedDataContainer", groupID, &err);
+    if (!groupURL)
+      NSLog(@"Cannot create the Android folder group: %@", err.localizedDescription);
+    else if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
+      NSLog(@"Cannot create the Android folder container: %@", err.localizedDescription);
+    else if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
+             !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
+      NSLog(@"Cannot register the Android folder group with ContainerManager.");
   }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   pthread_mutex_lock(&g_install_lock);
@@ -847,79 +653,35 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   return failure;
 }
 
-static void ensureManagedHelpers(void) {
-  if (!realDirectory(@"/private/var/jb")) return;
-  NSMutableDictionary<NSString*, id>* cache = [NSMutableDictionary dictionary];
-  JBSignBinary signFn = ^enum AdhocSignResult(NSString* p, NSMutableDictionary<NSString*, id>* c) {
-    return signBinary(p, c, NO);
-  };
-  static NSString* const kHelpers[] = {
-      @"/private/var/jb/usr/bin/sbreload",
-      @"/private/var/jb/usr/bin/ldrestart",
-      @"/private/var/jb/usr/bin/launchctl",
-      @"/private/var/jb/sbin/reboot",
-  };
-  for (size_t i = 0; i < sizeof(kHelpers) / sizeof(kHelpers[0]); ++i) {
-    if (realDirectory(kHelpers[i].stringByDeletingLastPathComponent)) {
-      (void)installPkgClientBinaryAt(kHelpers[i], kPkgClientBinary, signFn, cache);
-    }
-  }
+// The bootstrap's uicache asks LaunchServices for what only installd may do here: a package
+// that brings its own again (uikittools) gets this one back.
+static void ensureUicache(void) {
   NSString* uicache = @"/private/var/jb/usr/bin/uicache";
-  if (realDirectory(uicache.stringByDeletingLastPathComponent)) {
-    static NSString* const kUicacheScript =
-        @"#!/var/jb/bin/sh\n"
-         "if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n"
-         "  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n"
-         "fi\n"
-         "exit 0\n";
-    NSString* cur = [NSString stringWithContentsOfFile:uicache encoding:NSUTF8StringEncoding error:nil];
-    if (![cur isEqualToString:kUicacheScript]) {
-      [kUicacheScript writeToFile:uicache atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
-    chmod(uicache.fileSystemRepresentation, 0755);
+  if (!realDirectory(uicache.stringByDeletingLastPathComponent)) return;
+  static NSString* const kUicacheScript =
+      @"#!/var/jb/bin/sh\n"
+       "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\n"
+       "if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n"
+       "  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n"
+       "fi\n"
+       "exit 0\n";
+  NSString* cur = [NSString stringWithContentsOfFile:uicache encoding:NSUTF8StringEncoding error:nil];
+  if (![cur isEqualToString:kUicacheScript]) {
+    [kUicacheScript writeToFile:uicache atomically:YES encoding:NSUTF8StringEncoding error:nil];
   }
-  NSString* sileoSrc = @"/private/var/jb/Applications/Sileo.app";
-  if (realDirectory(sileoSrc)) {
-    (void)installPkgClientBinaryAt([sileoSrc stringByAppendingPathComponent:@"giveMeRoot"],
-                                   kPkgClientBinary, signFn, cache);
-  }
-  NSFileManager* fm = NSFileManager.defaultManager;
-  static NSString* const kJbCodeDirs[] = {
-      @"/private/var/jb/usr/lib",
-      @"/private/var/jb/Library/Frameworks",
-      @"/private/var/jb/Library/PreferenceBundles",
-      @"/private/var/jb/Library/PreferenceLoader",
-  };
-  for (size_t i = 0; i < sizeof(kJbCodeDirs) / sizeof(kJbCodeDirs[0]); ++i) {
-    if (!realDirectory(kJbCodeDirs[i])) continue;
-    for (NSString* rel in [fm enumeratorAtPath:kJbCodeDirs[i]]) {
-      @autoreleasepool {
-        if (!shouldInspectForSigning(rel)) continue;
-        NSString* full = [kJbCodeDirs[i] stringByAppendingPathComponent:rel];
-        struct stat st;
-        if (lstat(full.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) {
-          (void)signBinary(full, cache, NO);
-        }
-      }
-    }
-  }
+  chmod(uicache.fileSystemRepresentation, 0755);
 }
 
-static BOOL isPackagesServiceEnabled(void) {
-  int enabled = 0;
-  size_t size = sizeof enabled;
-  return sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
-         size == sizeof enabled && enabled == 1;
-}
-
-static void ensurePkgServiceStarted(void);
+// Read once before scheduling any workers. Missing or older kernels default to off.
+static BOOL packagesEnabled;
 
 static void registerJBApps(void) {
-  if (!isPackagesServiceEnabled()) return;
+  if (!packagesEnabled) return;
+  ensureUicache();
   pthread_mutex_lock(&g_install_lock);
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   syncJailbreakApps(
-      kJBApps, kJBRegisteredApps, kPkgClientBinary,
+      kJBApps, kJBRegisteredApps,
       ^NSURL*(NSString* bundleID, NSError** err) {
         NSURL* b = container(@"MCMAppContainer", bundleID, err);
         if (!b || !container(@"MCMAppDataContainer", bundleID, err)) return nil;
@@ -1006,13 +768,13 @@ static void scan(void) {
       if (claimInstall(drop, entry)) processClaim(entry, blocked);
     }
   }
-  if (isPackagesServiceEnabled()) {
-    ensurePkgServiceStarted();
-    registerJBApps();
-  }
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+  // Bootstrap apps are registered in-place by GuestIrisinInstaller / IcliKit; do not copy them.
+  (void)registerJBApps;
+#else
+  registerJBApps();
+#endif
 }
-
-static void pkgRestartSpringBoard(void);
 
 // The stock manager on 24B156 connects to bluetoothd asynchronously. Only
 // request OFF when Android cannot provide the radio. iOS owns the user's
@@ -1062,13 +824,6 @@ static void turnOffGuestBluetooth(void) {
 static void runAction(char command) {
   if (command == 'B') { turnOffGuestBluetooth(); return; }
   if (command == 'D') { checkNetwork(); return; }
-  if (command == 'S') {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      if (isPackagesServiceEnabled()) ensureManagedHelpers();
-      pkgRestartSpringBoard();
-    });
-    return;
-  }
   if (command == 'R' || command == 'r') {
     const char *what = command == 'R' ? "lock" : "unlock";
     dispatch_async(orientationLockQueue(), ^{
@@ -1154,7 +909,7 @@ static void watchControls(void) {
   });
 }
 
-// ---- Rootless bootstrap one-time preparation (serialized off the critical watchHome path) ----
+// ---- Rootless bootstrap one-time preparation (off the critical watchHome path) ----
 
 static void repairDpkgStatusVirtualPackages(void) {
   NSString* statusPath = @"/private/var/jb/Library/dpkg/status";
@@ -1174,7 +929,6 @@ static void repairDpkgStatusVirtualPackages(void) {
       {@"firmware", @"27.2.1", @"Virtual iOS firmware version package"},
       {@"cy+os.ios", @"27.2.1", @"Virtual iOS operating system package"},
       {@"cy+cpu.arm64", @"0", @"Virtual arm64 CPU architecture package"},
-      {@"cy+cpu.arm64e", @"0", @"Virtual arm64e CPU architecture package"},
       {@"org.swift.libswift", @"5.0", @"Virtual Swift runtime package"},
       {@"libkrw0-plugin", @"1.0", @"Virtual libkrw plugin placeholder"},
   };
@@ -1195,121 +949,10 @@ static void repairDpkgStatusVirtualPackages(void) {
   }
 }
 
-static void repairSileoDpkgTriggers(void) {
-  NSFileManager* fm = NSFileManager.defaultManager;
-  NSString* listPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.list";
-  if (![fm fileExistsAtPath:listPath]) return;
-
-  NSString* triggersInfoPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.triggers";
-  NSString* wantTriggers =
-      @"interest-noawait /Library/MobileSubstrate/DynamicLibraries\n"
-       "interest-noawait /var/jb/Library/MobileSubstrate/DynamicLibraries\n";
-  NSString* curTriggers = [NSString stringWithContentsOfFile:triggersInfoPath
-                                                    encoding:NSUTF8StringEncoding
-                                                       error:nil];
-  if (![curTriggers isEqualToString:wantTriggers]) {
-    [wantTriggers writeToFile:triggersInfoPath
-                   atomically:YES
-                     encoding:NSUTF8StringEncoding
-                        error:nil];
-  }
-
-  NSString* postinstPath = @"/private/var/jb/Library/dpkg/info/org.coolstar.sileo.postinst";
-  NSString* wantPostinst =
-      @"#!/var/jb/bin/sh\n"
-       "if [ \"${1:-}\" = \"triggered\" ] && [ -n \"${CYDIA:-}\" ]; then\n"
-       "  set -- $CYDIA\n"
-       "  echo \"finish:restart\" >&\"$1\"\n"
-       "fi\n"
-       "exit 0\n";
-  NSString* curPostinst = [NSString stringWithContentsOfFile:postinstPath
-                                                    encoding:NSUTF8StringEncoding
-                                                       error:nil];
-  if (!curPostinst || [curPostinst hasPrefix:@"#!/bin/sh"] || [curPostinst containsString:@"cydia=($CYDIA)"]) {
-    if ([wantPostinst writeToFile:postinstPath
-                       atomically:YES
-                         encoding:NSUTF8StringEncoding
-                            error:nil]) {
-      chmod(postinstPath.fileSystemRepresentation, 0755);
-    }
-  } else {
-    chmod(postinstPath.fileSystemRepresentation, 0755);
-  }
-
-  NSString* varLibDir = @"/private/var/jb/var/lib";
-  [fm createDirectoryAtPath:varLibDir withIntermediateDirectories:YES attributes:nil error:nil];
-  NSString* varLibDpkg = [varLibDir stringByAppendingPathComponent:@"dpkg"];
-  struct stat vlst;
-  if (lstat(varLibDpkg.fileSystemRepresentation, &vlst) != 0) {
-    symlink("../../Library/dpkg", varLibDpkg.fileSystemRepresentation);
-  }
-
-  NSString* trigDir = @"/private/var/jb/Library/dpkg/triggers";
-  [fm createDirectoryAtPath:trigDir withIntermediateDirectories:YES attributes:nil error:nil];
-  NSString* fileTrigPath = [trigDir stringByAppendingPathComponent:@"File"];
-  NSString* curFileTrig = [NSString stringWithContentsOfFile:fileTrigPath
-                                                    encoding:NSUTF8StringEncoding
-                                                       error:nil];
-  NSMutableArray<NSString*>* ordered = [NSMutableArray array];
-  NSMutableDictionary<NSString*, NSNumber*>* indexByKey = [NSMutableDictionary dictionary];
-  void (^addOrReplace)(NSString*, BOOL) = ^(NSString* rawLine, BOOL preferNew) {
-    NSString* entry = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (entry.length == 0) return;
-    NSArray<NSString*>* parts = [entry componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    NSMutableArray<NSString*>* fields = [NSMutableArray arrayWithCapacity:2];
-    for (NSString* p in parts) {
-      if (p.length > 0) [fields addObject:p];
-    }
-    if (fields.count == 2 && [fields[0] hasPrefix:@"/"]) {
-      NSString* pkgField = fields[1];
-      NSRange slash = [pkgField rangeOfString:@"/"];
-      NSString* basePkg = slash.location == NSNotFound ? pkgField : [pkgField substringToIndex:slash.location];
-      if (basePkg.length > 0) {
-        NSString* key = [NSString stringWithFormat:@"%@ %@", fields[0], basePkg];
-        NSNumber* existingIdx = indexByKey[key];
-        if (existingIdx != nil) {
-          if (preferNew || [pkgField hasSuffix:@"/noawait"]) {
-            ordered[existingIdx.unsignedIntegerValue] = [NSString stringWithFormat:@"%@ %@", fields[0], pkgField];
-          }
-          return;
-        }
-        indexByKey[key] = @(ordered.count);
-        [ordered addObject:[NSString stringWithFormat:@"%@ %@", fields[0], pkgField]];
-        return;
-      }
-    }
-    if (![ordered containsObject:entry]) [ordered addObject:entry];
-  };
-  if (curFileTrig) {
-    for (NSString* line in [curFileTrig componentsSeparatedByString:@"\n"]) {
-      addOrReplace(line, NO);
-    }
-  }
-  addOrReplace(@"/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
-  addOrReplace(@"/var/jb/Library/MobileSubstrate/DynamicLibraries org.coolstar.sileo/noawait", YES);
-  NSString* nextFileTrig = ordered.count > 0
-      ? [[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]
-      : @"";
-  if (!curFileTrig || ![curFileTrig isEqualToString:nextFileTrig]) {
-    [nextFileTrig writeToFile:fileTrigPath
-                   atomically:YES
-                     encoding:NSUTF8StringEncoding
-                        error:nil];
-  }
-}
-
-static void ensureTweakInjectDiversion(BOOL allowSymlinkRename, BOOL allowRegularNoRename);
-
-static void prepBootstrapOnce(void) {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
+static void prepareBootstrap(void) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       if (!realDirectory(@"/private/var/jb")) return;
-
-      // Repair duplicate trigger lines and virtual package stanzas before prep_bootstrap.sh
-      // invokes dpkg so modstatdb_open never aborts with exit code 2.
-      repairDpkgStatusVirtualPackages();
-      repairSileoDpkgTriggers();
 
       // Run Procursus's one-time prep_bootstrap.sh without interactive prompts so base package
       // postinst scripts and pwd_mkdb run while keeping the guest root account locked.
@@ -1323,7 +966,7 @@ static void prepBootstrapOnce(void) {
             NULL,
         };
         pid_t pid = -1;
-        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+        int rc = idroid_posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
         if (rc == 0) {
           int status = 0;
           while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -1333,952 +976,78 @@ static void prepBootstrapOnce(void) {
         }
       }
 
-      NSFileManager* fm = NSFileManager.defaultManager;
-      NSString* tiDir = @"/private/var/jb/usr/lib/TweakInject";
-      NSString* msDir = @"/private/var/jb/Library/MobileSubstrate";
-      NSString* dlPath = [msDir stringByAppendingPathComponent:@"DynamicLibraries"];
-      [fm createDirectoryAtPath:tiDir withIntermediateDirectories:YES attributes:nil error:nil];
-      chmod(tiDir.fileSystemRepresentation, 0755);
-      [fm createDirectoryAtPath:msDir withIntermediateDirectories:YES attributes:nil error:nil];
-      chmod(msDir.fileSystemRepresentation, 0755);
-      struct stat dlst;
-      if (lstat(dlPath.fileSystemRepresentation, &dlst) != 0) {
-        symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
-      } else if (S_ISDIR(dlst.st_mode)) {
-        for (NSString* item in [fm contentsOfDirectoryAtPath:dlPath error:nil]) {
-          NSString* src = [dlPath stringByAppendingPathComponent:item];
-          NSString* dst = [tiDir stringByAppendingPathComponent:item];
-          [fm removeItemAtPath:dst error:nil];
-          [fm moveItemAtPath:src toPath:dst error:nil];
-        }
-        if (rmdir(dlPath.fileSystemRepresentation) == 0) {
-          symlink("/var/jb/usr/lib/TweakInject", dlPath.fileSystemRepresentation);
-        }
-      }
-
-      NSString* aptDir = @"/private/var/jb/etc/apt";
-      NSString* sourcesDir = [aptDir stringByAppendingPathComponent:@"sources.list.d"];
-      NSString* ekSeed = [aptDir stringByAppendingPathComponent:@".idroid-ellekit-seeded"];
-      if (![fm fileExistsAtPath:ekSeed]) {
-        [fm createDirectoryAtPath:sourcesDir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString* ekSrc = [sourcesDir stringByAppendingPathComponent:@"ellekit.sources"];
-        if (![fm fileExistsAtPath:ekSrc]) {
-          NSString* stanza = @"Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n";
-          [stanza writeToFile:ekSrc atomically:YES encoding:NSUTF8StringEncoding error:nil];
-          chmod(ekSrc.fileSystemRepresentation, 0644);
-        }
-        [@"1\n" writeToFile:ekSeed atomically:YES encoding:NSUTF8StringEncoding error:nil];
-      }
-
-      NSString* dpkgCfgDir = @"/private/var/jb/etc/dpkg/dpkg.cfg.d";
-      NSString* dpkgLogCfg = [dpkgCfgDir stringByAppendingPathComponent:@"idroid-log"];
-      if (![fm fileExistsAtPath:dpkgLogCfg]) {
-        [fm createDirectoryAtPath:dpkgCfgDir withIntermediateDirectories:YES attributes:nil error:nil];
-        [@"log /var/jb/var/log/dpkg.log\n" writeToFile:dpkgLogCfg atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        chmod(dpkgLogCfg.fileSystemRepresentation, 0644);
-      }
-
       repairDpkgStatusVirtualPackages();
-      repairSileoDpkgTriggers();
-      ensureTweakInjectDiversion(YES, YES);
-      ensureManagedHelpers();
     }
   });
 }
 
-// ---- Scoped, peer-authenticated package-management service (/private/var/idroid/pkgd.sock) ----
-
-static const char kPkgSock[] = "/private/var/idroid/pkgd.sock";
-static const uint32_t kPkgMagic = 0x4944504Bu;  // "IDPK"
-static const uint32_t kPkgMaxArgs = 256u;
-static const uint32_t kPkgMaxArgLen = 16384u;
-static const size_t kPkgMaxTotalBytes = 256u * 1024u;
-
-static BOOL pkgWriteAll(int fd, const void* buf, size_t len) {
-  const uint8_t* p = (const uint8_t*)buf;
-  while (len > 0) {
-    ssize_t n = write(fd, p, len);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return NO;
-    }
-    p += (size_t)n;
-    len -= (size_t)n;
-  }
-  return YES;
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+int idroid_orientation_helper_main(const char *what) {
+  @autoreleasepool { return orientationLockHelper(what); }
 }
 
-static BOOL pkgReadAll(int fd, void* buf, size_t len) {
-  uint8_t* p = (uint8_t*)buf;
-  while (len > 0) {
-    ssize_t n = read(fd, p, len);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return NO;
-    }
-    if (n == 0) return NO;
-    p += (size_t)n;
-    len -= (size_t)n;
-  }
-  return YES;
-}
-
-static void pkgSendFrame(int fd, uint8_t tag, const void* data, uint32_t len) {
-  uint8_t hdr[5];
-  hdr[0] = tag;
-  memcpy(hdr + 1, &len, sizeof len);
-  if (!pkgWriteAll(fd, hdr, sizeof hdr)) return;
-  if (len > 0) (void)pkgWriteAll(fd, data, len);
-}
-
-static void pkgSendExit(int fd, int32_t code) {
-  pkgSendFrame(fd, 'X', &code, sizeof code);
-}
-
-static void pkgSendError(int fd, const char* msg) {
-  pkgSendFrame(fd, 'E', msg, (uint32_t)strlen(msg));
-  pkgSendExit(fd, 1);
-}
-
-static BOOL pkgVerifySileoBundleDir(NSString* bundleDir) {
-  if (!bundleDir) return NO;
-  NSDictionary* info = installDictionary([bundleDir stringByAppendingPathComponent:@"Info.plist"]);
-  NSString* bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
-  return [bid isKindOfClass:NSString.class] && [bid isEqualToString:@"org.coolstar.SileoStore"];
-}
-
-static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
-  return strcmp(peerReal, "/private/var/jb/usr/bin/sbreload") == 0 ||
-         strcmp(peerReal, "/private/var/jb/usr/bin/ldrestart") == 0 ||
-         strcmp(peerReal, "/private/var/jb/usr/bin/launchctl") == 0 ||
-         strcmp(peerReal, "/private/var/jb/usr/bin/uicache") == 0 ||
-         strcmp(peerReal, "/private/var/jb/sbin/reboot") == 0;
-}
-
-static BOOL authenticatePkgPeer(int cfd, BOOL* outRebootOnly) {
-  if (outRebootOnly) *outRebootOnly = NO;
-  int32_t peerPid = 0;
-  socklen_t plen = sizeof peerPid;
-  if (getsockopt(cfd, 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peerPid, &plen) != 0 ||
-      plen != sizeof peerPid || peerPid <= 1) {
-    return NO;
-  }
-
-  char peerRaw[4096];
-  if (proc_pidpath(peerPid, peerRaw, (uint32_t)sizeof peerRaw) <= 0) return NO;
-  char peerReal[PATH_MAX];
-  if (!realpath(peerRaw, peerReal)) return NO;
-
-  uint32_t shortInfo[16] = {0};
-  if (proc_pidinfo(peerPid, 13, 0, shortInfo, (int)sizeof shortInfo) < 16) return NO;
-  int32_t ppid = (int32_t)shortInfo[1];
-  if (ppid <= 1) return NO;
-
-  char parentRaw[4096];
-  if (proc_pidpath(ppid, parentRaw, (uint32_t)sizeof parentRaw) <= 0) return NO;
-  char parentReal[PATH_MAX];
-  if (!realpath(parentRaw, parentReal)) return NO;
-
-  const char* kContainerPrefix = "/private/var/containers/Bundle/Application/";
-  const char* kJbAppsPrefix = "/private/var/jb/Applications/";
-
-  if (pkgIsDirectRebootHelperPath(peerReal)) {
-    const char* kSileoSuffix = "/Sileo.app/Sileo";
-    size_t plenStr = strlen(parentReal);
-    size_t slen = strlen(kSileoSuffix);
-    if (plenStr <= slen || strcmp(parentReal + plenStr - slen, kSileoSuffix) != 0) return NO;
-    if (strncmp(parentReal, kContainerPrefix, strlen(kContainerPrefix)) != 0 &&
-        strncmp(parentReal, kJbAppsPrefix, strlen(kJbAppsPrefix)) != 0) {
-      return NO;
-    }
-    size_t bLen = plenStr - strlen("/Sileo");
-    NSString* bundleDir = [[NSString alloc] initWithBytes:parentReal length:bLen encoding:NSUTF8StringEncoding];
-    if (!pkgVerifySileoBundleDir(bundleDir)) return NO;
-    if (outRebootOnly) *outRebootOnly = YES;
-    return YES;
-  }
-
-  const char* kHelperSuffix = "/Sileo.app/giveMeRoot";
-  size_t len = strlen(peerReal);
-  size_t sufLen = strlen(kHelperSuffix);
-  if (len <= sufLen || strcmp(peerReal + len - sufLen, kHelperSuffix) != 0) return NO;
-  if (strncmp(peerReal, kContainerPrefix, strlen(kContainerPrefix)) != 0 &&
-      strncmp(peerReal, kJbAppsPrefix, strlen(kJbAppsPrefix)) != 0) {
-    return NO;
-  }
-
-  size_t bundleLen = len - strlen("/giveMeRoot");
-  NSString* bundleDir = [[NSString alloc] initWithBytes:peerReal length:bundleLen encoding:NSUTF8StringEncoding];
-  if (!pkgVerifySileoBundleDir(bundleDir)) return NO;
-
-  NSString* expectedParent = [bundleDir stringByAppendingPathComponent:@"Sileo"];
-  return strcmp(parentReal, expectedParent.fileSystemRepresentation) == 0;
-}
-
-static BOOL pkgHasDotDot(const char* p) {
-  if (!p || p[0] != '/') return YES;
-  const char* cur = p;
-  while (*cur) {
-    while (*cur == '/') ++cur;
-    const char* seg = cur;
-    while (*cur && *cur != '/') ++cur;
-    size_t slen = (size_t)(cur - seg);
-    if (slen == 2 && seg[0] == '.' && seg[1] == '.') return YES;
-  }
-  return NO;
-}
-
-static const char* pkgNormalizePath(const char* p) {
-  if (strncmp(p, "/private/var/", 13) == 0 || strncmp(p, "/private/tmp/", 13) == 0 ||
-      strcmp(p, "/private/tmp") == 0) {
-    return p + 8;
-  }
-  return p;
-}
-
-static BOOL pkgMatchesDir(const char* norm, const char* dir) {
-  size_t dlen = strlen(dir);
-  return strncmp(norm, dir, dlen) == 0 && (norm[dlen] == '/' || norm[dlen] == '\0');
-}
-
-static BOOL pkgIsWritablePath(const char* p) {
-  if (pkgHasDotDot(p)) return NO;
-  const char* n = pkgNormalizePath(p);
-  if (!(pkgMatchesDir(n, "/var/jb/etc/apt") ||
-        pkgMatchesDir(n, "/var/jb/var/lib/apt") ||
-        pkgMatchesDir(n, "/var/jb/var/cache/apt") ||
-        pkgMatchesDir(n, "/var/jb/Library/dpkg") ||
-        pkgMatchesDir(n, "/var/jb/Library/LaunchDaemons") ||
-        pkgMatchesDir(n, "/var/jb/tmp"))) {
-    return NO;
-  }
-  char probe[PATH_MAX];
-  if (snprintf(probe, sizeof probe, "%s", p) >= (int)sizeof probe) return NO;
-  char resolved[PATH_MAX];
-  while (!realpath(probe, resolved)) {
-    char* slash = strrchr(probe, '/');
-    if (!slash || slash == probe) return NO;
-    *slash = '\0';
-  }
-  const char* rn = pkgNormalizePath(resolved);
-  return pkgMatchesDir(rn, "/var/jb/etc/apt") ||
-         pkgMatchesDir(rn, "/var/jb/var/lib/apt") ||
-         pkgMatchesDir(rn, "/var/jb/var/cache/apt") ||
-         pkgMatchesDir(rn, "/var/jb/Library/dpkg") ||
-         pkgMatchesDir(rn, "/var/jb/Library/LaunchDaemons") ||
-         pkgMatchesDir(rn, "/var/jb/tmp");
-}
-
-static BOOL pkgIsReadableSourcePath(const char* p) {
-  if (pkgIsWritablePath(p)) return YES;
-  if (pkgHasDotDot(p)) return NO;
-  const char* n = pkgNormalizePath(p);
-  return pkgMatchesDir(n, "/var/mobile/Containers/Data/Application") ||
-         pkgMatchesDir(n, "/tmp");
-}
-
-static BOOL pkgIsValidChmodMode(const char* m) {
-  if (!m || !m[0]) return NO;
-  size_t len = strlen(m);
-  if (len >= 3 && len <= 4) {
-    BOOL octal = YES;
-    for (size_t i = 0; i < len; ++i) {
-      if (m[i] < '0' || m[i] > '7') { octal = NO; break; }
-    }
-    if (octal) return YES;
-  }
-  const char* p = m;
-  while (*p == 'u' || *p == 'g' || *p == 'o' || *p == 'a') ++p;
-  if (*p != '+' && *p != '-' && *p != '=') return NO;
-  ++p;
-  if (!*p) return NO;
-  while (*p) {
-    if (*p != 'r' && *p != 'w' && *p != 'x' && *p != 'X') return NO;
-    ++p;
-  }
-  return YES;
-}
-
-static BOOL pkgIsValidChownSpec(const char* s) {
-  if (!s || !s[0]) return NO;
-  const char* colon = strchr(s, ':');
-  const char* parts[2] = {s, colon ? colon + 1 : NULL};
-  size_t lens[2] = {colon ? (size_t)(colon - s) : strlen(s), colon ? strlen(colon + 1) : 0};
-  if (lens[0] == 0 && lens[1] == 0) return NO;
-  for (int i = 0; i < 2; ++i) {
-    if (!parts[i] || lens[i] == 0) continue;
-    for (size_t j = 0; j < lens[i]; ++j) {
-      char c = parts[i][j];
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) {
-        return NO;
-      }
-    }
-  }
-  return YES;
-}
-
-static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
-  int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
-  if (bytes <= 0) return;
-  size_t count = (size_t)bytes / sizeof(int32_t) + 32;
-  int32_t* pids = (int32_t*)calloc(count, sizeof(int32_t));
-  if (!pids) return;
-  int got = proc_listpids(1, 0, pids, (int)(count * sizeof(int32_t)));
-  size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
-  for (size_t t = 0; t < nTargets; ++t) {
-    for (size_t i = 0; i < n; ++i) {
-      if (pids[i] <= 1) continue;
-      char p[4096];
-      if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0) {
-        if (strcmp(p, targets[t]) == 0 ||
-            (strcmp(targets[t], "Sileo") == 0 && strstr(p, "/Sileo.app/Sileo") != NULL)) {
-          kill(pids[i], SIGKILL);
-        }
-      }
-    }
-  }
-  free(pids);
-}
-
-static void pkgRestartSpringBoard(void) {
-  static const char* const kTargets[] = {
-      "/Applications/Preferences.app/Preferences",
-      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
-      "Sileo",
-  };
-  pkgKillByExactPath(kTargets, 3);
-}
-
-// The Android app watches this marker and uses Kernel.restartPhone to stop every guest
-// process and launch a new ikernel/launchd boot. A SpringBoard kill is not a userspace reboot.
-static BOOL pkgRestartUserspace(void) {
-  const char* tmp = "/private/var/idroid/reboot-request.tmp";
-  const char* marker = "/private/var/idroid/reboot-request";
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) return NO;
-  const char request[] = "restart\n";
-  BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
-  if (close(fd) != 0) written = NO;
-  if (!written || rename(tmp, marker) != 0) {
-    unlink(tmp);
-    return NO;
-  }
-  return YES;
-}
-
-static void closePipePair(int p[2]) {
-  if (p[0] >= 0) { close(p[0]); p[0] = -1; }
-  if (p[1] >= 0) { close(p[1]); p[1] = -1; }
-}
-
-static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char* const* argv,
-                               BOOL sendExitOnSuccess) {
-  BOOL wantStatusFd5 = NO;
-  BOOL wantFinishFd6 = NO;
-  for (uint32_t i = 1; i < argc; ++i) {
-    if (strcmp(argv[i], "-oAPT::Status-Fd=5") == 0 ||
-        strcmp(argv[i], "APT::Status-Fd=5") == 0) {
-      wantStatusFd5 = YES;
-    } else if (strcmp(argv[i], "-oAPT::Keep-Fds::=6") == 0 ||
-               strcmp(argv[i], "APT::Keep-Fds::=6") == 0) {
-      wantFinishFd6 = YES;
-    }
-  }
-
-  int outPipe[2] = {-1, -1};
-  int errPipe[2] = {-1, -1};
-  int st5Pipe[2] = {-1, -1};
-  int fin6Pipe[2] = {-1, -1};
-  // Relocate every pipe endpoint above fd 6 so adddup2 onto 1/2/5/6 and subsequent addclose
-  // actions can never close or clobber the forwarded child descriptors.
-  if (pipe(outPipe) != 0 || pkgRelocatePipeAbove(outPipe, 6) != 0 ||
-      pipe(errPipe) != 0 || pkgRelocatePipeAbove(errPipe, 6) != 0 ||
-      (wantStatusFd5 && (pipe(st5Pipe) != 0 || pkgRelocatePipeAbove(st5Pipe, 6) != 0)) ||
-      (wantFinishFd6 && (pipe(fin6Pipe) != 0 || pkgRelocatePipeAbove(fin6Pipe, 6) != 0))) {
-    closePipePair(outPipe);
-    closePipePair(errPipe);
-    closePipePair(st5Pipe);
-    closePipePair(fin6Pipe);
-    pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
-    return 1;
-  }
-
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-  posix_spawn_file_actions_adddup2(&fa, outPipe[1], STDOUT_FILENO);
-  posix_spawn_file_actions_adddup2(&fa, errPipe[1], STDERR_FILENO);
-  if (wantStatusFd5) posix_spawn_file_actions_adddup2(&fa, st5Pipe[1], 5);
-  if (wantFinishFd6) posix_spawn_file_actions_adddup2(&fa, fin6Pipe[1], 6);
-  posix_spawn_file_actions_addclose(&fa, outPipe[0]);
-  posix_spawn_file_actions_addclose(&fa, outPipe[1]);
-  posix_spawn_file_actions_addclose(&fa, errPipe[0]);
-  posix_spawn_file_actions_addclose(&fa, errPipe[1]);
-  if (wantStatusFd5) {
-    posix_spawn_file_actions_addclose(&fa, st5Pipe[0]);
-    posix_spawn_file_actions_addclose(&fa, st5Pipe[1]);
-  }
-  if (wantFinishFd6) {
-    posix_spawn_file_actions_addclose(&fa, fin6Pipe[0]);
-    posix_spawn_file_actions_addclose(&fa, fin6Pipe[1]);
-  }
-
-  char* envp[10];
-  int ei = 0;
-  envp[ei++] = (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
-  envp[ei++] = (char*)"HOME=/var/root";
-  envp[ei++] = (char*)"TMPDIR=/var/jb/tmp";
-  envp[ei++] = (char*)"TERM=dumb";
-  envp[ei++] = (char*)"DEBIAN_FRONTEND=noninteractive";
-  if (wantFinishFd6) {
-    envp[ei++] = (char*)"CYDIA=6 1";
-    envp[ei++] = (char*)"SILEO=6 1";
-  }
-  envp[ei] = NULL;
-
-  pid_t child = -1;
-  int rc = posix_spawn(&child, binPath, &fa, NULL, argv, envp);
-  posix_spawn_file_actions_destroy(&fa);
-  close(outPipe[1]);
-  close(errPipe[1]);
-  if (st5Pipe[1] >= 0) close(st5Pipe[1]);
-  if (fin6Pipe[1] >= 0) close(fin6Pipe[1]);
-  if (rc != 0) {
-    close(outPipe[0]);
-    close(errPipe[0]);
-    if (st5Pipe[0] >= 0) close(st5Pipe[0]);
-    if (fin6Pipe[0] >= 0) close(fin6Pipe[0]);
-    char msg[160];
-    snprintf(msg, sizeof msg, "idroid-pkgd: spawn %s failed: %s\n", binPath, strerror(rc));
-    pkgSendError(cfd, msg);
-    return 1;
-  }
-
-  int pkgLogFd = -1;
-  {
-    static const char* const kLogPaths[] = {
-        "/private/var/log/idroid-pkgd.log",
-        "/private/var/idroid/pkgd.log",
-    };
-    for (size_t li = 0; li < sizeof(kLogPaths) / sizeof(kLogPaths[0]) && pkgLogFd < 0; ++li) {
-      const char* logPath = kLogPaths[li];
-      struct stat lst;
-      int flags = O_WRONLY | O_CREAT | O_CLOEXEC |
-                  ((stat(logPath, &lst) == 0 && lst.st_size > (2 << 20)) ? O_TRUNC : O_APPEND);
-      pkgLogFd = open(logPath, flags, 0644);
-      if (pkgLogFd < 0) {
-        NSLog(@"pkgd: open %s failed: %s", logPath, strerror(errno));
-      }
-    }
-    if (pkgLogFd >= 0) {
-      NSMutableString* cmdLine = [NSMutableString stringWithFormat:@"\n=== pkgd exec (%d): %s", (int)child, binPath];
-      for (uint32_t i = 0; i < argc && argv[i]; ++i) {
-        [cmdLine appendFormat:@" %s", argv[i]];
-      }
-      [cmdLine appendString:@" ===\n"];
-      const char* hdrUtf8 = cmdLine.UTF8String;
-      if (hdrUtf8) (void)write(pkgLogFd, hdrUtf8, strlen(hdrUtf8));
-    }
-  }
-
-  struct pollfd pfds[4] = {
-      {outPipe[0], POLLIN, 0},
-      {errPipe[0], POLLIN, 0},
-      {st5Pipe[0], POLLIN, 0},
-      {fin6Pipe[0], POLLIN, 0},
-  };
-  static const uint8_t kTags[4] = {'O', 'E', '5', '6'};
-  int openCount = 2 + (st5Pipe[0] >= 0 ? 1 : 0) + (fin6Pipe[0] >= 0 ? 1 : 0);
-  uint8_t buf[4096];
-  int status = 0;
-  BOOL childExited = NO;
-  int postExitTicks = 0;
-  while (openCount > 0) {
-    int pr = poll(pfds, 4, childExited ? 50 : 200);
-    if (pr < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (pr > 0) {
-      for (int i = 0; i < 4; ++i) {
-        if (pfds[i].fd < 0 || !pfds[i].revents) continue;
-        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-          ssize_t n = read(pfds[i].fd, buf, sizeof buf);
-          if (n > 0) {
-            if (pkgLogFd >= 0 && (i == 0 || i == 1)) {
-              (void)write(pkgLogFd, buf, (size_t)n);
-            }
-            pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
-          } else if (n == 0 || (n < 0 && errno != EINTR)) {
-            close(pfds[i].fd);
-            pfds[i].fd = -1;
-            --openCount;
-          }
-        }
-      }
-    }
-    if (!childExited) {
-      pid_t w = waitpid(child, &status, WNOHANG);
-      if (w == child) {
-        childExited = YES;
-        postExitTicks = 0;
-      }
-    } else if (pr == 0) {
-      // Child has already exited; do not hang forever if a postinst grandchild kept a pipe fd open.
-      if (++postExitTicks >= 6) break;
-    }
-  }
-  for (int i = 0; i < 4; ++i) {
-    if (pfds[i].fd >= 0) close(pfds[i].fd);
-  }
-
-  if (!childExited) {
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-  }
-  int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
-  if (pkgLogFd >= 0) {
-    char tail[96];
-    int tlen = snprintf(tail, sizeof tail, "=== pkgd pid %d exit %d (raw 0x%x) ===\n", (int)child, (int)code, status);
-    if (tlen > 0) (void)write(pkgLogFd, tail, (size_t)tlen);
-    close(pkgLogFd);
-  }
-  if (sendExitOnSuccess) pkgSendExit(cfd, code);
-  return code;
-}
-
-// Divert ellekit's compatibility symlink at /var/jb/usr/lib/TweakInject.dylib so standalone
-// injector packages (such as dev.idroid.ext.appleauth) can install cleanly alongside ellekit
-// without dpkg file-ownership overwrite errors. ikernel (kernel/proc.cpp) loads both when
-// /var/jb/usr/lib/ellekit/libinjector.dylib and /var/jb/usr/lib/TweakInject.dylib are distinct.
-static void ensureTweakInjectDiversion(BOOL allowSymlinkRename, BOOL allowRegularNoRename) {
-  if (!allowSymlinkRename && !allowRegularNoRename) return;
-  if (access("/var/jb/usr/bin/dpkg-divert", X_OK) != 0) return;
-
-  NSString* diversions = [NSString stringWithContentsOfFile:@"/private/var/jb/Library/dpkg/diversions"
-                                                   encoding:NSUTF8StringEncoding
-                                                      error:nil];
-  if (diversions) {
-    for (NSString* line in [diversions componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
-      if ([line isEqualToString:@"/var/jb/usr/lib/TweakInject.dylib"]) return;
-    }
-  }
-
-  struct stat st;
-  if (lstat("/private/var/jb/usr/lib/TweakInject.dylib", &st) != 0) return;
-
-  const char* renameFlag = NULL;
-  if (S_ISLNK(st.st_mode) && allowSymlinkRename) {
-    char target[PATH_MAX];
-    ssize_t n = readlink("/private/var/jb/usr/lib/TweakInject.dylib", target, sizeof(target) - 1);
-    if (n <= 0) return;
-    target[n] = '\0';
-    if (strstr(target, "ellekit/libinjector.dylib") == NULL) return;
-    renameFlag = "--rename";
-  } else if (S_ISREG(st.st_mode) && allowRegularNoRename) {
-    renameFlag = "--no-rename";
-  } else {
-    return;
-  }
-
-  char* dargv[] = {
-      (char*)"/var/jb/usr/bin/dpkg-divert",
-      (char*)"--quiet",
-      (char*)"--package",
-      (char*)"dev.idroid.ext.appleauth",
-      (char*)"--divert",
-      (char*)"/var/jb/usr/lib/TweakInject.ellekit.dylib",
-      (char*)renameFlag,
-      (char*)"--add",
-      (char*)"/var/jb/usr/lib/TweakInject.dylib",
-      NULL,
-  };
-  char* denvp[] = {
-      (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin",
-      (char*)"HOME=/var/root",
-      (char*)"TMPDIR=/var/jb/tmp",
-      NULL,
-  };
-  pid_t pid = -1;
-  int rc = posix_spawn(&pid, "/var/jb/usr/bin/dpkg-divert", NULL, NULL, dargv, denvp);
-  if (rc == 0 && pid > 0) {
-    int stCode = 0;
-    while (waitpid(pid, &stCode, 0) < 0 && errno == EINTR) {}
-    NSLog(@"pkgd: dpkg-divert TweakInject.dylib (%s) exit=%d", renameFlag,
-          WIFEXITED(stCode) ? WEXITSTATUS(stCode) : -1);
-  } else {
-    NSLog(@"pkgd: dpkg-divert spawn failed: %s", strerror(rc));
-  }
-}
-
-static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc, char* const* argv) {
-  if (!cmd || (strcmp(cmd, "apt-get") != 0 && strcmp(cmd, "apt") != 0 && strcmp(cmd, "dpkg") != 0)) {
-    return;
-  }
-  BOOL mentionsAppleAuth = NO;
-  BOOL mentionsEllekit = NO;
-  for (uint32_t i = 1; i < argc && argv[i]; ++i) {
-    if (strstr(argv[i], "dev.idroid.ext.appleauth") != NULL || strstr(argv[i], "appleauth") != NULL) {
-      mentionsAppleAuth = YES;
-    }
-    if (strstr(argv[i], "ellekit") != NULL) {
-      mentionsEllekit = YES;
-    }
-  }
-  ensureTweakInjectDiversion(mentionsAppleAuth, mentionsEllekit);
-}
-
-static const char* pkgResolveCommandName(const char* raw) {
-  if (!raw || !raw[0]) return NULL;
-  if (!strchr(raw, '/')) return raw;
-  static const char* const kPrefixes[] = {
-      "/var/jb/usr/bin/",
-      "/private/var/jb/usr/bin/",
-      "/var/jb/bin/",
-      "/private/var/jb/bin/",
-      "/var/jb/usr/sbin/",
-      "/private/var/jb/usr/sbin/",
-      "/var/jb/sbin/",
-      "/private/var/jb/sbin/",
-      "/usr/bin/",
-      "/bin/",
-      "/usr/sbin/",
-      "/sbin/",
-  };
-  for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
-    size_t plen = strlen(kPrefixes[i]);
-    if (strncmp(raw, kPrefixes[i], plen) == 0 && raw[plen] && !strchr(raw + plen, '/')) {
-      return raw + plen;
-    }
-  }
-  return NULL;
-}
-
-static void handlePkgClient(int cfd) {
-  if (!isPackagesServiceEnabled()) {
-    pkgSendError(cfd, "idroid-pkgd: package service disabled\n");
-    close(cfd);
-    return;
-  }
-  prepBootstrapOnce();
-
-  BOOL rebootOnly = NO;
-  if (!authenticatePkgPeer(cfd, &rebootOnly)) {
-    NSLog(@"pkgd: rejected unauthorized peer");
-    pkgSendError(cfd, "idroid-pkgd: unauthorized caller\n");
-    close(cfd);
-    return;
-  }
-
-  uint32_t hdr[2] = {0, 0};
-  if (!pkgReadAll(cfd, hdr, sizeof hdr) || hdr[0] != kPkgMagic || hdr[1] == 0 || hdr[1] > kPkgMaxArgs) {
-    pkgSendError(cfd, "idroid-pkgd: invalid request\n");
-    close(cfd);
-    return;
-  }
-
-  uint32_t argc = hdr[1];
-  char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));
-  if (!argv) {
-    close(cfd);
-    return;
-  }
-
-  size_t total = 0;
-  BOOL ok = YES;
-  for (uint32_t i = 0; i < argc; ++i) {
-    uint32_t len = 0;
-    if (!pkgReadAll(cfd, &len, sizeof len) || len > kPkgMaxArgLen || total + len > kPkgMaxTotalBytes) {
-      ok = NO;
-      break;
-    }
-    argv[i] = (char*)malloc((size_t)len + 1);
-    if (!argv[i] || (len > 0 && !pkgReadAll(cfd, argv[i], len))) {
-      ok = NO;
-      break;
-    }
-    argv[i][len] = '\0';
-    total += len;
-  }
-
-  if (!ok) {
-    pkgSendError(cfd, "idroid-pkgd: truncated request\n");
-    goto done;
-  }
-
-  const char* cmd = pkgResolveCommandName(argv[0]);
-  if (!cmd) {
-    pkgSendError(cfd, "idroid-pkgd: command not permitted\n");
-    goto done;
-  }
-
-  if (strcmp(cmd, "sbreload") == 0) {
-    pkgSendExit(cfd, 0);
-    usleep(50000);
-    pkgRestartSpringBoard();
-    goto done;
-  }
-
-  if (strcmp(cmd, "uicache") == 0) {
-    @autoreleasepool { registerJBApps(); }
-    pkgSendExit(cfd, 0);
-    goto done;
-  }
-
-  if (strcmp(cmd, "ldrestart") == 0 || strcmp(cmd, "reboot") == 0 ||
-      strcmp(cmd, "userspace_reboot") == 0) {
-    BOOL argsOk = (argc == 1) || (argc == 2 && strcmp(cmd, "reboot") == 0 && strcmp(argv[1], "-q") == 0);
-    if (!argsOk) {
-      pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
-    } else if (pkgRestartUserspace()) {
-      pkgSendExit(cfd, 0);
-    } else {
-      pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
-    }
-    goto done;
-  }
-
-  if (strcmp(cmd, "launchctl") == 0) {
-    BOOL allowReload = NO;
-    BOOL userspace = NO;
-    if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
-      allowReload = YES;
-      userspace = YES;
-    } else if (argc >= 3 && (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0)) {
-      for (uint32_t i = 2; i < argc; ++i) {
-        if (strcasestr(argv[i], "SpringBoard") != NULL) { allowReload = YES; break; }
-      }
-    }
-    if (!allowReload) {
-      pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
-    } else if (userspace) {
-      if (pkgRestartUserspace()) pkgSendExit(cfd, 0);
-      else pkgSendError(cfd, "idroid-pkgd: could not request guest reboot\n");
-    } else {
-      pkgSendExit(cfd, 0);
-      usleep(50000);
-      pkgRestartSpringBoard();
-    }
-    goto done;
-  }
-
-  if (rebootOnly) {
-    pkgSendError(cfd, "idroid-pkgd: command not permitted for reboot helper\n");
-    goto done;
-  }
-
-  if (strcmp(cmd, "sync") == 0) {
-    if (argc != 1) {
-      pkgSendError(cfd, "idroid-pkgd: invalid sync arguments\n");
-    } else {
-      sync();
-      pkgSendExit(cfd, 0);
-    }
-    goto done;
-  }
-
-  if (strcmp(cmd, "whoami") == 0) {
-    if (argc != 1) {
-      pkgSendError(cfd, "idroid-pkgd: invalid whoami arguments\n");
-    } else {
-      pkgSendFrame(cfd, 'O', "root\n", 5);
-      pkgSendExit(cfd, 0);
-    }
-    goto done;
-  }
-
-  if (strcmp(cmd, "killall") == 0) {
-    BOOL allowKill = NO;
-    for (uint32_t i = 1; i < argc; ++i) {
-      if (argv[i][0] == '-') continue;
-      if (strcasecmp(argv[i], "SpringBoard") == 0 ||
-          strcasecmp(argv[i], "backboardd") == 0 ||
-          strcasecmp(argv[i], "Preferences") == 0 ||
-          strcasecmp(argv[i], "Sileo") == 0) {
-        allowKill = YES;
-      } else {
-        allowKill = NO;
-        break;
-      }
-    }
-    if (!allowKill) {
-      pkgSendError(cfd, "idroid-pkgd: killall target not permitted\n");
-    } else {
-      pkgSendExit(cfd, 0);
-      usleep(50000);
-      pkgRestartSpringBoard();
-    }
-    goto done;
-  }
-
-  static const char* const kPkgManagers[] = {
-      "apt-get", "apt", "dpkg", "dpkg-deb", "dpkg-query", "dpkg-divert", "dpkg-trigger",
-  };
-  for (size_t i = 0; i < sizeof(kPkgManagers) / sizeof(kPkgManagers[0]); ++i) {
-    if (strcmp(cmd, kPkgManagers[i]) == 0) {
-      ensureTweakInjectDiversionForCommand(cmd, argc, argv);
-      char binPath[128];
-      snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
-      char* orig0 = argv[0];
-      argv[0] = binPath;
-      int code = pkgRunAllowedBinary(cfd, binPath, argc, argv, NO);
-      argv[0] = orig0;
-      @autoreleasepool {
-        ensureManagedHelpers();
-        registerJBApps();
-      }
-      pkgSendExit(cfd, code);
-      goto done;
-    }
-  }
-
-  static const char* const kScopedFileOps[] = {
-      "mv", "cp", "rm", "mkdir", "chmod", "chown", "touch", "ln",
-  };
-  BOOL isFileOp = NO;
-  for (size_t i = 0; i < sizeof(kScopedFileOps) / sizeof(kScopedFileOps[0]); ++i) {
-    if (strcmp(cmd, kScopedFileOps[i]) == 0) { isFileOp = YES; break; }
-  }
-  if (isFileOp) {
-    uint32_t posIdx[kPkgMaxArgs];
-    uint32_t nPos = 0;
-    BOOL afterDashDash = NO;
-    for (uint32_t i = 1; i < argc; ++i) {
-      if (!afterDashDash && strcmp(argv[i], "--") == 0) { afterDashDash = YES; continue; }
-      if (!afterDashDash && argv[i][0] == '-' && argv[i][1] != '\0') {
-        if (argv[i][1] == '-') {
-          pkgSendError(cfd, "idroid-pkgd: flag not permitted\n");
-          goto done;
-        }
-        for (const char* f = argv[i] + 1; *f; ++f) {
-          if (*f != 'f' && *f != 'r' && *f != 'R' && *f != 'p' && *f != 'v' &&
-              *f != 'n' && *f != 's' && *f != 'i' && *f != 'a') {
-            pkgSendError(cfd, "idroid-pkgd: flag not permitted\n");
-            goto done;
-          }
-        }
-        continue;
-      }
-      posIdx[nPos++] = i;
-    }
-
-    BOOL allowed = NO;
-    if (strcmp(cmd, "mv") == 0 || strcmp(cmd, "cp") == 0) {
-      if (nPos >= 2 && pkgIsWritablePath(argv[posIdx[nPos - 1]])) {
-        allowed = YES;
-        for (uint32_t k = 0; k + 1 < nPos; ++k) {
-          if (!pkgIsReadableSourcePath(argv[posIdx[k]])) { allowed = NO; break; }
-        }
-      }
-    } else if (strcmp(cmd, "ln") == 0) {
-      if (nPos == 2 && pkgIsWritablePath(argv[posIdx[0]]) && pkgIsWritablePath(argv[posIdx[1]])) {
-        allowed = YES;
-      }
-    } else if (strcmp(cmd, "chmod") == 0) {
-      if (nPos >= 2 && pkgIsValidChmodMode(argv[posIdx[0]])) {
-        allowed = YES;
-        for (uint32_t k = 1; k < nPos; ++k) {
-          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
-        }
-      }
-    } else if (strcmp(cmd, "chown") == 0) {
-      if (nPos >= 2 && pkgIsValidChownSpec(argv[posIdx[0]])) {
-        allowed = YES;
-        for (uint32_t k = 1; k < nPos; ++k) {
-          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
-        }
-      }
-    } else {  // rm, mkdir, touch
-      if (nPos >= 1) {
-        allowed = YES;
-        for (uint32_t k = 0; k < nPos; ++k) {
-          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
-        }
-      }
-    }
-
-    if (!allowed) {
-      pkgSendError(cfd, "idroid-pkgd: path outside package-manager directories\n");
-      goto done;
-    }
-
-    char binPath[128];
-    snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
-    char* orig0 = argv[0];
-    argv[0] = binPath;
-    pkgRunAllowedBinary(cfd, binPath, argc, argv, YES);
-    argv[0] = orig0;
-    goto done;
-  }
-
-  pkgSendError(cfd, "idroid-pkgd: command not permitted\n");
-
-done:
-  for (uint32_t i = 0; i < argc; ++i) free(argv[i]);
-  free(argv);
-  close(cfd);
-}
-
-static void watchPkgService(void);
-
-static void ensurePkgServiceStarted(void) {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    watchPkgService();
-  });
-}
-
-static void watchPkgService(void) {
+void idroid_host_bridge_start(void) {
+  (void)prepareBootstrap;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    prepBootstrapOnce();
-    if (!realDirectory(@"/private/var/jb")) return;
-    mkdir("/private/var/idroid", 0755);
-    unlink(kPkgSock);
-    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (sfd < 0) {
-      NSLog(@"pkgd: socket failed: %s", strerror(errno));
-      return;
-    }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", kPkgSock);
-    if (bind(sfd, (struct sockaddr*)&addr, sizeof addr) != 0) {
-      NSLog(@"pkgd: bind %s failed: %s", kPkgSock, strerror(errno));
-      close(sfd);
-      return;
-    }
-    chmod(kPkgSock, 0666);
-    if (listen(sfd, 16) != 0) {
-      NSLog(@"pkgd: listen failed: %s", strerror(errno));
-      close(sfd);
-      return;
-    }
-    for (;;) {
-      int cfd = accept(sfd, NULL, NULL);
-      if (cfd < 0) {
-        if (errno == EINTR) continue;
-        break;
+    @autoreleasepool {
+      // The app removes the marker before boot, but not on a daemon restart.
+      gBootOrientationPending = access(kHomeReady, F_OK) != 0 && errno == ENOENT;
+      watchControls();
+      watchOrientationLock();
+      watchHome();  // first: SpringBoard may finish while the inbox is scanned
+      dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+      [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
+      NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
+      struct stat st;
+      if (lstat(wake.fileSystemRepresentation, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+        unlink(wake.fileSystemRepresentation);
+        mkfifo(wake.fileSystemRepresentation, 0666);
       }
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { handlePkgClient(cfd); }
-      });
+      int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+      if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+      while (true) {
+        scan();
+        char buf[64];
+        if (fd < 0) sleep(10);
+        else {
+          ssize_t n = read(fd, buf, sizeof buf);
+          if (n < 0 && errno != EINTR) {
+            close(fd);
+            sleep(1);
+            fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+            continue;
+          }
+          for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
+            if (buf[i] == 'U') {
+              if (!removeHelper(@"dev.idroid.install", @"Install.app"))
+                alert(@"iDroid", @"Could not uninstall the assistant.");
+            } else if (buf[i] == 'C') {
+              openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+            } else if (buf[i] == 'c') {
+              restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+            }
+          }
+        }
+      }
     }
-    close(sfd);
   });
 }
-
+#else
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }
   @autoreleasepool {
+    int enabled = 0;
+    size_t size = sizeof enabled;
+    packagesEnabled = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
+                      size == sizeof enabled && enabled == 1;
     // The app removes the marker before boot, but not on a daemon restart.
     gBootOrientationPending = access(kHomeReady, F_OK) != 0 && errno == ENOENT;
     watchControls();
     watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
-    if (isPackagesServiceEnabled()) ensurePkgServiceStarted();
-    else unlink(kPkgSock);  // a socket left by an earlier boot
+    if (packagesEnabled) prepareBootstrap();
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
@@ -2289,85 +1058,13 @@ int main(int argc, char **argv) {
     }
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
-    if (access(kHomeReady, F_OK) == 0) {
-      __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
-    } else {
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
-                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (!__atomic_exchange_n(&gBootScanReady, 1, __ATOMIC_ACQ_REL)) {
-          wakeInstallerLoop('W');
-        }
-      });
-    }
-    BOOL postBootMaintScheduled = NO;
     while (true) {
-      if (__atomic_load_n(&gBootScanReady, __ATOMIC_ACQUIRE) || access(kHomeReady, F_OK) == 0) {
-        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
-        scan();
-        if (!postBootMaintScheduled && access(kHomeReady, F_OK) == 0) {
-          postBootMaintScheduled = YES;
-          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            @autoreleasepool {
-              NSFileManager* fm = NSFileManager.defaultManager;
-              NSString* stamp = @"/private/var/idroid/.linkedit-vmsize-repaired-v1";
-              if ([fm fileExistsAtPath:stamp]) return;
-              NSString* appsRoot = @"/private/var/containers/Bundle/Application";
-              for (NSString* rel in [fm enumeratorAtPath:appsRoot]) {
-                @autoreleasepool {
-                  if (!shouldInspectForSigning(rel)) continue;
-                  NSString* full = [appsRoot stringByAppendingPathComponent:rel];
-                  struct stat mst;
-                  if (lstat(full.fileSystemRepresentation, &mst) != 0 || !S_ISREG(mst.st_mode)) continue;
-                  int mfd = open(full.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
-                  if (mfd < 0) continue;
-                  uint8_t hdr[8192];
-                  ssize_t hn = pread(mfd, hdr, sizeof hdr, 0);
-                  if (hn >= 32 && adhoc_le32(hdr) == ADHOC_MH_MAGIC_64 &&
-                      adhoc_le32(hdr + 4) == ADHOC_CPU_TYPE_ARM64) {
-                    uint32_t ncmds = adhoc_le32(hdr + 16), sizeofcmds = adhoc_le32(hdr + 20);
-                    if (32u + (uint64_t)sizeofcmds <= (uint64_t)hn) {
-                      uint64_t coff = 32u;
-                      for (uint32_t ci = 0; ci < ncmds; ++ci) {
-                        if (coff + 8u > 32u + (uint64_t)sizeofcmds) break;
-                        uint32_t cmd = adhoc_le32(hdr + coff), csz = adhoc_le32(hdr + coff + 4);
-                        if (csz < 8u || coff + csz > 32u + (uint64_t)sizeofcmds) break;
-                        if (cmd == ADHOC_LC_SEGMENT_64 && csz >= 72u &&
-                            strncmp((const char*)(hdr + coff + 8), "__LINKEDIT", 16) == 0) {
-                          uint64_t vmsz = adhoc_le64(hdr + coff + 32);
-                          uint64_t foff = adhoc_le64(hdr + coff + 40);
-                          uint64_t fsz = adhoc_le64(hdr + coff + 48);
-                          uint64_t want = adhoc_align_up(fsz, ADHOC_PAGE_SIZE);
-                          if (foff + fsz == (uint64_t)mst.st_size && vmsz > want) {
-                            uint8_t raw8[8];
-                            adhoc_put_le64(raw8, want);
-                            if (pwrite(mfd, raw8, 8, (off_t)(coff + 32u)) == 8) {
-                              NSLog(@"repaired bloated __LINKEDIT vmsize (%#llx -> %#llx) in %@",
-                                    (unsigned long long)vmsz, (unsigned long long)want, rel);
-                            }
-                          }
-                          break;
-                        }
-                        coff += csz;
-                      }
-                    }
-                  }
-                  close(mfd);
-                }
-              }
-              mkdir("/private/var/idroid", 0755);
-              [@"1\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            }
-          });
-        }
-      }
+      scan();
       char buf[64];
-      if (fd < 0) {
-        sleep(10);
-        __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
-      } else {
+      if (fd < 0) sleep(10);
+      else {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
-        BOOL runInboxNow = NO;
         for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
           if (buf[i] == 'U') {
             if (!removeHelper(@"dev.idroid.install", @"Install.app"))
@@ -2376,12 +1073,10 @@ int main(int argc, char **argv) {
             openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
           } else if (buf[i] == 'c') {
             restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
-          } else {
-            runInboxNow = YES;
           }
         }
-        if (runInboxNow) __atomic_store_n(&gBootScanReady, 1, __ATOMIC_RELEASE);
       }
     }
   }
 }
+#endif

@@ -5,9 +5,6 @@
 # A line is for a difference that has a reason, not for one still to be fixed: the list is
 # checked both ways (scripts/abi-compare.py), so a line whose record is XNU's again fails.
 
-sockopt | NOSIGPIPE of a new socket | r=0 len=4 value=1 | a guest's socket is the host's, and ikernel keeps nothing of its own per socket: no send ever raises SIGPIPE (MSG_NOSIGNAL), which the option then says of every socket
-sockopt | NOSIGPIPE after 0 | r=0 len=4 value=1 | as above: clearing it is accepted and changes nothing
-sockopt | NOSIGPIPE after 0 again | r=0 len=4 value=1 | as above
 vmcopy_eof | read the copy past the end | exit 0 | the copy is of bytes into the destination's own memory, not of the file's object: past the file's end the source reads as zeroes for it, and nothing is left to fault on
 vmcopy_eof | write the copy past the end | exit 0 | as above
 semaphore | destroy again | kr=15 | a request to one of the kernel's own objects carries its port names as they are (kernel/mig.cpp parse): a name that is no right is not refused by the send, the call itself answers it
@@ -25,3 +22,5 @@ taskselfrefs | deallocate | 0 | as for mod_refs: the last reference of the task'
 taskselfrefs | last reference, move it in a descriptor | 0 | XNU refuses to move the last reference of the task's own (pinned) port; here it moves as a copy and the name stays. ikernel's task_self_trap adds no reference, so a process holds fewer than on XNU, and what Chromium's helpers move (with MOVE_SEND, at start) is one XNU would have had to spare: refused, their task port was gone for every later call
 taskselfrefs | last reference, move it as the reply port | 0 | as above
 taskselfrefs | last reference, received | 0 send 1 task_info 0 | as above: the moved copy arrives, and it is a send right to this task that task_info answers
+sock_nosigpipe | accept queued before clear | fg=0 so=0 | Linux has no SO_NOSIGPIPE option to snapshot onto an incoming socket in the accept queue at handshake time (XNU sonewconn): accept() copies the listener's current O_NOATIME bit on return (kernel/bsd_net.cpp), matching how O_NONBLOCK is inherited
+local_peer | peer closed pid | r=0 errno=0 len=4 | the peer is the process the host's SO_PEERCRED names, which stays with the socket: one that closed its end and still runs is named, where XNU's socket has lost its peer (kernel/bsd_net.cpp local_peer_option has the other limits)

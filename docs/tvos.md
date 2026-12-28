@@ -77,13 +77,18 @@ use the display's rate.
 Use the normal device switcher to return to another guest. Delete the TV from
 Settings like any installed system.
 
-## Installing apps
+## Installing apps and packages
 
 Decrypted tvOS `.ipa` and `.tipa` files (including unsigned ones) can be installed from
 **Settings → Apps and files → Install IPA** or by sharing/opening an `.ipa` file with iDroid. At boot,
-`fwprep tv-binary` retargets `idroid-installd` to tvOS and registers it with `launchd`; the
-daemon ad-hoc signs unsigned Mach-O binaries in the bundle, creates its containers, and
-rebuilds LaunchServices so the app appears on the Apple TV Home Screen.
+`GuestFiles` installs the native tvOS `idroid-daemon` (`build/guest-daemon/idroid-daemon-tvos`)
+and tvOS hooks (`launchdhook-idroid.dylib`, `SystemHook-idroid.dylib`), and `fwprep job`
+registers `dev.idroid.daemon` with `launchd`. The daemon ad-hoc signs unsigned Mach-O binaries
+in the bundle, creates its containers, and rebuilds LaunchServices so the app appears on the
+Apple TV Home Screen.
+
+Apple TV also supports the **RootHide** Irisin bootstrap (installed and managed from
+**Settings → Device → Apple TV 4K → Package environment** while the guest is running).
 
 ## Limits
 

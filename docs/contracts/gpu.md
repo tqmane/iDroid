@@ -29,26 +29,66 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
 - **G1. The guest side does not know the translator.** The bundle and `kernel/gpu.cpp`
   are the same whatever carries out the commands. `ikernel` forwards calls by selector and
   does not interpret Metal.
-- **G2. The GPU link is the stage boundary.** One `SOCK_SEQPACKET` connection per call in
-  flight, one request and one reply a packet, magic `IGLK`, operations 1 to 20
-  (`kernel/gpu_link.h`). `gpu_link.h` includes no `ikernel` header, so a host builds
-  against it alone.
+- **G2. The GPU link is the stage boundary.** `SOCK_SEQPACKET` connections carrying
+  requests and replies (or one-way `kMethodNoReply` packets on the client's ordered
+  connection when `kOpen` advertises `kOpenOneWay`, optionally upgraded via
+  `kAttachShmRpc` [v1] or `kAttachShmRpcWatch` [v2] to a shared-memory SPSC RPC ring in
+  `kernel/gpu_shm_rpc.h` when `kOpen` advertises `kOpenShmRpc` / `kOpenShmRpcWatch`),
+  magic `IGLK`, operations 1 to 24 (`kernel/gpu_link.h`). `gpu_link.h` and `gpu_shm_rpc.h`
+  include no `ikernel` header, so a host builds against them alone.
+
+  When `kOpen` returns `kOpenOneWay` in `out[0]`, the client keeps a dedicated ordered
+  connection and may send `kMethodNoReply` (op 21) without waiting for a reply packet for
+  selectors whose host validation and outputs are completely determined by the request:
+  - `Doorbell` (selector `0`, `in.size() == 1`, `in[0] <= UINT32_MAX`,
+    `in[0] != RGFX_CONTROL_RING_ID`, no outputs);
+  - `SurfaceRetire` (selector `9`, `in.size() == 2`, no outputs);
+  - `SubmitBatch` (selector `5`, non-publishing destroy-only batches of
+    `RGFX_CMD_OBJECT_DESTROY` messages belonging to the open context and excluding tracked
+    queues; deterministic `out[0] = count`).
+
+  All other calls — including `SurfaceBlockRelease` (selector `8`, which validates the
+  caller's hold synchronously while offloading device writeback), `PoolGive` (selector `17`,
+  which unmaps the Shared pool block in `ikernel` before returning it on the ordered channel
+  so preceding destroys arrive first), single-object `Submit` (selector `0x105`, which returns
+  a nonzero host sequence number for non-queue destroys), and tracked queue destroys — remain
+  synchronous `kMethod` calls. Long-blocking calls (`TakeAnswers`, `SurfaceBlock`, `PoolTake`
+  [selector `16`, which also receives a `dma-buf` fd via `SCM_RIGHTS`], `kEventExport`,
+  `kEventImport`, and shader/pipeline compilation `Submit`s) use separate pooled connections
+  and drain pending one-way packets on the ordered connection first via a synchronous
+  `Features` (selector `3`) barrier.
 - **G3. The device is described before it is opened.** `kHello` returns a device record
   that the bundle is answered from. `--gpu-record FILE` answers from a stored record with
   no host: a device object, nothing drawn (`gpu/record/`).
-- **G4. Memory is shared, not copied.** Two files reach the guest as descriptors over the
-  link and are mapped by both sides:
+- **G4. Memory is shared, not copied.** Two required files — and one optional RPC ring —
+  reach the guest as descriptors over the link and are mapped by both sides:
   - the client's region (`kOpen`), blocks of which the host grants to the guest
     (`map_offset`, `map_size` in a reply);
   - the surface RAM (`kSurfaceRam`), one file from which `ikernel` allocates every
-    IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place.
+    IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place;
+  - optionally, Shared pool blocks (`kMethod`, selector `16` `PoolTake`), where the host
+    passes a `dma-buf` fd via `SCM_RIGHTS` alongside a descriptor-relative `map_offset` and
+    `map_size` so `ikernel` maps coherent GPU memory directly into the guest process and
+    unmaps it before `PoolGive` (selector `17`) or client close;
+  - optionally, a per-client shared-memory SPSC RPC ring (`kAttachShmRpc` when `kOpen`
+    advertises `kOpenShmRpc`, or `kAttachShmRpcWatch` when `kOpen` also advertises
+    `kOpenShmRpcWatch`) carrying ordered `kMethod` and `kMethodNoReply` calls; the v2
+    watch extension (`ShmRpcWatch` in `kernel/gpu_shm_rpc.h`) appends per-4 KiB-page Shared
+    pool write-protection watch bitmaps (`pool_prot`/`pool_dirty`) so `gpu-host` can
+    announce dirty or unprotected copied-over texture pages to the translator before commit
+    instead of re-copying static Shared pool textures on every submission, while mixed-version
+    peers continue to negotiate v1 via `kAttachShmRpc`.
 
   The GPU host and the guest processes must therefore be able to map the same memory.
 - **G5. Presentation has two paths.** With a presenter (`kPresent`, `kSwap`), the swap's
   picture goes to the screen from the GPU with no copy and the host reports when it was on
-  the glass (`kShown`). Without one, the host answers `kIOReturnUnsupported` and `ikernel`
-  shows the surface's pages itself, as copied frames on the panel link
-  ([links.md](links.md)). A correct host backend needs only the second path.
+  the glass (`kShown`). The guest's display colour matrix (`IOMobileFramebufferSetMatrix`)
+  also reaches the host over `kDisplayColor` (op 24) so the presenter can apply it on linear
+  RGB in its own display pass when the host backend defers display colour to the GPU layer
+  (`kDisplayDefersColor` / `kDisplayColorApplied` in `kernel/display_link.h`). Without a
+  presenter, the host answers `kIOReturnUnsupported` and `ikernel` shows the surface's pages
+  itself, as copied frames on the panel link ([links.md](links.md)). A correct host backend
+  needs only the second path.
 - **G6. A surface is released only once the screen has its own copy** (`run_swap`,
   `swap_reply` in `kernel/gpu_link.h`). A lost or invalid reply never authorises a read of
   the source.

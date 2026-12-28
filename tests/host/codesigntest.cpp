@@ -441,6 +441,10 @@ int main() {
       check(cp::validation_category_for(path, no_team) != cp::kValidationCategoryPlatform,
             "teamless third-party app has a non-platform validation category");
     }
+    const char* roothide_daemon =
+        "/private/var/containers/Bundle/Application/.jbroot-000114514191980C/usr/libexec/irisind";
+    check(cp::is_platform_binary(roothide_daemon, no_team),
+          "RootHide bootstrap binary stays platform binary like rootless /var/jb");
     cp::free_parsed_sig(&no_team);
 
     // Sideloaded app signed by idroid-installd (team IDROIDAPPS + CS_ADHOC -> Development = 3).

@@ -60,6 +60,13 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+std::atomic<int> g_darwin_proc_prio{0};
+}  // namespace
+
+void reset_darwin_proc_prio() { g_darwin_proc_prio.store(0, std::memory_order_relaxed); }
+
+namespace {
+
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
@@ -4030,7 +4037,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       const int timeout = static_cast<int>(a[2]);
       int r;
-      {
+      if (n == B_poll && c.th) {
+        r = guest_cancelable_poll(c.th, fds, nfds, timeout);
+      } else {
         threads::BlockingGuard bg(timeout != 0);
         r = poll(fds, nfds, timeout);
       }
@@ -4113,6 +4122,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         uint32_t mask;
         if (!copy_in(&mask, a[5], sizeof mask)) { *out = Sys::fail(d::EFAULT_); return true; }
         r = guest_masked_poll(c.th, mask, fds, nfds, timeout);
+      } else if ((n == B_select || n == B_pselect) && c.th) {
+        r = guest_cancelable_poll(c.th, fds, nfds, timeout);
       } else {
         threads::BlockingGuard bg(timeout != 0);
         r = poll(fds, nfds, timeout);
@@ -4702,20 +4713,37 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     }
-    case B_getpriority:
-      *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
+    case B_getpriority: {
+      if (a[0] == 6) {  // PRIO_DARWIN_ROLE
+        *out = proc::get_darwin_role(static_cast<int32_t>(a[1]));
+      } else if (a[0] == 4 && (a[1] == 0 || static_cast<int32_t>(a[1]) == proc::self_pid())) {
+        // PRIO_DARWIN_PROCESS
+        *out = Sys::ok(g_darwin_proc_prio.load(std::memory_order_relaxed));
+      } else {
+        *out = Sys::ok(0);
+      }
       return true;
+    }
     case B_setpriority: {
-      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
-      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      // (PRIO_DARWIN_THREAD / PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG or 0): background state.
       if (a[0] == 6) {  // PRIO_DARWIN_ROLE
         *out = proc::set_darwin_role(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]));
         return true;
       }
-      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      if (a[0] == 4 && (a[1] == 0 || static_cast<int32_t>(a[1]) == proc::self_pid())) {
+        const int val = static_cast<int>(a[2]);
+        g_darwin_proc_prio.store(val, std::memory_order_relaxed);
+        threads::qos_nice_background(val & 0x1000);
+      } else if (a[0] == 3 && a[1] == 0) {
+        threads::qos_nice_background(a[2] & 0x1000);
+      }
       *out = Sys::ok();
       return true;
     }
+    case B_fs_snapshot:
+      // Android host filesystems (ext4/f2fs) have no APFS snapshots.
+      *out = Sys::fail(d::ENOTSUP_);
+      return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount: {
       char mtype[64] = {};
       if (n == B_mount) {
