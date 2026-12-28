@@ -1530,7 +1530,7 @@ func TestDuoDualDisplayRegistry(t *testing.T) {
 		} else if pg == vNum(0x01) && us == vNum(0x02) {
 			sr, _ := svc.props.get("HIDScrollResolution")
 			pr, _ := svc.props.get("HIDPointerResolution")
-			if sr == vNum(400<<16) && pr == vNum(400<<16) {
+			if sr == vNum(9<<16) && pr == vNum(400<<16) {
 				hasHighResScroll = true
 			}
 		}

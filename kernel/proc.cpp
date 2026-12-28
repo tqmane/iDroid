@@ -2643,18 +2643,18 @@ uint64_t IdleExitHistory::hash(const char* path) {
   return h ? h : 1;
 }
 
-bool IdleExitHistory::may_reap(const char* path, int64_t clean_at_ns) {
-  if (!path || !*path || clean_at_ns <= 0) return false;
+bool IdleExitHistory::may_reap(const char* path, int64_t back_ns) {
+  if (!path || !*path || back_ns <= 0) return false;
   const uint64_t h = hash(path);
   for (Entry& e : entries_) {
     if (e.hash != h) continue;
     if (e.pinned) return false;
-    // A pre-existing sibling instance of the same binary went clean before the reap and is
+    // A pre-existing sibling instance of the same binary was there before the reap and is
     // not a respawn; allow reaping it without false-pinning the path.
-    if (clean_at_ns <= e.last_reap_ns) return true;
-    // Reappeared and went clean again quickly after reaping: held by an auto-reconnecting
-    // live client. Pin it out of proactive idle-exit to avoid respawn storms.
-    if ((clean_at_ns - e.last_reap_ns) < kFastRespawnNs) {
+    if (back_ns <= e.last_reap_ns) return true;
+    // Reappeared quickly after reaping: held by an auto-reconnecting live client. Pin it
+    // out of proactive idle-exit to avoid respawn storms.
+    if ((back_ns - e.last_reap_ns) < kFastRespawnNs) {
       e.pinned = true;
       return false;
     }
@@ -2882,6 +2882,7 @@ void shed_under_pressure() {
   // extensions, stale suspended apps, and idle daemons accumulate gigabytes of VmSwap and
   // push core processes (gpu-host, backboardd, SpringBoard) into swap.
   ShedLevels levels = shed_levels(total_kb);
+  const long low_pct = levels.interactive_pct;  // 12%, for a Mac too
   // A Mac shows its interactive extensions in place: System Settings' panes (the open one's
   // loss reads "Extension process exited") and the desktop's wallpaper providers. macOS has no
   // jetsam for them, so they go only with WebKit's helpers, at the severe level.
@@ -2920,7 +2921,7 @@ void shed_under_pressure() {
     int tier;
     bool busy;
     bool from_swap_policy;
-    int64_t stamp_ns;  // start_steady_ns (victims), held_since_ns (susp_apps), or clean_at_ns (idle_cands)
+    int64_t stamp_ns;  // start_steady_ns (victims), held_since_ns (susp_apps), clean_at_ns (idle_cands), tracked_at_ns (swap)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
@@ -2967,7 +2968,7 @@ void shed_under_pressure() {
         victims[n].tier = tier;
         victims[n].busy = busy;
         victims[n].from_swap_policy = from_swap_policy;
-        victims[n].stamp_ns = p.start_steady_ns;
+        victims[n].stamp_ns = from_swap_policy ? p.dirty.tracked_at_ns : p.start_steady_ns;
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
@@ -3007,6 +3008,7 @@ void shed_under_pressure() {
   // Keep kills under the swap/background policy strictly bounded by sp.swap_budget,
   // independent of orig_budget reserved for candidates eligible under the original policy.
   static ShedHistory history;
+  static IdleExitHistory idle_history;
   int orig_killed = 0;
   int swap_killed = 0;
   int32_t killed_pids[64];
@@ -3065,6 +3067,13 @@ void shed_under_pressure() {
         if (orig_killed >= orig_budget) continue;
       }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
+      // Swap use can stay high however much is shed. A daemon that came straight back is in use:
+      // spare it, as step 3 does, or it is killed and started again for as long as iOS runs. Not
+      // once memory itself is low: what it holds until it is back may keep the guest above severe.
+      if (victims[i].from_swap_policy && act.effective_pct >= low_pct &&
+          !idle_history.may_reap(victims[i].path, victims[i].stamp_ns)) {
+        continue;
+      }
       if (!shed_picked(victims[i].pid, victims[i].host, tier, act.effective_pct, levels, now,
                        victims[i].from_swap_policy && sp.shed_idle_daemons)) {
         continue;
@@ -3077,6 +3086,7 @@ void shed_under_pressure() {
       }
       record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
+      if (victims[i].from_swap_policy) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
            tier == 2 ? ", at work" : "");
@@ -3086,7 +3096,6 @@ void shed_under_pressure() {
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
   // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
   // quickly by live clients are pinned out and never churned in a loop.
-  static IdleExitHistory idle_history;
   if (iep.budget > 0 && nidle > 0) {
     std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
       return a.stamp_ns < b.stamp_ns;
@@ -5725,7 +5734,7 @@ int DirtyState::track(uint32_t want, int64_t now_ns) {
   if (!(want & kTracked) && (want & (kIdleExit | kLaunching))) return d::EINVAL_;
   if ((want & kDefer) && (want & kDeferAlways)) return d::EINVAL_;
   if ((want & (kDefer | kDeferAlways)) && !(want & kIdleExit)) return d::EINVAL_;
-  if ((want & kTracked) && !(flags & kTracked)) clean_at_ns = now_ns;
+  if ((want & kTracked) && !(flags & kTracked)) clean_at_ns = tracked_at_ns = now_ns;
   flags |= want;  // cumulative: a later call takes nothing back
   return 0;
 }

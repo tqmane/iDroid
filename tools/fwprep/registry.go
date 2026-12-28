@@ -642,7 +642,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 			{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 			{"PointerResolution", vNum(400 << 16)},
 			{"HIDPointerResolution", vNum(400 << 16)},
-			{"HIDScrollResolution", vNum(400 << 16)},
+			{"HIDScrollResolution", vNum(9 << 16)},
 		}))
 		if duo {
 			// Hinge angle sensor service matched by CLAngleNotifier ({0x20, 0xE4} / {0xFF0C, 0x21}).

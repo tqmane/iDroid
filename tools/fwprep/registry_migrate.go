@@ -161,7 +161,7 @@ func migrateRegistry(root, dir string) error {
 					if d, ok := props.(vDict); ok {
 						d.set("PointerResolution", vNum(400<<16))
 						d.set("HIDPointerResolution", vNum(400<<16))
-						d.set("HIDScrollResolution", vNum(400<<16))
+						d.set("HIDScrollResolution", vNum(9<<16))
 						node[pi].v = d
 					}
 				}
@@ -190,7 +190,7 @@ func migrateRegistry(root, dir string) error {
 				{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
 				{"PointerResolution", vNum(400 << 16)},
 				{"HIDPointerResolution", vNum(400 << 16)},
-				{"HIDScrollResolution", vNum(400 << 16)},
+				{"HIDScrollResolution", vNum(9 << 16)},
 			})))
 		}
 		// The children key already exists on the parsed node.

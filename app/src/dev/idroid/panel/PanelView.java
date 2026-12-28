@@ -3097,11 +3097,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_MOVE:
                     if (e.getPointerCount() > 0) {
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-                        for (int h = 0; h < e.getHistorySize(); ++h) {
-                            touchpadGestures.onSwipeMove(timeOf(e, h),
-                                    e.getHistoricalX(0, h), e.getHistoricalY(0, h),
-                                    density, naturalScroll, gestureSink);
-                        }
                         touchpadGestures.onSwipeMove(timeOf(e),
                                 e.getX(0), e.getY(0), density, naturalScroll, gestureSink);
                     }
@@ -3187,12 +3182,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_MOVE:
                     if (e.getPointerCount() >= 2) {
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-                        for (int h = 0; h < e.getHistorySize(); ++h) {
-                            touchpadGestures.onRawTwoFingerMove(timeOf(e, h),
-                                    e.getHistoricalX(0, h), e.getHistoricalY(0, h),
-                                    e.getHistoricalX(1, h), e.getHistoricalY(1, h),
-                                    density, naturalScroll, gestureSink);
-                        }
                         touchpadGestures.onRawTwoFingerMove(timeOf(e),
                                 e.getX(0), e.getY(0), e.getX(1), e.getY(1),
                                 density, naturalScroll, gestureSink);

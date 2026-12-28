@@ -1694,17 +1694,22 @@ void add_virtual_services() {
       publish_hid_uncond("pointer", "iDroid Trackpad", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
                          {{"PointerResolution", make_num_v(400ull << 16)},
                           {"HIDPointerResolution", make_num_v(400ull << 16)},
-                          {"HIDScrollResolution", make_num_v(400ull << 16)}});
+                          {"HIDScrollResolution", make_num_v(9ull << 16)}});
     }
     for (auto& nd : g_nodes) {
       if (!conforms(nd, "IOHIDEventService")) continue;
       const Value* p = nd.props.get("PrimaryUsagePage");
       const Value* u = nd.props.get("PrimaryUsage");
       if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
-          p->num == 0x01 && u->num == 0x02 && nd.name == "pointer" && !nd.props.get("HIDScrollResolution")) {
-        set_node_prop(nd, "PointerResolution", make_num_v(400ull << 16));
-        set_node_prop(nd, "HIDPointerResolution", make_num_v(400ull << 16));
-        set_node_prop(nd, "HIDScrollResolution", make_num_v(400ull << 16));
+          p->num == 0x01 && u->num == 0x02 && nd.name == "pointer") {
+        const Value* sr = nd.props.get("HIDScrollResolution");
+        if (!sr || (sr->t == Value::kNumber && sr->num == (400ull << 16))) {
+          if (!nd.props.get("PointerResolution"))
+            set_node_prop(nd, "PointerResolution", make_num_v(400ull << 16));
+          if (!nd.props.get("HIDPointerResolution"))
+            set_node_prop(nd, "HIDPointerResolution", make_num_v(400ull << 16));
+          set_node_prop(nd, "HIDScrollResolution", make_num_v(9ull << 16));
+        }
       }
     }
   }
@@ -6673,6 +6678,15 @@ void submit_report(InputSlot& slot, const hostlink::Input& in) {
         last.x += in.x;
         last.y += in.y;
       }
+    } else if (in.kind == hostlink::Input::kWheel &&
+               pending.back().kind == hostlink::Input::kWheel &&
+               pending.back().source == in.source &&
+               pending.back().a == in.a && pending.back().b == in.b &&
+               in.a == 2 && in.b == 0) {
+      auto& last = pending.back();
+      last.time_ns = in.time_ns;
+      last.x += in.x;
+      last.y += in.y;
     } else if (pending.size() < 2 * burst) {
       pending.push_back(in);
     }

@@ -181,6 +181,7 @@ struct DirtyState {
   bool by_self;         // dirty, as the process itself says
   bool by_other;        // and as another one said of it (launchd, shutting down)
   int64_t clean_at_ns;  // when it last went clean, or began to be tracked
+  int64_t tracked_at_ns;  // when it began to be tracked: soon after it started
 
   bool dirty() const { return by_self || by_other; }
   // In the middle of its work, or so shortly after it that more may follow: a daemon goes
@@ -433,7 +434,9 @@ bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
 class IdleExitHistory {
  public:
   static constexpr int64_t kFastRespawnNs = 300000000000LL;  // 5 minutes
-  bool may_reap(const char* path, int64_t clean_at_ns);
+  // back_ns: when the process was first seen again, on reaped()'s clock. Idle-exit gives when it
+  // last went idle, a swap shed when it began to be tracked, however long it worked after that.
+  bool may_reap(const char* path, int64_t back_ns);
   void reaped(const char* path, int64_t now_ns);
 
  private:
