@@ -101,6 +101,8 @@ int main() {
   auto kbp = apple_auth::generate_kbsync_pair(
       123456789ULL, apple_auth::ByteView(hw6.data(), hw6.size()));
   check(!kbp.packet.empty() && kbp.logical.size() == 52, "generate_kbsync_pair non-empty");
+  apple_auth::FairPlayKeybagKeys dummy_keys;
+  check(dummy_keys.sidb.empty(), "FairPlayKeybagKeys has sidb");
 
   // 7. AuthService HTTP routing (offline).
   char tmpl[] = "/tmp/idroidauthd-test-XXXXXX";
@@ -109,6 +111,7 @@ int main() {
   if (dir) {
     AuthConfig cfg;
     cfg.state_dir = dir;
+    cfg.scinfo_dir = std::string(dir) + "/scinfo";
     cfg.device_class = "mac";
     cfg.offline = true;
     AuthService svc(cfg);

@@ -88,6 +88,11 @@ final class AuthHost {
             try { Os.chmod(fpDir.getPath(), 0700); } catch (ErrnoException ignored) { }
             cmd.add("--fairplay-dir");
             cmd.add(fpDir.getPath());
+            File scInfoDir = new File(home, "root/Users/Shared/SC Info");
+            scInfoDir.mkdirs();
+            try { Os.chmod(scInfoDir.getPath(), 0755); } catch (ErrnoException ignored) { }
+            cmd.add("--scinfo-dir");
+            cmd.add(scInfoDir.getPath());
         }
         migrateLegacyAnisetteConf(new File(home, "root/private/var/idroid/anisette.conf"));
 

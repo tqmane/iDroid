@@ -136,7 +136,7 @@ diff --git a/src/adi/core.cpp b/src/adi/core.cpp
  
  namespace apple_auth {
  
-@@ -19,6 +20,22 @@
+@@ -19,6 +20,23 @@
  APPLE_AUTH_EXPORT Bytes generate_kbsync(std::uint64_t dsid,
                                          ByteView hardware,
                                          ByteView entropy = {});
@@ -149,6 +149,7 @@ diff --git a/src/adi/core.cpp b/src/adi/core.cpp
 +struct FairPlayKeybagKeys {
 +    std::uint32_t user{};
 +    std::vector<FairPlayModelKey> keys;
++    Bytes sidb;
 +};
 +
 +APPLE_AUTH_EXPORT FairPlayKeybagKeys
@@ -168,7 +169,7 @@ diff --git a/src/adi/core.cpp b/src/adi/core.cpp
  #include "store/kbsync/fresh.hpp"
  #include "store/transport.hpp"
  #include <apple_auth/store_core.hpp>
-@@ -45,6 +47,37 @@
+@@ -45,6 +47,38 @@
  
  Bytes generate_kbsync(std::uint64_t dsid, ByteView hardware, ByteView entropy) {
      return generate_kbsync_pair(dsid, hardware, entropy).packet;
@@ -202,6 +203,7 @@ diff --git a/src/adi/core.cpp b/src/adi/core.cpp
 +        mk.model = k.model;
 +        out.keys.push_back(mk);
 +    }
++    out.sidb = std::move(sidb);
 +    return out;
  }
  

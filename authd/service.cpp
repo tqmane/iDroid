@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace idroid::authd {
@@ -922,8 +923,24 @@ ApiResponse AuthService::handle_kbsync_import(const std::string& body) {
         secure_zero_bytes(blob.data(), blob.size());
         secure_zero_bytes(k.model.data(), k.model.size());
       }
-      fprintf(stderr, "[idroidauthd] FairPlay keybag decoded OK: user=0x%08x keys=%zu wrote=%zu dir=%s\n",
-              res.user, res.keys.size(), wrote, fp_dir.c_str());
+      size_t sidb_len = res.sidb.size();
+      int sidb_wrote = 0;
+      if (!cfg_.scinfo_dir.empty() && !res.sidb.empty()) {
+        (void)mkdir_p(cfg_.scinfo_dir, 0755);
+        (void)chmod(cfg_.scinfo_dir.c_str(), 0755);
+        std::string sidb_dst = cfg_.scinfo_dir + "/SC Info.sidb";
+        if (write_file_atomic(sidb_dst, res.sidb.data(), res.sidb.size(), 0644)) {
+          sidb_wrote = 1;
+        } else {
+          fprintf(stderr, "[idroidauthd] warning: failed to write %s\n", sidb_dst.c_str());
+        }
+      }
+      if (!res.sidb.empty()) {
+        secure_zero_bytes(res.sidb.data(), res.sidb.size());
+      }
+      fprintf(stderr,
+              "[idroidauthd] FairPlay keybag decoded OK: user=0x%08x keys=%zu wrote=%zu dir=%s sidb_len=%zu sidb_wrote=%d\n",
+              res.user, res.keys.size(), wrote, fp_dir.c_str(), sidb_len, sidb_wrote);
       return {200, "{\"ok\":true,\"backend\":\"apple-auth\",\"fairplay_keys\":" +
                        std::to_string(wrote) + "}"};
     } catch (const std::exception& e) {

@@ -23,6 +23,7 @@ struct AuthConfig {
   std::string corefp_dir;
   std::string extra_ca_path;
   std::string fairplay_dir;
+  std::string scinfo_dir;
   std::string device_class = "mac";  // "mac" or "ios"
   bool offline = false;
 };
