@@ -171,8 +171,10 @@ int main() {
   // Encrypt a 4 KiB page using the derived page key and decrypt it back via Session.
   std::vector<uint8_t> plain_page(kPageSize);
   for (size_t i = 0; i < kPageSize; ++i) plain_page[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
-  uint8_t page_key[16] = {};
-  derive_page_key(wrapped, 0, work16, page_key);
+  uint8_t page_key[16] = {}, rel_key[16] = {};
+  derive_page_key(wrapped, 0x4000, work16, page_key);
+  derive_page_key(wrapped, 0, work16, rel_key);
+  check(memcmp(page_key, rel_key, 16) != 0, "file offset changes derived page key");
   std::vector<uint8_t> enc_page(kPageSize);
   aes128_cbc_encrypt(page_key, page_iv, plain_page.data(), enc_page.data(), kPageSize);
   check(sess.decrypt_range(enc_page.data(), 0x4000, kPageSize) == kPageSize &&

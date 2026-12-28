@@ -866,7 +866,7 @@ size_t Session::decrypt_range(uint8_t* buf, uint64_t buf_file_off, size_t buf_le
     if (page_file_off < b_lo || page_file_off + kPageSize > b_hi) continue;
     const uint8_t* rec = records.data() + static_cast<size_t>(p) * 32;
     uint8_t src[3][16], enc[3][16], off_be[8];
-    wr_be64(off_be, p * kPageSize);
+    wr_be64(off_be, page_file_off);
     memcpy(src[0], rec + 8, 8);
     memcpy(src[0] + 8, off_be, 8);
     memcpy(src[1], rec, 16);
