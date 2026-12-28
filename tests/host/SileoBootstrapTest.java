@@ -696,6 +696,60 @@ public final class SileoBootstrapTest {
                     + "Status: install ok installed\n"),
                     "non-installed Status preserved and stanza ends at blank line: " + deinstOut);
 
+            // 8. ensureTweakInjectDiversion: regular TweakInject.dylib (appleauth installed first)
+            //    keeps the file in place and records the 3-line dpkg diversion idempotently.
+            File divRootReg = Files.createDirectory(tmp.resolve("div-reg-root")).toFile();
+            File divJbReg = new File(divRootReg, "private/var/jb");
+            Files.createDirectories(new File(divJbReg, "Library/dpkg").toPath());
+            Files.createDirectories(new File(divJbReg, "usr/lib").toPath());
+            File tiReg = new File(divJbReg, "usr/lib/TweakInject.dylib");
+            Files.write(tiReg.toPath(), "appleauth-injector".getBytes(StandardCharsets.UTF_8));
+            SileoBootstrap.refreshManagedRuntime(divRootReg, divJbReg, SileoBootstrap::setPosixMode);
+            File divFileReg = new File(divJbReg, "Library/dpkg/diversions");
+            String expectedDiv = "/var/jb/usr/lib/TweakInject.dylib\n"
+                    + "/var/jb/usr/lib/TweakInject.ellekit.dylib\n"
+                    + "dev.idroid.ext.appleauth\n";
+            check(tiReg.isFile() && !Files.isSymbolicLink(tiReg.toPath()),
+                    "regular TweakInject.dylib remains in place");
+            check(!Files.exists(new File(divJbReg, "usr/lib/TweakInject.ellekit.dylib").toPath(),
+                    LinkOption.NOFOLLOW_LINKS),
+                    "no ellekit backup created for regular TweakInject.dylib");
+            check(expectedDiv.equals(new String(SileoBootstrap.readAll(divFileReg), StandardCharsets.UTF_8)),
+                    "regular TweakInject.dylib records 3-line diversion");
+            SileoBootstrap.refreshManagedRuntime(divRootReg, divJbReg, SileoBootstrap::setPosixMode);
+            check(expectedDiv.equals(new String(SileoBootstrap.readAll(divFileReg), StandardCharsets.UTF_8)),
+                    "ensureTweakInjectDiversion is idempotent for regular file");
+
+            // 9. ensureTweakInjectDiversion: ellekit compatibility symlink is moved to
+            //    TweakInject.ellekit.dylib and recorded idempotently in Library/dpkg/diversions.
+            File divRootSym = Files.createDirectory(tmp.resolve("div-sym-root")).toFile();
+            File divJbSym = new File(divRootSym, "private/var/jb");
+            Files.createDirectories(new File(divJbSym, "Library/dpkg").toPath());
+            Files.createDirectories(new File(divJbSym, "usr/lib").toPath());
+            Path tiSym = new File(divJbSym, "usr/lib/TweakInject.dylib").toPath();
+            Path tiSymDiv = new File(divJbSym, "usr/lib/TweakInject.ellekit.dylib").toPath();
+            boolean symlinkSupported = true;
+            try {
+                Files.createSymbolicLink(tiSym, Paths.get("/var/jb/usr/lib/ellekit/libinjector.dylib"));
+            } catch (IOException | UnsupportedOperationException e) {
+                symlinkSupported = false;
+            }
+            if (symlinkSupported) {
+                SileoBootstrap.refreshManagedRuntime(divRootSym, divJbSym, SileoBootstrap::setPosixMode);
+                File divFileSym = new File(divJbSym, "Library/dpkg/diversions");
+                check(!Files.exists(tiSym, LinkOption.NOFOLLOW_LINKS),
+                        "ellekit symlink moved away from TweakInject.dylib");
+                check(Files.isSymbolicLink(tiSymDiv)
+                        && "/var/jb/usr/lib/ellekit/libinjector.dylib".equals(
+                                Files.readSymbolicLink(tiSymDiv).toString().replace('\\', '/')),
+                        "ellekit symlink preserved at TweakInject.ellekit.dylib");
+                check(expectedDiv.equals(new String(SileoBootstrap.readAll(divFileSym), StandardCharsets.UTF_8)),
+                        "ellekit symlink records 3-line diversion");
+                SileoBootstrap.refreshManagedRuntime(divRootSym, divJbSym, SileoBootstrap::setPosixMode);
+                check(expectedDiv.equals(new String(SileoBootstrap.readAll(divFileSym), StandardCharsets.UTF_8)),
+                        "ensureTweakInjectDiversion is idempotent for ellekit symlink");
+            }
+
         } finally {
             deleteTree(tmp);
         }

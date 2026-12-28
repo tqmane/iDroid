@@ -366,7 +366,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         public void onSecondaryTap(long nanos) {
             if (link == null) return;
             mouseCursorAwake = true;
-            if (mac) {
+            if (mac || mouseHasLast) {
                 float px = mouseHasLast ? mouseLastX : 0.5f;
                 float py = mouseHasLast ? mouseLastY : 0.5f;
                 link.pointer(nanos, 2, PanelLink.POINTER_ABSOLUTE, px, py);
@@ -2948,21 +2948,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    private boolean normalizeIosPointerCoord(float x, float y, int viewW, int viewH, float[] out) {
+        return normalizeMouseCoord(x, y, viewW, viewH, out);
+    }
+
     /** Ensures BKMousePointerController / WindowServer is awake before a phased trackpad scroll/pinch. */
     private void wakePointerAt(long nanos, float px, float py, int viewW, int viewH) {
         if (link == null || (mouseHasLast && (mac || mouseCursorAwake))) return;
         float[] norm = new float[2];
-        if (normalizeMouseCoord(px, py, viewW, viewH, norm) && !mouseHasLast) {
+        if (normalizeIosPointerCoord(px, py, viewW, viewH, norm) && !mouseHasLast) {
             mouseLastX = norm[0];
             mouseLastY = norm[1];
             mouseHasLast = true;
         }
         mouseButtons = 0;
-        if (mac) {
-            if (!mouseHasLast) return;
+        if (mouseHasLast) {
             mouseCursorAwake = true;
             link.pointer(nanos, 0, PanelLink.POINTER_ABSOLUTE, mouseLastX, mouseLastY);
-        } else if (!mouseCursorAwake) {
+        } else if (!mac && !mouseCursorAwake) {
             mouseCursorAwake = true;
             link.pointer(nanos, 0, 0, 0.5f, 0f);
         }
@@ -3290,10 +3293,26 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             link.pointer(t + 1_000_000L, 0, PanelLink.POINTER_ABSOLUTE, nx, ny);
                         }
                     } else {
+                        float[] norm = new float[2];
+                        boolean hasPos = mouseHasLast;
+                        float nx = mouseLastX, ny = mouseLastY;
+                        if (!hasPos && normalizeIosPointerCoord(x, y, viewW, viewH, norm)) {
+                            nx = norm[0];
+                            ny = norm[1];
+                            mouseLastX = nx;
+                            mouseLastY = ny;
+                            mouseHasLast = true;
+                            hasPos = true;
+                        }
                         mouseCursorAwake = true;
                         mouseButtons = 0;
-                        link.pointer(t, 1, 0, 0f, 0f);
-                        link.pointer(t + 1_000_000L, 0, 0, 0f, 0f);
+                        if (hasPos) {
+                            link.pointer(t, 1, PanelLink.POINTER_ABSOLUTE, nx, ny);
+                            link.pointer(t + 1_000_000L, 0, PanelLink.POINTER_ABSOLUTE, nx, ny);
+                        } else {
+                            link.pointer(t, 1, 0, 0f, 0f);
+                            link.pointer(t + 1_000_000L, 0, 0, 0f, 0f);
+                        }
                     }
                 }
                 return true;
@@ -3308,56 +3327,47 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             updateMousePointer(e, viewW, viewH, fromExternal, penMouse(e) ? penButtons(e) : buttons);
             return true;
         }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) {
+            ptrLogBudget = Math.max(ptrLogBudget, 8);
+        }
         float[] norm = new float[2];
-        if (normalizeMouseCoord(x, y, viewW, viewH, norm)) {
-            mouseLastX = norm[0];
-            mouseLastY = norm[1];
-            mouseHasLast = true;
-        }
-        // Android fans one hardware click out as DOWN/UP plus BUTTON_PRESS/BUTTON_RELEASE with
-        // the same relative axes; only motion actions carry pointer movement.
-        boolean hasMove = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE
-                || action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP;
-        float density = Math.max(1f, getResources().getDisplayMetrics().density);
-        float dx = 0f, dy = 0f;
-        if (hasMove) {
-            float relX = 0f, relY = 0f;
-            int hist = e.getHistorySize();
-            for (int h = 0; h < hist; ++h) {
-                relX += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, 0, h);
-                relY += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0, h);
-            }
-            relX += e.getAxisValue(MotionEvent.AXIS_RELATIVE_X, 0);
-            relY += e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y, 0);
-            if (relX != 0f || relY != 0f) {
-                dx = relX / density;
-                dy = relY / density;
-            } else if (mouseRawHasLast) {
-                dx = (x - mouseRawLastX) / density;
-                dy = (y - mouseRawLastY) / density;
+        if (action == MotionEvent.ACTION_MOVE) {
+            for (int h = 0; h < e.getHistorySize(); ++h) {
+                float hx = e.getHistoricalX(h), hy = e.getHistoricalY(h);
+                if (!Float.isFinite(hx) || !Float.isFinite(hy)) continue;
+                if (!normalizeIosPointerCoord(hx, hy, viewW, viewH, norm)) continue;
+                float hnx = norm[0], hny = norm[1];
+                if (!mouseHasLast || hnx != mouseLastX || hny != mouseLastY || buttons != mouseButtons
+                        || !mouseCursorAwake) {
+                    mouseLastX = hnx;
+                    mouseLastY = hny;
+                    mouseHasLast = true;
+                    mouseButtons = buttons;
+                    mouseCursorAwake = true;
+                    link.pointer(timeOf(e, h), buttons, PanelLink.POINTER_ABSOLUTE, hnx, hny);
+                }
             }
         }
-        if (hasMove || action == MotionEvent.ACTION_HOVER_ENTER) {
-            mouseRawLastX = x;
-            mouseRawLastY = y;
-            mouseRawHasLast = true;
-        } else if (action == MotionEvent.ACTION_HOVER_EXIT) {
-            mouseRawHasLast = false;
-        }
-        if (!mouseCursorAwake && dx == 0f && dy == 0f) {
-            dx = 0.5f;
-        }
+        if (!Float.isFinite(x) || !Float.isFinite(y)) return true;
+        if (!normalizeIosPointerCoord(x, y, viewW, viewH, norm)) return true;
+        float nx = norm[0], ny = norm[1];
         if (ptrLogBudget > 0) {
             ptrLogBudget--;
-            android.util.Log.i("iDroidPtr", "rel dev=" + e.getDeviceId()
+            int q;
+            synchronized (lock) { q = quarterTurns; }
+            android.util.Log.i("iDroidPtr", "abs dev=" + e.getDeviceId()
                     + " src=0x" + Integer.toHexString(e.getSource())
                     + " act=" + action + " cls=" + classification + " btn=" + buttons
-                    + " d=(" + dx + "," + dy + ") n=(" + mouseLastX + "," + mouseLastY + ")");
+                    + " xy=(" + x + "," + y + ") n=(" + nx + "," + ny + ") q=" + q);
         }
-        if (dx != 0f || dy != 0f || buttons != mouseButtons || !mouseCursorAwake) {
+        if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons
+                || !mouseCursorAwake) {
+            mouseLastX = nx;
+            mouseLastY = ny;
+            mouseHasLast = true;
             mouseButtons = buttons;
             mouseCursorAwake = true;
-            link.pointer(timeOf(e), buttons, 0, dx, dy);
+            link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
         }
         return true;
     }

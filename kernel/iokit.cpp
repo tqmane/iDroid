@@ -6661,13 +6661,18 @@ void submit_report(InputSlot& slot, const hostlink::Input& in) {
     if (it != pending.end()) pending.erase(it);
     pending.push_back(in);
   } else if (in.kind == hostlink::Input::kPointer || in.kind == hostlink::Input::kWheel) {
-    if (in.kind == hostlink::Input::kPointer && !(in.b & 1) &&
+    if (in.kind == hostlink::Input::kPointer &&
         pending.back().kind == hostlink::Input::kPointer &&
         pending.back().source == in.source && pending.back().a == in.a && pending.back().b == in.b) {
       auto& last = pending.back();
       last.time_ns = in.time_ns;
-      last.x += in.x;
-      last.y += in.y;
+      if (in.b & 1) {
+        last.x = in.x;
+        last.y = in.y;
+      } else {
+        last.x += in.x;
+        last.y += in.y;
+      }
     } else if (pending.size() < 2 * burst) {
       pending.push_back(in);
     }

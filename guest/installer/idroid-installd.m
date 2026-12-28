@@ -1298,6 +1298,8 @@ static void repairSileoDpkgTriggers(void) {
   }
 }
 
+static void ensureTweakInjectDiversion(BOOL allowSymlinkRename, BOOL allowRegularNoRename);
+
 static void prepBootstrapOnce(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -1378,6 +1380,7 @@ static void prepBootstrapOnce(void) {
 
       repairDpkgStatusVirtualPackages();
       repairSileoDpkgTriggers();
+      ensureTweakInjectDiversion(YES, YES);
       ensureManagedHelpers();
     }
   });
@@ -1847,21 +1850,8 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
 // injector packages (such as dev.idroid.ext.appleauth) can install cleanly alongside ellekit
 // without dpkg file-ownership overwrite errors. ikernel (kernel/proc.cpp) loads both when
 // /var/jb/usr/lib/ellekit/libinjector.dylib and /var/jb/usr/lib/TweakInject.dylib are distinct.
-static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc, char* const* argv) {
-  if (!cmd || (strcmp(cmd, "apt-get") != 0 && strcmp(cmd, "apt") != 0 && strcmp(cmd, "dpkg") != 0)) {
-    return;
-  }
-  BOOL mentionsAppleAuth = NO;
-  BOOL mentionsEllekit = NO;
-  for (uint32_t i = 1; i < argc && argv[i]; ++i) {
-    if (strstr(argv[i], "dev.idroid.ext.appleauth") != NULL || strstr(argv[i], "appleauth") != NULL) {
-      mentionsAppleAuth = YES;
-    }
-    if (strstr(argv[i], "ellekit") != NULL) {
-      mentionsEllekit = YES;
-    }
-  }
-  if (!mentionsAppleAuth && !mentionsEllekit) return;
+static void ensureTweakInjectDiversion(BOOL allowSymlinkRename, BOOL allowRegularNoRename) {
+  if (!allowSymlinkRename && !allowRegularNoRename) return;
   if (access("/var/jb/usr/bin/dpkg-divert", X_OK) != 0) return;
 
   NSString* diversions = [NSString stringWithContentsOfFile:@"/private/var/jb/Library/dpkg/diversions"
@@ -1877,14 +1867,14 @@ static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc,
   if (lstat("/private/var/jb/usr/lib/TweakInject.dylib", &st) != 0) return;
 
   const char* renameFlag = NULL;
-  if (S_ISLNK(st.st_mode) && mentionsAppleAuth) {
+  if (S_ISLNK(st.st_mode) && allowSymlinkRename) {
     char target[PATH_MAX];
     ssize_t n = readlink("/private/var/jb/usr/lib/TweakInject.dylib", target, sizeof(target) - 1);
     if (n <= 0) return;
     target[n] = '\0';
     if (strstr(target, "ellekit/libinjector.dylib") == NULL) return;
     renameFlag = "--rename";
-  } else if (S_ISREG(st.st_mode) && mentionsEllekit) {
+  } else if (S_ISREG(st.st_mode) && allowRegularNoRename) {
     renameFlag = "--no-rename";
   } else {
     return;
@@ -1918,6 +1908,23 @@ static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc,
   } else {
     NSLog(@"pkgd: dpkg-divert spawn failed: %s", strerror(rc));
   }
+}
+
+static void ensureTweakInjectDiversionForCommand(const char* cmd, uint32_t argc, char* const* argv) {
+  if (!cmd || (strcmp(cmd, "apt-get") != 0 && strcmp(cmd, "apt") != 0 && strcmp(cmd, "dpkg") != 0)) {
+    return;
+  }
+  BOOL mentionsAppleAuth = NO;
+  BOOL mentionsEllekit = NO;
+  for (uint32_t i = 1; i < argc && argv[i]; ++i) {
+    if (strstr(argv[i], "dev.idroid.ext.appleauth") != NULL || strstr(argv[i], "appleauth") != NULL) {
+      mentionsAppleAuth = YES;
+    }
+    if (strstr(argv[i], "ellekit") != NULL) {
+      mentionsEllekit = YES;
+    }
+  }
+  ensureTweakInjectDiversion(mentionsAppleAuth, mentionsEllekit);
 }
 
 static const char* pkgResolveCommandName(const char* raw) {

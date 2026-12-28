@@ -215,6 +215,7 @@ final class SileoBootstrap {
         ensureVirtualPackages(new File(jb, "Library/dpkg/status"));
         repairDpkgTriggers(jb, modes);
         normalizeTweakInjectLayout(jb, modes);
+        ensureTweakInjectDiversion(jb, modes);
 
         byte[] uicacheShim = (
             "#!/var/jb/bin/sh\n"
@@ -300,6 +301,57 @@ final class SileoBootstrap {
         if (remaining == null || remaining.length == 0) {
             Files.deleteIfExists(dynLibs);
             Files.createSymbolicLink(dynLibs, Paths.get("/var/jb/usr/lib/TweakInject"));
+        }
+    }
+
+    /**
+     * Diverts ellekit's compatibility symlink at {@code usr/lib/TweakInject.dylib} to
+     * {@code usr/lib/TweakInject.ellekit.dylib} so standalone injector packages (such as
+     * {@code dev.idroid.ext.appleauth}) can install cleanly alongside ellekit without dpkg
+     * file-ownership overwrite errors. {@code kernel/proc.cpp} loads both when distinct, and
+     * falls back to {@code usr/lib/ellekit/libinjector.dylib} when ellekit is installed alone.
+     */
+    static void ensureTweakInjectDiversion(File jb, ModeSetter modes) throws IOException {
+        final String orig = "/var/jb/usr/lib/TweakInject.dylib";
+        final String diverted = "/var/jb/usr/lib/TweakInject.ellekit.dylib";
+        final String pkg = "dev.idroid.ext.appleauth";
+        File dpkgDir = new File(jb, "Library/dpkg");
+        if (!dpkgDir.isDirectory()) return;
+        File divFile = new File(dpkgDir, "diversions");
+        String existing = divFile.isFile()
+                ? new String(readAll(divFile), StandardCharsets.UTF_8) : "";
+        for (String line : existing.split("\n", -1)) {
+            if (orig.equals(line)) return;
+        }
+        Path ti = new File(jb, "usr/lib/TweakInject.dylib").toPath();
+        Path tiDiv = new File(jb, "usr/lib/TweakInject.ellekit.dylib").toPath();
+        boolean shouldRegister = false;
+        if (Files.isSymbolicLink(ti)) {
+            String target = Files.readSymbolicLink(ti).toString().replace('\\', '/');
+            if (target.contains("ellekit/libinjector.dylib")) {
+                if (!Files.exists(tiDiv, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.move(ti, tiDiv);
+                } else {
+                    Files.delete(ti);
+                }
+                shouldRegister = true;
+            }
+        } else if (Files.isRegularFile(ti, LinkOption.NOFOLLOW_LINKS)) {
+            shouldRegister = true;
+        }
+        if (!shouldRegister) return;
+        StringBuilder next = new StringBuilder(existing);
+        if (next.length() > 0 && next.charAt(next.length() - 1) != '\n') {
+            next.append('\n');
+        }
+        next.append(orig).append('\n').append(diverted).append('\n').append(pkg).append('\n');
+        File tmp = new File(divFile.getPath() + ".new");
+        try (OutputStream out = createNewTemp(tmp)) {
+            out.write(next.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        modes.setMode(tmp, 0644, false);
+        if (!tmp.renameTo(divFile)) {
+            Files.move(tmp.toPath(), divFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
