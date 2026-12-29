@@ -196,13 +196,18 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
-        LinearLayout extras = row(box);
-        if (Build.VERSION.SDK_INT >= 34)
-            button(extras, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
-        if (activity.hasPhysicalKeyboard())
-            button(extras, R.drawable.nav_keyboard, R.string.nav_keyboard_toggle, activity::toggleSoftwareKeyboard);
+        LinearLayout extraRow = null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            extraRow = row(box);
+            button(extraRow, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+        }
+        if (activity.hasPhysicalKeyboard()) {
+            if (extraRow == null || extraRow.getChildCount() >= 2) extraRow = row(box);
+            button(extraRow, R.drawable.nav_keyboard, R.string.nav_keyboard_toggle, activity::toggleSoftwareKeyboard);
+        }
         boolean pinned = activity.isScreenPinned();
-        ImageButton pin = button(extras, R.drawable.nav_pin,
+        if (extraRow == null || extraRow.getChildCount() >= 2) extraRow = row(box);
+        ImageButton pin = button(extraRow, R.drawable.nav_pin,
                 pinned ? R.string.nav_unpin : R.string.nav_pin, activity::toggleScreenPin);
         if (pinned) pin.setColorFilter(activity.getColor(R.color.accent));
         if (WatchActivity.available(activity)) {

@@ -364,11 +364,26 @@ public final class DaemonClientTest {
         Files.deleteIfExists(dir);
     }
 
+    private static void testRespring() throws Exception {
+        MockTransport mock = new MockTransport();
+        mock.enqueueJson(200,
+                "{\"type\":\"response\",\"id\":\"1\",\"result\":{\"method\":\"killall\","
+                        + "\"previous_pid\":100,\"pid\":200,\"restarted\":true}}");
+        DaemonClient client = new DaemonClient(mock, 1L, 500L);
+        check(client.respring(), "respring returns true");
+        check(mock.requests.size() == 1, "respring sends one request");
+        String req = mock.requests.get(0);
+        check(req.startsWith("POST /v1/rpc HTTP/1.1\r\n"), "respring targets /v1/rpc");
+        check(req.contains("\"method\":\"system.respring\""), "respring method name");
+        check(req.contains("\"force\":true"), "respring sets force:true");
+    }
+
     public static void main(String[] args) throws Exception {
         testHttpFramingAndRequestBuild();
         testInspectAndStatus();
         testInstallAndUninstallFlows();
         testLocalPlistAndLegacyCleanup();
+        testRespring();
         System.out.println("DaemonClient OK");
     }
 }

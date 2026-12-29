@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Tue, 29 Dec 2026 13:14:42 +0900
+Subject: [PATCH] Android: update AHB sink size when replacing native window
+
+Signed-off-by: tqmane <nomu78@iwink.jp>
+---
+ crates/reims-vgpu-window/src/native/android.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index 98ce34549337baee5fa43699a094d1497cd25bb7..ad13749fbe48866735f8d8350268159a8bd8951b 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -397,6 +397,13 @@ fn run(window: &Window, mut target: AndroidTarget) {
+             // The host can delete the old reader once the last producer has gone.
+             drop(presenting);
+             drop(std::mem::replace(&mut target.native, next.native));
++            if let Some(sink) = target.ahb_sink.as_mut() {
++                let (w, h) = target.native.pixels();
++                if w > 0 && h > 0 {
++                    sink.width = w;
++                    sink.height = h;
++                }
++            }
+             presenting = Presenting::new(window.port());
+             let _ = next.done.send(());
+             continue;
+-- 
+2.53.0.windows.1
+

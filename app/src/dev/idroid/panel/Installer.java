@@ -748,13 +748,20 @@ final class Installer {
     }
 
     static boolean quickAction(Context c, byte command) {
-        return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
+        Device device = Device.current(c);
+        return device.ios() && device.installed(c)
+                && signal(new File(device.home(c), "quick-actions.fifo"), command);
     }
 
     static boolean respring(Context c) {
         Device device = Device.current(c);
-        return device.ios() && device.installed(c)
-                && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'S');
+        if (!device.ios() || !device.installed(c)) return false;
+        try {
+            return DaemonClient.forRoot(new File(device.home(c), "root")).respring();
+        } catch (IOException e) {
+            Log.i(TAG, "Guest daemon respring failed, falling back to FIFO: " + e.getMessage());
+        }
+        return signal(new File(device.home(c), "quick-actions.fifo"), (byte)'S');
     }
 
     static boolean checkNetwork(Context c, Device device) {

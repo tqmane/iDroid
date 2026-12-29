@@ -423,6 +423,13 @@ final class DaemonClient {
         return new UninstallResult(roots, deleted, rebootScheduled);
     }
 
+    /** Restarts SpringBoard via {@code system.respring} without rebooting the guest. */
+    boolean respring() throws IOException {
+        Map<String, Object> result = call("system.respring",
+                Collections.<String, Object>singletonMap("force", Boolean.TRUE), DEFAULT_TIMEOUT_MS);
+        return asBoolean(result.get("restarted"), true);
+    }
+
     /** Sends a single JSON RPC call to {@code POST /v1/rpc} and returns its {@code result} object. */
     Map<String, Object> call(String method, Map<String, Object> params, int timeoutMs) throws IOException {
         String id = String.valueOf(NEXT_ID.getAndIncrement());

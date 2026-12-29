@@ -2304,7 +2304,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_controls);
         Device current = Device.current(this);
         LinearLayout g = current == Device.MAC ? null : group(null);
-        if (current == Device.PHONE) {
+        if (current.ios()) {
             row(g, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)

@@ -4789,6 +4789,7 @@ void* show_swaps(void*) {
       uint32_t pw = 0, ph = 0, pppi = 0;
       active_panel_geometry(&pw, &ph, &pppi);
       if (pw && ph && (pw != last_host_w || ph != last_host_h)) {
+        logf("iokit: duo display size -> %ux%u (pipe %u)", pw, ph, swap.pipe_idx);
         gpu::set_display_size(pw, ph);
         last_host_w = pw;
         last_host_h = ph;
@@ -10029,6 +10030,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // on screen instead of submitting another present for it. Keep the existing
           // surface selection for other masks, including requests without a mask.
           const bool cursor_only = active_mask == kCursorLayer;
+          // Record active output on the submitting Duo pipe before comparing against
+          // active_duo_pipe() so switching folds cannot deadlock on the previous pipe.
+          if (duo && g_panel_state && !cursor_only && (ids[1] || ids[2] || ids[3] || ids[4])) {
+            g_panel_state->pipe_on[pipe_idx & 1u].store(true, std::memory_order_release);
+            g_panel_state->has_swapped[pipe_idx & 1u].store(true, std::memory_order_release);
+          }
           if (duo && pipe_idx != active_duo_pipe()) {
             bool has_events = false;
             if (inband.size() >= 0x2d0 + delta) {

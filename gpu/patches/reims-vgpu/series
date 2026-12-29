@@ -60,3 +60,4 @@ pool-support-guest-write-protection-watch-sync-for-S.patch
 Android-query-driver-AHB-usage-flags-and-allow-mutab.patch
 graphics-use-hardware-sRGB-views-for-linear-RGB-disp.patch
 rt_platform-report-copy-refusal-reason-instead-of-pr.patch
+Android-update-AHB-sink-size-when-replacing-native-w.patch
