@@ -13,11 +13,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 
+#include "../../kernel/cssc_stub.h"
 #include "../../kernel/pacga.h"
 
 using namespace idroid;
@@ -40,6 +42,88 @@ static void known_answer() {
   expect(pacga::code(key, 0x0706050403020100ull, 0x0f0e0d0c0b0a0908ull) == 0x3f2acc7f00000000ull,
          "SipHash-2-4 test vector (16 bytes)");
   printf("ok known answer\n");
+}
+
+static uint32_t enc_ctz(bool sf, uint32_t rd, uint32_t rn) {
+  return (sf ? 0xdac01800u : 0x5ac01800u) | (rn << 5) | rd;
+}
+static uint32_t enc_cnt(bool sf, uint32_t rd, uint32_t rn) {
+  return (sf ? 0xdac01c00u : 0x5ac01c00u) | (rn << 5) | rd;
+}
+static uint32_t enc_abs(bool sf, uint32_t rd, uint32_t rn) {
+  return (sf ? 0xdac02000u : 0x5ac02000u) | (rn << 5) | rd;
+}
+static uint32_t enc_minmax_reg(bool sf, uint32_t op, uint32_t rd, uint32_t rn, uint32_t rm) {
+  return (sf ? 0x9ac06000u : 0x1ac06000u) | (rm << 16) | (op << 10) | (rn << 5) | rd;
+}
+static uint32_t enc_minmax_imm(bool sf, uint32_t op, uint32_t rd, uint32_t rn, uint8_t imm8) {
+  return (sf ? 0x91c00000u : 0x11c00000u) | (op << 18) | (uint32_t{imm8} << 10) | (rn << 5) | rd;
+}
+
+static uint64_t expected_cssc(uint32_t insn, uint64_t a, uint64_t b) {
+  const bool sf = (insn >> 31) != 0;
+  const uint64_t av = sf ? a : static_cast<uint32_t>(a);
+  const uint64_t bv = sf ? b : static_cast<uint32_t>(b);
+  const uint32_t unary = insn & 0x7ffffc00u;
+  if (unary == 0x5ac01800u) {
+    return sf ? static_cast<uint64_t>(std::countr_zero(av))
+              : static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(av)));
+  }
+  if (unary == 0x5ac01c00u) {
+    return sf ? static_cast<uint64_t>(std::popcount(av))
+              : static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(av)));
+  }
+  if (unary == 0x5ac02000u) {
+    if (sf) return static_cast<int64_t>(av) < 0 ? (0ull - av) : av;
+    const uint32_t a32 = static_cast<uint32_t>(av);
+    return static_cast<int32_t>(a32) < 0 ? static_cast<uint32_t>(0u - a32) : a32;
+  }
+  if ((insn & 0x7fe0f000u) == 0x1ac06000u) {
+    const uint32_t op = (insn >> 10) & 3u;
+    if (sf) {
+      if (op == 0) return static_cast<int64_t>(av) > static_cast<int64_t>(bv) ? av : bv;
+      if (op == 1) return av > bv ? av : bv;
+      if (op == 2) return static_cast<int64_t>(av) < static_cast<int64_t>(bv) ? av : bv;
+      return av < bv ? av : bv;
+    }
+    const uint32_t a32 = static_cast<uint32_t>(av), b32 = static_cast<uint32_t>(bv);
+    if (op == 0) return static_cast<int32_t>(a32) > static_cast<int32_t>(b32) ? a32 : b32;
+    if (op == 1) return a32 > b32 ? a32 : b32;
+    if (op == 2) return static_cast<int32_t>(a32) < static_cast<int32_t>(b32) ? a32 : b32;
+    return a32 < b32 ? a32 : b32;
+  }
+  const uint32_t op = (insn >> 18) & 3u;
+  const uint8_t imm8 = static_cast<uint8_t>((insn >> 10) & 0xffu);
+  if (sf) {
+    const int64_t simm = static_cast<int8_t>(imm8);
+    if (op == 0) return static_cast<int64_t>(av) > simm ? av : static_cast<uint64_t>(simm);
+    if (op == 1) return av > imm8 ? av : imm8;
+    if (op == 2) return static_cast<int64_t>(av) < simm ? av : static_cast<uint64_t>(simm);
+    return av < imm8 ? av : imm8;
+  }
+  const uint32_t a32 = static_cast<uint32_t>(av);
+  const int32_t simm = static_cast<int8_t>(imm8);
+  if (op == 0) return static_cast<int32_t>(a32) > simm ? a32 : static_cast<uint32_t>(simm);
+  if (op == 1) return a32 > imm8 ? a32 : imm8;
+  if (op == 2) return static_cast<int32_t>(a32) < simm ? a32 : static_cast<uint32_t>(simm);
+  return a32 < imm8 ? a32 : imm8;
+}
+
+static void cssc_encoding_and_reach() {
+  uint32_t stub[cssc_stub::kMaxStubBytes / 4];
+  const uint64_t at = 0x188168000ull;
+  expect(cssc_stub::is_cssc(enc_ctz(true, 0, 1)), "CTZ X recognized");
+  expect(cssc_stub::is_cssc(enc_cnt(false, 2, 3)), "CNT W recognized");
+  expect(cssc_stub::is_cssc(enc_abs(true, 4, 4)), "ABS X recognized");
+  expect(cssc_stub::is_cssc(enc_minmax_reg(true, 0, 0, 1, 2)), "SMAX reg recognized");
+  expect(cssc_stub::is_cssc(enc_minmax_imm(false, 3, 5, 6, 0xff)), "UMIN imm8 recognized");
+  expect(!cssc_stub::is_cssc(enc_minmax_imm(true, 4, 0, 1, 0)), "imm8 opc=4 rejected");
+  expect(!cssc_stub::is_cssc(0xd503201fu), "NOP rejected as CSSC");
+  expect(cssc_stub::emit_stub(stub, at, at + 0x10, enc_ctz(true, 0, 1)) != 0, "CSSC in reach");
+  expect(cssc_stub::emit_stub(stub, at, at + 0x8000100ull, enc_ctz(true, 0, 1)) == 0,
+         "CSSC out of reach");
+  expect(cssc_stub::emit_stub(stub, at, at + 0x10, 0xd503201fu) == 0, "CSSC rejects NOP");
+  printf("ok cssc encoding & reach\n");
 }
 
 #if defined(__aarch64__)
@@ -207,6 +291,153 @@ static void stubs() {
   printf("ok %d stubs\n", cases);
 }
 
+// Dedicated Q0-preserving wrapper around emit_harness: saves/checks q0 in table[kQ0..kQ0+1].
+enum : int { kQ0 = 58 };
+
+static size_t emit_cssc_harness(uint32_t* w, size_t& n, uint32_t site_insn) {
+  w[n++] = 0xd10003ffu | kFrame << 10;  // sub sp, sp, #kFrame
+  for (uint32_t r = 19; r <= 29; r += 2) w[n++] = stp(r, r + 1, 31, 8 * (r - 19));
+  w[n++] = str(0, 31, 96);
+  w[n++] = 0x910003e1u;                  // mov x1, sp
+  w[n++] = str(1, 0, 8 * kSpAtSite);
+  w[n++] = ldr(1, 0, 8 * kCanary);
+  for (int off = -16; off >= -128; off -= 16) w[n++] = stp(1, 1, 31, off);
+  w[n++] = 0x3dc00000u | ((8 * kQ0 / 16) << 10);  // ldr q0, [x0, #8*kQ0]
+  w[n++] = ldr(1, 0, 8 * kNzcv);
+  w[n++] = 0xd51b4201u;                  // msr nzcv, x1
+  load_or_store(w, n, false, 1);
+  w[n++] = ldr(0, 0, 0);
+  const size_t site = n;
+  w[n++] = site_insn;
+  w[n++] = stp(0, 1, 31, 112);
+  w[n++] = ldr(0, 31, 96);
+  load_or_store(w, n, true, 2);
+  w[n++] = ldp(2, 3, 31, 112);
+  w[n++] = stp(2, 3, 0, 0);
+  w[n++] = 0x3d800000u | ((8 * kQ0 / 16) << 10);  // str q0, [x0, #8*kQ0]
+  w[n++] = 0x910003e2u;                  // mov x2, sp
+  w[n++] = str(2, 0, 8 * kSpAfter);
+  w[n++] = 0xd53b4202u;                  // mrs x2, nzcv
+  w[n++] = str(2, 0, 8 * kNzcv);
+  for (int i = 0; i < 8; ++i) {
+    w[n++] = ldp(2, 3, 31, -16 * (i + 1));
+    w[n++] = stp(2, 3, 0, 8 * (kRedZone + 2 * i));
+  }
+  for (uint32_t r = 19; r <= 29; r += 2) w[n++] = ldp(r, r + 1, 31, 8 * (r - 19));
+  w[n++] = 0x910003ffu | kFrame << 10;  // add sp, sp, #kFrame
+  w[n++] = 0xd65f03c0u;                  // ret
+  return site;
+}
+
+static bool run_cssc_case(uint32_t insn, uint64_t val_a, uint64_t val_b, uint64_t nzcv,
+                          std::mt19937_64& rng) {
+  if (!writable(true)) return false;
+  auto* harness = reinterpret_cast<uint32_t*>(g_code + kHarnessAt);
+  size_t n = 0;
+  const size_t site_index = emit_cssc_harness(harness, n, insn);
+  const uint64_t site = reinterpret_cast<uint64_t>(harness + site_index);
+  const uint64_t stub_at = reinterpret_cast<uint64_t>(g_code + kStubAt);
+  uint32_t stub[cssc_stub::kMaxStubBytes / 4];
+  const size_t size = cssc_stub::emit_stub(stub, stub_at, site, insn);
+  if (!size || size > cssc_stub::kMaxStubBytes) {
+    fprintf(stderr, "FAIL cssc stub %#x: size %zu\n", insn, size);
+    ++failures;
+    return false;
+  }
+  memcpy(g_code + kStubAt, stub, size);
+  if (!pacga::encode_b(site, stub_at, &harness[site_index])) return false;
+  if (!writable(false)) return false;
+
+  const uint32_t rd = insn & 31u;
+  const uint32_t rn = (insn >> 5) & 31u;
+  const bool is_reg_mm = (insn & 0x7fe0f000u) == 0x1ac06000u;
+  const uint32_t rm = (insn >> 16) & 31u;
+
+  uint64_t in[kTable], out[kTable];
+  for (auto& v : in) v = rng();
+  if (rn != 31) in[rn] = val_a;
+  if (is_reg_mm && rm != 31) in[rm] = (rn == rm) ? val_a : val_b;
+  in[kNzcv] = nzcv;
+  memcpy(out, in, sizeof in);
+  reinterpret_cast<void (*)(uint64_t*)>(g_code + kHarnessAt)(out);
+
+  const uint64_t sp = out[kSpAtSite];
+  const uint64_t a = rn == 31 ? 0 : in[rn];
+  const uint64_t b = (is_reg_mm && rm != 31) ? in[rm] : 0;
+  bool ok = true;
+  auto check = [&](bool good, const char* what, unsigned x = 0) {
+    if (good) return;
+    fprintf(stderr, "FAIL cssc %#x (a=%#llx b=%#llx): %s %u\n", insn,
+            (unsigned long long)a, (unsigned long long)b, what, x);
+    ++failures;
+    ok = false;
+  };
+  for (unsigned r = 0; r <= 30; ++r) {
+    if (r == 18 || r == rd) continue;
+    check(out[r] == in[r], "gpr changed", r);
+  }
+  if (rd != 31) check(out[rd] == expected_cssc(insn, a, b), "wrong result for rd", rd);
+  check(out[kQ0] == in[kQ0] && out[kQ0 + 1] == in[kQ0 + 1], "Q0 changed");
+  check(out[kNzcv] == in[kNzcv], "NZCV changed");
+  check(out[kSpAfter] == sp, "SP changed");
+  for (int i = 0; i < 16; ++i) check(out[kRedZone + i] == in[kCanary], "red zone changed", i);
+  return ok;
+}
+
+static void cssc_stubs() {
+  std::mt19937_64 rng(7);
+  const uint32_t regs[] = {0, 1, 9, 10, 11, 12, 16, 17, 30, 31};
+  const uint64_t vals[] = {
+      0ull, 1ull, 0x7fffffffull, 0x80000000ull, 0xffffffffull,
+      0x7fffffffffffffffull, 0x8000000000000000ull, 0xffffffffffffffffull,
+      0xaaaaaaaaaaaaaaaaull, 0x5555555555555555ull,
+  };
+  const uint8_t imms[] = {0, 1, 127, 128, 255};
+  int cases = 0, bad = 0;
+  for (bool sf : {false, true}) {
+    for (uint32_t rd : regs) {
+      for (uint32_t rn : {0u, 9u, 16u, 31u}) {
+        const uint64_t v = vals[cases % (sizeof vals / sizeof vals[0])];
+        const uint64_t nzcv = (static_cast<uint64_t>(cases) & 0xfu) << 28;
+        bad += !run_cssc_case(enc_ctz(sf, rd, rn), v, 0, nzcv, rng), ++cases;
+        bad += !run_cssc_case(enc_cnt(sf, rd, rn), v, 0, nzcv, rng), ++cases;
+        bad += !run_cssc_case(enc_abs(sf, rd, rn), v, 0, nzcv, rng), ++cases;
+        // Also explicitly test rd == rn and boundary values for ABS/CTZ/CNT.
+        if (rd == rn && rd != 31) {
+          for (uint64_t bv : {0ull, 0x80000000ull, 0x8000000000000000ull, ~0ull}) {
+            bad += !run_cssc_case(enc_abs(sf, rd, rn), bv, 0, 0xf0000000ull, rng), ++cases;
+            bad += !run_cssc_case(enc_ctz(sf, rd, rn), bv, 0, 0xf0000000ull, rng), ++cases;
+            bad += !run_cssc_case(enc_cnt(sf, rd, rn), bv, 0, 0xf0000000ull, rng), ++cases;
+          }
+        }
+        for (uint32_t op = 0; op < 4; ++op) {
+          for (uint8_t imm8 : imms) {
+            const uint64_t av = vals[(cases + imm8) % (sizeof vals / sizeof vals[0])];
+            bad += !run_cssc_case(enc_minmax_imm(sf, op, rd, rn, imm8), av, 0, nzcv, rng), ++cases;
+          }
+        }
+      }
+      for (uint32_t op = 0; op < 4; ++op) {
+        const uint32_t pairs[][2] = {{0, 1}, {9, 10}, {11, 12}, {16, 17}, {rd, rd}, {31, 9}, {9, 31}, {31, 31}};
+        for (const auto& pr : pairs) {
+          const uint64_t va = vals[cases % (sizeof vals / sizeof vals[0])];
+          const uint64_t vb = vals[(cases + 3) % (sizeof vals / sizeof vals[0])];
+          const uint64_t nzcv = (static_cast<uint64_t>(cases) & 0xfu) << 28;
+          bad += !run_cssc_case(enc_minmax_reg(sf, op, rd, pr[0], pr[1]), va, vb, nzcv, rng), ++cases;
+        }
+      }
+    }
+  }
+  // Signed overflow boundary checks for SMAX/SMIN (INT64_MIN vs INT64_MAX, INT32_MIN vs INT32_MAX).
+  bad += !run_cssc_case(enc_minmax_reg(true, 0, 2, 0, 1), 0x8000000000000000ull, 0x7fffffffffffffffull, 0x50000000ull, rng), ++cases;
+  bad += !run_cssc_case(enc_minmax_reg(true, 2, 2, 0, 1), 0x8000000000000000ull, 0x7fffffffffffffffull, 0xa0000000ull, rng), ++cases;
+  bad += !run_cssc_case(enc_minmax_reg(true, 0, 2, 0, 1), 0x7fffffffffffffffull, 0x8000000000000000ull, 0xf0000000ull, rng), ++cases;
+  bad += !run_cssc_case(enc_minmax_reg(false, 0, 2, 0, 1), 0x80000000ull, 0x7fffffffull, 0x50000000ull, rng), ++cases;
+  bad += !run_cssc_case(enc_minmax_reg(false, 2, 2, 0, 1), 0x80000000ull, 0x7fffffffull, 0xa0000000ull, rng), ++cases;
+  expect(bad == 0, "cssc stubs");
+  printf("ok %d cssc stubs\n", cases);
+}
+
 #endif  // __aarch64__
 
 static void reach() {
@@ -294,6 +525,7 @@ int main() {
   known_answer();
   reach();
   region_bounds_and_branch();
+  cssc_encoding_and_reach();
 #if defined(__aarch64__)
   g_code = static_cast<uint8_t*>(mmap(nullptr, kCodeBytes, PROT_READ | PROT_WRITE,
                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -311,6 +543,7 @@ int main() {
   if (!writable(false)) return 1;
   routine_matches();
   stubs();
+  cssc_stubs();
 #else
   printf("skip: the stubs run on arm64 only\n");
 #endif

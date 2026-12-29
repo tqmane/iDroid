@@ -5,6 +5,8 @@
 #pragma once
 #include <cstdint>
 
+#include "plain_forms.h"
+
 namespace idroid::loader {
 
 struct SharedCache {
@@ -46,6 +48,12 @@ void patch_pacga(uint64_t site, uint32_t insn);
 // True when `insn` at `site` in the shared cache's code is a `B` into a published PACGA
 // stub (another thread rewrote the PACGA after this thread trapped on it).
 bool is_pacga_branch(uint64_t site, uint32_t insn);
+// Rewrites a trapping shared-cache CSSC instruction to a branch into a zero-signal stub.
+void patch_cssc(uint64_t site, uint32_t insn);
+// Lazily rewrites plain-form instructions inside libcorecrypto.dylib's code page for
+// processes outside launchd and cc_fips_test (after FIPS_POST).
+bool rewrite_corecrypto_page(uint64_t pc, plain_forms::Lacks l);
+bool corecrypto_rewritten_meanwhile(uint64_t pc, plain_forms::Lacks l);
 
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64

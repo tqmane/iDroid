@@ -17,6 +17,7 @@ const uint64_t* generic_key();
 void set_pacga_stubs(bool on);
 void set_soft_pacga(bool on);
 bool pacga_stubs();
+bool cssc_stubs();
 bool emulate(ucontext_t* uc);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes

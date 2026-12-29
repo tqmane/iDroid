@@ -636,6 +636,7 @@ const uint64_t* generic_key() { return g_generic_key.data(); }
 void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
 void set_soft_pacga(bool on) { g_soft_pacga = on; }
 bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
+bool cssc_stubs() { return g_cssc; }
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
@@ -731,8 +732,8 @@ bool emulate(ucontext_t* uc) {
     if (pacga_stubs()) loader::patch_pacga(site, insn);
     return true;
   }
-  // Another thread may have rewritten a shared-cache PACGA or SoftPacga UDF to its stub after this thread trapped.
-  if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
+  // Another thread may have rewritten a shared-cache PACGA, SoftPacga UDF, or CSSC site to its stub after this thread trapped.
+  if ((pacga_stubs() || cssc_stubs()) && loader::is_pacga_branch(m.pc, insn)) return true;
   // Apple AMX coprocessor instructions (0x00201000..0x00201fff, e.g. 0x00201ac0 in arm64e.x1
   // shared cache): non-Apple ARMv8/v9 hosts lack AMX. Zero destination memory on AMX stores
   // (stx=2, sty=3, stz=5, stzi=7) and advance PC cleanly.
@@ -770,9 +771,16 @@ bool emulate(ucontext_t* uc) {
       !g_pauth_lr && !g_cpa && !g_cssc && !g_mte)
     return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if (plain_forms::plain_form(insn, lacks()) && loader::rewrite_corecrypto_page(m.pc, lacks())) return true;
   if (g_pauth_lr && pauth_lr(m, insn)) return true;
   if (g_cpa && cpa(m, insn)) return true;
-  if (g_cssc && cssc(m, insn)) return true;
+  if (g_cssc) {
+    const uint64_t site = m.pc;
+    if (cssc(m, insn)) {
+      if (cssc_stubs()) loader::patch_cssc(site, insn);
+      return true;
+    }
+  }
   if (mte_tpro(m, insn)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
@@ -793,7 +801,7 @@ bool emulate(ucontext_t* uc) {
   if (g_rcpc2 && (insn & 0x3f200c00u) == 0x19000000u)
     return rcpc2(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
-  return rewritten_meanwhile(m.pc);
+  return rewritten_meanwhile(m.pc) || loader::corecrypto_rewritten_meanwhile(m.pc, lacks());
 }
 
 }  // namespace idroid::isa_compat

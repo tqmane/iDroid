@@ -30,6 +30,7 @@
 #include "codesign_parse.h"
 #include "commpage.h"
 #include "cpu_topo.h"
+#include "cssc_stub.h"
 #include "darwin.h"
 #include "fairplay.h"
 #include "gpu.h"
@@ -39,6 +40,7 @@
 #include "macho.h"
 #include "pacga.h"
 #include "path.h"
+#include "proc.h"
 #include "readahead.h"
 #include "shm.h"
 #include "signals.h"
@@ -60,7 +62,7 @@ struct CacheMapping { uint64_t addr, size, file_off; uint32_t max_prot, init_pro
 // 27) are remapped fresh per process.
 constexpr int kMaxWrFiles = 64;
 constexpr int kMaxWrMaps = 256;
-constexpr int kMaxRoRanges = 256;
+constexpr int kMaxRoRanges = 512;
 
 struct WrMap {
   uint64_t addr, size, file_off;
@@ -74,7 +76,7 @@ char g_cache_name[64] = "dyld_shared_cache_arm64e";
 // The cache's executable mappings, and the regions next to them that hold PACGA stubs
 // (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
 constexpr int kMaxExecMaps = 192;
-constexpr int kMaxPacgaRegions = 64;
+constexpr int kMaxPacgaRegions = 96;
 vm::Range g_exec_maps[kMaxExecMaps];
 struct ExecSource {
   uint8_t uuid[16];
@@ -85,8 +87,12 @@ ExecSource g_exec_sources[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
-vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
+vm::Range g_corecrypto;  // code that checks its own bytes: preserved for launchd / cc_fips_test
+vm::Range g_corecrypto_code[8];
+int g_ncorecrypto_code;
+bool g_preserve_corecrypto = true;
 uint64_t g_pacga_sites;
+uint64_t g_cssc_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
@@ -1113,11 +1119,57 @@ vm::Range image_text(const char* name) {
   return {};
 }
 
+void record_corecrypto_code(const char* name) {
+  g_ncorecrypto_code = 0;
+  const uint64_t base = g_cache.base;
+  if (!base || !g_corecrypto.lo || g_corecrypto.hi <= g_corecrypto.lo) return;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(base + info.path_offset), name) != 0) continue;
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return;
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+      if (len < 8 || len > mh[5] - at) break;
+      if (cmd == 0x19 && len >= 72 && !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16)) {
+        const uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
+          const uint8_t* sect = cmds + at + 72 + s * 80;
+          const uint64_t saddr = rd<uint64_t>(sect + 32);
+          const uint64_t ssize = rd<uint64_t>(sect + 40);
+          const uint32_t sflags = rd<uint32_t>(sect + 64);
+          if (!(sflags & 0x80000400u) || ssize < 4) continue;
+          const uint64_t lo = (saddr + 3) & ~3ull;
+          const uint64_t hi = (saddr + ssize) & ~3ull;
+          if (lo >= g_corecrypto.lo && hi <= g_corecrypto.hi && lo < hi && g_ncorecrypto_code < 8)
+            g_corecrypto_code[g_ncorecrypto_code++] = {lo, hi};
+        }
+        return;
+      }
+      at += len;
+    }
+    return;
+  }
+}
+
+bool in_corecrypto_code(uint64_t pc) {
+  for (int i = 0; i < g_ncorecrypto_code; ++i)
+    if (pc >= g_corecrypto_code[i].lo && pc < g_corecrypto_code[i].hi) return true;
+  return false;
+}
+
 // Where a core has no PAuth, each PACGA traps and ikernel computes its code in the SIGILL
 // handler (kernel/isa_compat.cpp). The cache's hot ones (CoreFoundation's checks of an
 // object's signed fields, libobjc's hash of a buffer: one PACGA each 8 bytes) then cost
 // more in signals than all the rest of the work; patch_pacga rewrites each that traps to a
-// B into a stub (kernel/pacga.h). A B reaches ±128 MiB. The cache's code comes in subcaches
+// B into a stub (kernel/pacga.h). On cores without CSSC, the same regions hold CSSC stubs
+// (kernel/cssc_stub.h). A B reaches ±128 MiB. The cache's code comes in subcaches
 // of under 128 MiB, each followed by its stubs and a gap of some MiB to the next: a region
 // at the start of each gap reaches the whole subcache before it. The regions are reserved
 // here, executable and read-only like the cache, and kept with it across exec, as are the
@@ -1126,7 +1178,10 @@ constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
 void reserve_pacga_regions() {
   g_npacga_regions = 0;
   g_pacga_sites = 0;
-  if (!isa_compat::pacga_stubs()) return;
+  g_cssc_sites = 0;
+  const bool want_pacga = isa_compat::pacga_stubs();
+  const bool want_cssc = isa_compat::cssc_stubs();
+  if (!want_pacga && !want_cssc) return;
   for (int i = 0; i < g_nexec_maps && g_npacga_regions < kMaxPacgaRegions; ++i) {
     const uint64_t lo = vm::round_up(g_exec_maps[i].hi);
     if (lo < vm::kSharedRegionBase || lo + kPacgaRegionBytes > vm::kNestingStart) continue;
@@ -1134,8 +1189,10 @@ void reserve_pacga_regions() {
     void* mem = mmap(reinterpret_cast<void*>(lo), kPacgaRegionBytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (mem == MAP_FAILED) continue;
-    const size_t used = pacga::emit_routine(static_cast<uint8_t*>(mem), isa_compat::generic_key());
-    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + used);
+    if (want_pacga) {
+      const size_t used = pacga::emit_routine(static_cast<uint8_t*>(mem), isa_compat::generic_key());
+      __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + used);
+    }
     if (mprotect(mem, kPacgaRegionBytes, PROT_READ | PROT_EXEC) != 0) {
       munmap(mem, kPacgaRegionBytes);
       continue;
@@ -1147,7 +1204,7 @@ void reserve_pacga_regions() {
     r.hi = lo + kPacgaRegionBytes;
     r.used.store(pacga::kRoutineBytes, std::memory_order_release);
   }
-  ILOG(kLoad, "pacga: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
+  ILOG(kLoad, "pacga/cssc: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
 }
 
 }  // namespace
@@ -1291,6 +1348,8 @@ void map_shared_cache(const char* guest_dir) {
   }
   // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
   g_corecrypto = image_text(kCoreCrypto);
+  record_corecrypto_code(kCoreCrypto);
+  g_preserve_corecrypto = true;
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -1370,11 +1429,81 @@ void patch_pacga(uint64_t site, uint32_t insn) {
 }
 
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return false;
+  if (!g_npacga_regions) return false;
+  const bool in_cc = site >= g_corecrypto.lo && site < g_corecrypto.hi;
+  if (in_cc && (g_preserve_corecrypto || !in_corecrypto_code(site))) return false;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
     code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
   return code && pacga::is_stub_branch(site, insn, g_pacga_regions, g_npacga_regions);
+}
+
+void patch_cssc(uint64_t site, uint32_t insn) {
+  if (!g_npacga_regions) return;
+  const bool in_cc = site >= g_corecrypto.lo && site < g_corecrypto.hi;
+  if (in_cc && (g_preserve_corecrypto || !in_corecrypto_code(site))) return;
+  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
+  struct Unlock {
+    ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
+  } unlock;
+  bool code = false;
+  for (int i = 0; i < g_nexec_maps && !code; ++i)
+    code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
+  if (!code || *reinterpret_cast<const uint32_t*>(site) != insn) return;
+  for (int i = 0; i < g_npacga_regions; ++i) {
+    pacga::Region& r = g_pacga_regions[i];
+    uint64_t used = 0;
+    if (!pacga::region_has_room(r, cssc_stub::kMaxStubBytes, &used)) continue;
+    uint32_t stub[cssc_stub::kMaxStubBytes / 4], branch;
+    const uint64_t at = r.lo + used;
+    const size_t size = cssc_stub::emit_stub(stub, at, site, insn);
+    if (!size || size > cssc_stub::kMaxStubBytes || !pacga::region_has_room(r, size) ||
+        !pacga::encode_b(site, at, &branch))
+      continue;
+    if (!vm::write_code(at, stub, size, true)) return;
+    r.used.store(used + size, std::memory_order_release);
+    // Keep cache_kept=false for libcorecrypto.dylib so an exec remaps pristine bytes for FIPS_POST.
+    if (!vm::write_code(site, &branch, 4, !in_cc)) return;
+    ++g_cssc_sites;
+    ILOG(kLoad, "cssc: %#llx -> stub %#llx (%llu sites)", (unsigned long long)site,
+         (unsigned long long)at, (unsigned long long)g_cssc_sites);
+    return;
+  }
+}
+
+bool rewrite_corecrypto_page(uint64_t pc, plain_forms::Lacks l) {
+  static uint32_t words[vm::kPage / 4];  // guarded by g_pacga_lock
+  if (g_preserve_corecrypto || !in_corecrypto_code(pc)) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr && !l.cpa) return false;
+  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return false;
+  struct Unlock {
+    ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
+  } unlock;
+  const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
+  bool done = false;
+  for (int i = 0; i < g_ncorecrypto_code; ++i) {
+    const auto& r = g_corecrypto_code[i];
+    const uint64_t lo = r.lo > page ? r.lo : page;
+    const uint64_t hi = r.hi < page_end ? r.hi : page_end;
+    if (lo >= hi) continue;
+    const size_t count = (hi - lo) / 4;
+    if (!trap::copy_in(words, lo, count * 4)) continue;
+    bool changed = false;
+    for (size_t k = 0; k < count; ++k) {
+      if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
+    }
+    if (!changed) continue;
+    if (!vm::write_code(lo, words, count * 4, /*cache_kept=*/false)) continue;
+    if (pc >= lo && pc < hi) done = true;
+  }
+  return done;
+}
+
+bool corecrypto_rewritten_meanwhile(uint64_t pc, plain_forms::Lacks l) {
+  if (g_preserve_corecrypto) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr && !l.cpa) return false;
+  uint32_t insn = 0;
+  return in_corecrypto_code(pc) && trap::copy_in(&insn, pc, sizeof insn) && plain_forms::is_plain(insn);
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
@@ -1969,6 +2098,11 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   char host[path::kMax], canonical[path::kMax];
   const char* exe_path =
       path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
+  // Preserve libcorecrypto.dylib's exact __TEXT bytes for launchd and cc_fips_test (FIPS_POST).
+  // Other processes rewrite its plain-form and CSSC instructions lazily on first trap.
+  g_preserve_corecrypto = (proc::self_pid() <= 1) ||
+                          (strcmp(exe_path, "/sbin/launchd") == 0) ||
+                          (strstr(exe_path, "cc_fips_test") != nullptr);
   char exec_apple[path::kMax + 32];
   snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
   char apple[12][160];
