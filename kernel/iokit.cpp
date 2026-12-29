@@ -9875,28 +9875,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnNotFound;
           return true;
         }
-        memcpy(obytes.data(), &kRoles[idx], 2);
-      } else if (cls == "AppleAPFSContainer" && selector == 19 && inband.size() >= 4 && inband_out >= 2) {
-        // APFSVolumeGetVEKState (APFS.framework -> FileProvider FPVolumeFPFSSupported):
-        // 4-byte 0-based volume index -> 2-byte VEK state (0 = unencrypted / no VEK).
-        uint32_t idx;
-        memcpy(&idx, inband.data(), 4);
-        const Node& cont = g_nodes[cn.node];
-        uint32_t vol_idx = 0;
-        bool found = false;
-        for (int child : cont.children) {
-          if (child < 0 || static_cast<size_t>(child) >= g_nodes.size()) continue;
-          if (g_nodes[child].cls != "AppleAPFSVolume") continue;
-          if (vol_idx == idx) {
-            found = true;
-            break;
-          }
-          ++vol_idx;
-        }
-        if (!found) {
-          out.ret = kIOReturnNotFound;
-          return true;
-        }
         uint16_t state = 0;
         memcpy(obytes.data(), &state, 2);
         inband_out = 2;
