@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "../../kernel/ipc.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/kcdata.h"
 #include "../../kernel/memobj.h"
@@ -76,6 +77,13 @@ void logf(const char* fmt, ...) {
 }
 
 // Stubs for unused subsystems referenced by other switch arms in mig.cpp / signals.cpp.
+namespace identity {
+const Identity& get() {  // the phone's (host_info's CPU subtype)
+  static const Identity phone;
+  return phone;
+}
+}  // namespace identity
+
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
 int protect(uint64_t, uint64_t, int, bool) { return 0; }
@@ -94,6 +102,8 @@ int32_t pid_of_task(int t) { return t == 3 ? 4242 : (t == 0 ? getpid() : -1); }
 uint32_t task_port_name(int, int32_t) { return 0; }
 int host_special_get(int, uint32_t*) { return 4; }
 uint32_t io_main_port() { return 0; }
+static constexpr uint32_t kTestCalendarName = 0x7703;
+uint32_t calendar_clock_port() { return kTestCalendarName; }
 int host_special_set(int, uint32_t) { return 0; }
 int special_port_get(int, int, uint32_t*) { return 4; }
 int special_port_set(int, int, uint32_t) { return 0; }
@@ -187,8 +197,26 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   return port_destroy_rc;
 }
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
-int port_get_context(uint32_t, uint64_t*) { return 4; }
-int port_set_context(uint32_t, uint64_t) { return 0; }
+static int get_ctx_calls = 0;
+static int set_ctx_calls = 0;
+static uint32_t last_ctx_name = 0;
+static uint64_t saved_ctx_val = 0;
+static uint32_t ctx_ok_name = 0;
+int port_get_context(uint32_t name, uint64_t* out) {
+  ++get_ctx_calls;
+  last_ctx_name = name;
+  if (ctx_ok_name && name == ctx_ok_name) {
+    *out = saved_ctx_val;
+    return 0;
+  }
+  return 4;
+}
+int port_set_context(uint32_t name, uint64_t val) {
+  ++set_ctx_calls;
+  last_ctx_name = name;
+  if (ctx_ok_name && name == ctx_ok_name) saved_ctx_val = val;
+  return 0;
+}
 int port_peek(int, int32_t, uint32_t, uint32_t, uint32_t*, uint32_t*, int32_t*, uint8_t*, uint32_t*) { return 5; }
 static int set_attr_calls = 0;
 static uint32_t set_attr_name = 0, set_attr_cnt = 0;
@@ -200,6 +228,14 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
   set_attr_cnt = count;
   set_attr_val = (info && count > 0) ? info[0] : -1;
   return set_attr_rc;
+}
+static int set_attr_task = -1;
+static int32_t set_attr_pid = 0;
+int port_set_attributes_task(int task, int32_t expected_pid, uint32_t name, int32_t flavor,
+                             const int32_t* info, uint32_t count) {
+  set_attr_task = task;
+  set_attr_pid = expected_pid;
+  return port_set_attributes(name, flavor, info, count);
 }
 static int extract_calls = 0;
 static int extract_task = -1;
@@ -266,6 +302,12 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 }  // namespace threads
 
 namespace proc {
+bool image_of(int32_t pid, char*, size_t, ExecImage* out) {
+  if (pid != getpid()) return false;
+  *out = {};
+  memset(out->uuid, 0x42, sizeof out->uuid);
+  return true;
+}
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
@@ -656,6 +698,36 @@ static void check_host_vm_info() {
         "host_statistics64 returns legacy HOST_VM_INFO as 32-bit words");
 }
 
+// The statistics flavors share their numbers with host_info's: 3 is HOST_CPU_LOAD_INFO for
+// host_statistics, HOST_SCHED_INFO for host_info; 1 is HOST_LOAD_INFO, HOST_BASIC_INFO.
+static void check_host_load_info() {
+  constexpr uint32_t kHostPort = 0x103;
+  for (uint32_t id : {216u, 219u}) {  // host_statistics, host_statistics64
+    ReplyView a{}, b{};
+    const bool got = call_thread_info(kHostPort, mig::Kobj::kHost, 3, 4, 8, &a, id) &&
+                     a.ret == kKernSuccess && a.count == 4;
+    check(got, "HOST_CPU_LOAD_INFO returns four counters");
+    usleep(300000);
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 4, 8, &b, id) && b.count == 4 &&
+              b.words[0] + b.words[1] + b.words[2] + b.words[3] >
+                  a.words[0] + a.words[1] + a.words[2] + a.words[3],
+          "HOST_CPU_LOAD_INFO ticks advance");
+    ReplyView r{};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 3, 8, &r, id) && r.ret == kKernFailure,
+          "HOST_CPU_LOAD_INFO refuses a short buffer");
+    r = {};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 1, 6, 8, &r, id) && r.ret == kKernSuccess &&
+              r.count == 6 && r.words[2] != static_cast<uint32_t>(0x80000000) && r.words[3] != 0x0100000C,
+          "HOST_LOAD_INFO is not HOST_BASIC_INFO");
+    r = {};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 1, 5, 8, &r, id) && r.ret == kKernFailure,
+          "HOST_LOAD_INFO refuses a short buffer");
+  }
+  ReplyView sched{};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 2, 8, &sched, 200) && sched.count == 2,
+        "host_info flavor 3 stays HOST_SCHED_INFO");
+}
+
 static void check_host_priority_info() {
   constexpr uint32_t kHostPort = 0x103, kHostInfo = 200;
   constexpr int32_t kPriorityInfo = 5;
@@ -678,6 +750,49 @@ static void check_host_priority_info() {
             reply.id == kHostInfo + 100 && reply.ret == kKernSuccess && reply.count == 4 &&
             reply.words[3] == 31,
         "HOST_PRIORITY_INFO honors caller capacity");
+}
+
+// host_get_clock_service: SYSTEM_CLOCK (0) counts from boot, CALENDAR_CLOCK (1) from 1970, and
+// there is no other clock.
+static void check_clock_services() {
+  auto call = [](mig::Kobj kind, uint64_t data, uint32_t id, const void* arg, uint32_t len,
+                 uint32_t* reply, uint32_t* size) {
+    uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+    if (len) memcpy(body + 8, arg, len);
+    mig::Request rq{};
+    rq.size = 24 + (len ? 8 + len : 0);
+    rq.remote = 0x103;
+    rq.local = 0x2003;
+    rq.id = id;
+    rq.body = body;
+    rq.kobj_data = data;
+    if (!mig::parse(rq)) return false;
+    trap::Ctx ctx{};
+    uint64_t notifier = 0;
+    mig::serve(ctx, kind, rq, reinterpret_cast<uint8_t*>(reply), 128, size, &notifier);
+    return true;
+  };
+  constexpr uint32_t kGetClockService = 206, kClockGetTime = 1000;
+  auto service = [&](int32_t clock, uint32_t* reply) {
+    uint32_t size = 0;
+    return call(mig::Kobj::kHost, 0, kGetClockService, &clock, 4, reply, &size) ? size : 0;
+  };
+  uint32_t reply[32] = {};
+  // A reply with one port descriptor: its name follows the header and the descriptor count.
+  check(service(0, reply) == 40 && reply[7] == ipc::kClockName, "SYSTEM_CLOCK service");
+  check(service(1, reply) == 40 && reply[7] == ipc::kTestCalendarName, "CALENDAR_CLOCK service");
+  for (int32_t bad : {-1, 2})
+    check(service(bad, reply) == 36 && reply[8] == kKernInvalidArgument, "no such clock");
+  for (uint64_t clock : {0, 1}) {
+    uint32_t size = 0;
+    timespec now{};
+    check(call(mig::Kobj::kClock, clock, kClockGetTime, nullptr, 0, reply, &size) && size == 44 &&
+              reply[8] == 0,
+          "clock_get_time reply");
+    clock_gettime(clock ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+    check(static_cast<uint32_t>(now.tv_sec) - reply[9] <= 5,
+          clock ? "CALENDAR_CLOCK tells the time of day" : "SYSTEM_CLOCK tells the uptime");
+  }
 }
 
 // Another caller has suspended the thread, which has not stopped yet: thread_suspend and
@@ -1001,7 +1116,9 @@ int main() {
   check_method_replies();
   check_resident_pages();
   check_host_vm_info();
+  check_host_load_info();
   check_host_priority_info();
+  check_clock_services();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
@@ -1742,6 +1859,7 @@ int main() {
     uint64_t got_x0 = 0, got_pc = 0;
     check(thread_get_state_port(PeerState::kPort, 6, st, &st_cnt) == 0 && st_cnt == 68,
           "thread_get_state_port resolves recycled port name by stable key");
+    check(st[67] == 0xd, "thread_get_state_port's pointers are plain and the kernel's (__opaque_flags)");
     memcpy(&got_x0, &st[0], sizeof got_x0);
     memcpy(&got_pc, &st[64], sizeof got_pc);
     check(got_x0 == 0xdeadbeef1234ull && got_pc == 0x180123450ull,
@@ -1912,9 +2030,9 @@ int main() {
 
   // 4b2. mach_port_set_attributes (MIG 3218) wire validation, task filter, and argument forwarding.
   {
-    auto call_set_attr = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t name, int32_t flavor,
-                            uint32_t cnt, int32_t val, uint32_t body_bytes, uint32_t* rsize, uint32_t* rid,
-                            int32_t* ret) {
+    auto call_set_attr = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t bits, uint32_t name,
+                            int32_t flavor, uint32_t cnt, int32_t val, uint32_t body_bytes, uint32_t* rsize,
+                            uint32_t* rid, int32_t* ret) {
       uint8_t body[64] = {0, 0, 0, 0, 1, 0, 0, 0};  // NDR
       memcpy(body + 8, &name, 4);
       memcpy(body + 12, &flavor, 4);
@@ -1928,6 +2046,7 @@ int main() {
       rq.id = 3218;  // MIG_mach_port_set_attributes
       rq.body = body;
       rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
       if (!mig::parse(rq)) return false;
       uint8_t reply[256] = {};
       uint64_t notifier = 0;
@@ -1942,23 +2061,28 @@ int main() {
     int32_t ret = -1;
     ipc::set_attr_calls = 0;
     ipc::set_attr_rc = 0;
-    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 7, 24, &rsize, &rid, &ret) &&
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0, 0x1903, 1, 1, 7, 24, &rsize, &rid, &ret) &&
               rsize == 36 && rid == 3318 && ret == 0 && ipc::set_attr_calls == 1 &&
               ipc::set_attr_name == 0x1903 && ipc::set_attr_flavor == 1 && ipc::set_attr_cnt == 1 &&
-              ipc::set_attr_val == 7,
+              ipc::set_attr_val == 7 && ipc::set_attr_task == 0,
           "mach_port_set_attributes forwards name, flavor, count, and info");
     ipc::set_attr_rc = 18;  // KERN_INVALID_VALUE
-    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 9999, 24, &rsize, &rid, &ret) &&
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0, 0x1903, 1, 1, 9999, 24, &rsize, &rid, &ret) &&
               ret == 18 && ipc::set_attr_calls == 2,
           "mach_port_set_attributes propagates KERN_INVALID_VALUE");
     int before = ipc::set_attr_calls;
-    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 1, 20, &rsize, &rid, &ret) &&
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0, 0x1903, 1, 1, 1, 20, &rsize, &rid, &ret) &&
               ret == -304 && ipc::set_attr_calls == before,
           "mach_port_set_attributes rejects truncated payload with MIG_BAD_ARGUMENTS");
-    check(call_set_attr(mig::Kobj::kTask, 2, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
-              ret == 4 && ipc::set_attr_calls == before,
-          "mach_port_set_attributes rejects remote task with KERN_INVALID_ARGUMENT");
-    check(call_set_attr(mig::Kobj::kHost, 0, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+    // Another task's port (Firefox's IPC broker, ipc_channel_posix.cc BrokerTransferSendRight):
+    // the call goes to that task's space with the pid its task port was made for.
+    ipc::set_attr_rc = 0;
+    check(call_set_attr(mig::Kobj::kTask, 2, 4242, 0, 0x2a03, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+              ret == 0 && ipc::set_attr_calls == before + 1 && ipc::set_attr_task == 2 &&
+              ipc::set_attr_pid == 4242 && ipc::set_attr_name == 0x2a03 && ipc::set_attr_val == 1,
+          "mach_port_set_attributes forwards another task's port with its pid");
+    before = ipc::set_attr_calls;
+    check(call_set_attr(mig::Kobj::kHost, 0, 0, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
               ret == 16 && ipc::set_attr_calls == before,
           "mach_port_set_attributes rejects non-task kobject with KERN_INVALID_TASK");
   }
@@ -2241,6 +2365,18 @@ int main() {
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 3, 10, 4, &err) && err.ret == kKernInvalidArgument,
         "truncated request rejected");
 
+  // A signal the process sends itself goes to the host unless the process ignores it, also where
+  // it was ignored before ikernel began: the guest has set no action then, only the host knows.
+  {
+    struct sigaction was{};
+    sigaction(SIGHUP, nullptr, &was);
+    signal(SIGHUP, SIG_DFL);
+    check(guest_signal_for_host(1), "SIGHUP with the default action is the host's");
+    signal(SIGHUP, SIG_IGN);
+    check(!guest_signal_for_host(1), "SIGHUP ignored since before ikernel began is not sent");
+    sigaction(SIGHUP, &was, nullptr);
+  }
+
   // 6. THREAD_IDENTIFIER_INFO reports tsd + dispatchqueue_offset once bsdthread_register sets it,
   // guest_signals_on_exec resets it, and POLICY_RR_INFO (11) / POLICY_FIFO_INFO (12) return
   // KERN_INVALID_POLICY (28) on timeshare threads after validating buffer count.
@@ -2416,8 +2552,9 @@ int main() {
           "obsolete TASK_SCHED_INFO (14) returns KERN_INVALID_ARGUMENT");
     check(call_task_info(19, 15, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
           "TASK_EXTMOD_INFO (19) rejects short 15-word buffer");
-    check(call_task_info(19, 16, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 16,
-          "TASK_EXTMOD_INFO (19) returns 16 words");
+    check(call_task_info(19, 16, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 16 &&
+              tw0 == 0x42424242,
+          "TASK_EXTMOD_INFO (19) starts with the executable UUID");
     check(call_task_info(24, 16, &tret, &tcnt, nullptr) && tret == 46 /*KERN_NOT_SUPPORTED*/,
           "obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED");
     check(call_task_info(28, 1, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 1 && tw0 == 0x3u,
@@ -2975,6 +3112,133 @@ int main() {
   check_suspend_signal_rate();
   check_state_between_stops();
   check_ending_suspender();
+
+  // mach_port_get_context_from_user (MIG 3228) / mach_port_set_context (MIG 3229):
+  // require a simple message of exact size and a task control port for the calling task.
+  {
+    auto call_get_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
+                           uint32_t name, int32_t* out_ret, uint64_t* out_ctx) {
+      const uint32_t prefix = (bits & 0x80000000u) ? 4u : 0u;
+      uint8_t body[20] = {};
+      body[prefix + 4] = 1;  // NDR int_rep
+      memcpy(body + prefix + 8, &name, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + prefix + 8 + data_size;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3228;  // MIG_mach_port_get_context_from_user
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq) || rq.data_size != data_size) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(out_ret, reply + 32, 4);
+      if (*out_ret == 0 && out_ctx && rsize >= 44) memcpy(out_ctx, reply + 36, 8);
+      return true;
+    };
+    auto call_set_ctx = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t data_size,
+                           uint32_t name, uint64_t val, int32_t* out_ret) {
+      const uint32_t prefix = (bits & 0x80000000u) ? 4u : 0u;
+      uint8_t body[28] = {};
+      body[prefix + 4] = 1;  // NDR int_rep
+      memcpy(body + prefix + 8, &name, 4);
+      memcpy(body + prefix + 12, &val, 8);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + prefix + 8 + data_size;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3229;  // MIG_mach_port_set_context
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq) || rq.data_size != data_size) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(out_ret, reply + 32, 4);
+      return true;
+    };
+
+    constexpr uint32_t kPort = 0x4403;
+    constexpr uint64_t kVal = 0x123456789abcdef0ull;
+    constexpr uint32_t kComplex = 0x80000000u;
+    ipc::ctx_ok_name = kPort;
+    ipc::get_ctx_calls = 0;
+    ipc::set_ctx_calls = 0;
+    ipc::last_ctx_name = 0;
+    ipc::saved_ctx_val = 0;
+
+    int32_t ret = -1;
+    uint64_t got = 0;
+    check(call_set_ctx(mig::Kobj::kTask, 0, 0, 12, kPort, kVal, &ret) && ret == 0 &&
+              ipc::set_ctx_calls == 1 && ipc::saved_ctx_val == kVal,
+          "mach_port_set_context succeeds on current task port");
+    check(call_get_ctx(mig::Kobj::kTask, 0, 0, 4, kPort, &ret, &got) && ret == 0 &&
+              ipc::get_ctx_calls == 1 && got == kVal,
+          "mach_port_get_context succeeds on current task port");
+
+    int before_get = ipc::get_ctx_calls;
+    int before_set = ipc::set_ctx_calls;
+    for (mig::Kobj bad : {mig::Kobj::kHost, mig::Kobj::kThread, mig::Kobj::kClock, mig::Kobj::kMemEntry}) {
+      before_get = ipc::get_ctx_calls;
+      before_set = ipc::set_ctx_calls;
+      ret = -1;
+      check(call_get_ctx(bad, 0, 0, 4, kPort, &ret, &got) && ret == 16 &&
+                ipc::get_ctx_calls == before_get,
+            "mach_port_get_context rejects non-task port with KERN_INVALID_TASK");
+      ret = -1;
+      check(call_set_ctx(bad, 0, 0, 12, kPort, 0xbad0ull, &ret) && ret == 16 &&
+                ipc::set_ctx_calls == before_set && ipc::saved_ctx_val == kVal,
+            "mach_port_set_context rejects non-task port with KERN_INVALID_TASK");
+    }
+
+    before_get = ipc::get_ctx_calls;
+    before_set = ipc::set_ctx_calls;
+    ret = -1;
+    check(call_get_ctx(mig::Kobj::kTask, 1, 0, 4, kPort, &ret, &got) && ret == 4 &&
+              ipc::get_ctx_calls == before_get,
+          "mach_port_get_context rejects foreign task with KERN_INVALID_ARGUMENT");
+    ret = -1;
+    check(call_set_ctx(mig::Kobj::kTask, 1, 0, 12, kPort, 0xbad1ull, &ret) && ret == 4 &&
+              ipc::set_ctx_calls == before_set && ipc::saved_ctx_val == kVal,
+          "mach_port_set_context rejects foreign task with KERN_INVALID_ARGUMENT");
+
+    for (uint32_t bad_sz : {0u, 3u, 8u}) {
+      before_get = ipc::get_ctx_calls;
+      ret = -1;
+      check(call_get_ctx(mig::Kobj::kTask, 0, 0, bad_sz, kPort, &ret, &got) && ret == -304 &&
+                ipc::get_ctx_calls == before_get,
+            "mach_port_get_context rejects wrong payload size with MIG_BAD_ARGUMENTS");
+    }
+    before_get = ipc::get_ctx_calls;
+    ret = -1;
+    check(call_get_ctx(mig::Kobj::kTask, 0, kComplex, 4, kPort, &ret, &got) && ret == -304 &&
+              ipc::get_ctx_calls == before_get,
+          "mach_port_get_context rejects complex message with MIG_BAD_ARGUMENTS");
+
+    for (uint32_t bad_sz : {0u, 8u, 16u}) {
+      before_set = ipc::set_ctx_calls;
+      ret = -1;
+      check(call_set_ctx(mig::Kobj::kTask, 0, 0, bad_sz, kPort, 0xbad2ull, &ret) && ret == -304 &&
+                ipc::set_ctx_calls == before_set,
+            "mach_port_set_context rejects wrong payload size with MIG_BAD_ARGUMENTS");
+    }
+    before_set = ipc::set_ctx_calls;
+    ret = -1;
+    check(call_set_ctx(mig::Kobj::kTask, 0, kComplex, 12, kPort, 0xbad3ull, &ret) && ret == -304 &&
+              ipc::set_ctx_calls == before_set,
+          "mach_port_set_context rejects complex message with MIG_BAD_ARGUMENTS");
+
+    ipc::ctx_ok_name = 0;
+  }
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;

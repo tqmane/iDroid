@@ -9,6 +9,7 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/un.h>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <string>
 #include <thread>
 
 #include "../../kernel/darwin.h"
@@ -588,6 +590,11 @@ int main() {
             darwin::get_guest_crtime(nullptr, dfd, false, &sec, &nsec) && sec == 1500000001 && nsec == 8,
         "creation time through a directory's O_SYMLINK descriptor, not followed");
   if (dfd >= 0) close(dfd);
+  // Darwin's O_EVTONLY descriptor is an ordinary one: bird locks a folder's.
+  dfd = open(bdir, darwin::open_flags_to_linux(darwin::O_EVTONLY_ | darwin::O_NOFOLLOW_ | darwin::O_NONBLOCK_, bdir));
+  check(dfd >= 0 && flock(dfd, LOCK_EX | LOCK_NB) == 0 && syscall(SYS_getdents64, dfd, dents, sizeof dents) > 0,
+        "O_EVTONLY opens a directory to be locked and listed");
+  if (dfd >= 0) close(dfd);
   rmdir(bdir);
 
   // iOS's immutable trees: no creation time is written where none is read, by name or by
@@ -754,6 +761,64 @@ int main() {
     unlink(acllnk);
     rmdir(acldir);
     unlink(acl);
+  }
+
+  // Nested macOS firmlink Data aliases (/System/Volumes/Data/<firmlink>) resolve back
+  // to the original inode via path::resolve.
+  {
+    path::set_root(dir);
+    auto mkp = [&](const std::string& rel) {
+      std::string full = std::string(dir) + rel;
+      mkdir(full.c_str(), 0755);
+      return full;
+    };
+    mkp("/usr");
+    mkp("/usr/local");
+    mkp("/usr/local/bin");
+    std::string tool = std::string(dir) + "/usr/local/bin/tool";
+    int tfd = open(tool.c_str(), O_CREAT | O_RDWR, 0755);
+    if (tfd >= 0) close(tfd);
+    mkp("/System");
+    mkp("/System/Library");
+    mkp("/System/Library/AssetsV2");
+    std::string asset = std::string(dir) + "/System/Library/AssetsV2/a.plist";
+    int afd = open(asset.c_str(), O_CREAT | O_RDWR, 0644);
+    if (afd >= 0) close(afd);
+    mkp("/System/Volumes");
+    mkp("/System/Volumes/Data");
+    mkp("/System/Volumes/Data/usr");
+    mkp("/System/Volumes/Data/System");
+    mkp("/System/Volumes/Data/System/Library");
+    std::string alias_local = std::string(dir) + "/System/Volumes/Data/usr/local";
+    std::string alias_assets = std::string(dir) + "/System/Volumes/Data/System/Library/AssetsV2";
+    check(symlink("/usr/local", alias_local.c_str()) == 0 &&
+              symlink("/System/Library/AssetsV2", alias_assets.c_str()) == 0,
+          "create Data-volume firmlink aliases");
+    char hp1[path::kMax] = {}, hp2[path::kMax] = {};
+    struct stat st_orig1{}, st_alias1{}, st_orig2{}, st_alias2{};
+    check(path::resolve("/System/Volumes/Data/usr/local/bin/tool", true, hp1) == 0 &&
+              stat(tool.c_str(), &st_orig1) == 0 && stat(hp1, &st_alias1) == 0 &&
+              st_orig1.st_ino == st_alias1.st_ino && st_orig1.st_dev == st_alias1.st_dev,
+          "physical /System/Volumes/Data/usr/local/bin/tool resolves to original inode");
+    check(path::resolve("/System/Volumes/Data/System/Library/AssetsV2/a.plist", true, hp2) == 0 &&
+              stat(asset.c_str(), &st_orig2) == 0 && stat(hp2, &st_alias2) == 0 &&
+              st_orig2.st_ino == st_alias2.st_ino && st_orig2.st_dev == st_alias2.st_dev,
+          "physical /System/Volumes/Data/System/Library/AssetsV2/a.plist resolves to original inode");
+    unlink(alias_local.c_str());
+    unlink(alias_assets.c_str());
+    rmdir((std::string(dir) + "/System/Volumes/Data/System/Library").c_str());
+    rmdir((std::string(dir) + "/System/Volumes/Data/System").c_str());
+    rmdir((std::string(dir) + "/System/Volumes/Data/usr").c_str());
+    rmdir((std::string(dir) + "/System/Volumes/Data").c_str());
+    rmdir((std::string(dir) + "/System/Volumes").c_str());
+    unlink(asset.c_str());
+    rmdir((std::string(dir) + "/System/Library/AssetsV2").c_str());
+    rmdir((std::string(dir) + "/System/Library").c_str());
+    rmdir((std::string(dir) + "/System").c_str());
+    unlink(tool.c_str());
+    rmdir((std::string(dir) + "/usr/local/bin").c_str());
+    rmdir((std::string(dir) + "/usr/local").c_str());
+    rmdir((std::string(dir) + "/usr").c_str());
   }
 
   unlink(reg);

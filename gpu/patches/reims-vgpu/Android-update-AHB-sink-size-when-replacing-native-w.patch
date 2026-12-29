@@ -9,10 +9,10 @@ Signed-off-by: tqmane <nomu78@iwink.jp>
  1 file changed, 7 insertions(+)
 
 diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
-index 98ce34549337baee5fa43699a094d1497cd25bb7..ad13749fbe48866735f8d8350268159a8bd8951b 100644
+index aa2f6d0f7d66b92c592eb0759d6d70c1f42cfd82..42bcdcbbd8e41c8a1aec45335abb7c12111eba58 100644
 --- a/crates/reims-vgpu-window/src/native/android.rs
 +++ b/crates/reims-vgpu-window/src/native/android.rs
-@@ -397,6 +397,13 @@ fn run(window: &Window, mut target: AndroidTarget) {
+@@ -403,6 +403,13 @@ fn run(window: &Window, mut target: AndroidTarget) {
              // The host can delete the old reader once the last producer has gone.
              drop(presenting);
              drop(std::mem::replace(&mut target.native, next.native));

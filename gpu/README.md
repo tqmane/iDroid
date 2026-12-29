@@ -60,7 +60,7 @@ Besides the device and build requirements ([README.md](../README.md),
   `v1.r56p0`, Android 17). A watch's system draws with less: where no driver's device is
   over the floor, the app starts its host once more under the small floor
   (`M2V_SMALL_FLOOR`; floor.rs, `small`: `shaderOutputLayer` not required, compute
-  workgroups of 512), and the GPU then draws for the apps alone, the window server
+  workgroups of 384), and the GPU then draws for the apps alone, the window server
   compositing on the CPU (`--gpu-not backboardd`, with fwprep's `idroid-restore-apps`).
   On ARM Mali-G78 (Google Pixel 6 / Tensor, driver `v1.r54p3`, Vulkan 1.4.305),
   apps and wallpaper extensions can use Metal under the small floor while
@@ -152,14 +152,11 @@ scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/bu
 scripts/demo.sh                 # installs the app and the firmware, and opens it
 ```
 
-On a Mac with the command line tools and no Xcode, `scripts/build-gpu.sh lib host` has no Metal
-compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALLIBS=1` in its
-environment takes the metallibs committed in the working copy instead, the path a Linux host always
-takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
-a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
-set, and the build says so, because those are the ones it then links. The APK workflow builds the
-library on a Linux runner, which takes them anyway; only the guest's parts and the Metal bundles
-are built on a Mac there.
+For the host library, reims-vgpu checks the committed metallibs against their sources and uses
+them on both Mac and Linux. A Mac only needs Xcode's Metal toolchain for this step if a shader
+has changed or the committed files fail verification. On Linux a mismatch stops the build.
+After editing a shader, run `cargo xtask metallibs` in the reims-vgpu working copy on a Mac
+with Xcode to regenerate the libraries and their source record.
 
 ### Vulkan adapter
 
@@ -187,7 +184,7 @@ same standard-gamut PNG snapshots in adapted mode as in services-only mode.
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
 still checks features such as buffer device addresses, timeline semaphores
-and descriptor indexing, and the small floor still needs 512 invocations per
+and descriptor indexing, and the small floor still needs 384 invocations per
 compute workgroup. A version number alone cannot establish compatibility.
 
 ## The development boot
@@ -314,6 +311,7 @@ while the host's ordinary lines remain.
 ```sh
 scripts/build-guest.sh                           # tests/guest: metaldev, metaltri, metalsurf, metalblur, metalfetch
 scripts/test-gpu.sh /usr/local/bin/metaltri      # a triangle and a compute pass, read back
+scripts/test-gpu.sh /usr/local/bin/metalevent    # a shared event passed to another process and signalled both ways
 scripts/test-gpu.sh --record /usr/local/bin/metaldev   # a device object from the record
 scripts/test-gpu.sh /usr/local/bin/metalsurf --publish # publish twice under one write lock (surfaces in place, cached)
 scripts/test-gpu.sh --script gpu/tests/regress.sh      # ikernel's tests with a host beside them
@@ -607,9 +605,11 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 ## Things to know
 
 - The frames go to the app's layer only while the app is in front; while the app is
-  connected in the background, presents are paced to about 10 per second and the panel
-  link gets those copied pictures (with no app connected they fall back to the panel link
-  at full rate). `adb install` ends the app and moves the
+  connected in the background, `ikernel` paces `SwapEnd` to about 2 per second while
+  keeping the latest picture available on the panel link for reconnecting and independent
+  panel clients (CPU-composed YCbCr swaps continue through the panel link; older kernels
+  without hidden `SwapEnd` pacing fall back to about 10 per second; with no app connected
+  frames fall back to the panel link at full rate). `adb install` ends the app and moves the
   package, and with it the relay; the host starts the relay anew from where the package
   is then, so opening the app again is enough.
 - With frames on the display link, a panel link client's `shot` gets a picture only once
@@ -823,10 +823,17 @@ A `set_bytes` copy read as a 64-bit integer exposed a separate compiler issue on
 Adreno 840. See [splitting a 64-bit integer on Adreno 840](../docs/gpu/adreno-integer-words.md)
 for the two Vulkan operations that separate the words without losing bits.
 
-On Linux and Android the completion thread can wait on a submission's
-`SYNC_FD` and a host wakeup `eventfd`. This avoids busy polling in some
-drivers' timeline waits. The thread uses the timeline wait when it needs to
-watch event semaphores or the device cannot export a fence for that submission.
+The runtime's completion thread waits for the oldest submission on one progress
+semaphore. Waiting for any of several semaphores can spin in the driver. A second
+thread handles work that becomes ready on the host during that wait, including
+shared event notifications and command buffer handlers.
+
+On Adreno 840 (Qualcomm 512.842.3), the GPU check's two 32-lane SIMD groups in
+one 64-lane subgroup left all 128 matrix result words untouched. Using
+`OpBitFieldUExtract` for the low five bits of the subgroup lane in both matrix
+loads and stores produced the expected words. The emulated 32-thread case already
+passed. The subgroup lane cannot be inferred from `LocalInvocationIndex`, even
+when the pipeline requires full subgroups.
 
 ## What does not work yet
 

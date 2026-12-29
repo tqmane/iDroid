@@ -614,7 +614,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
       int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       0x0100000C, identity::duo() ? 12 : 2, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+                       0x0100000C, static_cast<int32_t>(identity::get().cpu_subtype), 0, ncpu(), ncpu(), ncpu(),
+                       ncpu(), 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -641,7 +642,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     case 12: {  // HOST_PREFERRED_USER_ARCH
       if (cap < 2) return 0;
       out[0] = 0x0100000C;
-      out[1] = identity::duo() ? 12 : 2;
+      out[1] = static_cast<int32_t>(identity::get().cpu_subtype);
       return 2;
     }
     default: {
@@ -649,6 +650,44 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       uint32_t n = cap > 64 ? 64 : cap;
       memset(out, 0, n * 4);
       ILOG(kMissing, "host_info flavor %d: zeroes", flavor);
+      return n;
+    }
+  }
+}
+
+// host_statistics[64] flavors other than the VM ones. Their numbers overlap host_info's
+// (host_info.h): 1 and 3 are the load averages and CPU ticks here, basic and scheduling info there.
+// 0: `cap` is too small for the flavor.
+uint32_t host_statistics(int32_t flavor, int32_t* out, uint32_t cap) {
+  switch (flavor) {
+    case 1: {  // HOST_LOAD_INFO: avenrun[3], mach_factor[3], in thousandths (LOAD_SCALE)
+      if (cap < 6) return 0;
+      struct sysinfo si{};
+      sysinfo(&si);
+      const int64_t cpus = ncpu();
+      for (int i = 0; i < 3; ++i) {
+        const int64_t load = static_cast<int64_t>(si.loads[i]) * 1000 >> SI_LOAD_SHIFT;
+        out[i] = static_cast<int32_t>(load);
+        // The CPUs left idle, or each runnable thread's share once there are none.
+        out[3 + i] = static_cast<int32_t>(load <= cpus * 1000 ? cpus * 1000 - load
+                                                             : cpus * 1000 * 1000 / (load + 1000));
+      }
+      return 6;
+    }
+    case 3: {  // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks of all CPUs
+      if (cap < 4) return 0;
+      const int cpus = ncpu();
+      std::vector<uint32_t> ticks(cpus * 4, 0);
+      processor_load(ticks.data(), cpus);
+      uint32_t sum[4] = {};
+      for (int i = 0; i < cpus * 4; ++i) sum[i % 4] += ticks[i];
+      memcpy(out, sum, sizeof sum);
+      return 4;
+    }
+    default: {
+      uint32_t n = cap > 64 ? 64 : cap;
+      memset(out, 0, n * 4);
+      ILOG(kMissing, "host_statistics flavor %d: zeroes", flavor);
       return n;
     }
   }
@@ -795,8 +834,12 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 14:  // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
       return 0;
-    case 19:  // TASK_EXTMOD_INFO (16-byte uuid + vm_extmod_statistics_data_t 6 * int64_t = 16 words)
-      return cap < 16 ? 0 : 16;
+    case 19: {  // TASK_EXTMOD_INFO: task_uuid followed by six 64-bit counters
+      proc::ExecImage image;
+      if (cap < 16 || !proc::image_of(pid, nullptr, 0, &image)) return 0;
+      memcpy(out, image.uuid, sizeof image.uuid);
+      return 16;
+    }
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       proc::Cred cr{};
@@ -1039,7 +1082,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (flavor == 1) {  // PROCESSOR_BASIC_INFO
         words.clear();
         for (int i = 0; i < count; ++i)
-          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+          words.insert(words.end(), {0x0100000c, identity::get().cpu_subtype, 1, uint32_t(i), uint32_t(i == 0)});
       } else {  // PROCESSOR_CPU_LOAD_INFO
         words.assign(count * 4, 0);
         processor_load(words.data(), count);
@@ -1071,10 +1114,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                  (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
-      } else {
+      } else if (rq.id == gen::MIG_host_info) {
         got = host_info(flavor, buf, cnt);
+      } else {
+        got = host_statistics(flavor, buf, cnt);
       }
-      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
+      if (!got && rq.id != gen::MIG_host_info && flavor >= 1 && flavor <= 4) {
         n = r.simple(KERN_FAILURE);
         return 0;
       }
@@ -1096,7 +1141,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_host_get_clock_service: {
       uint32_t name = ipc::kClockName, disp = MACH_MSG_TYPE_COPY_SEND;
-      n = r.ports(&name, &disp, 1);
+      int32_t id = arg<int32_t>(rq, 0);
+      if (id == 1 /* CALENDAR_CLOCK */) {
+        name = ipc::calendar_clock_port();
+        disp = MACH_MSG_TYPE_MOVE_SEND;
+      }
+      n = id == 0 || id == 1 ? r.ports(&name, &disp, 1) : r.simple(KERN_INVALID_ARGUMENT);
       return 0;
     }
     case gen::MIG_host_get_special_port_from_user: {
@@ -2088,28 +2138,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports: another task's names are other ports here)
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      uint64_t ctx = 0;
-      int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
-      return 0;
-    }
-    case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
-      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
-      return 0;
-    }
-    case gen::MIG_mach_port_set_attributes: {
-      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
-      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
-      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
         n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
         return 0;
       }
@@ -2121,9 +2150,46 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
+      uint64_t ctx = 0;
+      int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
+      return 0;
+    }
+    case gen::MIG_mach_port_set_context: {
+      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
+      return 0;
+    }
+    case gen::MIG_mach_port_set_attributes: {
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[]) in the space of the
+      // task the request was sent to. Another task's too: Firefox's IPC broker gives the
+      // receive right it made in a content process a queue limit of 1 this way
+      // (ipc_channel_posix.cc BrokerTransferSendRight), and a refusal ends every tab.
+      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
       int32_t info[10] = {};
       if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
-      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      n = r.simple(ipc::port_set_attributes_task(static_cast<int>(rq.kobj_data), rq.kobj_pid,
+                                                 arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
       return 0;
     }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here
@@ -2131,7 +2197,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     case gen::MIG_clock_get_time: {
       struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
+      // The service's id: 0 SYSTEM_CLOCK (uptime), 1 CALENDAR_CLOCK (time since 1970).
+      clock_gettime(rq.kobj_data == 1 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);
       uint32_t v[2] = {static_cast<uint32_t>(ts.tv_sec), static_cast<uint32_t>(ts.tv_nsec)};
       n = r.simple(KERN_SUCCESS, v, 8);
       return 0;

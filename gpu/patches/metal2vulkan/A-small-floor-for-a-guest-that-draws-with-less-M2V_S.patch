@@ -21,12 +21,12 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  3 files changed, 77 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index af38cb8cb5d0baaca5319da9ec3b08611b66d680..c040ecd0cce6b1602b0435501f0bbd15db44f07e 100644
+index b5980c3cf174436c4830d74a08a32a344b163eee..22b30d46739dfdb67bb9ac960efcc97d9213b84e 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1049,6 +1049,28 @@ pub(crate) const FILL_MODES: &[Feature] = &[feature!(core.fill_mode_non_solid =>
- /// without it (`Feature::AlphaToOne`). No answer chooses a second form.
- pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => AlphaToOne)];
+@@ -1263,6 +1263,28 @@ pub(crate) const REPORTED: &[Feature] = &[
+     feature!(maintenance5.maintenance5),
+ ];
  
 +/// The small floor: what a host asks for (`M2V_SMALL_FLOOR` set in its environment) whose
 +/// guest is a small system, a watch's, which draws with far less of Metal than a phone's. It
@@ -43,17 +43,17 @@ index af38cb8cb5d0baaca5319da9ec3b08611b66d680..c040ecd0cce6b1602b0435501f0bbd15
 +}
 +
 +/// A compute workgroup's threads, in all and along each of the first two axes, under the
-+/// small floor ([`small`]).
-+pub(crate) const SMALL_WORKGROUP: u32 = 512;
++/// small floor ([`small`]): what ARM's Mali-G76 has (its G78 has 512).
++pub(crate) const SMALL_WORKGROUP: u32 = 384;
 +
 +/// The one feature of [`REQUIRED`] that the small floor ([`small`]) does without, by its
 +/// Vulkan name: enabled where the device reports it, as ever.
 +pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
 +
- /// The feature device creation enables where the device reports it, for a vertex or
- /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
- /// folding twin; the translator refuses clip distances on a device without it and the encoder
-@@ -2061,6 +2083,11 @@ unsafe fn query(
+ /// The feature of `VK_KHR_fragment_shader_barycentric` ([`BARYCENTRIC_EXTENSIONS`]): enabled with
+ /// the extension where the device lists it and reports the feature, and neither otherwise. A
+ /// fragment function that reads `[[barycentric_coord]]` reads `BaryCoordKHR` or
+@@ -2230,6 +2252,11 @@ pub(crate) unsafe fn query(
  
  /// Decides from what [`query`] read.
  pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
@@ -62,10 +62,10 @@ index af38cb8cb5d0baaca5319da9ec3b08611b66d680..c040ecd0cce6b1602b0435501f0bbd15
 +
 +/// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
 +pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities, BelowFloor> {
-     if device.version < VERSION {
+     let version = device.properties.api_version;
+     if version < VERSION {
          return Err(BelowFloor {
-             missing: vec![Missing::Version(device.version)],
-@@ -2086,7 +2113,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -2249,7 +2276,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
      for feature in REQUIRED.iter().chain(portability) {
          if *(feature.field)(&mut reported) == vk::TRUE {
              *(feature.field)(&mut features) = vk::TRUE;
@@ -74,7 +74,7 @@ index af38cb8cb5d0baaca5319da9ec3b08611b66d680..c040ecd0cce6b1602b0435501f0bbd15
              missing.push(Missing::Feature {
                  structure: feature.structure,
                  member: vulkan_name(feature.member),
-@@ -2094,6 +2121,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -2257,6 +2284,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
          }
      }
      for (name, value, needed) in limits(device) {
@@ -87,26 +87,26 @@ index af38cb8cb5d0baaca5319da9ec3b08611b66d680..c040ecd0cce6b1602b0435501f0bbd15
              missing.push(Missing::Limit {
                  name,
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 190784e476062a92b7ffcc07deb3e6380eadee61..4ce186ddafe754444520a584629a55554b64f68e 100644
+index 7e782a348e040100a6119fa767fa721d8f27723e..49681dcdf29261efccd710387c3142a47311ee2f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -550,6 +550,44 @@ fn a_device_at_the_floor_is_above_it() {
+@@ -590,6 +590,44 @@ fn a_device_at_the_floor_is_above_it() {
      );
  }
  
-+/// A device as ARM's Mali-G78 is: at the floor but for `shaderOutputLayer` and compute
-+/// workgroups of 512 threads.
-+fn under_the_floor_as_a_g78() -> Queried {
++/// A device as ARM's Mali-G76 is: at the floor but for `shaderOutputLayer` and compute
++/// workgroups of 384 threads.
++fn under_the_floor_as_a_g76() -> Queried {
 +    let mut device = at_the_floor();
 +    device.features.vulkan12.shader_output_layer = vk::FALSE;
-+    device.limits.max_compute_work_group_invocations = 512;
-+    device.limits.max_compute_work_group_size = [512, 512, 512];
++    device.properties.limits.max_compute_work_group_invocations = 384;
++    device.properties.limits.max_compute_work_group_size = [384, 384, 384];
 +    device
 +}
 +
 +#[test]
-+fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_of_512() {
-+    let device = under_the_floor_as_a_g78();
++fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_of_384() {
++    let device = under_the_floor_as_a_g76();
 +    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
 +    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
 +    assert_eq!(named.len(), 4, "{named:?}");
@@ -123,11 +123,11 @@ index 190784e476062a92b7ffcc07deb3e6380eadee61..4ce186ddafe754444520a584629a5555
 +    let capabilities = crate::floor::decide_under(&at_the_floor(), true)
 +        .unwrap_or_else(|below| panic!("{below}"));
 +    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
-+    // Workgroups under 512 are under it too, and so is everything else the floor asks for.
-+    let mut device = under_the_floor_as_a_g78();
-+    device.limits.max_compute_work_group_invocations = 511;
++    // Workgroups under 384 are under it too, and so is everything else the floor asks for.
++    let mut device = under_the_floor_as_a_g76();
++    device.properties.limits.max_compute_work_group_invocations = 383;
 +    assert!(crate::floor::decide_under(&device, true).is_err());
-+    let mut device = under_the_floor_as_a_g78();
++    let mut device = under_the_floor_as_a_g76();
 +    device.features.core.shader_int64 = vk::FALSE;
 +    assert!(crate::floor::decide_under(&device, true).is_err());
 +}
@@ -136,7 +136,7 @@ index 190784e476062a92b7ffcc07deb3e6380eadee61..4ce186ddafe754444520a584629a5555
  fn each_missing_feature_is_named() {
      const V11: &str = "VkPhysicalDeviceVulkan11Features";
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index 72edaba957a391f1cc783d452f623fb93c66b61c..08d158f6232a5f4201db36fca281295645e74b40 100644
+index 94a4797ea8bd5dd0b5253c4e82cebc1e4163035d..7c2327578a39eb8d9a4b6933123b5ff1be77d642 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
 @@ -83,6 +83,12 @@ const DEVICE_TYPE: &[&str] = &["device_type", "deviceType"];

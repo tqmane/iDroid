@@ -166,6 +166,9 @@ int main() {
   const size_t before_res = count_resident(src_p, kLen, hpage);
 
   check(vm::make_shareable(src, kLen, PROT_READ | PROT_WRITE), "make_shareable succeeds on 32 MiB sparse mapping");
+  // Once for the fault this thread may have taken meanwhile; any later one is no matter of it.
+  const bool first_fault = vm::write_held(src), next_fault = vm::write_held(src);
+  check(first_fault && !next_fault, "a write fault is taken for make_shareable's once");
   check(vm::share_at(src, kLen, dst), "share_at remaps shared memfd to alias");
 
   if (pm_ok) {
@@ -430,7 +433,22 @@ int main() {
       identity::g_mac = true;
       vm::reserve_all();
       const uint64_t hi = vm::guest_hi();
-      bool ok = hi == vm::kGuestHiMac || hi == vm::kGuestHiMacFallback;
+      bool ok = hi == vm::kGuestHiMac || hi == vm::kGuestHiMacFallback || hi == vm::kGuestHiMacLegacy;
+
+      // Simultaneous high-hinted unaligned 16 GiB reservations (e.g. 1024 and 1088 GiB)
+      // must not fragment the contiguous 128 GiB V8 sandbox run before V8 reserves it.
+      uint64_t pre1 = 1024 * kGiB;
+      uint64_t pre2 = 1088 * kGiB;
+      uint64_t pre_v8 = 0x20000000000ull;
+      const uint64_t mask4g_pre = (4 * kGiB) - 1;
+      const int kr_pre1 = vm::map_anon(&pre1, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
+      const int kr_pre2 = vm::map_anon(&pre2, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
+      const int kr_prev8 = vm::map_anon(&pre_v8, 128 * kGiB, mask4g_pre, 1 /*ANYWHERE*/, PROT_NONE);
+      ok = ok && kr_pre1 == 0 && kr_pre2 == 0 && kr_prev8 == 0 &&
+           (pre_v8 & mask4g_pre) == 0 && pre_v8 + 128 * kGiB <= hi;
+      if (kr_prev8 == 0) vm::deallocate(pre_v8, 128 * kGiB);
+      if (kr_pre2 == 0) vm::deallocate(pre2, 16 * kGiB);
+      if (kr_pre1 == 0) vm::deallocate(pre1, 16 * kGiB);
 
       uint64_t mac_cage = 0x10000000000ull;  // hint above guest_hi
       const int kr1 = vm::map_anon(&mac_cage, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
@@ -453,9 +471,10 @@ int main() {
       if (kr2b == 0) vm::deallocate(aligned4g_hi, 4 * kGiB);
       if (kr2 == 0) vm::deallocate(aligned4g, 4 * kGiB);
 
-      // V8 128 GiB sandbox reservation with a hint above guest_hi lands at [64 GiB, 192 GiB)
-      // leaving [192 GiB, hi) free; subsequent non-huge high-hinted mappings (e.g. WebGPU
-      // transfer buffers) are placed top-down inside [v8_base + 128 GiB, hi).
+      // V8 128 GiB sandbox reservation with a hint above guest_hi lands at [64 GiB, 192 GiB).
+      // When guest_hi >= 256 GiB, [192 GiB, hi) stays free and subsequent non-huge high-hinted
+      // mappings (e.g. WebGPU transfer buffers) are placed top-down inside [v8_end, hi). On
+      // the 192 GiB legacy fallback, small high-hinted mappings stay out of the sandbox run.
       uint64_t v8_base = 0x20000000000ull;
       const int kr_v8 = vm::map_anon(&v8_base, 128 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
       ok = ok && kr_v8 == 0 && (v8_base & mask4g) == 0 && v8_base >= 0x1000000000ull &&
@@ -465,50 +484,61 @@ int main() {
       uint64_t wb2 = 0x60000000000ull;
       const int kr_wb2 = vm::map_anon(&wb2, 16ull << 20, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE);
       const uint64_t v8_end = v8_base + 128 * kGiB;
-      ok = ok && kr_wb1 == 0 && wb1 >= v8_end && wb1 + (2ull << 20) <= hi &&
-           kr_wb2 == 0 && wb2 >= v8_end && wb2 + (16ull << 20) <= hi &&
-           (wb1 + (2ull << 20) <= wb2 || wb2 + (16ull << 20) <= wb1);
+      if (hi >= vm::kGuestHiMacFallback) {
+        ok = ok && kr_wb1 == 0 && wb1 >= v8_end && wb1 + (2ull << 20) <= hi &&
+             kr_wb2 == 0 && wb2 >= v8_end && wb2 + (16ull << 20) <= hi &&
+             (wb1 + (2ull << 20) <= wb2 || wb2 + (16ull << 20) <= wb1);
+      } else {
+        ok = ok && kr_wb1 == 0 && kr_wb2 == 0 &&
+             (wb1 + (2ull << 20) <= v8_base || wb1 >= v8_end) &&
+             (wb2 + (16ull << 20) <= v8_base || wb2 >= v8_end) &&
+             (wb1 + (2ull << 20) <= wb2 || wb2 + (16ull << 20) <= wb1);
+      }
       if (kr_wb2 == 0) vm::deallocate(wb2, 16ull << 20);
       if (kr_wb1 == 0) vm::deallocate(wb1, 2ull << 20);
       if (kr_v8 == 0) vm::deallocate(v8_base, 128 * kGiB);
 
-      // Electron regression: PartitionAlloc (4x16 GiB) + V8 sandbox (128 GiB) still leaves room
-      // for Oilpan's 32 GiB CagedHeap on 320 GiB macOS VA, and high random hints for 16 GiB
-      // aligned reservations fold across [kHeapRangeHi, hi) so at least one hits bit 34 == 1.
+      // Electron regression (requires >= 256 GiB VA): PartitionAlloc (4x16 GiB) + V8 sandbox
+      // (128 GiB) still leaves room for Oilpan's 32 GiB CagedHeap on 320 GiB macOS VA, and high
+      // random hints for 16 GiB aligned reservations fold across [kHeapRangeHi, hi) so at least
+      // one hits bit 34 == 1.
       const uint64_t mask16g = (16 * kGiB) - 1;
-      uint64_t pa[4] = {};
-      int kr_pa[4] = {-1, -1, -1, -1};
-      for (int i = 0; i < 4; ++i) {
-        pa[i] = 0;
-        kr_pa[i] = vm::map_anon(&pa[i], 16 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
-        ok = ok && kr_pa[i] == 0 && (pa[i] & mask16g) == 0 && pa[i] + 16 * kGiB <= hi;
-      }
-      uint64_t e_v8 = 0x20000000000ull;
-      const int kr_ev8 = vm::map_anon(&e_v8, 128 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
-      ok = ok && kr_ev8 == 0 && (e_v8 & mask4g) == 0 && e_v8 + 128 * kGiB <= hi;
-      uint64_t oilpan = 0;
-      int kr_oilpan = 0;
-      if (hi == vm::kGuestHiMac) {
-        kr_oilpan = vm::map_anon(&oilpan, 32 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
-        ok = ok && kr_oilpan == 0 && (oilpan & mask16g) == 0 && oilpan + 32 * kGiB <= hi;
-      }
-      bool got_bit34 = false;
-      const uint64_t rand_hints[] = {
-          0x11000000000ull, 0x15000000000ull, 0x19000000000ull, 0x1d000000000ull,
-      };
-      for (uint64_t rh : rand_hints) {
-        uint64_t cage16 = rh;
-        const int kr_c = vm::map_anon(&cage16, 16 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
-        if (kr_c == 0) {
-          if (cage16 & (1ull << 34)) got_bit34 = true;
-          vm::deallocate(cage16, 16 * kGiB);
+      uint64_t e_v8 = 0, oilpan = 0;
+      int kr_ev8 = 0, kr_oilpan = 0;
+      bool got_bit34 = true;
+      if (hi >= vm::kGuestHiMacFallback) {
+        uint64_t pa[4] = {};
+        int kr_pa[4] = {-1, -1, -1, -1};
+        for (int i = 0; i < 4; ++i) {
+          pa[i] = 0;
+          kr_pa[i] = vm::map_anon(&pa[i], 16 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
+          ok = ok && kr_pa[i] == 0 && (pa[i] & mask16g) == 0 && pa[i] + 16 * kGiB <= hi;
         }
+        e_v8 = 0x20000000000ull;
+        kr_ev8 = vm::map_anon(&e_v8, 128 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
+        ok = ok && kr_ev8 == 0 && (e_v8 & mask4g) == 0 && e_v8 + 128 * kGiB <= hi;
+        if (hi == vm::kGuestHiMac) {
+          kr_oilpan = vm::map_anon(&oilpan, 32 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
+          ok = ok && kr_oilpan == 0 && (oilpan & mask16g) == 0 && oilpan + 32 * kGiB <= hi;
+        }
+        got_bit34 = false;
+        const uint64_t rand_hints[] = {
+            0x11000000000ull, 0x15000000000ull, 0x19000000000ull, 0x1d000000000ull,
+        };
+        for (uint64_t rh : rand_hints) {
+          uint64_t cage16 = rh;
+          const int kr_c = vm::map_anon(&cage16, 16 * kGiB, mask16g, 1 /*ANYWHERE*/, PROT_NONE);
+          if (kr_c == 0) {
+            if (cage16 & (1ull << 34)) got_bit34 = true;
+            vm::deallocate(cage16, 16 * kGiB);
+          }
+        }
+        ok = ok && got_bit34;
+        if (hi == vm::kGuestHiMac && kr_oilpan == 0) vm::deallocate(oilpan, 32 * kGiB);
+        if (kr_ev8 == 0) vm::deallocate(e_v8, 128 * kGiB);
+        for (int i = 3; i >= 0; --i)
+          if (kr_pa[i] == 0) vm::deallocate(pa[i], 16 * kGiB);
       }
-      ok = ok && got_bit34;
-      if (hi == vm::kGuestHiMac && kr_oilpan == 0) vm::deallocate(oilpan, 32 * kGiB);
-      if (kr_ev8 == 0) vm::deallocate(e_v8, 128 * kGiB);
-      for (int i = 3; i >= 0; --i)
-        if (kr_pa[i] == 0) vm::deallocate(pa[i], 16 * kGiB);
 
       // Fill [kGuestLo, kDefaultRangeEnd): small non-heap spills above kHeapRangeHi (skipping
       // [kDefaultRangeEnd, kHeapRangeHi)), while heap-tagged stays in [kHeapRangeLo, kHeapRangeHi).
@@ -526,13 +556,13 @@ int main() {
 
       // Heap-tagged reservations that can never fit in [kHeapRangeLo, kHeapRangeHi) because of
       // alignment or size (e.g. Bun's 32 GiB-aligned VM_MEMORY_TCMALLOC MarkedBlockCage) use
-      // [kHeapRangeHi, kGuestHiMac), while requests that can fit remain strictly confined.
+      // [kHeapRangeHi, guest_hi()), while requests that can fit remain strictly confined.
       const uint64_t mask32g = (32 * kGiB) - 1;
       uint64_t bun_min = 0;
       const int kr5 = vm::map_anon(&bun_min, 64ull << 20, mask32g,
                                    1 /*ANYWHERE*/ | (53u << 24), PROT_NONE);
       ok = ok && kr5 == 0 && (bun_min & mask32g) == 0 && bun_min >= vm::kHeapRangeHi &&
-           bun_min + (64ull << 20) <= vm::kGuestHiMac &&
+           bun_min + (64ull << 20) <= hi &&
            !(bun_min < vm::kNestingEnd && bun_min + (64ull << 20) > vm::kNestingStart);
       if (kr5 == 0) vm::deallocate(bun_min, 64ull << 20);
 
@@ -540,7 +570,7 @@ int main() {
       const int kr6 = vm::map_anon(&bun_full, 32 * kGiB, mask32g,
                                    1 /*ANYWHERE*/ | (53u << 24), PROT_NONE);
       ok = ok && kr6 == 0 && (bun_full & mask32g) == 0 && bun_full >= vm::kHeapRangeHi &&
-           bun_full + 32 * kGiB <= vm::kGuestHiMac &&
+           bun_full + 32 * kGiB <= hi &&
            !(bun_full < vm::kNestingEnd && bun_full + 32 * kGiB > vm::kNestingStart);
       if (kr6 == 0) vm::deallocate(bun_full, 32 * kGiB);
 
@@ -548,7 +578,7 @@ int main() {
       const int kr7 = vm::map_anon(&heap_16g, 16 * kGiB, 0,
                                    1 /*ANYWHERE*/ | (53u << 24), PROT_NONE);
       ok = ok && kr7 == 0 && heap_16g >= vm::kHeapRangeHi &&
-           heap_16g + 16 * kGiB <= vm::kGuestHiMac &&
+           heap_16g + 16 * kGiB <= hi &&
            !(heap_16g < vm::kNestingEnd && heap_16g + 16 * kGiB > vm::kNestingStart);
       if (kr7 == 0) vm::deallocate(heap_16g, 16 * kGiB);
 
@@ -588,6 +618,47 @@ int main() {
         mac_ok = true;
     }
     check(mac_ok, "macOS non-heap map_anon uses [kHeapRangeHi, guest_hi()) and skips heap/remote range");
+    // Legacy 192 GiB fallback: if a host mapping occupies an address between 192 and 256 GiB,
+    // reserve_all() falls back from 320 -> 256 -> 192 GiB instead of failing, and simultaneous
+    // high-hinted 16 GiB reservations still leave room for a 128 GiB V8 sandbox.
+    bool mac_legacy_ok = false;
+    pid_t legacy_pid = fork();
+    if (legacy_pid == 0) {
+      for (uint64_t addr : {heap_addr, hinted})
+        if (addr && munmap(reinterpret_cast<void*>(addr), 0x970000)) _exit(1);
+      constexpr uint64_t kBlocker = 0x3800000000ull;  // 224 GiB (between 192 and 256 GiB)
+      void* blk = mmap(reinterpret_cast<void*>(kBlocker), vm::kPage, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (blk != reinterpret_cast<void*>(kBlocker)) _exit(2);
+      identity::g_mac = true;
+      vm::reserve_all();
+      bool ok = vm::guest_hi() == vm::kGuestHiMacLegacy;
+      // Small high-hinted mapping before V8 starts must use the default range rather than
+      // chipping the top off [64 GiB, 192 GiB).
+      uint64_t small_hi = 0x50000000000ull;  // 5 TiB hint
+      const int r_small =
+          vm::map_anon(&small_hi, 2ull << 20, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE);
+      ok = ok && r_small == 0 && small_hi >= vm::kGuestLo &&
+           small_hi + (2ull << 20) <= vm::kDefaultRangeEnd;
+      uint64_t p1 = 1024 * kGiB, p2 = 1088 * kGiB, v8 = 0x20000000000ull;
+      const uint64_t m4g = (4 * kGiB) - 1;
+      const int r1 = vm::map_anon(&p1, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
+      const int r2 = vm::map_anon(&p2, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
+      const int rv8 = vm::map_anon(&v8, 128 * kGiB, m4g, 1 /*ANYWHERE*/, PROT_NONE);
+      ok = ok && r1 == 0 && r2 == 0 && rv8 == 0 && (v8 & m4g) == 0 &&
+           v8 + 128 * kGiB <= vm::kGuestHiMacLegacy;
+      if (rv8 == 0) vm::deallocate(v8, 128 * kGiB);
+      if (r2 == 0) vm::deallocate(p2, 16 * kGiB);
+      if (r1 == 0) vm::deallocate(p1, 16 * kGiB);
+      if (r_small == 0) vm::deallocate(small_hi, 2ull << 20);
+      munmap(blk, vm::kPage);
+      _exit(ok ? 0 : 3);
+    } else if (legacy_pid > 0) {
+      int st = 0;
+      if (waitpid(legacy_pid, &st, 0) == legacy_pid && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        mac_legacy_ok = true;
+    }
+    check(mac_legacy_ok, "macOS reserve_all falls back to 192 GiB when 192..256 GiB is occupied");
   }
 
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");

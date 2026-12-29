@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Mon, 28 Dec 2026 17:28:08 +0800
+Subject: [PATCH] Runtime: cap idle pipeline-cache checkpoint threshold at
+ MIN_WRITE_DELTA
+
+Caches::write_due() previously gated the one-shot idle checkpoint on
+delta >= written / 8. On a large warm driver cache (~37 MiB on Adreno 840),
+written / 8 is ~4.7 MiB, so adding ~150 new VkPipelines (~0.7 MiB) never
+armed the 10 s idle write; when Android stopped or killed the host without a
+quiesce, every subsequent boot recompiled those pipelines cold from scratch.
+
+Cap the one-shot idle checkpoint floor at min(written / 8, MIN_WRITE_DELTA)
+(256 KiB). Small caches keep the exact written / 8 threshold, ordinary
+writes stay unchanged, and the idle checkpoint remains strictly one-shot per
+cache instance.
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 41 ++++++++++++++++++++++--
+ 1 file changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 52d14839fded36b34817efeb07cec87ec2e555c3..2c72015b90ac46505c51871618f801215ec4bf1c 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -24,7 +24,8 @@
+ //! creation, and writes what grew at all: a late write, of one part. Otherwise the first growth
+ //! of an empty part is written, then half its size and at least [`MIN_WRITE_DELTA`] of growth,
+ //! or a quarter if seeded. Ordinary writes wait [`MIN_WRITE_INTERVAL_NANOS`] after the last write.
+-//! One idle checkpoint per open part saves growth of at least an eighth after [`LATE_NANOS`].
++//! One idle checkpoint per open part saves growth of at least
++//! `min(written / 8, MIN_WRITE_DELTA)` after [`LATE_NANOS`].
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the cache thread's look holds it exclusive around its
+@@ -3394,7 +3395,8 @@ impl Caches {
+             }
+             return true;
+         }
+-        if pipelines.idle_used || delta < written / 8 {
++        let idle_floor = (written / 8).min(MIN_WRITE_DELTA);
++        if pipelines.idle_used || delta < idle_floor {
+             return false;
+         }
+         if !idle {
+@@ -3798,6 +3800,41 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+     assert!(!pipelines.idle_used);
+ }
+ 
++#[test]
++fn large_seeded_cache_persists_small_growth_on_idle_checkpoint() {
++    let c = Caches::new(None, 1000, &Counters::new());
++    let mib = 1024 * 1024;
++    let seed_size = 36 * mib;
++    c.created.store(0, Relaxed);
++    {
++        let mut pipelines = lock(&c.pipelines);
++        pipelines.persistence = Persistence::Seeded;
++        pipelines.written = seed_size;
++    }
++
++    // Growth below MIN_WRITE_DELTA does not arm the idle checkpoint.
++    assert!(!c.write_due(seed_size + MIN_WRITE_DELTA - 1, seed_size, false, 0));
++    assert_eq!(c.look_in(0), None);
++
++    // Growth of >= MIN_WRITE_DELTA (well below 12.5% of 36 MiB) arms the one-shot idle write.
++    let grown_size = seed_size + 512 * 1024;
++    assert!(!c.write_due(grown_size, seed_size, false, 0));
++    assert_eq!(c.look_in(0), Some(Duration::from_nanos(LATE_NANOS)));
++    c.idle_pending.store(false, Relaxed);
++    assert!(c.write_due(grown_size, seed_size, true, LATE_NANOS));
++    assert!(lock(&c.pipelines).idle_used);
++    lock(&c.pipelines).record_write(grown_size, LATE_NANOS);
++
++    // Further sub-25% growth does not re-arm the one-shot idle checkpoint.
++    assert!(!c.write_due(
++        grown_size + 512 * 1024,
++        grown_size,
++        false,
++        LATE_NANOS + MIN_WRITE_INTERVAL_NANOS,
++    ));
++    assert_eq!(c.look_in(LATE_NANOS + MIN_WRITE_INTERVAL_NANOS), None);
++}
++
+ #[test]
+ fn cold_boot_initial_write_throttling_and_replacement_reset() {
+     let c = Caches::new(None, 1000, &Counters::new());

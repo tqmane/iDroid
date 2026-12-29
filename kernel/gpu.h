@@ -87,11 +87,11 @@ int32_t trap(uint32_t type, uint32_t index, const uint64_t* args);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //
-// reims-vgpu's kext hands a process's shared event to another through a port: a connection of
-// type 'RGSE' on the accelerator, which the process that opened it makes name its event
-// (selector 10) and of which any process that holds it makes an event of its own (selector
-// 11). Here the port is a kernel object every process reads the same, its datum
-// kEventPortTag | the name the host gave it (kernel/gpu_link.h).
+// The Metal bundle uses an IOSurface as the event's token. The surface holds the host's
+// name (kernel/gpu_link.h) until its last reference, including any Mach ports, goes away.
+// Older bundles use a connection of type 'RGSE' whose datum is kEventPortTag | the name.
+// These two selectors are the old connection's export and import calls.
+inline constexpr uint32_t kEventExport = 10, kEventImport = 11;
 inline constexpr uint32_t kEventClient = 0x52475345;
 inline constexpr uint64_t kEventPortTag = 1ull << 63;
 
@@ -118,9 +118,12 @@ void event_signal(uint64_t name, uint64_t value);
 // its part of the frame against (kernel/gpu_link.h's kPresent). `swap`, where nonzero, is the
 // swap's id, which shown() names it by once it is on the screen. `not_before_ns`
 // (CLOCK_MONOTONIC), where nonzero, is the time the screen is not to show the picture before
-// (kernel/frame_pace.h).
+// (kernel/frame_pace.h). `*hidden` (where asked for): the host declined the picture because
+// the app explicitly has no visible display surface (kPresentHidden). `pace_hidden`: the
+// kernel is already pacing SwapEnd while hidden, so the host may use its steady hidden wait.
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
-                     uint32_t swap = 0, uint64_t not_before_ns = 0);
+                     uint32_t swap = 0, uint64_t not_before_ns = 0, bool* hidden = nullptr,
+                     bool pace_hidden = false);
 void set_display_size(uint32_t width, uint32_t height);
 // A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
 // picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
@@ -145,12 +148,12 @@ bool frame_thread(bool compositor = false, bool launch = false);
 // is no host or the host does not support kDisplayColor.
 bool color_matrix(const float m[9], uint64_t generation = 0);
 
-// The single-layer case with no outstanding release from the previous swap. `swap` and
-// `not_before_ns` as present_surface's.
+// The single-layer case with no outstanding release from the previous swap. `swap`,
+// `not_before_ns`, and `hidden` as present_surface's.
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
                                  uint64_t signal_name, uint64_t signal_value, uint32_t swap = 0,
-                                 uint64_t not_before_ns = 0);
+                                 uint64_t not_before_ns = 0, bool* hidden = nullptr);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

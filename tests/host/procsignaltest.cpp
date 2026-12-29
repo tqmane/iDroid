@@ -10,13 +10,16 @@
 #include <sys/wait.h>
 
 #include <new>
+#include <tuple>
 
 static bool g_grant_memstat_entitlement = false;
 static bool g_mac = false;
 
 namespace idroid {
+namespace identity { bool vision() { return false; } }
 bool guest_signal_is_caught(int) { return false; }
 bool guest_signal_deliver_uncaught(int) { return false; }
+bool guest_signal_for_host(int dsig) { return dsig != 11; }
 namespace ipc {
 void task_destroy(int, int32_t) {}
 }  // namespace ipc
@@ -143,6 +146,59 @@ int main() {
     return 1;
   }
   puts("ok reserved and published child signals");
+
+  // A signal nobody catches, sent to the calling process or to its group, is the host's to hold
+  // or to act on (a shell's `kill $$` or `kill 0`); pid 1 ignores it.
+  {
+    p::Proc& me = p::self();
+    const auto was = std::tuple(me.used, me.pid, me.host_pid, me.pgid);
+    me.used = true;
+    me.host_pid = 4321;
+    me.pgid = 40;
+    auto sent = [&](int32_t to, int sig) {
+      calls = 0;
+      uint64_t args[] = {static_cast<uint64_t>(static_cast<int64_t>(to)), static_cast<uint64_t>(sig), 1};
+      const int err = p::kill(ctx, args).err;
+      return err ? -err : calls;
+    };
+    bool good = true;
+    for (int32_t pid : {40, 1}) {
+      me.pid = pid;
+      for (int32_t to : {pid, 0}) {
+        if (to == 0 && pid == 1) continue;  // a group signal never reaches pid 1
+        const int want = pid != 1;
+        good &= sent(to, 15) == want && (!want || (target == 4321 && signo == SIGTERM));
+        good &= sent(to, 30) == want && (!want || (target == 4321 && signo == SIGUSR1));
+        good &= sent(to, 11) == 0;  // not one for the host
+        good &= sent(to, 0) == 0;
+      }
+    }
+    // A finished aio request's signal, by the same rule.
+    for (int32_t pid : {40, 1}) {
+      me.pid = pid;
+      for (int sig : {15, 30, 11}) {
+        calls = 0;
+        p::signal_self(sig);
+        good &= calls == (pid != 1 && sig != 11);
+      }
+    }
+    // The rest of the group first: the caller is gone once it has its own.
+    me.pid = 40;
+    p::Proc& member = table.procs[9];
+    member.used = true;
+    member.pid = 41;
+    member.host_pid = 4322;
+    member.pgid = 40;
+    good &= sent(0, 15) == 2 && target == 4321;
+    member.used = false;
+    std::tie(me.used, me.pid, me.host_pid, me.pgid) = was;
+    calls = 0;
+    if (!good) {
+      fprintf(stderr, "an uncaught signal to the own process\n");
+      return 1;
+    }
+    puts("ok an uncaught signal to the own process reaches the host");
+  }
 
   // proc_info(PROC_INFO_CALL_DIRTYCONTROL): who may say what of whom. The state itself is
   // locktest's.
@@ -502,6 +558,53 @@ int main() {
       return 1;
     }
     puts("ok jetsam knows such a daemon by its start, and idle-exit and swap use spare the same ones");
+
+    // An active early-shed .appex (tier 0, RunningBoard-managed without DirtyState::kTracked)
+    // that respawns immediately after being shed is pinned by started_ns while pct >= low_pct,
+    // and can still be shed once host memory drops below low_pct.
+    snprintf(child.path, sizeof child.path,
+             "/System/Library/PrivateFrameworks/PosterBoard.framework/PlugIns/"
+             "MercuryPosterExtension.appex/MercuryPosterExtension");
+    auto start_appex = [&](int64_t at) {
+      child.killed_by = 0;
+      child.dirty = {};
+      child.memstat = {};
+      child.started_ns = at;
+    };
+    auto run_appex = [&](int from, int to, int back) {
+      calls = 0;
+      for (int s = from; s < to; ++s) {
+        fake_now = start + s * kSec;
+        const int before = calls;
+        p::shed_under_pressure();
+        if (calls != before) start_appex(fake_now + back * kSec);
+      }
+      return calls;
+    };
+    // 6 GB host (5.33 GiB usable = 5585744 kB) at 15% avail (< ondemand_pct 16%, >= low_pct 12%)
+    // with 35% swap used triggers tier-0 shedding via both ondemand_pct and swap_pressure_policy.
+    snprintf(fake_meminfo, sizeof fake_meminfo,
+             "MemTotal: 5585744 kB\nMemAvailable: %ld kB\nSwapTotal: 4194304 kB\nSwapFree: %ld kB\n",
+             5585744L * 15 / 100 + 1, 4194304L - 5585744L * 35 / 100);
+    start_appex(start + 3900 * kSec);
+    const int appex_ondemand = run_appex(3901, 4500, 3);
+    // Drop below low_pct (10% < 12%): even a pinned appex must be sheddable under real low memory.
+    snprintf(fake_meminfo, sizeof fake_meminfo,
+             "MemTotal: 5585744 kB\nMemAvailable: %ld kB\nSwapTotal: 4194304 kB\nSwapFree: %ld kB\n",
+             5585744L * 10 / 100 + 1, 4194304L - 5585744L * 35 / 100);
+    const int appex_low = run_appex(4500, 4501, 3);
+    fake_now = 0;
+    child.dirty = dirty_before;
+    child.memstat = memstat_before;
+    child.killed_by = 0;
+    child.started_ns = 0;
+    child.path[0] = 0;
+    calls = 0;
+    if (appex_ondemand != 1 || appex_low != 1 || table.lock.s_.load()) {
+      fprintf(stderr, "appex respawn pin: ondemand=%d low=%d\n", appex_ondemand, appex_low);
+      return 1;
+    }
+    puts("ok jetsam pins fast-respawning tier-0 appexes above low_pct");
   }
 
   // pid_suspend holds a running process once (XNU refuses a second), and pid_resume ends the
@@ -760,10 +863,10 @@ int main() {
           target == peer.host_pid && peer.killed && !other.killed && !other.sig_posted[9]);
   peer.killed = false;
   expect("mixed group, POSIX", -60, 9, 1, 0, 1);
-  // The sender alone is allowed, and has no handler: still success.
+  // The sender alone is allowed: the signal is its own to take.
   sender.pgid = 60;
   peer.used = false;
-  expect("own group with only itself allowed", 0, 15, 1, 0, 0);
+  expect("own group with only itself allowed", 0, 15, 1, 0, 1);
   sender.pgid = 50;
 
   // Pid 1 is signalled by itself only, and a group signal leaves it out.

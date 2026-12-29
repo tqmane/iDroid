@@ -279,6 +279,8 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_ppi")) g_id.panel_ppi = static_cast<uint32_t>(atoi(v));
+  else if (!strcmp(k, "cpu_subtype")) g_id.cpu_subtype = static_cast<uint32_t>(atoi(v));
+  else if (!strcmp(k, "boot_args")) set(g_id.boot_args, sizeof g_id.boot_args, v);
 }
 
 }  // namespace
@@ -304,6 +306,9 @@ const Identity& get() {
     }
     line = nl ? nl + 1 : nullptr;
   }
+  if (strcmp(g_root_machine, "iPhone19,4") == 0 && g_id.cpu_subtype == 2) {
+    g_id.cpu_subtype = 12;
+  }
   if (!g_id.panel_width || !g_id.panel_height || !g_id.panel_ppi) {
     Identity phone;
     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
@@ -311,7 +316,7 @@ const Identity& get() {
   return g_id;
 }
 
-unsigned display_scale() { return g_scale; }
+unsigned display_scale() { return vision() ? 2 : g_scale; }
 
 bool configure_device_model(const char* model) {
   if (!model || !ios()) return false;
@@ -416,6 +421,7 @@ bool tv() {
   return strncmp(g_root_machine, "AppleTV", 7) == 0 || homeview();
 }
 bool watch() { get(); return strncmp(g_root_machine, "Watch", 5) == 0; }
+bool vision() { get(); return strcmp(g_root_machine, "RealityDevice14,1") == 0; }
 bool mac() { get(); return strncmp(g_root_machine, "Mac", 3) == 0; }
 
 bool ipad() { get(); return strncmp(g_root_machine, "iPad", 4) == 0; }

@@ -83,11 +83,14 @@ for dex in "$O"/dex/classes*.dex; do
 done
 (cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
 mkdir -p "$O/lib/arm64-v8a"
-cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
-# The display link's two native pieces: the app's library and the relay a host of another user
-# runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
+STRIP="$(dirname "$CC")/llvm-strip"
+# ikernel without its debug information, most of its size. Its symbols stay: they name the
+# functions of the host frames it logs (kernel/signals.cpp); build/android/ikernel has the lines.
+"$STRIP" --strip-debug -o "$O/lib/arm64-v8a/libikernel.so" build/android/ikernel
+# The display link's two native pieces: the app's library and the relay a host of another user
+# runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
@@ -100,7 +103,6 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
 # the app puts into the root (app/src/.../Gpu.java).
 if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
-  STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
@@ -109,6 +111,15 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     mkdir -p "$O/assets/gpu"
     cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
     GPU_ASSETS="$GPU_ASSETS assets/gpu"
+    # Only the visionOS copy of the Metal client loads this extension.
+    MACHO_BIN="$(dirname "$CC")"
+    mkdir -p "$O/assets/gpu-vision"
+    "$MACHO_BIN/clang" -target arm64e-apple-xros2.0 -ffreestanding -fvisibility=hidden -Os -Wall -Wextra -Werror \
+        -c gpu/bundle/compat/vision-tiles.c -o "$O/vision-tiles.o"
+    "$MACHO_BIN/ld64.lld" -arch arm64e -platform_version xros 2.0 2.0 -dylib -no_fixup_chains -adhoc_codesign \
+        -undefined dynamic_lookup -install_name @loader_path/vision/tiles.dylib \
+        "$O/vision-tiles.o" -o "$O/assets/gpu-vision/tiles.dylib"
+    GPU_ASSETS="$GPU_ASSETS assets/gpu-vision"
   fi
   # The watch's (build-gpu.sh bundle), where it is built.
   if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then

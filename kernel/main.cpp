@@ -16,6 +16,7 @@
 #include <string>
 
 #include "aks.h"
+#include "amfi.h"
 #include "authdb_repair.h"
 #include "avc.h"
 #include "battery.h"
@@ -416,6 +417,14 @@ int main(int argc, char** argv) {
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session();
+  {
+    const std::string amfi_path = amfi::state_path_for(path::root(), scratch);
+    if (!amfi::init_state(shm::make<amfi::State>(), amfi_path.c_str(),
+                          strcmp(program, "/sbin/launchd") == 0)) {
+      logf("ikernel: cannot read or clear AMFI boot mode state at %s (errno %d)",
+           amfi_path.c_str(), errno);
+    }
+  }
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards

@@ -7,6 +7,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -114,11 +115,14 @@ bool near(const int got[4], int r, int g, int b, int tolerance = 1) {
 }
 
 // One Y'CbCr colour of `format` to BGRA: the pixel at the middle of the copy.
-bool converts(uint32_t format, uint32_t y, uint32_t cb, uint32_t cr, int r, int g, int b) {
-  const iosurface::Props s = yuv(64, 32, format), d = bgra(64, 32);
+bool converts(uint32_t format, uint32_t y, uint32_t cb, uint32_t cr, int r, int g, int b, uint8_t matrix = 0,
+              uint64_t height = 32) {
+  iosurface::Props s = yuv(64, height, format);
+  const iosurface::Props d = bgra(64, 32);
+  s.matrix = matrix;
   std::vector<uint8_t> sm(s.alloc_size), dm(d.alloc_size);
   fill_yuv(s, sm, y, cb, cr);
-  scaler::copy(s, sm.data(), {0, 0, 64, 32}, d, dm.data(), {0, 0, 64, 32}, 0);
+  scaler::copy(s, sm.data(), {0, 0, 64, float(height)}, d, dm.data(), {0, 0, 64, 32}, 0);
   int px[4];
   rgba_at(d, dm, 32, 16, px);
   if (!near(px, r, g, b)) printf("     got %d %d %d, want %d %d %d\n", px[0], px[1], px[2], r, g, b);
@@ -292,6 +296,51 @@ int main() {
     expect(src == back, "turned NV12 enlargement keeps the centres of both planes across partial tiles");
   }
 
+  // The camera turns its preview at the source's height, a little wider, and shrinks it for a
+  // thumbnail. Each code is the bilinear one of the four texels around its centre: across the
+  // source's rows, then down.
+  for (uint32_t mode : {0u, 1u, 2u, 3u}) {
+    const uint32_t turn = mode & 1 ? scaler::kTurn : 0;
+    const bool shrinks = mode & 2;
+    const uint64_t dw = shrinks ? 100 : 132, dh = shrinks ? 74 : 98;
+    const auto s = yuv(130, 98, k420v), d = turn ? yuv(dh, dw, k420v) : yuv(dw, dh, k420v);
+    std::vector<uint8_t> sm(s.alloc_size), dm(d.alloc_size, 0xab);
+    uint32_t r = 1;
+    for (auto& b : sm) r = r * 1664525 + 1013904223, b = uint8_t(r >> 24);
+    scaler::copy(s, sm.data(), {0, 0, 130, 98}, d, dm.data(), {0, 0, uint32_t(d.width), uint32_t(d.height)}, turn);
+    bool same = true;
+    for (int i = 0; i < 2; ++i) {
+      const auto &from = s.planes[i], &to = d.planes[i];
+      const int sw = int(from.width), sh = int(from.height), n = i + 1;
+      const int across = int(turn ? to.height : to.width), down = int(turn ? to.width : to.height);
+      auto step = [](int size, int count) { return std::llround(double(size) / count * 65536); };
+      auto first = [](double at) { return std::llround((at - .5) * 65536); };
+      for (int v = 0; v < down; ++v)
+        for (int u = 0; u < across; ++u) {
+          // Turned clockwise, the destination's first column is the source's last row.
+          const int64_t fx = first(.5 * sw / across) + u * step(sw, across);
+          const int64_t fy = turn ? first(sh - .5 * sh / down) - v * step(sh, down)
+                                  : first(.5 * sh / down) + v * step(sh, down);
+          const int x = int(fx >> 16), y = int(fy >> 16);
+          const uint32_t ax = (fx >> 8) & 255, ay = (fy >> 8) & 255;
+          for (int c = 0; c < n; ++c) {
+            auto at = [&](int px, int py) {
+              px = std::clamp(px, 0, sw - 1), py = std::clamp(py, 0, sh - 1);
+              return sm[from.offset + py * from.bytes_per_row + px * n + c] * 257u;
+            };
+            const uint32_t top = (at(x, y) * (256 - ax) + at(x + 1, y) * ax) >> 8;
+            const uint32_t bottom = (at(x, y + 1) * (256 - ax) + at(x + 1, y + 1) * ax) >> 8;
+            const uint32_t want = (((top * (256 - ay) + bottom * ay) >> 8) * 255 + 32768) >> 16;
+            const uint64_t q = to.offset + (turn ? u * to.bytes_per_row + v * n : v * to.bytes_per_row + u * n) + c;
+            same = same && dm[q] == want;
+          }
+        }
+    }
+    expect(same, shrinks ? turn ? "turned NV12 shrinks to the bilinear codes" : "NV12 shrinks to the bilinear codes"
+                 : turn ? "turned NV12 keeps its height with the bilinear codes"
+                        : "NV12 keeps its height with the bilinear codes");
+  }
+
   // The levels: black, white and neutral grey in each range and depth, and a colour by
   // BT.601 (below 720 lines, as these surfaces are).
   expect(converts(k420v, 16, 128, 128, 0, 0, 0), "420v black is black");
@@ -305,6 +354,28 @@ int main() {
   expect(converts(kXf20, 1023, 512, 512, 255, 255, 255), "xf20 white is white");
   expect(converts(k420v, 126, 128, 200, 243, 70, 128), "420v Cr+72 by BT.601");
   expect(converts(k420v, 126, 200, 128, 128, 100, 255), "420v Cb+72 by BT.601");
+  // The matrix the surface names, whatever its size: a web video of 480 lines is BT.709, a
+  // photo or an Android phone's HD video BT.601.
+  expect(converts(k420v, 126, 128, 200, 255, 90, 128, 0, 720), "420v of 720 lines that names no matrix by BT.709");
+  expect(converts(k420v, 126, 128, 200, 255, 90, 128, 1), "420v of 32 lines that names BT.709");
+  expect(converts(k420v, 126, 128, 200, 243, 70, 128, 6, 720), "420v of 720 lines that names BT.601");
+  expect(converts(k420v, 126, 128, 200, 243, 70, 128, 5, 720), "420v of 720 lines that names BT.470BG");
+  expect(converts(kX420, 504, 512, 800, 249, 81, 128, 9, 720), "x420 of 720 lines that names BT.2020");
+  expect(converts(k420v, 126, 128, 200, 255, 90, 128, 7), "420v that names SMPTE 240M is BT.709's");
+  expect(converts(k420v, 126, 128, 200, 243, 70, 128, 12, 720), "420v that names any other is BT.601's");
+  {  // and into a surface that names one
+    const iosurface::Props s = bgra(64, 32);
+    std::vector<uint8_t> red(s.alloc_size);
+    for (size_t i = 0; i < red.size(); i += 4) red[i + 2] = red[i + 3] = 255;
+    auto y_of = [&](uint8_t matrix) {
+      iosurface::Props d = yuv(64, 32, k420f);
+      d.matrix = matrix;
+      std::vector<uint8_t> dm(d.alloc_size);
+      scaler::copy(s, red.data(), {0, 0, 64, 32}, d, dm.data(), {0, 0, 64, 32}, 0);
+      return int(dm[0]);
+    };
+    expect(abs(y_of(0) - 76) <= 1 && abs(y_of(1) - 54) <= 1 && abs(y_of(6) - 76) <= 1, "red to 420f by the matrix it names");
+  }
 
   // A video layer placed over an inset. Scale each 2x2 block to one pixel:
   // Cr+72 and Cb+72 on the first row, black and white below. Mirror it.

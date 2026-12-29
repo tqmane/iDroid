@@ -79,6 +79,17 @@ int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_p
 int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
+// Raises an exception of the calling thread (its port's kobject_key, its thread id): `type` is
+// EXC_* and `code` its two codes. The thread's, the task's and the host's handler are asked in
+// turn, as XNU's exception_triage does; each gets a message and is waited for. True: one handled
+// it, and `state` (arm_thread_state64, sent to those that ask for the state) is what it replied.
+// False: none is set or none handled it, or the thread was ended meanwhile.
+inline constexpr uint32_t kThreadState64Words = 68;  // ARM_THREAD_STATE64_COUNT
+bool exception_raise(uint64_t thread_key, uint64_t thread_id, uint32_t type, const int64_t code[2],
+                     uint32_t state[kThreadState64Words]);
+// Whether a handler is set for it: a fault of a program with none needs no more than this.
+bool exception_has_handler(uint64_t thread_key, uint32_t type);
+
 // Lightweight corpse exception delivery (host_exc[EXC_CORPSE_NOTIFY] with
 // MACH_EXCEPTION_BACKTRACE_PREFERRED -> mach_exception_raise_backtrace).
 bool has_corpse_backtrace_handler();
@@ -126,6 +137,8 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
 // A send right to IOKit's main port, the same port for every task.
 uint32_t io_main_port();
+// A send right to the wall-clock service (CALENDAR_CLOCK), one port like the main port above.
+uint32_t calendar_clock_port();
 // Includes rights queued in messages, not just names in a task's space.
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
@@ -229,6 +242,10 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
                               uint32_t disposition, uint32_t* previous);
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
+// mach_port_set_attributes on `name` in task's space, if task is still expected_pid's (this
+// task's own: any pid). port_set_attributes is this for this task.
+int port_set_attributes_task(int task, int32_t expected_pid, uint32_t name, int32_t flavor,
+                             const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
 // mach_port_peek: the queued message at *seqno (0: the head) of `name`'s receive right in
 // task's space, if task is still expected_pid's (-1: any). 0, or KERN_FAILURE when there is

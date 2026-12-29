@@ -32,10 +32,12 @@ EXPECTED_HOST_ORDER = [
     "rlimittest",
     "socktest",
     "netiftest",
+    "bsdifmibtest",
     "stattest",
     "bsdproctest",
     "procstatparsetest",
     "xattrtest",
+    "pkgspawntest",
     "bundletest",
     "bluetoothtest",
     "bluetoothaudiotest",
@@ -61,12 +63,15 @@ EXPECTED_HOST_ORDER = [
     "sigpendingtest",
     "personatest",
     "semtest",
+    "mutexslottest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
     "vmforktest",
+    "forklocktest",
     "knownfiletest",
     "sigwaittest",
+    "faultstatetest",
     "sysctltest",
     "pkgspawntest",
     "framehinttest",
@@ -80,6 +85,7 @@ EXPECTED_HOST_ORDER = [
     "signalkevtest",
     "keventdeletetest",
     "keventservicetest",
+    "keventwaitingtest",
     "vulkanadapttest",
     "vulkanshimtest",
     "gpuperftest",
@@ -91,17 +97,21 @@ EXPECTED_HOST_ORDER = [
     "avcseektest",
     "avctest",
     "bsdlocktest",
+    "bsdmisctest",
     "carplaytouchtest",
     "videosurfacetest",
     "plainformtest",
     "isacompattest",
     "rcpc2test",
     "panelreadtest",
+    "panelclientstest",
     "logtest",
     "displaysockettest",
     "regiontest",
     "akstest",
+    "akscryptotest",
     "acmtest",
+    "amfitest",
     "authdbrepairtest",
     "commpagetest",
     "countertest",
@@ -117,12 +127,14 @@ EXPECTED_HOST_ORDER = [
     "procpathtest",
     "fchmodexttest",
     "semopentest",
+    "freadlinktest",
     "displayrefreshtest",
     "displaygatetest",
     "displayeventstest",
     "blockpooltest",
     "displaygeometrytest",
     "displayreleasetest",
+    "displayrelaytest",
     "keygrabtest",
     "scalertransfertest",
     "clipboardrestoretest",
@@ -132,6 +144,7 @@ EXPECTED_HOST_ORDER = [
     "dirstatstest",
     "methodreplytest",
     "mmaptailtest",
+    "workermasktest",
     "workqueue_pending",
     "sandboxtest",
     "owncontainertest",
@@ -271,7 +284,12 @@ class HostWrapperTest(unittest.TestCase):
 
     def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        for name in ("memobjsparsetest", "tsdtest", "workqtest"):
+        # An older set of binaries passes for one with every test but those the script asks for.
+        script = TEST_HOST_SH.read_text(encoding="utf-8")
+        required = script.split('PREBUILT_TESTS="', 1)[1].split('"', 1)[0].split()
+        missing = set(EXPECTED_HOST_ORDER) - set(required)
+        self.assertIn("tsdtest", missing)
+        for name in missing:
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
         tmpdir = root / "Build Temp"

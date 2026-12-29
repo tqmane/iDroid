@@ -28,6 +28,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string_view>
 #include <unordered_set>
 
@@ -469,12 +470,17 @@ constexpr size_t kDarwinPathMax = 1024;
 int copy_in_path(uint64_t p, char* out) { return copy_in_str(p, out, kDarwinPathMax); }
 
 int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
-            bool no_link_anywhere = false) {
-  if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere);
+            bool no_link_anywhere = false, struct stat* st = nullptr, bool* have_st = nullptr) {
   char base[path::kMax];
-  if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere);
+  const char* b = nullptr;
+  if (g[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
+    if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
+    b = base;
+  }
+  if (have_st) *have_st = false;
+  if (follow && !no_link_anywhere && st && have_st)
+    return path::resolve_stat(g, true, host_out, st, have_st, b, guest_out);
+  return path::resolve(g, follow, host_out, guest_out, b, no_link_anywhere);
 }
 
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
@@ -934,7 +940,8 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
 }
 
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptReturnRealDev = 0x200,
-                   kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800, kFsoptResolveBeneath = 0x1000;
+                   kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
+                   kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
 constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
@@ -998,8 +1005,21 @@ bool folds_names(const char* host_path, int fd, const struct stat& st, bool* kno
   return ok && (flags & FS_CASEFOLD_FL);
 }
 
+// Keep the final component's metadata only for this getattrlist(at) call.
+struct AttrLookup {
+  struct stat st;
+  bool have_st, dir_only;
+
+  int resolve(int64_t dirfd, const char* name, uint64_t options, char* host, char* guest) {
+    // A trailing slash requires a directory: follow a final link unless links are forbidden.
+    dir_only = name[0] && name[strlen(name) - 1] == '/';
+    const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
+    return at_path(dirfd, name, follow, host, guest, options & kFsoptNoFollowAny, &st, &have_st);
+  }
+};
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
+                   uint64_t size, uint64_t options, int fd = -1, const AttrLookup* lookup = nullptr,
                    BulkDirectory* bulk = nullptr) {
   if (!bulk && size && !vm::range_in_guest(buf, size)) return Sys::fail(d::EFAULT_);
   uint32_t single[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -1012,6 +1032,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     return Sys::fail(d::EINVAL_);
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
+  const bool dir_only = lookup && lookup->dir_only;
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
@@ -1029,8 +1050,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   struct stat st;
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  int r;
+  // A descriptor (including a document ID pin) takes precedence over the path walk.
+  int r = 0;
   if (fd >= 0) r = fstat(fd, &st);
+  else if (lookup && lookup->have_st) st = lookup->st;
   else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
@@ -1448,6 +1471,21 @@ constexpr uint64_t kAttrMaxBuffer = 8192;
 // was checked is not held until the file is changed. A call that asks for it is refused
 // before anything is looked at, not answered as if the restriction held.
 constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+
+// Read-only fsctl queries must also work with a full descriptor table.
+// Validate the resolved path without allocating a temporary descriptor.
+int control_path(uint64_t addr, uint64_t options, char* guest) {
+  char name[kDarwinPathMax], hp[path::kMax];
+  if (int e = copy_in_path(addr, name)) return e;
+  const bool no_links = (options & kFsoptNoFollowAny) != 0;
+  const bool dir_only = name[0] && name[strlen(name) - 1] == '/';
+  const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
+  if (int e = path::resolve(name, follow, hp, guest, nullptr, no_links)) return e;
+  if (sandbox::host_path_denied(hp, false)) return d::EPERM_;
+  struct stat st;
+  if (lstat(hp, &st)) return d::err(errno);
+  return dir_only && !S_ISDIR(st.st_mode) ? d::ENOTDIR_ : 0;
+}
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -2039,13 +2077,16 @@ bool set_casefold_volume(const char* guest) {
 
 bool volume_to_host(const char* guest, char* host);
 bool volume_host_to_guest(const char* host_path, char* guest_out);
-
 void set_volume_uuid_resolver(VolumeUuidFn fn) {
   std::lock_guard<std::mutex> hold(g_vol_uuid_mu);
   g_volume_uuid_fn = fn;
   for (CachedVolUuid& e : g_vol_uuid_cache) e.valid = false;
 }
 
+void reset_volume_uuid_cache_after_fork() {
+  new (&g_vol_uuid_mu) std::mutex();
+  for (CachedVolUuid& e : g_vol_uuid_cache) e = {};
+}
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
@@ -3311,6 +3352,22 @@ int sem_host_path(const char* nm, char* hp, size_t cap) {
 }
 }  // namespace
 
+// freadlink: the target of the link an O_SYMLINK descriptor holds. Validate the open
+// descriptor with fstat first so non-link descriptors return EINVAL (Linux readlinkat
+// with an empty path returns ENOENT on regular files) and read directly from the fd.
+Sys freadlink(int fd, uint64_t buf, size_t cap) {
+  if (cap == 0) return Sys::fail(d::EINVAL_);
+  struct stat fd_st{};
+  if (fstat(fd, &fd_st) != 0) return Sys::fail(d::err(errno));
+  if (!S_ISLNK(fd_st.st_mode)) return Sys::fail(d::EINVAL_);
+  char target[path::kMax];
+  ssize_t n = readlinkat(fd, "", target, sizeof target);
+  if (n < 0) return Sys::fail(d::err(errno));
+  const size_t take = std::min(cap, static_cast<size_t>(n));
+  if (take && !copy_out(buf, target, take)) return Sys::fail(d::EFAULT_);
+  return Sys::ok(take);
+}
+
 Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
   char hp[path::kMax];
   if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);
@@ -3732,6 +3789,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           }
         }
         path::maybe_invalidate_sys_cache_host(hp);
+        if (d::g_set_symlink_mode) {
+          struct stat st;
+          if (lstat(hp, &st) == 0 && S_ISLNK(st.st_mode)) {
+            uint16_t mode = static_cast<uint16_t>(0777u & ~g_umask.load(std::memory_order_relaxed));
+            d::g_set_symlink_mode(st.st_dev, st.st_ino, mode);
+          }
+        }
         event_created(hp);
       }
       return true;
@@ -3860,7 +3924,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool ctl = n == B_fsctl || n == B_ffsctl;
       const uint32_t req = static_cast<uint32_t>(a[1]);
       if (ctl && req != kCasBsdFlags) {
-        if (apfs_fsctl(n == B_ffsctl ? static_cast<int>(a[0]) : -1, a[0], req, a[2], a[3], out)) return true;
+        // The APFS helper uses -1 for a pathname. Reject an invalid
+        // descriptor before it can be mistaken for a path pointer.
+        const int fd = n == B_ffsctl ? static_cast<int>(a[0]) : -1;
+        if (n == B_ffsctl && fd < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        if (apfs_fsctl(fd, a[0], req, a[2], a[3], out)) return true;
+        if (fd >= 0) {
+          struct stat st;
+          if (fstat(fd, &st)) { *out = Sys::fail(d::err(errno)); return true; }
+        } else if ((e = control_path(a[0], a[3], nullptr))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         // Unhandled file-system private requests: no snapshot, sealed state or device status.
         uint32_t len = (req >> 16) & 0x1FFF;
         ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
@@ -4246,16 +4321,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint64_t opts = isat ? a[5] : a[4];
       char raw[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], raw))) { *out = Sys::fail(e); return true; }
-      size_t len = strlen(raw);
-      // A path that ends in a slash names a directory: a link there must be followed (and
-      // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
-      const bool dir_only = len > 0 && raw[len - 1] == '/';
-      const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
-      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, raw, follow, hp,
-                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      AttrLookup lookup;
+      if ((e = lookup.resolve(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, raw, opts, hp, gpath))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, &lookup);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -4422,7 +4494,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           Sys r = do_getattrlist(sc->ch, sc->cg, a[1], reinterpret_cast<uint64_t>(sc->rec), sizeof sc->rec - 8,
                                  kFsoptNoFollow | kFsoptCmnExtended |
                                      (a[4] & (0x8 /*FSOPT_PACK_INVAL_ATTRS*/ | kFsoptReturnRealDev)),
-                                 -1, false, &bulk);
+                                 -1, nullptr, &bulk);
           if (r.err) {
             // A failed document lookup must not silently hide a Mac file.
             // Return completed records first, then retry from this entry.
@@ -4804,12 +4876,7 @@ bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_
   int e = 0;
   if (req == 0x40024a6cu /*APFSIOC_GET_VOLUME_ROLE*/) {
     if (fd < 0) {
-      char name[kDarwinPathMax];
-      if ((e = copy_in_path(path_addr, name))) { *out = Sys::fail(e); return true; }
-      const bool no_links = (options & kFsoptNoFollowAny) != 0;
-      const bool follow = !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
-      if ((e = path::resolve(name, follow, hp, gpath, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+      if ((e = control_path(path_addr, options, gpath))) { *out = Sys::fail(e); return true; }
     } else {
       if ((e = fd_guest_path(fd, gpath))) { *out = Sys::fail(e); return true; }
     }
@@ -4889,11 +4956,9 @@ bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_
 
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {
   char hp[path::kMax], gpath[path::kMax];
-  const bool no_links = (options & kFsoptNoFollowAny) != 0;
-  const bool dir_only = guest_path[0] && guest_path[strlen(guest_path) - 1] == '/';
-  const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
-  if (int e = path::resolve(guest_path, follow, hp, gpath, nullptr, no_links)) return Sys::fail(e);
-  return do_getattrlist(hp, gpath, alist, buf, size, options, -1, dir_only);
+  AttrLookup lookup;
+  if (int e = lookup.resolve(d::AT_FDCWD_, guest_path, options, hp, gpath)) return Sys::fail(e);
+  return do_getattrlist(hp, gpath, alist, buf, size, options, -1, &lookup);
 }
 
 Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {

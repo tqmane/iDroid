@@ -24,6 +24,7 @@
 #include "maps_reader.h"
 #include "memobj.h"
 #include "shm.h"
+#include "signals.h"
 
 namespace idroid::vm {
 namespace {
@@ -216,13 +217,11 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 void reserve_all() {
   void* r = MAP_FAILED;
   if (identity::mac()) {
-    g_guest_hi = kGuestHiMac;
-    r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (r != reinterpret_cast<void*>(kGuestLo)) {
-      g_guest_hi = kGuestHiMacFallback;
+    for (uint64_t hi : {kGuestHiMac, kGuestHiMacFallback, kGuestHiMacLegacy}) {
+      g_guest_hi = hi;
       r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+      if (r == reinterpret_cast<void*>(kGuestLo)) break;
     }
   } else {
     r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
@@ -344,7 +343,8 @@ uint64_t mapped_bytes() {
   return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
-uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t step) {
+uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t step,
+                              bool claim = true) {
   constexpr uint64_t kBasePage = kGuestLo / kPage;
   auto align_up = [step](uint64_t x) -> uint64_t {
     if (step == 1) return x;
@@ -369,7 +369,7 @@ uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t s
     }
     uint64_t hit = first_used_in_range(p, n);
     if (hit == UINT64_MAX) {
-      set_range(p, n, true);
+      if (claim) set_range(p, n, true);
       return kGuestLo + p * kPage;
     }
     uint64_t next_p = hit + 1;
@@ -549,6 +549,63 @@ uint64_t allocate_in_ranges(uint64_t len, uint64_t align, uint64_t r1_lo, uint64
   return r == UINT64_MAX ? 0 : r;
 }
 
+// Places a macOS non-heap reservation hinted above g_guest_hi without splitting an available
+// contiguous 128 GiB V8 sandbox run. While a 128 GiB (4 GiB-aligned) run exists, fold hints
+// into [sb + 128 GiB, g_guest_hi) first, then pack into [kHeapRangeHi, sb) before touching
+// the sandbox run itself.
+uint64_t allocate_folded_mac(uint64_t len, uint64_t align, uint64_t raw_hint,
+                             bool can_fit_default) {
+  if (len == 0 || len > UINT64_MAX - (kPage - 1)) return 0;
+  uint64_t n = round_up(len) / kPage;
+  uint64_t top = (g_guest_hi - kGuestLo) / kPage;
+  if (n == 0 || n > top) return 0;
+  if (align < kPage) align = kPage;
+  if ((align & (align - 1)) != 0 || align >= g_guest_hi) return 0;
+  uint64_t step = align / kPage;
+  Guard g;
+  auto search_subrange = [&](uint64_t rlo, uint64_t rhi, uint64_t hint) -> uint64_t {
+    uint64_t lo_p = rlo <= kGuestLo ? 0 : (round_up(rlo) - kGuestLo) / kPage;
+    uint64_t hi_p = rhi >= g_guest_hi ? top : (round_down(rhi) - kGuestLo) / kPage;
+    if (hi_p <= lo_p || n > hi_p - lo_p) return UINT64_MAX;
+    uint64_t h = hint <= rlo ? lo_p : (round_down(hint) - kGuestLo) / kPage;
+    if (h < lo_p || h > hi_p) h = lo_p;
+    uint64_t r = find_free_run_locked(h, hi_p, n, step);
+    if (r == UINT64_MAX && h > lo_p) {
+      uint64_t wrap_hi = h + n < hi_p ? h + n : hi_p;
+      r = find_free_run_locked(lo_p, wrap_hi, n, step);
+    }
+    return r;
+  };
+  auto fold = [&](uint64_t rlo, uint64_t rhi) -> uint64_t {
+    uint64_t pages = (rhi - rlo) / kPage;
+    uint64_t off_p = ((raw_hint / kPage) * 0x9e3779b97f4a7c15ull) % pages;
+    return rlo + off_p * kPage;
+  };
+  constexpr uint64_t kSandboxLen = 128ull << 30;
+  constexpr uint64_t kSandboxAlign = 4ull << 30;
+  uint64_t heap_hi_p = (kHeapRangeHi - kGuestLo) / kPage;
+  uint64_t sb = find_free_run_locked(heap_hi_p, top, kSandboxLen / kPage, kSandboxAlign / kPage,
+                                     /*claim=*/false);
+  uint64_t r = UINT64_MAX;
+  if (sb != UINT64_MAX) {
+    const uint64_t sb_end = sb + kSandboxLen;
+    if (g_guest_hi > sb_end && g_guest_hi - sb_end >= len)
+      r = search_subrange(sb_end, g_guest_hi, fold(sb_end, g_guest_hi));
+    if (r == UINT64_MAX && sb > kHeapRangeHi && sb - kHeapRangeHi >= len) {
+      uint64_t lo_hint = (sb - kHeapRangeHi >= (64ull << 30)) ? fold(kHeapRangeHi, sb) : kHeapRangeHi;
+      r = search_subrange(kHeapRangeHi, sb, lo_hint);
+    }
+    if (r == UINT64_MAX && can_fit_default)
+      r = search_subrange(kGuestLo, kDefaultRangeEnd, kAllocHint);
+    if (r == UINT64_MAX) r = search_subrange(sb, sb_end, sb);
+  } else {
+    r = search_subrange(kHeapRangeHi, g_guest_hi, fold(kHeapRangeHi, g_guest_hi));
+    if (r == UINT64_MAX && can_fit_default)
+      r = search_subrange(kGuestLo, kDefaultRangeEnd, kAllocHint);
+  }
+  return r == UINT64_MAX ? 0 : r;
+}
+
 }  // namespace
 
 static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot,
@@ -587,12 +644,13 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
       addr = allocate_in_ranges(len, align, kGuestLo, kDefaultRangeEnd, hint,
                                 hint == kAllocHint ? &g_alloc_cur : nullptr, 0, 0, 0);
     } else {
-      // On macOS (256 GiB VA), large non-heap reservations (e.g. PartitionAlloc / V8 cages)
-      // overflow [kGuestLo, kDefaultRangeEnd). Let non-heap allocations use [kHeapRangeHi,
-      // g_guest_hi) while keeping [kDefaultRangeEnd, kHeapRangeHi) reserved for remote slots
-      // and heap-tagged allocations. Place huge reservations low so V8's 128 GiB sandbox leaves
-      // headroom above it, and serve non-huge hints above g_guest_hi top-down from g_guest_hi
-      // so follow-up mappings (e.g. WebGPU transfer buffers) stay out of the sandbox's path.
+      // On macOS (320 GiB VA, 256 GiB fallback), large non-heap reservations (e.g.
+      // PartitionAlloc / V8 / Oilpan cages) overflow [kGuestLo, kDefaultRangeEnd). Let
+      // non-heap allocations use [kHeapRangeHi, g_guest_hi) while keeping [kDefaultRangeEnd,
+      // kHeapRangeHi) reserved for remote slots and heap-tagged allocations. Place huge
+      // reservations low so V8's 128 GiB sandbox leaves headroom above it, and serve non-huge
+      // hints above g_guest_hi top-down from g_guest_hi so follow-up mappings (e.g. WebGPU
+      // transfer buffers) stay out of the sandbox's path.
       constexpr uint64_t kHugeReservation = 4ull << 30;
       const bool huge = len >= kHugeReservation || align >= kHugeReservation;
       const bool high_hint = addr >= g_guest_hi && !huge;
@@ -603,20 +661,24 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
         const bool can_fit_default =
             len <= kDefaultRangeEnd - kGuestLo && align <= kDefaultRangeEnd - kGuestLo;
         if (high_hint) {
-          addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, g_guest_hi, nullptr,
-                                    can_fit_default ? kGuestLo : 0,
-                                    can_fit_default ? kDefaultRangeEnd : 0, kAllocHint,
-                                    /*r1_high_to_low=*/true);
-        } else {
-          uint64_t h1 = kHeapRangeHi;
-          if (len < (64ull << 30)) {
-            if (addr >= kHeapRangeHi && addr < g_guest_hi) {
-              h1 = addr;
-            } else if (addr >= g_guest_hi) {
-              const uint64_t span = g_guest_hi - kHeapRangeHi;
-              h1 = kHeapRangeHi + round_down((addr - kHeapRangeHi) % span);
-            }
+          if (g_guest_hi <= kGuestHiMacLegacy && can_fit_default) {
+            // On the 192 GiB legacy fallback, [64 GiB, 192 GiB) is the only 128 GiB run.
+            // Keep small out-of-range hints in the default range first, falling back low-to-high
+            // above kHeapRangeHi so they do not chip away at the top of the sandbox run.
+            addr = allocate_in_ranges(len, align, kGuestLo, kDefaultRangeEnd, kAllocHint,
+                                      &g_alloc_cur, kHeapRangeHi, g_guest_hi, kHeapRangeHi);
+          } else {
+            addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, g_guest_hi, nullptr,
+                                      can_fit_default ? kGuestLo : 0,
+                                      can_fit_default ? kDefaultRangeEnd : 0, kAllocHint,
+                                      /*r1_high_to_low=*/true);
           }
+        } else if (addr >= g_guest_hi && len < (64ull << 30)) {
+          addr = allocate_folded_mac(len, align, addr, can_fit_default);
+        } else {
+          uint64_t h1 = (len < (64ull << 30) && addr >= kHeapRangeHi && addr < g_guest_hi)
+                            ? addr
+                            : kHeapRangeHi;
           addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, h1, nullptr,
                                     can_fit_default ? kGuestLo : 0,
                                     can_fit_default ? kDefaultRangeEnd : 0, kAllocHint);
@@ -956,8 +1018,14 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
   while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
-  // One taken while the range was held; a fault there long after it is another matter.
-  return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+  // One taken while the range was held; a fault there long after it is another matter. A thread
+  // has one such fault at most: the next was taken since, and is the guest's own, or a CoW copy's
+  // where the address is used again.
+  const int64_t released = g_released_ns.load();
+  static thread_local int64_t retried = 0;
+  if (retried == released || monotonic_ns() - released >= 2 * 1000000000ll) return false;
+  retried = released;
+  return true;
 }
 
 namespace {
@@ -1009,46 +1077,75 @@ int reclaim_flush_locked(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
   if (!g_reclaim.addr || !g_reclaim.len) return 4;  // KERN_INVALID_ARGUMENT
   if (!all_used(g_reclaim.addr, g_reclaim.size)) return 1;  // KERN_INVALID_ADDRESS
   auto* base = reinterpret_cast<uint8_t*>(g_reclaim.addr);
-  auto* head_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimHeadOff);
-  auto* busy_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimBusyOff);
-  auto* tail_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimTailOff);
+  auto* head_p = base + kReclaimHeadOff;
+  auto* busy_p = base + kReclaimBusyOff;
+  auto* tail_p = base + kReclaimTailOff;
   auto* entries = reinterpret_cast<ReclaimEntry*>(base + kReclaimHeaderSize);
 
   uint64_t total_bytes = 0;
   uint32_t done = 0;
   int retries = 0;
   while (done < max_entries) {
-    uint64_t head = head_p->load(std::memory_order_relaxed);
-    uint64_t tail = tail_p->load(std::memory_order_acquire);
+    uint64_t head = 0, tail = 0;
+    if (idroid_guest_load_acq(head_p, &head, sizeof head) != 0 ||
+        idroid_guest_load_acq(tail_p, &tail, sizeof tail) != 0) {
+      *bytes_reclaimed_out = total_bytes;
+      return 1;  // KERN_INVALID_ADDRESS
+    }
     if (head >= tail) break;
-    if (tail - head > g_reclaim.len) return 4;  // corrupted ring indices
+    if (tail - head > g_reclaim.len) {
+      *bytes_reclaimed_out = total_bytes;
+      return 4;  // corrupted ring indices
+    }
     uint64_t want = tail - head;
     if (want > max_entries - done) want = max_entries - done;
     if (want > 64) want = 64;
     uint64_t target = head + want;
 
     // Dekker handshake with userspace mach_vm_reclaim_try_cancel / try_enter.
-    busy_p->store(target, std::memory_order_relaxed);
+    if (idroid_guest_store_rel(busy_p, target, sizeof target) != 0) {
+      *bytes_reclaimed_out = total_bytes;
+      return 1;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    uint64_t tail2 = tail_p->load(std::memory_order_relaxed);
+    uint64_t tail2 = 0;
+    if (idroid_guest_load_acq(tail_p, &tail2, sizeof tail2) != 0) {
+      (void)idroid_guest_store_rel(busy_p, head, sizeof head);
+      *bytes_reclaimed_out = total_bytes;
+      return 1;
+    }
     if (tail2 < target) {
       if (tail2 <= head) {
-        busy_p->store(head, std::memory_order_release);
+        if (idroid_guest_store_rel(busy_p, head, sizeof head) != 0) {
+          *bytes_reclaimed_out = total_bytes;
+          return 1;
+        }
         if (++retries >= 4) break;
         continue;
       }
       target = tail2;
-      busy_p->store(target, std::memory_order_relaxed);
+      if (idroid_guest_store_rel(busy_p, target, sizeof target) != 0) {
+        *bytes_reclaimed_out = total_bytes;
+        return 1;
+      }
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     retries = 0;
 
+    static constexpr ReclaimEntry kZeroEntry{};
     for (uint64_t id = head; id < target; ++id) {
-      ReclaimEntry& slot = entries[id % g_reclaim.len];
-      uint64_t addr = slot.address;
-      uint32_t sz = slot.size;
-      uint8_t act = slot.behavior;
-      slot = {};
+      ReclaimEntry* slot = entries + (id % g_reclaim.len);
+      ReclaimEntry entry{};
+      if (idroid_guest_write(&entry, slot, sizeof entry) != 0 ||
+          idroid_guest_write(slot, &kZeroEntry, sizeof kZeroEntry) != 0) {
+        if (id > head) (void)idroid_guest_store_rel(head_p, id, sizeof id);
+        (void)idroid_guest_store_rel(busy_p, id, sizeof id);
+        *bytes_reclaimed_out = total_bytes;
+        return 1;  // KERN_INVALID_ADDRESS
+      }
+      uint64_t addr = entry.address;
+      uint32_t sz = entry.size;
+      uint8_t act = entry.behavior;
       if (!addr || !sz) continue;
       if (!range_in_guest(addr, sz)) continue;
       // Never reclaim the ring buffer itself or the commpage/nesting region.
@@ -1067,7 +1164,10 @@ int reclaim_flush_locked(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
         }
       }
     }
-    head_p->store(target, std::memory_order_release);
+    if (idroid_guest_store_rel(head_p, target, sizeof target) != 0) {
+      *bytes_reclaimed_out = total_bytes;
+      return 1;
+    }
     done += static_cast<uint32_t>(target - head);
   }
   *bytes_reclaimed_out = total_bytes;

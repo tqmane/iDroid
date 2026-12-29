@@ -191,7 +191,17 @@ static void testInjectionEnvironment(void) {
     idroidFreeEnvironment(&env);
 }
 
+static void testProgramsWithoutTweaks(void) {
+    // Both use os_log_set_client_type(), which aborts in a process that has logged.
+    assert(idroidNeverLoadsTweaks("GSSCred"));
+    assert(idroidNeverLoadsTweaks("usermanagerd"));
+    assert(idroidNeverLoadsTweaks("logd"));
+    assert(!idroidNeverLoadsTweaks("SpringBoard"));
+    assert(!idroidNeverLoadsTweaks("GSSCredential"));
+}
+
 int main(void) {
+    testProgramsWithoutTweaks();
     testBootRoot();
     testLoaderLinks();
     testInjectionEnvironment();
