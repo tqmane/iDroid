@@ -26,6 +26,3 @@ index 98ce34549337baee5fa43699a094d1497cd25bb7..ad13749fbe48866735f8d8350268159a
              presenting = Presenting::new(window.port());
              let _ = next.done.send(());
              continue;
--- 
-2.53.0.windows.1
-
