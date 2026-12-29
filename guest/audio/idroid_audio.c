@@ -25,9 +25,11 @@
 #else
 #define IDROID_AUDIO_MAC 0
 #include <CoreFoundation/CFPreferences.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdio.h>
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -63,7 +65,7 @@ enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arra
 #endif
 #define kSampleRate 48000.0
 #define kChannels 2
-#define kMaxSpeakerChannels 4
+#define kMaxSpeakerChannels 8
 #define kBytesPerFrame (kChannels * 2)
 // The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
 #define kPeriodFrames 4800
@@ -130,17 +132,43 @@ static AudioStreamBasicDescription gSpeakerFormat;
 static bool gIsAppleTV;
 static pthread_once_t gSpeakerFormatOnce = PTHREAD_ONCE_INIT;
 
+static UInt32 detect_ipad_speaker_channels(void) {
+  DIR* dir = opendir("/Library/Audio/Tunings");
+  if (!dir) return 4;
+  UInt32 channels = 4;
+  struct dirent* ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (strncmp(ent->d_name, "AID", 3) != 0) continue;
+    char path[512];
+    int n = snprintf(path, sizeof path, "/Library/Audio/Tunings/%s/VAD/speaker_general.dspg", ent->d_name);
+    if (n <= 0 || (size_t)n >= sizeof path) continue;
+    FILE* fp = fopen(path, "r");
+    if (!fp) continue;
+    char line[512];
+    while (fgets(line, sizeof line, fp) != NULL) {
+      if (strstr(line, "out 0") != NULL && strstr(line, "outputFormatFixedChannelCount8") != NULL) {
+        channels = 8;
+        break;
+      }
+    }
+    fclose(fp);
+    if (channels == 8) break;
+  }
+  closedir(dir);
+  return channels;
+}
+
 static void init_speaker_format(void) {
   gSpeakerFormat = kFormat;
   char machine[64] = {0};
   size_t len = sizeof machine - 1;
   if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0) {
     if (strncmp(machine, "iPad", 4) == 0) {
-      gSpeakerChannels = 4;
+      gSpeakerChannels = detect_ipad_speaker_channels();
       gSpeakerFormat = kStereoFormat;
-      gSpeakerFormat.mChannelsPerFrame = 4;
-      gSpeakerFormat.mBytesPerFrame = 4 * 2;
-      gSpeakerFormat.mBytesPerPacket = 4 * 2;
+      gSpeakerFormat.mChannelsPerFrame = gSpeakerChannels;
+      gSpeakerFormat.mBytesPerFrame = gSpeakerChannels * 2;
+      gSpeakerFormat.mBytesPerPacket = gSpeakerChannels * 2;
     } else if (strncmp(machine, "AppleTV", 7) == 0) {
       gIsAppleTV = true;
     }
@@ -595,14 +623,17 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
             layout->mNumberChannelDescriptions = channels;
             if (channels == 1) {
               layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
+            } else if (channels == 8) {
+              for (UInt32 i = 0; i < channels; ++i)
+                layout->mChannelDescriptions[i].mChannelLabel = kAudioChannelLabel_Discrete_0 + i;
             } else {
-              static const AudioChannelLabel kLabels[kMaxSpeakerChannels] = {
+              static const AudioChannelLabel kLabels[4] = {
                   kAudioChannelLabel_Left,
                   kAudioChannelLabel_Right,
                   kAudioChannelLabel_LeftSurround,
                   kAudioChannelLabel_RightSurround,
               };
-              for (UInt32 i = 0; i < channels && i < kMaxSpeakerChannels; ++i)
+              for (UInt32 i = 0; i < channels && i < 4; ++i)
                 layout->mChannelDescriptions[i].mChannelLabel = kLabels[i];
             }
           }
@@ -1082,6 +1113,28 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
     // is a cycle lost: this thread does not wait.
     write(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);
+  } else if (gSpeakerChannels == 8) {
+    // 8-channel iPad speaker DSP graph (speaker_general):
+    // [0]=BL_HF, [1]=BL_LF, [2]=BR_HF, [3]=BR_LF, [4]=TL_HF, [5]=TL_LF, [6]=TR_HF, [7]=TR_LF.
+    // Combine each speaker's HF+LF pair and average top/bottom pairs for stereo output.
+    const int16_t* src = (const int16_t*)mainBuffer;
+    int16_t stereo[512 * kChannels];
+    UInt32 done = 0;
+    while (done < frames) {
+      UInt32 chunk = frames - done;
+      if (chunk > 512) chunk = 512;
+      const int16_t* in = src + (size_t)done * gSpeakerChannels;
+      for (UInt32 i = 0; i < chunk; ++i) {
+        int32_t bl = (int32_t)in[i * 8 + 0] + (int32_t)in[i * 8 + 1];
+        int32_t br = (int32_t)in[i * 8 + 2] + (int32_t)in[i * 8 + 3];
+        int32_t tl = (int32_t)in[i * 8 + 4] + (int32_t)in[i * 8 + 5];
+        int32_t tr = (int32_t)in[i * 8 + 6] + (int32_t)in[i * 8 + 7];
+        stereo[i * 2 + 0] = clamp_s16((tl + tr) / 2);
+        stereo[i * 2 + 1] = clamp_s16((bl + br) / 2);
+      }
+      if (write(gSpeaker, stereo, (size_t)chunk * kBytesPerFrame) < 0) break;
+      done += chunk;
+    }
   } else {
     // Downmix 4-channel speaker DSP output to 2-channel stereo for /dev/idroid-audio.
     // On 2-speaker iPads (e.g. iPad mini 6) the DSP graph writes stereo to channels 0/1
