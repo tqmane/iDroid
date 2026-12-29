@@ -31,6 +31,7 @@ final class Mouse {
     private static boolean isRegisteredMouse(InputDevice d) {
         return d != null && !d.supportsSource(InputDevice.SOURCE_TOUCHPAD)
                 && !MouseState.isStylusName(d.getName())
+                && !MouseState.isVirtualInputDeviceName(d.getName())
                 && MouseState.isMouseDevice(d.isVirtual(),
                         Build.VERSION.SDK_INT < 27 || d.isEnabled(),
                         Build.VERSION.SDK_INT < 29 || d.isExternal(),

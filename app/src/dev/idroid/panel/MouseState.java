@@ -36,6 +36,15 @@ final class MouseState {
         return lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil");
     }
 
+    /** True for OEM system uinput/virtual composite devices (e.g. ColorOS "Oplus Virtual Input Device")
+     * that Android reports as external alphabetic keyboards/mice even when no hardware accessory is attached. */
+    static boolean isVirtualInputDeviceName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("virtual input") || lower.contains("virtual keyboard")
+                || lower.contains("virtual mouse") || lower.contains("uinput");
+    }
+
     /** Whether an Android InputDevice belongs in the panel's mouse inventory.
      * Built-in non-external devices (such as fingerprint or key drivers that also
      * advertise SOURCE_MOUSE) are excluded, matching Keyboard.isKeyboard, so they

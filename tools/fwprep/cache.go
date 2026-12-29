@@ -1104,6 +1104,14 @@ var duoCodePatches = []codePatch{
 	// CMCapture (24B91034): skip FigCapturePreloadShaders ISP compute-pipeline prewarm at boot.
 	{addr: 0x1B074E658, keepWithGPU: true, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
 		words: []uint32{0xD503201F}},
+	// UIKitCore (24B91034 iPhone Duo): +[UIKeyboardVisualModeManager windowingSoftwareKeyboardAllowed]
+	// and -[UIKeyboardVisualModeManager useVisualModeWindowed]. Match the 24B156 iPad patches so
+	// attaching an external hardware keyboard keeps the floating software-keyboard switcher bar
+	// available in windowed mode.
+	{addr: 0x18542E680, keepWithGPU: true, sum: "3ab78f8ba68085708a29aa72c3165375af69b4c6876d511e6f9819b89bd2f9c9",
+		words: []uint32{0x52800020, 0xD65F03C0}},
+	{addr: 0x184A95364, keepWithGPU: true, sum: "d7ec9f3f2d5a28b8b80ee4f683cf8f37dfbb1d19a47b3e1f9a56d8d377c36912",
+		words: []uint32{0x52800000, 0xD65F03C0}},
 }
 
 const duoLayeredIconPC = 0x1C1606880
@@ -1836,7 +1844,7 @@ var syncCache = func(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-18\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16..18: Duo 24B91034, PathRasterizer rotated targets, iPad/iPad Pro M2 Chamois keyboard bar & overlays
+	phoneCachePatchVersion = "phone-19\n" // 1..13: upstream display/icons/HEVC/screen/poster fixes; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint; 16..18: Duo 24B91034, PathRasterizer rotated targets, iPad/iPad Pro M2 Chamois keyboard bar & overlays; 19: Duo Chamois keyboard bar
 )
 
 func refreshCachePatches(root string) error {

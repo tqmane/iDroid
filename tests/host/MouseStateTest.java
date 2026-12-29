@@ -104,6 +104,18 @@ public final class MouseStateTest implements MouseState.Output {
                 "pencil companion HID device must be excluded by name");
         check(!MouseState.isStylusName("Logitech MX Master 3S"),
                 "ordinary mouse name is not excluded");
+        check(MouseState.isVirtualInputDeviceName("Oplus Virtual Input Device"),
+                "OEM virtual composite input device must be excluded by name");
+        check(MouseState.isVirtualInputDeviceName("Virtual Keyboard"),
+                "virtual keyboard must be excluded by name");
+        check(MouseState.isVirtualInputDeviceName("uinput-device"),
+                "uinput device must be excluded by name");
+        check(!MouseState.isVirtualInputDeviceName("OnePlus Pad 3 Keyboard"),
+                "real tablet keyboard is not excluded");
+        check(!MouseState.isVirtualInputDeviceName("Logitech MX Master 3S"),
+                "real mouse is not excluded");
+        check(!MouseState.isVirtualInputDeviceName(null),
+                "null device name is not excluded");
         check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE),
                 "virtual mouse is excluded");
         check(!MouseState.isMouseDevice(false, false, true, InputDevice.SOURCE_MOUSE),

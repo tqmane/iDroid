@@ -830,15 +830,28 @@ final class Kernel {
         for (int id : android.view.InputDevice.getDeviceIds()) {
             android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
             if (dev != null && !dev.isVirtual() && dev.isExternal()
+                    && (Build.VERSION.SDK_INT < 27 || dev.isEnabled())
                     && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
                 String name = dev.getName();
-                if (name != null) {
-                    String lower = name.toLowerCase(java.util.Locale.ROOT);
-                    if (lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil")) {
-                        continue;
-                    }
+                if (MouseState.isStylusName(name) || MouseState.isVirtualInputDeviceName(name)) {
+                    continue;
                 }
                 return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasIgnoredExternalAlphabeticKeyboard() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+            if (dev != null && !dev.isVirtual() && dev.isExternal()
+                    && (Build.VERSION.SDK_INT < 27 || dev.isEnabled())
+                    && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                String name = dev.getName();
+                if (MouseState.isStylusName(name) || MouseState.isVirtualInputDeviceName(name)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -850,6 +863,7 @@ final class Kernel {
             return false;
         }
         if (hasExternalKeyboard()) return true;
+        if (hasIgnoredExternalAlphabeticKeyboard()) return false;
         return cfg != null
                 && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
                 && cfg.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO;
