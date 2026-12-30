@@ -10,7 +10,7 @@ import (
 )
 
 func TestLocalIPSW(t *testing.T) {
-	for _, device := range []string{phoneDevice, "iPhone19,4", "Watch7,1", "iPad14,1", macDevice} {
+	for _, device := range []string{phoneDevice, "iPhone19,4", "Watch7,1", "iPad14,1", "iPad14,3", "iPad14,5", macDevice} {
 		t.Run(device, func(t *testing.T) { testLocalIPSW(t, firmwares[device].members()) })
 	}
 }

@@ -39,8 +39,14 @@ enum Device {
             "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
                     + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
             13445557143L,
-            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
-            new long[] {74466L, 2415919104L, 9529458688L},
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.v68ap.im4p",
+                    "141-28395-112.dmg",
+                    "141-28400-104.dmg.aea",
+                    "141-28898-100.dmg.aea"
+            },
+            // The App cryptex (141-28395-112.dmg) inflates to 16777216 bytes.
+            new long[] {74466L, 8957299L, 2415919104L, 9529458688L},
             new long[] {16_000_000_000L, 6_400_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             55_000_000_000L, 1878f / 2670f, 1878),
     /** Vision Pro (N301AP). The single guest display is a 2x landscape viewport. */
@@ -88,8 +94,14 @@ enum Device {
             "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
                     + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
             11723832868L,
-            new String[] {"Firmware/all_flash/DeviceTree.j617ap.im4p", "141-09839-235.dmg.aea", "141-09563-224.dmg.aea"},
-            new long[] {49987L, 2415919104L, 8388608000L},
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j617ap.im4p",
+                    "141-08824-252.dmg",
+                    "141-09839-235.dmg.aea",
+                    "141-09563-224.dmg.aea"
+            },
+            // The App cryptex (141-08824-252.dmg) inflates to 16777216 bytes.
+            new long[] {49987L, 8965061L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1668f / 2388f, 1668),
     /** iPad Pro 12.9-inch (6th generation, M2, Wi-Fi), iPadOS 27.2.1 (24B156). */
@@ -97,8 +109,14 @@ enum Device {
             "https://updates.cdn-apple.com/2026FallFCS/72d70d37-4e01-4da9-bacd-f29031117c27/"
                     + "iPad14,3,iPad14,4,iPad14,5,iPad14,6_27.2.1_24B156_Restore.ipsw",
             11723832868L,
-            new String[] {"Firmware/all_flash/DeviceTree.j620ap.im4p", "141-09839-235.dmg.aea", "141-09563-224.dmg.aea"},
-            new long[] {52215L, 2415919104L, 8388608000L},
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j620ap.im4p",
+                    "141-08824-252.dmg",
+                    "141-09839-235.dmg.aea",
+                    "141-09563-224.dmg.aea"
+            },
+            // The App cryptex (141-08824-252.dmg) inflates to 16777216 bytes.
+            new long[] {52215L, 8965061L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 2048f / 2732f, 2048),
     /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */

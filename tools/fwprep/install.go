@@ -77,12 +77,12 @@ var firmwares = map[string]firmwareSet{
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
 	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j310ap.im4p", 40079, "", 0},
 	// iPad Pro M2 (11-inch 4th gen & 12.9-inch 6th gen), iPadOS 27.2.1 (24B156).
-	"iPad14,3": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j617ap.im4p", 49967, "", 0},
-	"iPad14,4": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j618ap.im4p", 50849, "", 0},
-	"iPad14,5": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j620ap.im4p", 52195, "", 0},
-	"iPad14,6": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, "", 0, "DeviceTree.j621ap.im4p", 53094, "", 0},
+	"iPad14,3": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j617ap.im4p", 49967, "", 0},
+	"iPad14,4": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j618ap.im4p", 50849, "", 0},
+	"iPad14,5": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j620ap.im4p", 52195, "", 0},
+	"iPad14,6": {11723832868, "141-09563-224.dmg.aea", 8388608000, "141-09839-235.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j621ap.im4p", 53094, "", 0},
 	// iPhone Duo (V68AP, A20 Pro): iOS 27.2.1 (24B91034).
-	"iPhone19,4": {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "", 0, "DeviceTree.v68ap.im4p", 74522, "", 0},
+	"iPhone19,4": {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "141-28395-112.dmg", 16777216, "DeviceTree.v68ap.im4p", 74522, "", 0},
 	// HomeView: 27.3 (24V669), laid out as the watch's.
 	"HomeAccessory17,1": {8534079936, "141-74088-081.dmg.aea", 7449083904, "", 0, "", 0, "DeviceTree.j490ap.im4p", 48817, "", 0},
 	// Apple TV 4K (3rd generation): tvOS 27.3 (24K312).
