@@ -87,6 +87,7 @@ namespace { bool dns_publisher_alive(); }
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
+  route.has_ipv6 = net_ipv6_routed();
   if (!route.addr || !dns_publisher_alive()) return route;
   char file[path::kMax + 32];
   int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
@@ -5323,7 +5324,7 @@ NecpDestination necp_destination(const uint8_t* params, size_t size) {
 // policy result, then, with a route, the interface it routes through, the effective MTU,
 // en0's DNS config netagent, and that interface again, as its generation and index.
 // TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* out) {
+size_t necp_result(const NecpClient& c, bool up, bool has_ipv6, uint32_t generation, uint8_t* out) {
   const NecpDestination to = necp_destination(c.params, c.nparams);
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
@@ -5333,8 +5334,9 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
-  put32(7, to.loopback ? 0x23u : up ? 0x100024u : to.listener ? 0x20u : 0u);
+  // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | [HAS_IPV6] | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
+  const uint32_t up_flags = 0x100024u | (has_ipv6 ? 0x8u : 0u);
+  put32(7, to.loopback ? 0x23u : up ? up_flags : to.listener ? 0x20u : 0u);
   put(1, c.id, 16);           // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (to.loopback) {          // whatever Android's network does
@@ -5590,7 +5592,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(*c, state.route.routed(), state.generation, out);
+      size_t n = necp_result(*c, state.route.routed(), state.route.has_ipv6, state.generation, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -5621,20 +5623,33 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
+// Minimal RFC 1035 IPv4 A / IPv6 AAAA fallback for an unreachable Android resolver socket
 // or a plain Linux host without that socket and without static glibc NSS.
-void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+void resolve_linux_dns(int family, const char* name, size_t name_len, uint8_t* out, size_t cap,
+                       size_t* len) {
+  const bool is_v6 = (family == AF_INET6);
+  const size_t addr_size = is_v6 ? 16 : 4;
+  const uint16_t want_qtype = is_v6 ? 28 : 1;
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
-  if (cap < 4 || name_len == 0 || name_len > 253) return;
+  if (cap < addr_size || name_len == 0 || name_len > 253) return;
   char host[256];
   memcpy(host, name, name_len);
   host[name_len] = 0;
-  in_addr literal{};
-  if (inet_pton(AF_INET, host, &literal) == 1) {
-    memcpy(out, &literal, 4);
-    *len = 4;
-    return;
+  if (is_v6) {
+    in6_addr literal{};
+    if (inet_pton(AF_INET6, host, &literal) == 1) {
+      memcpy(out, &literal, 16);
+      *len = 16;
+      return;
+    }
+  } else {
+    in_addr literal{};
+    if (inet_pton(AF_INET, host, &literal) == 1) {
+      memcpy(out, &literal, 4);
+      *len = 4;
+      return;
+    }
   }
 
   struct Nameserver {
@@ -5729,7 +5744,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     p = dot + 1;
   }
   pkt[qlen++] = 0;
-  pkt[qlen++] = 0; pkt[qlen++] = 1;  // QTYPE = A
+  pkt[qlen++] = 0; pkt[qlen++] = static_cast<uint8_t>(want_qtype);  // QTYPE = A (1) / AAAA (28)
   pkt[qlen++] = 0; pkt[qlen++] = 1;  // QCLASS = IN
 
   auto skip_name = [](const uint8_t* buf, size_t blen, size_t off) -> size_t {
@@ -5786,7 +5801,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint16_t an = static_cast<uint16_t>((resp[6] << 8) | resp[7]);
     if (qd != 1 || !question_matches(resp, rlen)) continue;
     size_t off = qlen;
-    for (uint16_t i = 0; i < an && off < rlen && *len + 4 <= cap; ++i) {
+    for (uint16_t i = 0; i < an && off < rlen && *len + addr_size <= cap; ++i) {
       off = skip_name(resp, rlen, off);
       if (off + 10 > rlen) break;
       uint16_t rtype = static_cast<uint16_t>((resp[off] << 8) | resp[off + 1]);
@@ -5794,9 +5809,15 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       uint16_t rdlen = static_cast<uint16_t>((resp[off + 8] << 8) | resp[off + 9]);
       off += 10;
       if (off + rdlen > rlen) break;
-      if (rtype == 1 && rclass == 1 && rdlen == 4) {
-        memcpy(out + *len, resp + off, 4);
-        *len += 4;
+      if (rtype == want_qtype && rclass == 1 && rdlen == addr_size) {
+        bool dup = false;
+        for (size_t prev = 0; prev + addr_size <= *len; prev += addr_size) {
+          if (memcmp(out + prev, resp + off, addr_size) == 0) { dup = true; break; }
+        }
+        if (!dup) {
+          memcpy(out + *len, resp + off, addr_size);
+          *len += addr_size;
+        }
       }
       off += rdlen;
     }
@@ -6126,11 +6147,12 @@ Sys dns4(const uint64_t* a) {
 
 // Parse a connected Android dnsproxyd stream after sending a getaddrinfo query.
 // Presence, flags, family, type, protocol, address length, and canon_len are big-endian;
-// the sockaddr payload itself is native. Drains ai_canonname and non-IPv4 records cleanly.
-bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
-                            size_t stage_cap, size_t* out_len) {
+// the sockaddr payload itself is native. Drains ai_canonname and non-matching records cleanly.
+bool query_dnsproxyd_stream_family(int fd, int family, const char* name, size_t name_len,
+                                   uint8_t* stage, size_t stage_cap, size_t* out_len) {
   char query[320];
-  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", static_cast<int>(name_len), name) + 1;
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 %d 1 6 0",
+                   static_cast<int>(name_len), name, family) + 1;
   if (n <= 0 || static_cast<size_t>(n) > sizeof query) return false;
   auto recv_exact = [&](void* dst_buf, size_t want) -> bool {
     auto* p = static_cast<uint8_t*>(dst_buf);
@@ -6155,6 +6177,15 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   char status[4];
   if (send(fd, query, n, MSG_NOSIGNAL) != n || !recv_exact(status, 4) || memcmp(status, "222", 4) != 0)
     return false;
+  const size_t addr_size = (family == AF_INET6) ? 16 : 4;
+  auto append_unique = [&](const void* addr) {
+    if (*out_len + addr_size > stage_cap) return;
+    for (size_t prev = 0; prev + addr_size <= *out_len; prev += addr_size) {
+      if (memcmp(stage + prev, addr, addr_size) == 0) return;
+    }
+    memcpy(stage + *out_len, addr, addr_size);
+    *out_len += addr_size;
+  };
   uint32_t present = 0;
   while (recv_exact(&present, sizeof present) && present) {
     uint32_t header[5] = {};
@@ -6169,13 +6200,49 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
     if (!recv_exact(&canon_be, sizeof canon_be)) break;
     uint32_t canon_len = ntohl(canon_be);
     if (canon_len > 1024 || (canon_len && !discard_exact(canon_len))) break;
-    if (addr_len >= sizeof(sockaddr_in) && sa.ss_family == AF_INET && *out_len + 4 <= stage_cap) {
-      memcpy(stage + *out_len, &reinterpret_cast<const sockaddr_in*>(&sa)->sin_addr, 4);
-      *out_len += 4;
+    if (family == AF_INET) {
+      if (addr_len >= sizeof(sockaddr_in) && sa.ss_family == AF_INET)
+        append_unique(&reinterpret_cast<const sockaddr_in*>(&sa)->sin_addr);
+    } else if (family == AF_INET6) {
+      if (addr_len >= sizeof(sockaddr_in6) && sa.ss_family == AF_INET6) {
+        const in6_addr& a6 = reinterpret_cast<const sockaddr_in6*>(&sa)->sin6_addr;
+        if (!IN6_IS_ADDR_V4MAPPED(&a6) && !IN6_IS_ADDR_UNSPECIFIED(&a6) &&
+            !IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_MULTICAST(&a6)) {
+          append_unique(&a6);
+        }
+      }
     }
   }
   return true;
 }
+
+bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
+                            size_t stage_cap, size_t* out_len) {
+  return query_dnsproxyd_stream_family(fd, AF_INET, name, name_len, stage, stage_cap, out_len);
+}
+
+bool query_dnsproxyd_stream6(int fd, const char* name, size_t name_len, uint8_t* stage,
+                             size_t stage_cap, size_t* out_len) {
+  return query_dnsproxyd_stream_family(fd, AF_INET6, name, name_len, stage, stage_cap, out_len);
+}
+
+namespace {
+bool ipv6_addr_routable(const in6_addr& a6) {
+  if (IN6_IS_ADDR_LOOPBACK(&a6)) return true;
+  if (IN6_IS_ADDR_UNSPECIFIED(&a6) || IN6_IS_ADDR_V4MAPPED(&a6) ||
+      IN6_IS_ADDR_LINKLOCAL(&a6) || IN6_IS_ADDR_MULTICAST(&a6))
+    return false;
+  int p = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (p < 0) return false;
+  sockaddr_in6 probe{};
+  probe.sin6_family = AF_INET6;
+  probe.sin6_port = htons(443);
+  probe.sin6_addr = a6;
+  bool ok = connect(p, reinterpret_cast<const sockaddr*>(&probe), sizeof probe) == 0;
+  close(p);
+  return ok;
+}
+}  // namespace
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
@@ -6237,9 +6304,78 @@ Sys resolve4(const uint64_t* a) {
     // answers nothing (a negative answer, or strict Private DNS refusing plain
     // queries) is Android's answer to respect, not a cue to retry over UDP.
     if (!used_android_dns) {
-      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+      resolve_linux_dns(AF_INET, name, a[5], stage, stage_cap, &out_len);
     }
   }
+  if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+Sys resolve6(const uint64_t* a) {
+  if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
+  char name[256] = {};
+  size_t cap = 0;
+  if (!copy_in(name, a[4], a[5]) || !copy_in(&cap, a[3], sizeof cap))
+    return Sys::fail(d::EFAULT_);
+  for (size_t i = 0; i < a[5]; ++i)
+    if (static_cast<unsigned char>(name[i]) <= ' ' || name[i] == '"' || name[i] == '\\')
+      return Sys::fail(d::EINVAL_);
+  size_t out_len = 0;
+  if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+  if (!cap) return Sys::ok();
+  if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+
+  // Short-circuit IPv6 literals (with or without trailing root dot) without opening sockets.
+  char trimmed[256] = {};
+  size_t tlen = a[5];
+  if (tlen && name[tlen - 1] == '.') --tlen;
+  if (tlen > 0 && tlen < sizeof trimmed) {
+    memcpy(trimmed, name, tlen);
+    in6_addr literal{};
+    if (inet_pton(AF_INET6, trimmed, &literal) == 1) {
+      if (cap >= 16) {
+        out_len = 16;
+        if (!copy_out(a[2], &literal, 16) || !copy_out(a[3], &out_len, sizeof out_len))
+          return Sys::fail(d::EFAULT_);
+      }
+      return Sys::ok();
+    }
+  }
+
+  uint8_t stage[256] = {};
+  const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  timeval tv{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
+  bool used_android_dns = false;
+  {
+    threads::BlockingGuard bg;
+    int cr;
+    do {
+      cr = connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server);
+    } while (cr < 0 && errno == EINTR);
+    if (cr == 0) {
+      used_android_dns = true;
+      query_dnsproxyd_stream_family(fd, AF_INET6, name, a[5], stage, stage_cap, &out_len);
+    }
+    close(fd);
+    if (!used_android_dns) {
+      resolve_linux_dns(AF_INET6, name, a[5], stage, stage_cap, &out_len);
+    }
+  }
+  size_t kept = 0;
+  for (size_t off = 0; off + 16 <= out_len; off += 16) {
+    in6_addr a6{};
+    memcpy(&a6, stage + off, 16);
+    if (!ipv6_addr_routable(a6)) continue;
+    if (kept != off) memcpy(stage + kept, stage + off, 16);
+    kept += 16;
+  }
+  out_len = kept;
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();

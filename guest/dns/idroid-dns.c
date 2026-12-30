@@ -62,6 +62,18 @@ static size_t resolve_ipv4(const char* name, size_t len, bool local, uint32_t ad
   return bytes / sizeof(*addresses);
 }
 
+static size_t resolve_ipv6(const char* name, size_t len, bool local, struct in6_addr addresses[16]) {
+  if (local) {
+    addresses[0] = loopback6;
+    return 1;
+  }
+  const size_t capacity = 16 * sizeof(*addresses);
+  size_t bytes = capacity;
+  if (sysctlbyname("net.idroid.resolve6", addresses, &bytes, (void*)name, len) || bytes > capacity)
+    return 0;
+  return bytes / sizeof(*addresses);
+}
+
 static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
 static void publish_service(void);
@@ -181,15 +193,23 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
         if (!count) add_record(results, q.name, kTypeA, NULL, 0);
         for (size_t i = 0; i < count; ++i)
           add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
-      } else if (q.rrtype == kTypeAAAA && local) {
-        add_record(results, q.name, kTypeAAAA, &loopback6, sizeof(loopback6));
+      } else if (q.rrtype == kTypeAAAA) {
+        struct in6_addr addresses6[16];
+        size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
+        if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
+        for (size_t i = 0; i < count6; ++i)
+          add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
       } else {
         add_record(results, q.name, q.rrtype ? (int)q.rrtype : kTypeA, NULL, 0);
       }
     } else {
       size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
+      struct in6_addr addresses6[16];
+      size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
       if (q.want_svcb) add_record(results, q.name, kTypeHTTPS, NULL, 0);
-      add_record(results, q.name, kTypeAAAA, local ? &loopback6 : NULL, local ? sizeof(loopback6) : 0);
+      if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
+      for (size_t i = 0; i < count6; ++i)
+        add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
       if (!count) add_record(results, q.name, kTypeA, NULL, 0);
       for (size_t i = 0; i < count; ++i)
         add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
@@ -277,8 +297,13 @@ static void reply(struct Query* q) {
         if (!append_address(out, &len, type, &addresses[i], sizeof(addresses[i]))) break;
         ++count;
       }
-    } else if (type == kTypeAAAA && local) {
-      count = append_address(out, &len, type, &loopback6, sizeof(loopback6));
+    } else if (type == kTypeAAAA) {
+      struct in6_addr addresses6[16];
+      size_t found = resolve_ipv6(name, name_len, local, addresses6);
+      for (size_t i = 0; i < found; ++i) {
+        if (!append_address(out, &len, type, &addresses6[i], sizeof(addresses6[i]))) break;
+        ++count;
+      }
     }
   }
   out[7] = (uint8_t)count;

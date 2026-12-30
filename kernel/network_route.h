@@ -10,6 +10,7 @@ struct NetworkRoute {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   uint32_t flags = 0;  // host byte order
   bool published = false;
+  bool has_ipv6 = false;
   bool operator==(const NetworkRoute&) const = default;
 
   // NECP follows the effective UDP route, not full IPv4 prefix coverage.

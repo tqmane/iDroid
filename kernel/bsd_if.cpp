@@ -32,6 +32,7 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
+  bool has_ipv6 = false;
 };
 
 int en0_flags(const NetIfInfo& info) {
@@ -98,10 +99,32 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
+bool ipv6_routed() {
+  int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  sockaddr_in6 dest{}, src{};
+  dest.sin6_family = AF_INET6;
+  dest.sin6_port = htons(80);
+  if (inet_pton(AF_INET6, "2001:4860:4860::8888", &dest.sin6_addr) != 1) {
+    close(fd);
+    return false;
+  }
+  socklen_t len = sizeof src;
+  bool ok = !connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
+            !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len);
+  close(fd);
+  if (!ok || src.sin6_family != AF_INET6) return false;
+  const in6_addr& a6 = src.sin6_addr;
+  return !IN6_IS_ADDR_UNSPECIFIED(&a6) && !IN6_IS_ADDR_LOOPBACK(&a6) &&
+         !IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_V4MAPPED(&a6);
+}
+
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  if (!route.addr || route.published)
+    return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0, route.has_ipv6};
   NetIfInfo info{route.addr};
+  info.has_ipv6 = route.has_ipv6;
   const uint32_t dest = htonl(0xc0000201);
 
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
@@ -361,6 +384,38 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
     }
     put_sin(gw + gwlen, 0);              // NETMASK: 0.0.0.0
   }
+  const int32_t flags6 = 0x1 | 0x40 | 0x800;  // UP, DONE, STATIC
+  const bool want_flags6 = (op != 2 && op != 10) || (flags6 & flags_arg) != 0;
+  if (want_flags6 && info.has_ipv6 && (af == 0 || af == 30)) {
+    const bool v2 = (op == 7);
+    constexpr size_t kHdrLen = 92;
+    constexpr size_t kGwLen = 20;  // sockaddr_dl
+    const size_t msg_len = kHdrLen + 28 + kGwLen + 28;
+    const size_t base = out.size();
+    out.resize(base + msg_len, 0);
+    uint8_t* m = out.data() + base;
+    uint16_t msglen16 = static_cast<uint16_t>(msg_len);
+    memcpy(m + 0, &msglen16, 2);
+    m[2] = 5;
+    m[3] = v2 ? 0x14 : 0x04;
+    uint16_t idx = 4;  // en0
+    memcpy(m + 4, &idx, 2);
+    memcpy(m + 8, &flags6, 4);
+    int32_t addrs = 0x1 | 0x2 | 0x4;  // RTA_DST | RTA_GATEWAY | RTA_NETMASK
+    memcpy(m + 12, &addrs, 4);
+    if (v2) {
+      int32_t refcnt = 1;
+      memcpy(m + 16, &refcnt, 4);
+    }
+    static constexpr uint8_t kZero6[16] = {};
+    put_sin6(m + kHdrLen, kZero6, 0);  // DST: ::
+    uint8_t* gw = m + kHdrLen + 28;
+    gw[0] = static_cast<uint8_t>(kGwLen);
+    gw[1] = 18;  // AF_LINK
+    memcpy(gw + 2, &idx, 2);
+    gw[4] = 6;  // IFT_ETHER
+    put_sin6(gw + kGwLen, kZero6, 0);  // NETMASK: ::
+  }
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
@@ -411,6 +466,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 }  // namespace
 
 uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
+bool net_ipv6_routed() { return ipv6_routed(); }
 
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE

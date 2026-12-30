@@ -54,6 +54,7 @@ namespace trap {
 bool copy_in(void*, uint64_t, size_t) { return false; }
 bool copy_out(uint64_t, const void*, size_t) { return false; }
 uint32_t net_ipv4_source() { return 0; }
+bool net_ipv6_routed() { return false; }
 uint32_t received_persona(uint32_t sent) { return sent; }
 void codesign_before_fork() {}
 void codesign_after_fork(bool) {}

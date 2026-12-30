@@ -337,16 +337,20 @@ bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
+Sys resolve6(const uint64_t* a);
 bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_tcp_unconnected(int fd);
 bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
                             size_t stage_cap, size_t* out_len);
+bool query_dnsproxyd_stream6(int fd, const char* name, size_t name_len, uint8_t* stage,
+                             size_t stage_cap, size_t* out_len);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
 uint32_t dns_scope_id(const char* zone);
 Sys net_route_write(int, uint64_t, size_t len) { return Sys::ok(len); }
 Sys net_route_write_buf(int, const void*, size_t len) { return Sys::ok(len); }
+static bool route_ipv6 = false;
 uint32_t net_ipv4_source() {
   ++route_probes;
   if (limited_probe) {
@@ -356,6 +360,7 @@ uint32_t net_ipv4_source() {
   }
   return route_addr;
 }
+bool net_ipv6_routed() { return route_ipv6; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
@@ -1505,6 +1510,12 @@ static void necp_monitor() {
       check("NECP a listener needs no network", path(second, {250, 4, 0, 0, 0, 8, 0, 0, 0}, &index) ==
             (up ? 0x100024u : 0x20u) && index == (up ? 4u : 0u));
     }
+    route_ipv6 = true;
+    check("NECP route with IPv6 sets HAS_IPV6",
+          path(second, address(13, {10, 0, 0, 9}), &index) == 0x10002cu && index == 4u);
+    check("NECP loopback stays 0x23 with IPv6",
+          path(second, address(13, v6), &index) == 0x23u && index == 1u);
+    route_ipv6 = false;
     route_addr = 0;
     mock_time += 60 * commpage::kFrequency;
     check("NECP offline again", publish_route(false));
@@ -3444,6 +3455,77 @@ int main() {
             qok && out_bytes == 8 &&
             memcmp(out_ips, &sa4_1.sin_addr, 4) == 0 &&
             memcmp(out_ips + 4, &sa4_2.sin_addr, 4) == 0);
+    }
+
+    // Verify resolve6 short-circuits numeric ::1. and query_dnsproxyd_stream6 filters IPv4
+    // and IPv4-mapped records while keeping unique global IPv6 addresses.
+    constexpr char kLit6[] = "::1.";
+    memcpy(gmem + kPeer, kLit6, sizeof(kLit6) - 1);
+    *P<size_t>(kLen) = 32;
+    memset(gmem + kData, 0, 32);
+    uint64_t r6args[6] = {0, 0, G(kData), G(kLen), G(kPeer), sizeof(kLit6) - 1};
+    trap::Sys r6r = trap::resolve6(r6args);
+    in6_addr expected_lo6 = IN6ADDR_LOOPBACK_INIT;
+    check("resolve6 short-circuits numeric ::1.",
+          r6r.err == 0 && *P<size_t>(kLen) == 16 &&
+          memcmp(gmem + kData, &expected_lo6, 16) == 0);
+
+    int d6pair[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, d6pair) == 0) {
+      uint8_t wire[512] = {};
+      size_t wlen = 0;
+      auto append_bytes = [&](const void* p, size_t n) {
+        memcpy(wire + wlen, p, n);
+        wlen += n;
+      };
+      auto append_be32 = [&](uint32_t v) {
+        uint32_t be = htonl(v);
+        append_bytes(&be, 4);
+      };
+      append_bytes("222", 4);
+      sockaddr_in sa4_skip{};
+      sa4_skip.sin_family = AF_INET;
+      inet_pton(AF_INET, "106.178.114.93", &sa4_skip.sin_addr);
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa4_skip); append_bytes(&sa4_skip, sizeof sa4_skip); append_be32(0);
+      sockaddr_in6 sa6_mapped{};
+      sa6_mapped.sin6_family = AF_INET6;
+      inet_pton(AF_INET6, "::ffff:192.0.2.1", &sa6_mapped.sin6_addr);
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET6); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa6_mapped); append_bytes(&sa6_mapped, sizeof sa6_mapped); append_be32(0);
+      sockaddr_in6 sa6_ok{};
+      sa6_ok.sin6_family = AF_INET6;
+      inet_pton(AF_INET6, "240b:11:b960:3d10::1", &sa6_ok.sin6_addr);
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET6); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa6_ok); append_bytes(&sa6_ok, sizeof sa6_ok); append_be32(0);
+      // Duplicate of sa6_ok must be deduplicated.
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET6); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa6_ok); append_bytes(&sa6_ok, sizeof sa6_ok); append_be32(0);
+      append_be32(0);
+      pid_t srv6 = fork();
+      if (srv6 == 0) {
+        close(d6pair[0]);
+        char qbuf[256];
+        (void)recv(d6pair[1], qbuf, sizeof qbuf, 0);
+        (void)send(d6pair[1], wire, wlen, MSG_NOSIGNAL);
+        close(d6pair[1]);
+        _exit(0);
+      }
+      close(d6pair[1]);
+      uint8_t out_ips6[32] = {};
+      size_t out_bytes6 = 0;
+      bool q6ok = trap::query_dnsproxyd_stream6(d6pair[0], "nc.iwink.jp", 11,
+                                                out_ips6, sizeof out_ips6, &out_bytes6);
+      close(d6pair[0]);
+      int st6 = 0;
+      if (srv6 > 0) waitpid(srv6, &st6, 0);
+      check("dnsproxyd AF_INET6 parser skips v4/mapped and deduplicates IPv6",
+            q6ok && out_bytes6 == 16 &&
+            memcmp(out_ips6, &sa6_ok.sin6_addr, 16) == 0);
     }
 
     // Verify global IPv6 reachability probe never masks EBADF, ENOTSOCK, or EAFNOSUPPORT.

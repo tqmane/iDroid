@@ -90,6 +90,7 @@ void sensor_interval(Sensor, uint32_t) {}
 }
 namespace trap {
 Sys resolve4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
+Sys resolve6(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys dns4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
 Sys vfs_mib(const int*, unsigned, uint64_t, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }

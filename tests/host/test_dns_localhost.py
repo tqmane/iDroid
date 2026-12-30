@@ -22,7 +22,7 @@ static int calls;
 static dispatch_semaphore_t ready;
 static xpc_object_t results;
 static int lookup(const char *key, void *out, size_t *len, void *name, size_t n) {
-    assert(!strcmp(key, "net.idroid.resolve4"));
+    assert(!strcmp(key, "net.idroid.resolve4") || !strcmp(key, "net.idroid.resolve6"));
     ++calls;
     errno = EINVAL;
     return -1;
@@ -48,7 +48,7 @@ static void check(const char *host, bool local) {
     xpc_dictionary_set_value(request, "params", params);
     answer((xpc_connection_t)peer, request);
     assert(!dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
-    assert(calls == !local && xpc_array_get_count(results) == 2);
+    assert(calls == (local ? 0 : 2) && xpc_array_get_count(results) == 2);
     int seen = 0;
     for (size_t i = 0; i < 2; ++i) {
         xpc_object_t rr = xpc_array_get_value(results, i);
@@ -97,11 +97,19 @@ int main(void) {
 #include <strings.h>
 static int calls;
 static int lookup(const char *key, void *out, size_t *len, void *name, size_t n) {
-    assert(!strcmp(key, "net.idroid.resolve4") && *len >= 4);
     ++calls;
-    uint32_t ip = htonl(0xc000020b);
-    memcpy(out, &ip, 4);
-    *len = 4;
+    if (!strcmp(key, "net.idroid.resolve4")) {
+        assert(*len >= 4);
+        uint32_t ip = htonl(0xc000020b);
+        memcpy(out, &ip, 4);
+        *len = 4;
+        return 0;
+    }
+    assert(!strcmp(key, "net.idroid.resolve6") && *len >= 16);
+    struct in6_addr ip6;
+    assert(inet_pton(AF_INET6, "2001:db8::11", &ip6) == 1);
+    memcpy(out, &ip6, 16);
+    *len = 16;
     return 0;
 }
 static unsigned char response[512];
@@ -136,7 +144,7 @@ int main(void) {
     check("\003app\011localhost", 28, "::1", 0);
     check("\011localhost", 65, NULL, 0);
     check("\014notlocalhost", 1, "192.0.2.11", 1);
-    check("\011localhost\007example", 28, NULL, 0);
+    check("\011localhost\007example", 28, "2001:db8::11", 1);
 }
 """
         with tempfile.TemporaryDirectory() as folder:
