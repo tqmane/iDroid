@@ -79,6 +79,13 @@ const ultraWideCamera = "Back Ultra Wide Camera"
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
+// iPhone Duo (V68) names its two front cameras by display side and stores their
+// stream definitions in sibling *-DeviceInfoBase.plist files.
+const (
+	duoOuterFrontCamera = "Outer Wide Camera"
+	duoInnerFrontCamera = "Inner Wide Camera"
+)
+
 var cameraLensKinds = map[string]struct {
 	stream int
 	port   string
@@ -96,6 +103,9 @@ func profileLensName(unique string) string {
 		return unique
 	}
 	folded := strings.ToLower(strings.ReplaceAll(unique, " ", ""))
+	if strings.Contains(folded, "metadata") {
+		return ""
+	}
 	if strings.HasPrefix(folded, "back") && (strings.Contains(folded, "ultrawide") || strings.Contains(folded, "superwide")) &&
 		!strings.Contains(folded, "dual") && !strings.Contains(folded, "triple") {
 		return ultraWideCamera
@@ -141,7 +151,7 @@ func cameraCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	profile, err := configureCameraProfile(source, lenses, withMic)
+	profile, err := configureCameraProfileFromDir(source, filepath.Dir(path), lenses, withMic)
 	if err != nil {
 		return err
 	}
@@ -184,7 +194,35 @@ func cameraCmd(args []string) error {
 	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
 }
 
+func resolveDeviceInfoBase(device map[string]any, dir string) {
+	baseName, ok := device["deviceInfoBase"].(string)
+	if !ok || baseName == "" || dir == "" {
+		return
+	}
+	if filepath.Base(baseName) != baseName {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, baseName))
+	if err != nil {
+		return
+	}
+	var base map[string]any
+	if _, err := plist.Unmarshal(raw, &base); err != nil {
+		return
+	}
+	for k, v := range base {
+		if _, exists := device[k]; !exists {
+			device[k] = v
+		}
+	}
+	delete(device, "deviceInfoBase")
+}
+
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
+	return configureCameraProfileFromDir(source, "", lenses, withMic)
+}
+
+func configureCameraProfileFromDir(source []byte, dir string, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
 	var profile map[string]any
 	if _, err := plist.Unmarshal(source, &profile); err != nil {
 		return nil, err
@@ -196,8 +234,13 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	// The back camera's preset names, which the ultra wide device takes where it has none.
 	backPresets := map[string]any{}
 	hasFront := false
+	hasOuterFront := false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
+		if device == nil {
+			continue
+		}
+		resolveDeviceInfoBase(device, dir)
 		switch unique, _ := device["uniqueName"].(string); unique {
 		case "Microphone":
 			microphone = device
@@ -206,15 +249,25 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
 		case "Front Camera":
 			hasFront = true
+		case duoOuterFrontCamera:
+			hasOuterFront = true
 		}
 	}
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
+		if device == nil {
+			continue
+		}
 		unique, _ := device["uniqueName"].(string)
 		name := profileLensName(unique)
 		if unique == padFrontCamera && !hasFront {
 			// Presented as the phone's front camera: under its own name, with the phone's port
 			// type, iPadOS never opened it.
+			name = "Front Camera"
+			device["uniqueName"] = name
+		} else if !hasFront && (unique == duoOuterFrontCamera || (!hasOuterFront && unique == duoInnerFrontCamera)) {
+			// Prefer Duo's outer front wide camera (BostonFrontWideCamera-DeviceInfoBase.plist
+			// carries hasFlash and full presets); fall back to inner if absent.
 			name = "Front Camera"
 			device["uniqueName"] = name
 		}

@@ -191,7 +191,14 @@ func TestCameraUltraWide(t *testing.T) {
 	if _, err := plist.Unmarshal(out, &two); err != nil || len(two.AVCaptureDevices) != 2 {
 		t.Fatalf("without the device: %d devices, error %v", len(two.AVCaptureDevices), err)
 	}
-	for name, want := range map[string]string{"Back SuperWide Camera": ultraWideCamera, "Back Dual Wide Camera": "", "Back Triple Camera": "", "Front Camera": "Front Camera"} {
+	for name, want := range map[string]string{
+		"Back SuperWide Camera":                ultraWideCamera,
+		"Back Dual Wide Camera":                "",
+		"Back Triple Camera":                   "",
+		"Front Camera":                         "Front Camera",
+		"Front Ultra Wide Metadata Camera":     "",
+		"Reno Front Ultra Wide Metadata Camera": "",
+	} {
 		if got := profileLensName(name); got != want {
 			t.Errorf("profileLensName(%q) = %q, want %q", name, got, want)
 		}
@@ -614,5 +621,167 @@ func TestCameraBackARKitFormats(t *testing.T) {
 	}
 	if frontMS["AVCaptureSessionPresets"].(map[string]any)["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(30) {
 		t.Fatalf("Front High60 preset should stay 30 fps when lens max is 30")
+	}
+}
+
+func TestCameraDuoProfile(t *testing.T) {
+	root := t.TempDir()
+	v68Dir := filepath.Join(root, cameraFrameworkDir, "V68")
+	if err := os.MkdirAll(v68Dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, registryDir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, registryDir, identityFile), []byte("target_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	// Preserve identity written above (installRegistry does not overwrite identityFile when absent, check just in case).
+	if err := os.WriteFile(filepath.Join(root, registryDir, identityFile), []byte("target_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	presets := map[string]any{
+		"Common":                          map[string]any{},
+		"Photo":                           map[string]any{},
+		"High":                            map[string]any{},
+		"AVCaptureSessionPreset1920x1080": map[string]any{},
+	}
+	devices := []any{
+		map[string]any{
+			"uniqueName":  "Back Camera",
+			"hasFlash":    true,
+			"hasTorch":    true,
+			"MultiStream": map[string]any{"AVCaptureSessionPresets": presets},
+		},
+		map[string]any{
+			"uniqueName":  "Back Ultra Wide Camera",
+			"MultiStream": map[string]any{},
+		},
+		map[string]any{
+			"uniqueName":     "Inner Wide Camera",
+			"deviceInfoBase": "RenoFrontWideCamera-DeviceInfoBase.plist",
+		},
+		map[string]any{
+			"uniqueName":     "Outer Wide Camera",
+			"deviceInfoBase": "BostonFrontWideCamera-DeviceInfoBase.plist",
+		},
+		map[string]any{
+			"uniqueName":     "Front Ultra Wide Metadata Camera",
+			"deviceInfoBase": "BostonFrontMetadataCamera-DeviceInfoBase.plist",
+		},
+		map[string]any{
+			"uniqueName": "Microphone",
+		},
+	}
+	v68Profile := filepath.Join(v68Dir, "AVCaptureSession.plist")
+	if err := writePlist(v68Profile, map[string]any{"AVCaptureDevices": devices}); err != nil {
+		t.Fatal(err)
+	}
+	frontBase := map[string]any{
+		"mediaType": "vide",
+		"hasFlash":  true,
+		"MultiStream": map[string]any{
+			"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{},
+				"Photo":  map[string]any{},
+				"High":   map[string]any{},
+			},
+		},
+	}
+	if err := writePlist(filepath.Join(v68Dir, "BostonFrontWideCamera-DeviceInfoBase.plist"), frontBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(v68Dir, "RenoFrontWideCamera-DeviceInfoBase.plist"), map[string]any{
+		"mediaType": "vide",
+		"MultiStream": map[string]any{
+			"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{},
+				"Photo":  map[string]any{},
+				"High":   map[string]any{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(v68Dir, "BostonFrontMetadataCamera-DeviceInfoBase.plist"), map[string]any{
+		"mediaType": "meta",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("duo-provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for boot := 0; boot < 2; boot++ {
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatalf("boot %d: cameraCmd failed: %v", boot, err)
+		}
+		want, err := os.ReadFile(v68Profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("boot %d: D27 profile copy differs from V68 profile (%v)", boot, err)
+		}
+		var profile map[string]any
+		if _, err := plist.Unmarshal(got, &profile); err != nil {
+			t.Fatal(err)
+		}
+		devs := profile["AVCaptureDevices"].([]any)
+		if len(devs) != 2 {
+			t.Fatalf("boot %d: got %d devices, want 2: %#v", boot, len(devs), devs)
+		}
+		byName := map[string]map[string]any{}
+		for _, entry := range devs {
+			d := entry.(map[string]any)
+			byName[d["uniqueName"].(string)] = d
+		}
+		back := byName["Back Camera"]
+		if back == nil || back["iDroidStream"] != uint64(5) || back["iDroidPortType"] != "PortTypeBack" ||
+			back["hasFlash"] != true || back["hasTorch"] != true {
+			t.Fatalf("boot %d: unexpected Back Camera: %#v", boot, back)
+		}
+		front := byName["Front Camera"]
+		if front == nil || front["iDroidStream"] != uint64(7) || front["iDroidPortType"] != "PortTypeFront" {
+			t.Fatalf("boot %d: unexpected Front Camera: %#v", boot, front)
+		}
+		if _, hasBase := front["deviceInfoBase"]; hasBase {
+			t.Fatalf("boot %d: Front Camera still has deviceInfoBase", boot)
+		}
+		if front["hasFlash"] != true {
+			t.Fatalf("boot %d: expected outer front camera (hasFlash=true), got %#v", boot, front)
+		}
+		frontPresets := front["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
+		if _, ok := frontPresets["Photo"]; !ok {
+			t.Fatalf("boot %d: Front Camera missing merged presets: %#v", boot, frontPresets)
+		}
+	}
+
+	if got, err := os.ReadFile(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")); err != nil || string(got) != "duo-provider" {
+		t.Fatalf("ISP.mediacapture = %q, err = %v", got, err)
+	}
+	reg, err := os.ReadFile(filepath.Join(root, registryDir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, class := range []string{"AppleCamera", "AppleM2ScalerCSCDriver"} {
+		if !bytes.Contains(reg, []byte(class)) {
+			t.Fatalf("missing registry class %s", class)
+		}
 	}
 }

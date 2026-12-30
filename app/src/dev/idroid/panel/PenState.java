@@ -7,7 +7,7 @@ package dev.idroid.panel;
  * PanelView feeds it the pen's samples and carries out what it decides.
  *
  * <ul>
- * <li>{@link Target#PENCIL} (an iPad): the pen is an Apple Pencil. Its button is no barrel,
+ * <li>{@link Target#PENCIL} (an iPad or iPhone Duo): the pen is an Apple Pencil. Its button is no barrel,
  *     as a Pencil 2 has none: a click of it is the Pencil's double-tap; held while writing it is
  *     nothing.
  * <li>{@link Target#MOUSE} (an iPhone or a Mac, which take no Pencil): the pen is a mouse.

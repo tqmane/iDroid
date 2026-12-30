@@ -110,7 +110,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private View visionHint;
     private long visionFirstFrame, visionChromeAt;
     private final Runnable visionCheck = this::checkVisionScene;
-    /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
+    /** What the pen means here: an Apple Pencil on an iPad or iPhone Duo, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
     private final boolean penMouse;
@@ -482,9 +482,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 postDelayed(action, ms);
             }
         }) : null;
-        // The iPad takes an Apple Pencil; the iPhone and the Mac take none, so a mouse.
-        pen = new PenState(device.ipad() ? PenState.Target.PENCIL
-                : device == Device.PHONE || device.duo() || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
+        // iPads and iPhone Duo take an Apple Pencil; the iPhone and the Mac take none, so a mouse.
+        pen = new PenState(device.ipad() || device.duo() ? PenState.Target.PENCIL
+                : device == Device.PHONE || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
         penMouse = pen.mouse();
         pencil = pen.pencil();
         // The panel takes focus to capture a mouse; with a keyboard attached Android would ring
