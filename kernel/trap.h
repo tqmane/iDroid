@@ -263,21 +263,25 @@ bool on_attached_volume(const char* host_path);
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
-int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
-int32_t volume_dev_guest(const char* guest_path, bool* at_root = nullptr);
+// root_id: volume_root_id. real: the volume the file is on, not the one the joined volumes report
+// (fstatat's AT_REALDEV), where the root is 2.
+int32_t volume_dev(const char* host_path, uint64_t* root_id = nullptr, bool real = false);
+int32_t volume_dev_guest(const char* guest_path, uint64_t* root_id = nullptr, bool real = false);
 bool has_nullfs_mounts();
 // Whether the file at host_path answers to fsid: the device it reports (volume_dev), or, for
-// a file on a Mac's firmlinked trees (/Users, /Applications, ...), also the Data volume's own
-// fsid, which statfs and ATTR_CMNEXT_REALFSID give for it.
+// a file of a Mac's joined System and Data volumes, also the fsid that statfs gives for "/".
 bool identity_matches(int32_t fsid, const char* host_path);
-// The fsid a Mac's firmlinked files report (that of "/") when fsid is the Data volume's own;
+// The device a Mac's joined System and Data volumes report (Data's) when fsid is that of "/";
 // fsid itself otherwise.
-int32_t firmlink_alias(int32_t fsid);
+int32_t joined_dev(int32_t fsid);
 int32_t volume_dev(int fd);
 Sys quarantine_file(uint32_t call, uint64_t arg);
 Sys unlink_file(const char* name);
 Sys rename_files(const char* from, const char* to, unsigned flags);
-bool volume_root(const char* guest);
+// The object number of the volume root at a guest path (0: it is none), and the path of the root
+// with that number on the volume fsid names (nullptr: none).
+uint64_t volume_root_id(const char* guest);
+const char* volume_root_path(int32_t fsid, uint64_t id);
 // Prefix for the physical spelling of a Mac firmlink, or nullptr.
 const char* firmlink_mount(const char* guest);
 
@@ -309,10 +313,13 @@ AuditIdentity audit_identity_of_pid(int32_t pid);
 // session's auid. false: no such process.
 bool responsible_identity(int32_t pid, proc::ResponsibleProcess* out, int32_t* auid);
 
-// fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
-// descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
-// moves the owner and the owner moves the group to one of its own. 0 or an errno.
-int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
+// fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner, the mode and the ACL
+// (a kauth_filesec; null leaves it, a length of 0 removes it) of a descriptor together, an id
+// of -1 or proc::kAuthIdNone or a mode of -1 leaving it alone; the superuser moves the owner and
+// the owner moves the group to one of its own. No other thread may close `held` meanwhile. 0 or
+// an errno.
+int fchmod_extended(int held, uint32_t uid, uint32_t gid, int32_t mode, const void* acl = nullptr,
+                    size_t acl_len = 0);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);

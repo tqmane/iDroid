@@ -202,6 +202,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private final Object lock = new Object();
     private static volatile PanelView activeInstance;
+    private int layerEpoch;            // guarded by lock: a GPU handoff retires a pending bitmap copy
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
@@ -486,6 +487,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 : device == Device.PHONE || device.duo() || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
         penMouse = pen.mouse();
         pencil = pen.pencil();
+        // The panel takes focus to capture a mouse; with a keyboard attached Android would ring
+        // it with its default focus highlight, a line around iOS's picture.
+        if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
         int slop = ViewConfiguration.get(context).getScaledTouchSlop();
         remote = device == Device.TV
                 ? new TvRemote(slop, TvRemote.SURFACE_DP * getResources().getDisplayMetrics().density) : null;
@@ -1945,6 +1949,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!DisplayLink.onScreen(this)) return;
         boolean hadFrame;
         synchronized (lock) {
+            ++layerEpoch;
             if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
             frame = null;
@@ -2097,13 +2102,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // Keep a bitmap immutable until the canvas that references it is posted.
         synchronized (drawLock) {
             if (skipLinkFrame()) return false; // GPU may have taken over while waiting
+            Bitmap next;
+            int epoch;
             synchronized (lock) {
-                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                    resized = true;
-                }
-                frame.copyPixelsFromBuffer(pixels);
+                next = frame;
+                epoch = layerEpoch;
+            }
+            // drawLock protects the pixels. Touch mapping only needs the published geometry.
+            if (next == null || next.getWidth() != width || next.getHeight() != height) {
+                next = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                resized = true;
+            }
+            next.copyPixelsFromBuffer(pixels);
+            synchronized (lock) {
                 ++linkFrames;
+                if (epoch != layerEpoch) return false; // the GPU took over during the copy
+                frame = next;
             }
         }
         if (resized) {
@@ -3545,9 +3559,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, int buttons) {
         int action = e.getActionMasked();
-        if (action == MotionEvent.ACTION_MOVE) {
+        if (buttons != 0 && buttons == mouseButtons && action == MotionEvent.ACTION_MOVE
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
             for (int h = 0; h < e.getHistorySize(); ++h) {
-                emitAbsoluteMacPointer(timeOf(e, h), action, e.getHistoricalX(h), e.getHistoricalY(h),
+                emitAbsoluteMacPointer(timeOf(e, h), action, e.getHistoricalX(0, h), e.getHistoricalY(0, h),
                         viewW, viewH, fromExternal, buttons, false);
             }
         }

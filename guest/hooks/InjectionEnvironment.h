@@ -174,8 +174,12 @@ static IDroidInjectionEnvironment idroidInsertHookLibraries(char *const env[], c
     return result;
 }
 
+// SystemHook only serves a package environment: without one (no root) a child is started as iOS
+// starts it, with nothing inserted that an app can see or dyld has to load.
 static inline IDroidInjectionEnvironment idroidInsertHooksFor(char *const env[], const char *root,
                                                               const IDroidInsertedLibraries *libraries) {
+    if (!root || !*root)
+        return (IDroidInjectionEnvironment){0};
     return idroidInsertHookLibraries(env, root, libraries ? libraries->paths : NULL,
                                      libraries ? libraries->count : 0);
 }

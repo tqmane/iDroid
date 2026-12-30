@@ -189,6 +189,15 @@ static void testInjectionEnvironment(void) {
     IDroidInjectionEnvironment again = idroidInsertHookLibraries(env.values, IDROID_ROOTHIDE_ROOT, extras, 1);
     assert(again.values == NULL);
     idroidFreeEnvironment(&env);
+
+    // Without a package environment nothing is inserted.
+    const IDroidInsertedLibraries none = {{0}, 0};
+    assert(idroidInsertHooksFor(enabled, NULL, &none).values == NULL);
+    assert(idroidInsertHooksFor(enabled, "", &none).values == NULL);
+    env = idroidInsertHooksFor(enabled, IDROID_ROOTHIDE_ROOT, &none);
+    assert(env.values != NULL);
+    assert(strcmp(idroidEnvValue(env.values, "DYLD_INSERT_LIBRARIES"), IDROID_SYSTEM_HOOK) == 0);
+    idroidFreeEnvironment(&env);
 }
 
 static void testProgramsWithoutTweaks(void) {

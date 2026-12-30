@@ -547,8 +547,7 @@ public class MainActivity extends Activity {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
-        link = new PanelLink(panel, this, gamepad);
-        panel.setLink(link);
+        newLink();
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         else if (device == Device.MAC) LocationLink.askWifi(this);  // real SSID in macOS Wi-Fi
         if (device.ios()) {
@@ -573,6 +572,11 @@ public class MainActivity extends Activity {
             content = withMacControls(panel);
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
+            // With nothing focused after a touch, Android takes the next Return, Space, Tab or
+            // arrow for itself, to focus the key bar's handle: macOS never gets that key.
+            panel.setFocusableInTouchMode(true);
+            panel.setDefaultFocusHighlightEnabled(false);
+            panel.requestFocus();
         } else {
             // Physical keys must reach dispatchKeyEvent before an Android IME.
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
@@ -2232,7 +2236,14 @@ public class MainActivity extends Activity {
     private void stopLink() {
         linkRetiring = false;
         link.stop();
+        newLink();
+    }
+
+    private void newLink() {
         link = new PanelLink(panel, this, gamepad);
+        // A press on iOS: a lock change after it may be the person's (OrientationLockSync).
+        OrientationLockSync lock = orientationLock;
+        if (lock != null) link.onPress(lock::onUserPress);
         panel.setLink(link);
     }
 

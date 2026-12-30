@@ -193,11 +193,18 @@ final class Locales {
         return null;
     }
 
-    /** ISO 639 code for iOS: older Android/JDK runtimes return legacy "in" for Indonesian. */
+    /**
+     * ISO 639 code for iOS: older Android/JDK runtimes return legacy "in", "iw", and "ji"
+     * for Indonesian, Hebrew, and Yiddish.
+     */
     private static String iosLang(Locale l) {
         String lang = l.getLanguage();
-        if (lang.isEmpty()) return "";
-        return "in".equals(lang) ? "id" : lang;
+        switch (lang) {
+            case "in": return "id";
+            case "iw": return "he";
+            case "ji": return "yi";
+            default: return lang;
+        }
     }
 
     /** iOS's AppleLocale: language, script, region as en_US or zh-Hans_CN. */
