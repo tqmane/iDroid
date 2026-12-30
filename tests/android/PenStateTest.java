@@ -90,6 +90,25 @@ public final class PenStateTest {
         check(mac.tip(PenState.Tip.OTHER_DOWN, 1, false) == PenState.RIGHT, "a finger lands: still the right");
         check(mac.tip(PenState.Tip.UP, 1, false) == 0 && !mac.rightStroke(1), "the pen's own lift ends it");
 
+        // Double-tap debounce across broadcast, KeyEvent, and MotionEvent paths.
+        PenState debounced = new PenState(PenState.Target.PENCIL);
+        check(debounced.allowTap(1000), "first tap allowed");
+        check(!debounced.allowTap(1000 + PenState.TAP_DEBOUNCE_MS - 1), "duplicate tap suppressed");
+        check(debounced.allowTap(1000 + PenState.TAP_DEBOUNCE_MS), "tap after debounce allowed");
+        check(!new PenState(PenState.Target.MOUSE).allowTap(1000), "mouse target never emits Pencil tap");
+        check(!new PenState(PenState.Target.NONE).allowTap(1000), "none target never emits Pencil tap");
+
+        // cancelButton discards an in-progress press without emitting a click.
+        check(!debounced.button(2000, true, false), "button down");
+        debounced.cancelButton();
+        check(!debounced.button(2050, false, false), "release after cancelButton is no click");
+
+        // OPLUS PENCIL_SINGLE_CLICK trigger check.
+        check(PenState.isOplusSingleClickTrigger(null), "missing action triggers click");
+        check(PenState.isOplusSingleClickTrigger("up"), "up action triggers click");
+        check(PenState.isOplusSingleClickTrigger("UP"), "UP action triggers click");
+        check(!PenState.isOplusSingleClickTrigger("down"), "down action does not trigger click");
+
         System.out.println("PenStateTest: ok");
     }
 }

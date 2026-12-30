@@ -47,6 +47,9 @@
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <!-- Normal-level permission on OPLUS/OnePlus devices for receiving non-root stylus side-button
+         broadcasts from com.oplus.ipemanager; ignored on other OEMs. -->
+    <uses-permission android:name="com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK" />
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />

@@ -58,6 +58,52 @@ public class MainActivity extends Activity {
         if (a != null) a.runOnUiThread(a::finishAndRemoveTask);
     }
 
+    private static final String ACTION_OPLUS_PENCIL_DOUBLE_CLICK = "com.oplus.ipemanager.action.PENCIL_DOUBLE_CLICK";
+    private static final String ACTION_OPLUS_PENCIL_SINGLE_CLICK = "com.oplus.ipemanager.action.PENCIL_SINGLE_CLICK";
+    private static final String PERM_OPLUS_PENCIL_DOUBLE_CLICK = "com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK";
+
+    private boolean oplusStylusRegistered;
+    private final android.content.BroadcastReceiver oplusStylusReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
+            if (intent == null || !resumed || !hasWindowFocus() || isInPictureInPictureMode() || panel == null) return;
+            String action = intent.getAction();
+            if (ACTION_OPLUS_PENCIL_DOUBLE_CLICK.equals(action)
+                    || (ACTION_OPLUS_PENCIL_SINGLE_CLICK.equals(action)
+                        && PenState.isOplusSingleClickTrigger(intent.getStringExtra("action")))) {
+                panel.triggerPencilDoubleTap(android.os.SystemClock.uptimeMillis() * 1_000_000L);
+            }
+        }
+    };
+
+    private void registerOplusStylusReceiver() {
+        if (oplusStylusRegistered) return;
+        Device d = Device.current(this);
+        if (!d.ipad() && !d.duo()) return;
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(ACTION_OPLUS_PENCIL_DOUBLE_CLICK);
+        filter.addAction(ACTION_OPLUS_PENCIL_SINGLE_CLICK);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(oplusStylusReceiver, filter, PERM_OPLUS_PENCIL_DOUBLE_CLICK, null,
+                        android.content.Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(oplusStylusReceiver, filter, PERM_OPLUS_PENCIL_DOUBLE_CLICK, null);
+            }
+            oplusStylusRegistered = true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "Cannot register OPLUS stylus receiver", e);
+        }
+    }
+
+    private void unregisterOplusStylusReceiver() {
+        if (!oplusStylusRegistered) return;
+        oplusStylusRegistered = false;
+        try {
+            unregisterReceiver(oplusStylusReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
     private final android.os.Handler volumeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Gamepad gamepad = new Gamepad(volumeHandler);
     private PanelLink link;
@@ -965,6 +1011,7 @@ public class MainActivity extends Activity {
             panel.releaseMouseCapture(true);
             return true;
         }
+        if (!watch && !mac && panel != null && panel.stylusButtonKey(e)) return true;
         // A physical keyboard's Back and volume keys belong to that keyboard, not
         // the host navigation bar or the phone's volume rocker.
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
@@ -1954,6 +2001,7 @@ public class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+        registerOplusStylusReceiver();
         if (external != null) external.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         Device cur = Device.current(this);
@@ -2291,6 +2339,7 @@ public class MainActivity extends Activity {
         panel.sampleFrames();
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
+        unregisterOplusStylusReceiver();
         unregisterReceiver(powerSaveMode);
         if (!watch) {
             getSystemService(android.hardware.input.InputManager.class).unregisterInputDeviceListener(inputDevices);

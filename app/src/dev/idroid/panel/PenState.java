@@ -27,6 +27,8 @@ final class PenState {
 
     /** A press of the pen's button no longer than this, the tip not touching, is a click. */
     static final long CLICK_MS = 600;
+    /** Minimum interval between emitted Apple Pencil double-taps across input paths. */
+    static final long TAP_DEBOUNCE_MS = 150;
     /** A mouse's buttons, as PanelLink.pointer takes them. */
     static final int LEFT = 1, RIGHT = 2;
 
@@ -34,6 +36,8 @@ final class PenState {
     /** When the button went down (ms), or -1 while it is up; whether the tip touched since. */
     private long buttonDownAt = -1;
     private boolean buttonTouched;
+    /** When the last Apple Pencil double-tap was emitted (ms), or -1 before any. */
+    private long lastTapAt = -1;
     /** The pointer id of a right-click stroke (strokeBegins), or -1. */
     private int rightId = -1;
 
@@ -124,6 +128,28 @@ final class PenState {
         }
     }
 
+    /**
+     * Guards Apple Pencil double-tap emission against duplicate triggers across broadcast,
+     * KeyEvent, and MotionEvent paths within TAP_DEBOUNCE_MS.
+     */
+    boolean allowTap(long timeMs) {
+        if (target != Target.PENCIL) return false;
+        if (lastTapAt >= 0 && timeMs >= lastTapAt && timeMs - lastTapAt < TAP_DEBOUNCE_MS) return false;
+        lastTapAt = timeMs;
+        return true;
+    }
+
+    /** Returns true when an OPLUS PENCIL_SINGLE_CLICK extra represents a completed click (no extra or "up"). */
+    static boolean isOplusSingleClickTrigger(String actionExtra) {
+        return actionExtra == null || "up".equalsIgnoreCase(actionExtra);
+    }
+
+    /** Discards an in-progress button press without producing a click. */
+    void cancelButton() {
+        buttonDownAt = -1;
+        buttonTouched = false;
+    }
+
     /** Ends an orphaned right-click tip stroke without discarding an active button press. */
     boolean cancelStroke() {
         boolean held = rightId >= 0;
@@ -134,7 +160,7 @@ final class PenState {
     /** Everything let go (the touches cancelled); true when a right click was held. */
     boolean reset() {
         boolean held = cancelStroke();
-        buttonDownAt = -1;
+        cancelButton();
         return held;
     }
 }
