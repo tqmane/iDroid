@@ -91,43 +91,8 @@ const char* g_panel_env = nullptr;
 void set_sileo_enabled(bool enabled) { g_packages_enabled = enabled; }
 void set_tweaks_enabled(bool enabled) { g_tweaks_enabled = enabled; }
 
-namespace {
-
-bool host_parent_marker(const char* marker_name, char* out, size_t cap) {
-  if (g_ignore_host_markers) return false;
-  const char* r = path::root();
-  if (!r || !r[0]) return false;
-  size_t len = strlen(r);
-  while (len > 1 && r[len - 1] == '/') --len;
-  if (len < 5 || memcmp(r + len - 5, "/root", 5) != 0) return false;
-  size_t parent_len = len - 5;
-  if (parent_len == 0) return false;
-  int n = snprintf(out, cap, "%.*s/%s", static_cast<int>(parent_len), r, marker_name);
-  return n > 0 && static_cast<size_t>(n) < cap;
-}
-
-}  // namespace
-
-bool sileo_active() {
-  char synced[path::kMax], active[path::kMax];
-  if (host_parent_marker(".sileo-prefs-synced", synced, sizeof synced) &&
-      access(synced, R_OK) == 0) {
-    return host_parent_marker(".sileo-enabled", active, sizeof active) &&
-           access(active, R_OK) == 0;
-  }
-  return g_packages_enabled;
-}
-
-bool tweaks_active() {
-  if (!sileo_active()) return false;
-  char synced[path::kMax], active[path::kMax];
-  if (host_parent_marker(".sileo-prefs-synced", synced, sizeof synced) &&
-      access(synced, R_OK) == 0) {
-    return host_parent_marker(".tweaks-enabled", active, sizeof active) &&
-           access(active, R_OK) == 0;
-  }
-  return g_tweaks_enabled;
-}
+bool sileo_active() { return g_packages_enabled; }
+bool tweaks_active() { return g_packages_enabled && g_tweaks_enabled; }
 namespace {
 
 namespace d = idroid::darwin;

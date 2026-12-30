@@ -297,8 +297,6 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
         memcpy(&id, info + 4, 4);
         const bool picked = (id == 0 || id == 0xffffffffu);
         if (picked) id = 1000 + t->next_id;  // PERSONA_ID_NONE: kernel picks
-        for (int i = 0; i < t->n; ++i)
-          if (id_of_buf(t->info[i]) == id) return Sys::fail(d::EEXIST_);
         memcpy(info + 4, &id, 4);
         if (a[3] && !copy_out(a[3], &id, 4)) return Sys::fail(d::EFAULT_);
         if (picked) ++t->next_id;
@@ -357,16 +355,16 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
       if (a[2] && !copy_out(a[2], snap, sizeof snap)) return Sys::fail(d::EFAULT_);
       return Sys::ok(0);
     }
-    case 7: case 9: {  // FIND (by name/id/type/uid in info), FIND_BY_TYPE (info->persona_type)
+    case 7: case 9: {  // FIND (by name/id/type in info), FIND_BY_TYPE (info->persona_type)
       // XNU kpersona_find_syscall / persona_find_all: both ops pass kpersona_info v1 (344 bytes)
-      // or v2 (with uid at +344) and filter by every supplied criterion. Always writes *idlen;
-      // returns ESRCH when 0 match.
+      // and filter by every supplied criterion (non-empty name, persona_id != PERSONA_ID_NONE,
+      // persona_type in 1..PERSONA_TYPE_MAX). Always writes *idlen; returns ESRCH when 0 match.
       if (!a[2] || !a[4]) return Sys::fail(d::EFAULT_);
       uint64_t cap = 0;
       if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
       uint8_t in[344];
       if (!copy_in(in, a[2], sizeof in)) return Sys::fail(d::EFAULT_);
-      uint32_t ver = 0, want_id = 0xffffffffu, want_uid = 0xffffffffu;
+      uint32_t ver = 0, want_id = 0xffffffffu;
       int32_t want_type = 0;
       char want_name[256] = {};
       memcpy(&ver, in, 4);
@@ -374,13 +372,10 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
       memcpy(&want_type, in + 8, 4);
       memcpy(want_name, in + 88, 255);
       want_name[255] = '\0';
-      if (op == 7 && ver >= 2 && !copy_in(&want_uid, a[2] + 344, 4)) return Sys::fail(d::EFAULT_);
       const bool by_name = want_name[0] != '\0';
       const bool by_id = want_id != 0xffffffffu;
       const bool by_type = want_type > 0 && want_type <= 8;
-      const bool by_uid = op == 7 && ver >= 2 && want_uid != 0xffffffffu;
-      if ((ver != 1 && ver != 2) || (want_type != 0 && !by_type) ||
-          (!by_name && !by_id && !by_type && !by_uid)) {
+      if ((ver != 1 && ver != 2) || (want_type != 0 && !by_type) || (!by_name && !by_id && !by_type)) {
         uint64_t zero = 0;
         (void)copy_out(a[4], &zero, sizeof zero);
         return Sys::fail(d::EINVAL_);
@@ -394,11 +389,6 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
             continue;
           if (by_id && id_of_buf(t->info[i]) != want_id) continue;
           if (by_type && type_of_buf(t->info[i]) != want_type) continue;
-          if (by_uid) {
-            uint32_t u = 0;
-            memcpy(&u, t->info[i] + 344, 4);
-            if (u != want_uid) continue;
-          }
           matched[found++] = id_of_buf(t->info[i]);
         }
       }

@@ -1628,8 +1628,8 @@ int main() {
           sm_ok = false;
         }
       }
-      // Verify live host-only runtime markers beside ".../root" dynamically toggle sileo_active()
-      // and tweaks_active() without requiring g_tweaks_enabled=true at boot.
+      // Verify sileo_active() and tweaks_active() follow g_packages_enabled / g_tweaks_enabled
+      // and ignore stale host-parent runtime markers beside ".../root".
       {
         mkp("/root");
         char subroot[540];
@@ -1638,15 +1638,19 @@ int main() {
         proc::set_sileo_enabled(false);
         proc::set_tweaks_enabled(false);
         touch("/.sileo-prefs-synced", "1\n");
-        if (proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
         touch("/.sileo-enabled", "1\n");
-        if (!proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
         touch("/.tweaks-enabled", "1\n");
+        if (proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
+        proc::set_sileo_enabled(true);
+        if (!proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
+        proc::set_tweaks_enabled(true);
         if (!proc::sileo_active() || !proc::tweaks_active()) sm_ok = false;
         rm("/.tweaks-enabled");
-        if (!proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
         rm("/.sileo-enabled");
         rm("/.sileo-prefs-synced");
+        if (!proc::sileo_active() || !proc::tweaks_active()) sm_ok = false;
+        proc::set_sileo_enabled(false);
+        if (proc::sileo_active() || proc::tweaks_active()) sm_ok = false;
         path::set_root(root);
       }
 
