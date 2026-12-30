@@ -986,7 +986,7 @@ final class Gpu {
             if (saved == null) {
                 if (WatchSettings.flag(c, LEGACY_CAP_60, false)) return HZ60;
                 Device d = Device.current(c);
-                return (d.ipad() || d.duo() || (d == Device.PHONE && isMidRangeSoC())) ? HZ60 : AUTO;
+                return (d.ipad() || (d == Device.PHONE && isMidRangeSoC())) ? HZ60 : AUTO;
             }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
