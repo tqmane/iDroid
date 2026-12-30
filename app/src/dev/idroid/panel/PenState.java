@@ -40,6 +40,11 @@ final class PenState {
     private long lastTapAt = -1;
     /** The pointer id of a right-click stroke (strokeBegins), or -1. */
     private int rightId = -1;
+    /** External stylus attachment tracking for Apple Pencil connection reporting. */
+    private boolean externalStylusSeen;
+    private boolean fallbackStylusActive;
+    private boolean stylusConnected;
+    private int stylusBattery = -1;
 
     PenState(Target target) {
         this.target = target;
@@ -142,6 +147,55 @@ final class PenState {
     /** Returns true when an OPLUS PENCIL_SINGLE_CLICK extra represents a completed click (no extra or "up"). */
     static boolean isOplusSingleClickTrigger(String actionExtra) {
         return actionExtra == null || "up".equalsIgnoreCase(actionExtra);
+    }
+
+    /**
+     * Returns true for an external stylus accessory (such as a Bluetooth stylus advertising
+     * external HID mouse/keyboard/stylus interfaces), excluding built-in digitizers and OEM
+     * virtual input devices.
+     */
+    static boolean isExternalStylusDevice(boolean virtual, boolean enabled, boolean external,
+            boolean stylusSource, String name) {
+        if (virtual || !enabled || !external) return false;
+        if (MouseState.isVirtualInputDeviceName(name)) return false;
+        return stylusSource || MouseState.isStylusName(name);
+    }
+
+    /**
+     * Updates external stylus attachment state and battery percentage (1..100, or -1 if unknown).
+     * Once any external stylus is seen, connection state strictly tracks external attachment;
+     * otherwise a prior stylus MotionEvent fallback keeps non-external USI/EMR pens connected.
+     * Returns true when the reported connection state or battery changed.
+     */
+    synchronized boolean updateExternalStylus(boolean attached, int batteryPercent) {
+        if (target != Target.PENCIL) return false;
+        if (attached) externalStylusSeen = true;
+        boolean nextConnected = attached || (!externalStylusSeen && fallbackStylusActive);
+        int nextBattery = (nextConnected && batteryPercent >= 1 && batteryPercent <= 100) ? batteryPercent : -1;
+        if (nextConnected == stylusConnected && nextBattery == stylusBattery) return false;
+        stylusConnected = nextConnected;
+        stylusBattery = nextBattery;
+        return true;
+    }
+
+    /**
+     * Records a stylus MotionEvent for non-external USI/EMR pens so they report as connected
+     * when no external stylus HID device has been seen. Returns true when state transitioned.
+     */
+    synchronized boolean noteStylusEvent() {
+        if (target != Target.PENCIL || externalStylusSeen || fallbackStylusActive) return false;
+        fallbackStylusActive = true;
+        stylusConnected = true;
+        stylusBattery = -1;
+        return true;
+    }
+
+    synchronized boolean isStylusConnected() {
+        return stylusConnected;
+    }
+
+    synchronized int stylusBattery() {
+        return stylusBattery;
     }
 
     /** Discards an in-progress button press without producing a click. */

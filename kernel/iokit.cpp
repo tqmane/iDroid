@@ -92,6 +92,9 @@ struct PanelState {
   std::atomic<uint32_t> fold_seq{0};
   std::atomic<uint32_t> state_seq{0};
   std::atomic<uint32_t> state_orient{0};
+  std::atomic<int32_t> stylus_connected{0};
+  std::atomic<int32_t> stylus_battery{-1};
+  std::atomic<uint32_t> stylus_gen{0};
   PanelState(bool initial_folded)
       : duo_folded(initial_folded), duo_angle(initial_folded ? 0.0f : 180.0f) {
     pipe_on[0].store(true, std::memory_order_relaxed);
@@ -180,6 +183,18 @@ void init_panel_power() {
   // As iBoot leaves the display. All IOMobileFramebuffer clients see the same shared panel state.
   const bool initial_folded = (g_panel_width == kDuoFoldedW && g_panel_height == kDuoFoldedH);
   g_panel_state = new (shm::alloc(sizeof(*g_panel_state))) PanelState(initial_folded);
+}
+
+int32_t stylus_connected() {
+  return g_panel_state ? g_panel_state->stylus_connected.load(std::memory_order_acquire) : 0;
+}
+
+int32_t stylus_battery() {
+  return g_panel_state ? g_panel_state->stylus_battery.load(std::memory_order_acquire) : -1;
+}
+
+uint32_t stylus_gen() {
+  return g_panel_state ? g_panel_state->stylus_gen.load(std::memory_order_acquire) : 0;
 }
 
 namespace {
@@ -7424,6 +7439,19 @@ void input_from_host(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kMouse) {
     for (int i = 0; i < 4; ++i) if (!std::isfinite(in.motion[i])) return;
     return submit_report(g_mice[in.slot], in);
+  }
+  if (in.kind == hostlink::Input::kStylusState) {
+    if (g_panel_state) {
+      const int32_t conn = in.a ? 1 : 0;
+      const int32_t raw_bat = static_cast<int32_t>(in.b);
+      const int32_t bat = (raw_bat >= 1 && raw_bat <= 100) ? raw_bat : -1;
+      const int32_t prev_conn = g_panel_state->stylus_connected.exchange(conn, std::memory_order_acq_rel);
+      const int32_t prev_bat = g_panel_state->stylus_battery.exchange(bat, std::memory_order_acq_rel);
+      if (prev_conn != conn || prev_bat != bat) {
+        g_panel_state->stylus_gen.fetch_add(1, std::memory_order_release);
+      }
+    }
+    return;
   }
   if (in.kind == hostlink::Input::kStylus) {
     HidService* s = hid_service_for_active_display(kUsagePageDigitizer, kUsageStylus);

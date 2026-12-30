@@ -313,6 +313,9 @@ const Entry kEntries[] = {
     {"kern.idroid.packages", {0}, [] { return i32(proc::g_packages_enabled); }},
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
+    {"kern.idroid.stylus_connected", {0}, [] { return i32(iokit::stylus_connected()); }},
+    {"kern.idroid.stylus_battery", {0}, [] { return i32(iokit::stylus_battery()); }},
+    {"kern.idroid.stylus_gen", {0}, [] { return i32(static_cast<int32_t>(iokit::stylus_gen())); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];

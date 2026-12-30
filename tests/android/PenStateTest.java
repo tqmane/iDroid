@@ -109,6 +109,60 @@ public final class PenStateTest {
         check(PenState.isOplusSingleClickTrigger("UP"), "UP action triggers click");
         check(!PenState.isOplusSingleClickTrigger("down"), "down action does not trigger click");
 
+        // External stylus device classification.
+        check(PenState.isExternalStylusDevice(false, true, true, false, "OnePlus Stylo 2 Mouse"),
+                "external Stylo 2 mouse interface counts as stylus");
+        check(PenState.isExternalStylusDevice(false, true, true, false, "OnePlus Stylo 2 Keyboard"),
+                "external Stylo 2 keyboard interface counts as stylus");
+        check(PenState.isExternalStylusDevice(false, true, true, true, "Generic Pen"),
+                "external SOURCE_STYLUS device counts as stylus");
+        check(!PenState.isExternalStylusDevice(false, true, false, true, "touchpanel_pen"),
+                "built-in non-external digitizer is excluded");
+        check(!PenState.isExternalStylusDevice(true, true, true, true, "Virtual Stylus"),
+                "virtual stylus device is excluded");
+        check(!PenState.isExternalStylusDevice(false, false, true, true, "OnePlus Stylo 2"),
+                "disabled stylus device is excluded");
+        check(!PenState.isExternalStylusDevice(false, true, true, false, "Oplus Virtual Input Device"),
+                "OEM virtual input device is excluded");
+        check(!PenState.isExternalStylusDevice(false, true, true, false, "Logitech Mouse"),
+                "plain external mouse is excluded");
+        check(!PenState.isExternalStylusDevice(false, true, true, false, "OnePlus Pad 3 Keyboard"),
+                "plain external keyboard is excluded");
+
+        // External stylus connection and battery tracking.
+        PenState tracked = new PenState(PenState.Target.PENCIL);
+        check(!tracked.isStylusConnected() && tracked.stylusBattery() == -1, "starts disconnected");
+        check(tracked.updateExternalStylus(true, 85), "attach reports change");
+        check(tracked.isStylusConnected() && tracked.stylusBattery() == 85, "attached with 85%");
+        check(!tracked.updateExternalStylus(true, 85), "duplicate attach is no change");
+        check(tracked.updateExternalStylus(true, 120), "out-of-range battery clears to -1");
+        check(tracked.stylusBattery() == -1, "battery > 100 normalized to -1");
+        check(!tracked.noteStylusEvent(), "fallback ignored once external stylus was seen");
+        check(tracked.updateExternalStylus(false, 50), "detach reports change");
+        check(!tracked.isStylusConnected() && tracked.stylusBattery() == -1, "detached clears state and battery");
+        check(!tracked.noteStylusEvent(), "fallback stays disabled after external detach");
+
+        // Non-external USI/EMR pen fallback.
+        PenState fallback = new PenState(PenState.Target.PENCIL);
+        check(fallback.noteStylusEvent(), "first stylus event enables fallback connection");
+        check(fallback.isStylusConnected() && fallback.stylusBattery() == -1, "fallback connected without battery");
+        check(!fallback.updateExternalStylus(false, -1), "absent external device preserves fallback");
+        check(fallback.isStylusConnected(), "fallback remains connected");
+        check(fallback.updateExternalStylus(true, 70), "external attach supersedes fallback");
+        check(fallback.isStylusConnected() && fallback.stylusBattery() == 70, "battery updated on attach");
+        check(fallback.updateExternalStylus(false, -1), "external detach now disconnects");
+        check(!fallback.isStylusConnected(), "disconnected after external detach");
+
+        // Non-PENCIL targets ignore stylus connection tracking.
+        PenState mouseTarget = new PenState(PenState.Target.MOUSE);
+        check(!mouseTarget.updateExternalStylus(true, 90) && !mouseTarget.noteStylusEvent(),
+                "mouse target ignores stylus state");
+        check(!mouseTarget.isStylusConnected(), "mouse target stays disconnected");
+        PenState noneTarget = new PenState(PenState.Target.NONE);
+        check(!noneTarget.updateExternalStylus(true, 90) && !noneTarget.noteStylusEvent(),
+                "none target ignores stylus state");
+        check(!noneTarget.isStylusConnected(), "none target stays disconnected");
+
         System.out.println("PenStateTest: ok");
     }
 }

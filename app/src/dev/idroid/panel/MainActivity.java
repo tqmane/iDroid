@@ -1080,6 +1080,7 @@ public class MainActivity extends Activity {
     private void inputDevicesChanged() {
         if (mac) return;
         panel.mouseDevicesChanged();
+        panel.stylusDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();
         sound.devicesChanged(this);

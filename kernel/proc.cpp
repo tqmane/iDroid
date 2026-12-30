@@ -2149,6 +2149,46 @@ void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
       }
     }
   }
+  // Inject iDroid's Apple Pencil connection state bridge into Preferences and PencilPairingAngel
+  // on iPad and iPhone Duo regardless of tweak or safe-mode settings.
+  if (!loader::is_macos() && (identity::ipad() || identity::duo())) {
+    static constexpr const char kPencilLib[] = "/usr/libexec/idroid-pencil.dylib";
+    const bool is_pencil_pairing =
+        strcmp(exe_path, "/Applications/PencilPairingAngel.app/PencilPairingAngel") == 0 ||
+        strcmp(exe_path, "/System/Applications/PencilPairingAngel.app/PencilPairingAngel") == 0;
+    if ((is_preferences_app(exe_path) || is_pencil_pairing) && host_exists(kPencilLib)) {
+      int cur_insert_idx = -1;
+      for (int i = 0; i < nenv; ++i) {
+        if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+          cur_insert_idx = i;
+          break;
+        }
+      }
+      if (cur_insert_idx >= 0) {
+        if (strstr(envp[cur_insert_idx] + 22, kPencilLib) == nullptr) {
+          const size_t need = strlen(envp[cur_insert_idx]) + 1 + strlen(kPencilLib) + 1;
+          char* updated = static_cast<char*>(malloc(need));
+          if (updated) {
+            snprintf(updated, need, "%s:%s", envp[cur_insert_idx], kPencilLib);
+            free(envp[cur_insert_idx]);
+            envp[cur_insert_idx] = updated;
+          }
+        }
+      } else {
+        char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+        if (new_envp) {
+          envp = new_envp;
+          const size_t need = 22 + strlen(kPencilLib) + 1;
+          char* entry = static_cast<char*>(malloc(need));
+          if (entry) {
+            snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", kPencilLib);
+            envp[nenv++] = entry;
+            envp[nenv] = nullptr;
+          }
+        }
+      }
+    }
+  }
 }
 
 int32_t inherited_responsible_pid() {

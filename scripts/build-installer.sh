@@ -72,6 +72,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Os -Wall \
   guest/panel/StatusBar.m guest/panel/HomeLayout.m guest/panel/IconEditing.m guest/panel/IconKeeping.m -o "$O/idroid-status-bar.dylib"
 codesign -f -s - "$O/idroid-status-bar.dylib"
 
+# Apple Pencil connection state adapter for Settings and PencilPairingAngel (iPad / Duo).
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-arc -Wall -Werror \
+  -dynamiclib -install_name /usr/libexec/idroid-pencil.dylib -framework Foundation \
+  guest/pencil/idroid-pencil.m -o "$O/idroid-pencil.dylib"
+codesign -f -s - "$O/idroid-pencil.dylib"
+
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \

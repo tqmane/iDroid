@@ -101,6 +101,7 @@ constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
 constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
+constexpr uint32_t kStylusStateMagic = 0x53504449;   // 'IDPS'
 constexpr uint32_t kFoldMagic = 0x44464449;          // 'IDFD'
 constexpr uint32_t kGamepadLightsMagic = 0x4c474449; // 'IDGL'
 constexpr uint32_t kGamepadMotorMagic = 0x56474449;  // 'IDGV'
@@ -366,6 +367,10 @@ void* touch_main(void* arg) {
       in.altitude = pen_altitude;
       in.azimuth = pen_azimuth;
       in.time_ns = at;
+    } else if (magic == kStylusStateMagic) {
+      in.kind = Input::kStylusState;
+      in.a = w[0] != 0 ? 1u : 0u;
+      in.b = w[1];
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);

@@ -69,6 +69,8 @@
 //   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
 //     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel, 7 the Pencil's double-tap), u32 flags (bit 0 in_range, bit 1 touch,
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
+//   Apple Pencil stylus connection state: u32 'IDPS', u32 connected (0/1), i32 battery
+//     (1..100 or -1 if unknown), u32 flags, u32 0;
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a wheel's turn or phased trackpad scroll/pinch: u32 'IDCR', f32 dy (or scale delta when
@@ -192,7 +194,7 @@ extern DeviceInfo boot_gamepads[kGamepads];
 void keyboard_leds(unsigned slot, int source, uint32_t mask);
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
+  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kStylusState, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
                          kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer,
                          kFold, kCompassMotion } kind;
   unsigned slot;

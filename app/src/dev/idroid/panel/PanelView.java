@@ -2359,6 +2359,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             int q;
             synchronized (lock) { q = quarterTurns; }
             source.setDisplayQuarterTurns(q);
+            if (pencil) stylusDevicesChanged();
             postDelayed(next, readyAtLatest);
         }
         if (!isConnected) {
@@ -2944,6 +2945,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
         // The pen's button is no barrel: a Pencil 2 has none, and its click is the double-tap (penButtonClick).
         penButtonClick(e, touching);
+        if (pencil && pen.noteStylusEvent()) {
+            link.stylusState(true, pen.stylusBattery());
+        }
         link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
     }
 
@@ -3912,6 +3916,39 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         mice.devicesChanged(devices);
         updateMouseCapture();
+    }
+
+    void stylusDevicesChanged() {
+        if (!pencil) return;
+        boolean attached = false;
+        int battery = -1;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null) continue;
+            if (!PenState.isExternalStylusDevice(
+                    d.isVirtual(), d.isEnabled(), d.isExternal(),
+                    d.supportsSource(InputDevice.SOURCE_STYLUS), d.getName())) {
+                continue;
+            }
+            attached = true;
+            if (battery < 0 && Build.VERSION.SDK_INT >= 31) {
+                int pct = readInputDeviceBatteryPercent(d);
+                if (pct >= 1) battery = pct;
+            }
+        }
+        pen.updateExternalStylus(attached, battery);
+        PanelLink cur;
+        synchronized (lock) { cur = link; }
+        if (cur != null) cur.stylusState(pen.isStylusConnected(), pen.stylusBattery());
+    }
+
+    @android.annotation.TargetApi(31)
+    private static int readInputDeviceBatteryPercent(InputDevice d) {
+        android.hardware.BatteryState bs = d.getBatteryState();
+        if (bs == null || !bs.isPresent()) return -1;
+        float cap = bs.getCapacity();
+        if (Float.isNaN(cap)) return -1;
+        return Math.max(1, Math.min(100, Math.round(cap * 100f)));
     }
 
     void mouseFocus(boolean active) {

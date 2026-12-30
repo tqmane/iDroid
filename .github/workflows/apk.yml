@@ -363,6 +363,7 @@ jobs:
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
           done
           for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
+                       assets/daemons/idroid-pencil.dylib \
                        assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
                        assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
             grep -q "$asset\$" build/apk-contents.txt ||

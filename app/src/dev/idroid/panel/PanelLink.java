@@ -41,6 +41,7 @@ final class PanelLink {
     private static final int COLOR_MATRIX = 0x58434449;   // 'IDCX': then 9 floats, row-major
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
+    private static final int STYLUS_STATE = 0x53504449;   // 'IDPS'
     private static final int FOLD = 0x44464449;           // 'IDFD'
     private static final int GAMEPAD_DEVICE = 0x44474449; // 'IDGD'
     private static final int GAMEPAD = 0x50474449;        // 'IDGP'
@@ -107,6 +108,9 @@ final class PanelLink {
     private boolean firstTouch;
     private boolean ringer = true;  // guarded by this, like the outgoing queue
     private boolean ringerSet;      // true once ringer() has recorded the phone's mode
+    private boolean stylusConnected;
+    private int stylusBattery = -1;
+    private boolean stylusStateSet;
     private static volatile PanelLink active;
     final Keyboard keyboard = new Keyboard(this);
     private Thread reader, writer;
@@ -200,6 +204,20 @@ final class PanelLink {
         if (phase == STYLUS_DOWN) pressed();
         sample(nanos, STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags)
                 .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
+    }
+
+    /** Reports Android stylus attachment state and battery percentage (1..100, or -1 if unknown). */
+    synchronized void stylusState(boolean connected, int battery) {
+        stylusConnected = connected;
+        stylusBattery = (connected && battery >= 1 && battery <= 100) ? battery : -1;
+        stylusStateSet = true;
+        if (!running || socket == null) return;
+        packet(STYLUS_STATE).putInt(stylusConnected ? 1 : 0).putInt(stylusBattery).putInt(0).putInt(0);
+    }
+
+    private synchronized void sendStylusState() {
+        if (!stylusStateSet || !running || socket == null) return;
+        packet(STYLUS_STATE).putInt(stylusConnected ? 1 : 0).putInt(stylusBattery).putInt(0).putInt(0);
     }
 
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
@@ -566,6 +584,7 @@ final class PanelLink {
                     packet(COLOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                 }
                 sendRinger();
+                sendStylusState();
                 if (Device.current(context).duo()) fold(Device.duoFolded(context));
                 sensors.seedHostOrientation();
                 keyboard.connected();

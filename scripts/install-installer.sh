@@ -26,3 +26,6 @@ fi
 if [ -f build/guest-installer/idroid-sensors.dylib ]; then
   dput build/guest-installer/idroid-sensors.dylib "$D/root/usr/libexec/idroid-sensors.dylib"
 fi
+if [ -f build/guest-installer/idroid-pencil.dylib ]; then
+  dput build/guest-installer/idroid-pencil.dylib "$D/root/usr/libexec/idroid-pencil.dylib"
+fi

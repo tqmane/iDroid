@@ -77,6 +77,11 @@ void forget_credentials();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
+// Host stylus connection state reported via 'IDPS' (shared across guest processes).
+int32_t stylus_connected();
+int32_t stylus_battery();
+uint32_t stylus_gen();
+
 // Called when SpringBoard execs; on a respring (second or later exec), triggers
 // backboardd to re-pulse the current non-portrait device orientation so landscape
 // tablets snap back to landscape without requiring a physical rotation.
