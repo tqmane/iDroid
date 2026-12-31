@@ -1094,7 +1094,8 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
     request.target = dev;
     return true;
   }
-  if (strcmp(exe, "/sbin/mount_apfs") == 0) {
+  if (strcmp(exe, "/sbin/mount_apfs") == 0 ||
+      strcmp(exe, "/System/Library/Filesystems/apfs.fs/Contents/Resources/mount_apfs") == 0) {
     bool browse = true;
     const char* dev = nullptr;
     const char* mp = nullptr;

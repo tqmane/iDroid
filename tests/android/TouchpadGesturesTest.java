@@ -281,6 +281,28 @@ public final class TouchpadGesturesTest {
         check(!TouchpadGestures.allowsMultiFingerGesture(0, 1), "event primary button blocks multi-finger hijack");
         check(!TouchpadGestures.allowsMultiFingerGesture(1, 1), "both held and event button block multi-finger hijack");
 
+        // 9. macOS two-finger scroll uses 4x gentler scaling (MAC_SCROLL_DP_PER_UNIT = 48 dp).
+        sink.events.clear();
+        g.onSwipeDown(8_000_000_000L, 100f, 100f, sink);
+        g.onSwipeMove(8_008_000_000L, 196f, 244f, 2.0f, true, true, sink);
+        check(sink.events.size() == 1 && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
+                "macOS swipe emits PHASE_BEGAN");
+        checkNear(sink.events.get(0).a, 144f / (2.0f * TouchpadGestures.MAC_SCROLL_DP_PER_UNIT), 1e-5f,
+                "macOS dy scaled by 48 dp per unit");
+        checkNear(sink.events.get(0).b, 96f / (2.0f * TouchpadGestures.MAC_SCROLL_DP_PER_UNIT), 1e-5f,
+                "macOS dx scaled by 48 dp per unit");
+        g.onSwipeEnd(8_016_000_000L, false, sink);
+
+        sink.events.clear();
+        g.onRawTwoFingerDown(9_000_000_000L, 400f, 400f, 500f, 400f, rawSink);
+        g.onRawTwoFingerMove(9_008_000_000L, 400f, 496f, 500f, 496f, 2.0f, true, true, rawSink);
+        check(sink.events.size() == 1 && !sink.events.get(0).pinch
+                && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
+                "macOS raw 2-finger drag emits scroll PHASE_BEGAN");
+        checkNear(sink.events.get(0).a, 96f / (2.0f * TouchpadGestures.MAC_SCROLL_DP_PER_UNIT), 1e-5f,
+                "macOS raw 2-finger dy scaled by 48 dp per unit");
+        g.onRawTwoFingerEnd(9_016_000_000L, false, rawSink);
+
         System.out.println("TouchpadGesturesTest: ok");
     }
 }

@@ -3253,9 +3253,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
                 }
                 // Android reports positive up/right. On the Mac pointer service
-                // positive wheel events advance the document down/right.
+                // positive wheel events advance the document down/right. Send
+                // 1:1 HID wheel units (matching mouse_report) instead of multiplying
+                // by 3x on top of macOS scroll acceleration.
                 float sign = naturalScroll ? 1f : -1f;
-                link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
+                link.wheel(vy * sign, -hx * sign);
             }
             return true;
         }
@@ -3309,7 +3311,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     if (e.getPointerCount() > 0) {
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
                         touchpadGestures.onSwipeMove(timeOf(e),
-                                e.getX(0), e.getY(0), density, naturalScroll, gestureSink);
+                                e.getX(0), e.getY(0), density, naturalScroll, mac, gestureSink);
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
@@ -3396,7 +3398,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
                         touchpadGestures.onRawTwoFingerMove(timeOf(e),
                                 e.getX(0), e.getY(0), e.getX(1), e.getY(1),
-                                density, naturalScroll, gestureSink);
+                                density, naturalScroll, mac, gestureSink);
                     }
                     return true;
                 case MotionEvent.ACTION_POINTER_UP:

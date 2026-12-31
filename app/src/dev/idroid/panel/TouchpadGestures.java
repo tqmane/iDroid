@@ -43,6 +43,9 @@ final class TouchpadGestures {
     static final int PHASE_CANCELLED = 8;
 
     private static final float SCROLL_DP_PER_UNIT = 12f;
+    // On macOS, 1.0 scroll unit moves a document by 40 pt (4x iPadOS's 10 pt)
+    // before scroll acceleration, so use 4x gentler dp-per-unit scaling.
+    static final float MAC_SCROLL_DP_PER_UNIT = 48f;
     private static final float MIN_PINCH_SPAN_PX = 1e-3f;
     private static final float MIN_PINCH_START_MOVE_PX = 1.0f;
     private static final float MIN_SCALE_DELTA = -0.75f;
@@ -283,6 +286,10 @@ final class TouchpadGestures {
     }
 
     void onSwipeMove(long nanos, float x, float y, float density, boolean naturalScroll, Sink sink) {
+        onSwipeMove(nanos, x, y, density, naturalScroll, false, sink);
+    }
+
+    void onSwipeMove(long nanos, float x, float y, float density, boolean naturalScroll, boolean mac, Sink sink) {
         if (pinchTracking) {
             if (pinchBegan && sink != null) sink.onPinch(nanos, PHASE_CANCELLED, 0f, pinchCumulativeScale);
             pinchTracking = false;
@@ -313,7 +320,7 @@ final class TouchpadGestures {
         swipeLastX = x;
         swipeLastY = y;
         if (sdx == 0f && sdy == 0f) return;
-        float step = Math.max(1f, density) * SCROLL_DP_PER_UNIT;
+        float step = Math.max(1f, density) * (mac ? MAC_SCROLL_DP_PER_UNIT : SCROLL_DP_PER_UNIT);
         float sign = naturalScroll ? 1f : -1f;
         float dy = (sdy / step) * sign;
         float dx = (sdx / step) * sign;
@@ -458,6 +465,11 @@ final class TouchpadGestures {
 
     void onRawTwoFingerMove(long nanos, float x0, float y0, float x1, float y1,
                             float density, boolean naturalScroll, Sink sink) {
+        onRawTwoFingerMove(nanos, x0, y0, x1, y1, density, naturalScroll, false, sink);
+    }
+
+    void onRawTwoFingerMove(long nanos, float x0, float y0, float x1, float y1,
+                            float density, boolean naturalScroll, boolean mac, Sink sink) {
         if (rawMode == RAW_IDLE) {
             onRawTwoFingerDown(nanos, x0, y0, x1, y1, sink);
             return;
@@ -477,12 +489,12 @@ final class TouchpadGestures {
             } else if (moveDist >= slop) {
                 rawMode = RAW_SCROLL;
                 onSwipeDown(nanos, rawInitCx, rawInitCy, sink);
-                onSwipeMove(nanos, cx, cy, density, naturalScroll, sink);
+                onSwipeMove(nanos, cx, cy, density, naturalScroll, mac, sink);
             }
             return;
         }
         if (rawMode == RAW_SCROLL) {
-            onSwipeMove(nanos, cx, cy, density, naturalScroll, sink);
+            onSwipeMove(nanos, cx, cy, density, naturalScroll, mac, sink);
         } else if (rawMode == RAW_PINCH) {
             onPinchMove(nanos, x0, y0, x1, y1, sink);
         }

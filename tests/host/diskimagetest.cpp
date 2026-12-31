@@ -1324,6 +1324,12 @@ static void test_coresim_mount_and_cache(const std::string& top) {
   check(diskimage::plan_exec("/sbin/mount_apfs", argv_virt, req) && req.mount_apfs &&
             !req.browse && strcmp(req.mount_point, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0,
         "plan_exec intercepts /sbin/mount_apfs for disk16s1s1 with nobrowse");
+  diskimage::ExecRequest req_canon;
+  check(diskimage::plan_exec("/System/Library/Filesystems/apfs.fs/Contents/Resources/mount_apfs",
+                             argv_virt, req_canon) &&
+            req_canon.mount_apfs && !req_canon.browse &&
+            strcmp(req_canon.mount_point, "/Library/Developer/CoreSimulator/Volumes/iOS_24C64") == 0,
+        "plan_exec intercepts canonical mount_apfs symlink target for disk16s1s1 with nobrowse");
   const char* argv_sys[] = {"/sbin/mount_apfs", "/dev/disk0s1s2", "/System/Volumes/Data", nullptr};
   diskimage::ExecRequest req_sys;
   check(!diskimage::plan_exec("/sbin/mount_apfs", argv_sys, req_sys),

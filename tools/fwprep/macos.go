@@ -805,6 +805,8 @@ var macCoreDaemons = map[string]bool{
 // The agent com.apple.replayd is kept on demand too: it serves ScreenCaptureKit, and
 // screencapture goes through it. With the job cut its lookup answers error 3 (No such
 // process) and a capture ends with "could not create image from display" (issue #5266).
+// com.apple.remoted stays on demand via its MachServices so remotepairingd,
+// CoreDeviceService, and Device Hub wireless pairing can reach it.
 // XProtectUpdateService fetches public rule updates via com.apple.cloudd.system.
 // Keep the system job on demand. The same-label user agent stays disabled below.
 var macDisabledDaemons = map[string]bool{
@@ -833,7 +835,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.peakpowermanagerd":                true,
 	"com.apple.corebrightnessd":                  true,
 	"com.apple.corerepaird":                      true,
-	"com.apple.remoted":                          true,
 	"com.apple.CSCSupportd":                      true,
 	"com.apple.clocksyncd":                       true,
 	"com.apple.AppSSODaemon":                     true,
@@ -1022,7 +1023,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-27\n"
+const macLaunchdPruneVersion = "mac-28\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
