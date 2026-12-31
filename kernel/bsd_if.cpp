@@ -31,6 +31,7 @@
 namespace idroid::trap {
 bool net_utun_socket_info(int fd, uint32_t* ifindex, sockaddr_in6* local, sockaddr_in6* peer)
     __attribute__((weak));
+void put_sdl(uint8_t* dst, uint16_t index);
 namespace {
 namespace d = idroid::darwin;
 
@@ -253,8 +254,6 @@ void put_sin6(uint8_t* dst, const uint8_t* addr, uint32_t scope) {
   memcpy(dst + 8, addr, 16);
   memcpy(dst + 24, &scope, 4);
 }
-
-void put_sdl(uint8_t* dst, uint16_t index);
 
 // NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
 // enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
