@@ -3753,6 +3753,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 && code != android.view.KeyEvent.KEYCODE_STYLUS_BUTTON_TERTIARY
                 && code != android.view.KeyEvent.KEYCODE_STYLUS_BUTTON_TAIL) {
             return false;
+        }
         int action = e.getAction();
         boolean touching = stylusPointerId >= 0;
         if (action == android.view.KeyEvent.ACTION_DOWN) {
