@@ -1076,7 +1076,7 @@ final class MacControls extends FrameLayout {
         }
         Dialogs.builder(context)
                 .setTitle(R.string.settings_mac_cmd_key)
-                .setSingleChoiceItems(labels, checked, (dialog, idx) -> {
+                .setChoices(labels, checked, (dialog, idx) -> {
                     dialog.dismiss();
                     if (idx >= 0 && idx < modes.length) {
                         MacDesktopPrefs.setCmdKeyMap(context, modes[idx]);

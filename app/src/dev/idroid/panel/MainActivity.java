@@ -69,52 +69,6 @@ public class MainActivity extends Activity {
         @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
             if (intent == null || !resumed || !hasWindowFocus() || isInPictureInPictureMode() || panel == null) return;
             String action = intent.getAction();
-            if (ACTION_OPLUS_PENCIL_DOUBLE_CLICK.equals(action)
-                    || (ACTION_OPLUS_PENCIL_SINGLE_CLICK.equals(action)
-                        && PenState.isOplusSingleClickTrigger(intent.getStringExtra("action")))) {
-                panel.triggerPencilDoubleTap(android.os.SystemClock.uptimeMillis() * 1_000_000L);
-            }
-        }
-    };
-
-    private void registerOplusStylusReceiver() {
-        if (oplusStylusRegistered) return;
-        Device d = Device.current(this);
-        if (!d.ipad() && !d.duo()) return;
-        android.content.IntentFilter filter = new android.content.IntentFilter();
-        filter.addAction(ACTION_OPLUS_PENCIL_DOUBLE_CLICK);
-        filter.addAction(ACTION_OPLUS_PENCIL_SINGLE_CLICK);
-        try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(oplusStylusReceiver, filter, PERM_OPLUS_PENCIL_DOUBLE_CLICK, null,
-                        android.content.Context.RECEIVER_EXPORTED);
-            } else {
-                registerReceiver(oplusStylusReceiver, filter, PERM_OPLUS_PENCIL_DOUBLE_CLICK, null);
-            }
-            oplusStylusRegistered = true;
-        } catch (RuntimeException e) {
-            android.util.Log.w("iDroid", "Cannot register OPLUS stylus receiver", e);
-        }
-    }
-
-    private void unregisterOplusStylusReceiver() {
-        if (!oplusStylusRegistered) return;
-        oplusStylusRegistered = false;
-        try {
-            unregisterReceiver(oplusStylusReceiver);
-        } catch (IllegalArgumentException ignored) {
-        }
-    }
-
-    private static final String ACTION_OPLUS_PENCIL_DOUBLE_CLICK = "com.oplus.ipemanager.action.PENCIL_DOUBLE_CLICK";
-    private static final String ACTION_OPLUS_PENCIL_SINGLE_CLICK = "com.oplus.ipemanager.action.PENCIL_SINGLE_CLICK";
-    private static final String PERM_OPLUS_PENCIL_DOUBLE_CLICK = "com.oplus.ipemanager.permission.receiver.DOUBLE_CLICK";
-
-    private boolean oplusStylusRegistered;
-    private final android.content.BroadcastReceiver oplusStylusReceiver = new android.content.BroadcastReceiver() {
-        @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
-            if (intent == null || !resumed || !hasWindowFocus() || isInPictureInPictureMode() || panel == null) return;
-            String action = intent.getAction();
             if (ACTION_OPLUS_PENCIL_DOUBLE_CLICK.equals(action)) {
                 panel.onOplusStylusClick(true, null);
             } else if (ACTION_OPLUS_PENCIL_SINGLE_CLICK.equals(action)) {
@@ -124,7 +78,9 @@ public class MainActivity extends Activity {
     };
 
     private void registerOplusStylusReceiver() {
-        if (oplusStylusRegistered || Device.current(this) != Device.PAD) return;
+        if (oplusStylusRegistered) return;
+        Device d = Device.current(this);
+        if (!d.ipad() && !d.duo()) return;
         android.content.IntentFilter filter = new android.content.IntentFilter();
         filter.addAction(ACTION_OPLUS_PENCIL_DOUBLE_CLICK);
         filter.addAction(ACTION_OPLUS_PENCIL_SINGLE_CLICK);
@@ -1752,15 +1708,6 @@ public class MainActivity extends Activity {
                 syncPerformanceOverlay(false);
             }
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            View decor = getWindow().peekDecorView();
-            if (decor != null) decor.requestApplyInsets();
-        }
-    }
-
-    @Override
-    public void onMultiWindowModeChanged(boolean inMultiWindow, android.content.res.Configuration config) {
-        super.onMultiWindowModeChanged(inMultiWindow, config);
         if (Build.VERSION.SDK_INT >= 30) {
             View decor = getWindow().peekDecorView();
             if (decor != null) decor.requestApplyInsets();
