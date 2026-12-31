@@ -11,12 +11,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
+#include <dns_sd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <notify.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +26,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 #include <TargetConditionals.h>
@@ -48,6 +51,147 @@ static bool localhost_name(const char* name, size_t len) {
   if (len < label_len || memchr(name, '\\', len)) return false;
   size_t start = len - label_len;
   return (!start || name[start - 1] == '.') && !strncasecmp(name + start, label, label_len);
+}
+
+// Single-label RFC 6762 .local hostname (e.g. "iPhone.local" or "iPhone.local.").
+// Multi-label names under .local stay on unicast DNS.
+static bool mdns_local_name(const char* name, size_t len) {
+  static const char suffix[] = ".local";
+  const size_t suffix_len = sizeof(suffix) - 1;
+  if (len && name[len - 1] == '.') --len;
+  if (len <= suffix_len || memchr(name, '\\', len)) return false;
+  size_t host_len = len - suffix_len;
+  return !strncasecmp(name + host_len, suffix, suffix_len) && !memchr(name, '.', host_len);
+}
+
+struct MdnsAddr4 {
+  uint32_t addr;
+  uint32_t ifindex;
+};
+
+struct MdnsAddr6 {
+  struct in6_addr addr;
+  uint32_t ifindex;
+};
+
+struct MdnsResults {
+  struct MdnsAddr4 v4[16];
+  size_t v4_count;
+  struct MdnsAddr6 v6[16];
+  size_t v6_count;
+};
+
+struct MdnsCtx {
+  struct MdnsResults* out;
+  bool more;
+  bool v4_done;
+  bool v6_done;
+  bool saw_nosuch;
+  bool failed;
+};
+
+static int64_t monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void mdns_addr_cb(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex,
+                         DNSServiceErrorType errorCode, const char* hostname,
+                         const struct sockaddr* address, uint32_t ttl, void* context) {
+  (void)sdRef;
+  (void)hostname;
+  (void)ttl;
+  struct MdnsCtx* ctx = (struct MdnsCtx*)context;
+  ctx->more = (flags & kDNSServiceFlagsMoreComing) != 0;
+  if (errorCode == kDNSServiceErr_NoSuchRecord) {
+    if (address && address->sa_family == AF_INET) ctx->v4_done = true;
+    else if (address && address->sa_family == AF_INET6) ctx->v6_done = true;
+    else ctx->saw_nosuch = true;
+    return;
+  }
+  if (errorCode != kDNSServiceErr_NoError || !address) {
+    ctx->failed = true;
+    return;
+  }
+  if (!(flags & kDNSServiceFlagsAdd)) return;
+  uint32_t ifidx = (interfaceIndex >= 0xFFFFFFF0u) ? 0u : interfaceIndex;
+  struct MdnsResults* out = ctx->out;
+  if (address->sa_family == AF_INET) {
+    const struct sockaddr_in* sin = (const struct sockaddr_in*)address;
+    uint32_t addr = sin->sin_addr.s_addr;
+    ctx->v4_done = true;
+    for (size_t i = 0; i < out->v4_count; ++i) {
+      if (out->v4[i].addr == addr && out->v4[i].ifindex == ifidx) return;
+    }
+    if (out->v4_count < 16) {
+      out->v4[out->v4_count].addr = addr;
+      out->v4[out->v4_count].ifindex = ifidx;
+      ++out->v4_count;
+    }
+  } else if (address->sa_family == AF_INET6) {
+    const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)address;
+    struct in6_addr a6 = sin6->sin6_addr;
+    if (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80) {
+      a6.s6_addr[2] = 0;
+      a6.s6_addr[3] = 0;
+      if (ifidx == 0 && sin6->sin6_scope_id < 0xFFFFFFF0u) ifidx = sin6->sin6_scope_id;
+    }
+    ctx->v6_done = true;
+    for (size_t i = 0; i < out->v6_count; ++i) {
+      if (!memcmp(&out->v6[i].addr, &a6, sizeof(a6)) && out->v6[i].ifindex == ifidx) return;
+    }
+    if (out->v6_count < 16) {
+      out->v6[out->v6_count].addr = a6;
+      out->v6[out->v6_count].ifindex = ifidx;
+      ++out->v6_count;
+    }
+  }
+}
+
+static void mdns_resolve(const char* hostname, DNSServiceProtocol proto, struct MdnsResults* out) {
+  memset(out, 0, sizeof(*out));
+  struct MdnsCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.out = out;
+  DNSServiceRef ref = NULL;
+  if (DNSServiceGetAddrInfo(&ref, 0, kDNSServiceInterfaceIndexAny, proto, hostname,
+                            mdns_addr_cb, &ctx) != kDNSServiceErr_NoError || !ref) {
+    return;
+  }
+  int sfd = DNSServiceRefSockFD(ref);
+  if (sfd < 0) {
+    DNSServiceRefDeallocate(ref);
+    return;
+  }
+  bool want4 = (proto & kDNSServiceProtocol_IPv4) != 0;
+  bool want6 = (proto & kDNSServiceProtocol_IPv6) != 0;
+  int64_t deadline = monotonic_ms() + 1500;
+  int64_t grace_deadline = 0;
+  for (;;) {
+    int64_t now = monotonic_ms();
+    int64_t stop = deadline;
+    if (grace_deadline && grace_deadline < stop) stop = grace_deadline;
+    if (now >= stop) break;
+    struct pollfd pfd = {.fd = sfd, .events = POLLIN, .revents = 0};
+    int pr = poll(&pfd, 1, (int)(stop - now));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) break;
+    if (pfd.revents & POLLIN) {
+      if (DNSServiceProcessResult(ref) != kDNSServiceErr_NoError || ctx.failed) break;
+      if (!ctx.more) {
+        if ((!want4 || ctx.v4_done) && (!want6 || ctx.v6_done)) break;
+        if ((out->v4_count > 0 || out->v6_count > 0 || ctx.saw_nosuch) && grace_deadline == 0)
+          grace_deadline = monotonic_ms() + 120;
+      }
+    } else if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      break;
+    }
+  }
+  DNSServiceRefDeallocate(ref);
 }
 
 static size_t resolve_ipv4(const char* name, size_t len, bool local, uint32_t addresses[16]) {
@@ -133,11 +277,12 @@ int main(void) {
 }
 #endif
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr, size_t len) {
+static void add_record_if(xpc_object_t results, const char* name, int type, const void* addr,
+                          size_t len, uint32_t ifindex) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", kClassIN);
-  xpc_dictionary_set_uint64(rr, "interface_index", 0);
+  xpc_dictionary_set_uint64(rr, "interface_index", ifindex);
   xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
   xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", len);
   xpc_dictionary_set_uint64(rr, "rtype", type);
@@ -145,6 +290,10 @@ static void add_record(xpc_object_t results, const char* name, int type, const v
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
   xpc_array_append_value(results, rr);
   xpc_release(rr);
+}
+
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, size_t len) {
+  add_record_if(results, name, type, addr, len, 0);
 }
 
 struct LookupQuery {
@@ -192,33 +341,79 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     uint32_t addresses[16];
     bool local = localhost_name(q.host, q.host_len);
+    bool mdns_local = !local && mdns_local_name(q.host, q.host_len);
     xpc_object_t results = xpc_array_create(NULL, 0);
     if (q.is_queryrecord) {
       if (q.rrtype == kTypeA) {
-        size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
-        if (!count) add_record(results, q.name, kTypeA, NULL, 0);
-        for (size_t i = 0; i < count; ++i)
-          add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
+        bool handled = false;
+        if (mdns_local) {
+          struct MdnsResults mres;
+          mdns_resolve(q.host, kDNSServiceProtocol_IPv4, &mres);
+          if (mres.v4_count > 0) {
+            for (size_t i = 0; i < mres.v4_count; ++i)
+              add_record_if(results, q.name, kTypeA, &mres.v4[i].addr, sizeof(mres.v4[i].addr),
+                            mres.v4[i].ifindex);
+            handled = true;
+          }
+        }
+        if (!handled) {
+          size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
+          if (!count) add_record(results, q.name, kTypeA, NULL, 0);
+          for (size_t i = 0; i < count; ++i)
+            add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
+        }
       } else if (q.rrtype == kTypeAAAA) {
-        struct in6_addr addresses6[16];
-        size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
-        if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
-        for (size_t i = 0; i < count6; ++i)
-          add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
+        bool handled = false;
+        if (mdns_local) {
+          struct MdnsResults mres;
+          mdns_resolve(q.host, kDNSServiceProtocol_IPv6, &mres);
+          if (mres.v6_count > 0) {
+            for (size_t i = 0; i < mres.v6_count; ++i)
+              add_record_if(results, q.name, kTypeAAAA, &mres.v6[i].addr, sizeof(mres.v6[i].addr),
+                            mres.v6[i].ifindex);
+            handled = true;
+          }
+        }
+        if (!handled) {
+          struct in6_addr addresses6[16];
+          size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
+          if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
+          for (size_t i = 0; i < count6; ++i)
+            add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
+        }
       } else {
         add_record(results, q.name, q.rrtype ? (int)q.rrtype : kTypeA, NULL, 0);
       }
     } else {
-      size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
-      struct in6_addr addresses6[16];
-      size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
-      if (q.want_svcb) add_record(results, q.name, kTypeHTTPS, NULL, 0);
-      if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
-      for (size_t i = 0; i < count6; ++i)
-        add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
-      if (!count) add_record(results, q.name, kTypeA, NULL, 0);
-      for (size_t i = 0; i < count; ++i)
-        add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
+      bool handled = false;
+      if (mdns_local) {
+        struct MdnsResults mres;
+        mdns_resolve(q.host, kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6, &mres);
+        if (mres.v4_count > 0 || mres.v6_count > 0) {
+          if (q.want_svcb) add_record(results, q.name, kTypeHTTPS, NULL, 0);
+          if (!mres.v6_count) add_record(results, q.name, kTypeAAAA, NULL, 0);
+          for (size_t i = 0; i < mres.v6_count; ++i)
+            add_record_if(results, q.name, kTypeAAAA, &mres.v6[i].addr, sizeof(mres.v6[i].addr),
+                          mres.v6[i].ifindex);
+          if (!mres.v4_count) add_record(results, q.name, kTypeA, NULL, 0);
+          for (size_t i = 0; i < mres.v4_count; ++i)
+            add_record_if(results, q.name, kTypeA, &mres.v4[i].addr, sizeof(mres.v4[i].addr),
+                          mres.v4[i].ifindex);
+          handled = true;
+        }
+      }
+      if (!handled) {
+        size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
+        struct in6_addr addresses6[16];
+        size_t count6 = resolve_ipv6(q.host, q.host_len, local, addresses6);
+        if (q.want_svcb) add_record(results, q.name, kTypeHTTPS, NULL, 0);
+        if (!count6) add_record(results, q.name, kTypeAAAA, NULL, 0);
+        for (size_t i = 0; i < count6; ++i)
+          add_record(results, q.name, kTypeAAAA, &addresses6[i], sizeof(addresses6[i]));
+        if (!count) add_record(results, q.name, kTypeA, NULL, 0);
+        for (size_t i = 0; i < count; ++i)
+          add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
+      }
     }
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);

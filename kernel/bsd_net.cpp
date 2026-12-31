@@ -1219,6 +1219,7 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
   uint32_t unit = 0, ifindex = 0;
   int rc = utun::attach(seq_pair[0], peer_hi, sc_unit, path::shm_dir(), &unit, &ifindex);
   if (rc != 0) {
+    logf("utun: attach failed sc_unit=%u rc=%d for %s", sc_unit, rc, g_exe_path);
     close(peer_hi);
     close(seq_pair[0]);
     return Sys::fail(d::err(-rc));
@@ -4916,8 +4917,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return option_result(a, utun_flags);
       }
       if (opt >= 17 && opt <= 22) {
-        // Skywalk utun channel/netif options: refuse so NEVirtualInterface uses BSD read/write.
-        if (!get) return Sys::fail(d::ENOTSUP_);
+        // Skywalk utun channel/netif options: accept zero (disable) and refuse non-zero
+        // so NEVirtualInterface uses BSD read/write.
+        if (!get) {
+          uint32_t v = 0;
+          if (a[3] && a[4] >= 4 && !copy_in(&v, a[3], sizeof v)) return Sys::fail(d::EFAULT_);
+          if (v == 0) return Sys::ok();
+          logf("utun: refusing skywalk opt=%u val=%u for %s", opt, v, g_exe_path);
+          return Sys::fail(d::ENOTSUP_);
+        }
         return option_result(a, uint32_t{0});
       }
       if (opt == 3 || opt == 4 || opt == 5 || opt == 16) {
