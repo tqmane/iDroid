@@ -865,6 +865,11 @@ int main() {
       "/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc/MTLCompilerService",
       "/System/Library/Frameworks/MobileCoreServices.framework/Support/pasteboardd",
       "/usr/libexec/nsurlsessiond",
+      "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService",
+      "/System/Library/CoreServices/ScopedBookmarkAgent",
+      "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/XPCServices/com.apple.hiservices-xpcservice.xpc/Contents/MacOS/com.apple.hiservices-xpcservice",
+      "/usr/libexec/remoted",
+      "/Library/Apple/System/Library/PrivateFrameworks/RemotePairing.framework/Versions/A/XPCServices/remotepairingd.xpc/Contents/MacOS/remotepairingd",
   };
   for (const char* p : must_protect) {
     if (!proc::is_protected_daemon(p)) {

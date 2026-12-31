@@ -22,6 +22,7 @@
 #include "device_id.h"
 #include "path.h"
 #include "network_route.h"
+#include "network_v6.h"
 #include "proc.h"
 #include "trap.h"
 #include "wifi.h"
@@ -209,23 +210,35 @@ struct In6Addr {
   uint8_t addr[16], mask[16];
 };
 
-// The IPv6 addresses of the host interface behind en0.
+// The IPv6 addresses of the host interface behind en0. When Android SELinux
+// blocks AF_NETLINK getifaddrs() inside the app sandbox, fall back to the
+// records NetworkLink publishes to network-v6.
 std::vector<In6Addr> en0_ipv6() {
   std::vector<In6Addr> found;
   const uint32_t host = net_guest_ifindex_to_host(kEn0Index);
   char name[IF_NAMESIZE];
-  if (host <= 1 || !if_indextoname(host, name)) return found;
-  ifaddrs* list = nullptr;
-  if (getifaddrs(&list)) return found;
-  for (auto* i = list; i; i = i->ifa_next) {
-    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
-      continue;
-    In6Addr a;
-    memcpy(a.addr, &reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr, 16);
-    memcpy(a.mask, &reinterpret_cast<sockaddr_in6*>(i->ifa_netmask)->sin6_addr, 16);
-    found.push_back(a);
+  if (host > 1 && if_indextoname(host, name)) {
+    ifaddrs* list = nullptr;
+    if (!getifaddrs(&list)) {
+      for (auto* i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
+          continue;
+        In6Addr a;
+        memcpy(a.addr, &reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr, 16);
+        memcpy(a.mask, &reinterpret_cast<sockaddr_in6*>(i->ifa_netmask)->sin6_addr, 16);
+        found.push_back(a);
+      }
+      freeifaddrs(list);
+    }
   }
-  freeifaddrs(list);
+  if (found.empty()) {
+    for (const auto& pub : read_published_ipv6(path::root())) {
+      In6Addr a;
+      memcpy(a.addr, pub.addr, 16);
+      memcpy(a.mask, pub.mask, 16);
+      found.push_back(a);
+    }
+  }
   return found;
 }
 

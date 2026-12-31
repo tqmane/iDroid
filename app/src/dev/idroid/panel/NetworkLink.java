@@ -21,7 +21,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -431,21 +433,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     out.write(next);
                 }
             }
-            // DNS and Wi-Fi can change even when the IPv4 records stay the same.
+            // DNS, IPv6, and Wi-Fi can change even when the IPv4 records stay the same.
             writeDns(allProps);
+            writeIpv6(allProps);
             if (publish && !tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
             if (next != null && alreadyPublished(file, next)) {
                 writeDns(allProps);
+                writeIpv6(allProps);
                 WifiLink.refresh();
                 return;
             }
             file.delete();
-            // No routes were published, so no DNS servers of this network either:
-            // clear the previous network's list rather than leave it stale.
+            // No routes were published, so no DNS servers or IPv6 addresses of this network either:
+            // clear the previous network's lists rather than leave them stale.
             writeDns(null);
+            writeIpv6(null);
             Log.w("iDroid", "Cannot update network-v4", e);
         }
     }
@@ -502,6 +507,59 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             tmp.delete();
             dns.delete();
             Log.w("iDroid", "Cannot update network-dns", e);
+        }
+    }
+
+    // Active IPv6 link addresses as packed 20-byte records: 16-byte address, 1-byte prefix
+    // length, and 3 reserved zero bytes. Needed because Android SELinux blocks AF_NETLINK
+    // getifaddrs() and /proc/net/if_inet6 inside the app sandbox.
+    private void writeIpv6(List<LinkProperties> allProps) {
+        File v6 = new File(file.getParentFile(), "network-v6");
+        File tmp = new File(file.getParentFile(), "network-v6.tmp");
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                if (allProps != null && !allProps.isEmpty()) {
+                    for (LinkProperties lp : allProps) {
+                        LinkedHashSet<ByteBuffer> seen = new LinkedHashSet<>();
+                        for (LinkAddress a : lp.getLinkAddresses()) {
+                            InetAddress addr = a != null ? a.getAddress() : null;
+                            if (!(addr instanceof Inet6Address)) continue;
+                            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+                                    || addr.isMulticastAddress()) continue;
+                            byte[] b = addr.getAddress();
+                            if (b == null || b.length != 16) continue;
+                            boolean v4mapped = true;
+                            for (int i = 0; i < 10; i++) {
+                                if (b[i] != 0) {
+                                    v4mapped = false;
+                                    break;
+                                }
+                            }
+                            if (v4mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) continue;
+                            int prefix = a.getPrefixLength();
+                            if (prefix < 1 || prefix > 128) continue;
+                            if (!seen.add(ByteBuffer.wrap(b.clone()))) continue;
+                            out.write(b);
+                            out.writeByte(prefix);
+                            out.writeByte(0);
+                            out.writeByte(0);
+                            out.writeByte(0);
+                        }
+                        if (!seen.isEmpty()) break;
+                    }
+                }
+            }
+            byte[] next = bytes.toByteArray();
+            if (alreadyPublished(v6, next)) return;
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(next);
+            }
+            if (!tmp.renameTo(v6)) throw new IOException("Cannot publish IPv6 addresses");
+        } catch (IOException e) {
+            tmp.delete();
+            v6.delete();
+            Log.w("iDroid", "Cannot update network-v6", e);
         }
     }
 

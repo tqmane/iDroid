@@ -58,6 +58,7 @@
 #include "wifi.h"
 #include "memobj.h"
 #include "network_route.h"
+#include "network_v6.h"
 #include "path.h"
 #include "sandbox.h"
 #include "shm.h"
@@ -3237,6 +3238,13 @@ bool is_carplay_media_daemon(const char* exe) {
          !strcmp(exe, "/usr/libexec/audiomxd");
 }
 
+bool is_macos_remote_pairing_daemon(const char* exe) {
+  if (!d::g_macos_ssv || !exe) return false;
+  return !strcmp(exe, "/Library/Apple/System/Library/PrivateFrameworks/RemotePairing.framework/Versions/A/XPCServices/remotepairingd.xpc/Contents/MacOS/remotepairingd") ||
+         !strcmp(exe, "/usr/libexec/remoted") ||
+         !strcmp(exe, "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A/XPCServices/CoreDeviceService.xpc/Contents/MacOS/CoreDeviceService");
+}
+
 int route_carplay(int fd, const Address& dst, std::vector<uint8_t>* control = nullptr) {
   const auto link = wifi::carplay_link();
   if (!link) {
@@ -3766,6 +3774,60 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
+bool is_lan_ipv4(uint32_t ip_host) {
+  if ((ip_host >> 24) == 127) return true;    // 127.0.0.0/8 loopback
+  if ((ip_host >> 24) == 10) return true;     // 10.0.0.0/8 RFC1918
+  if ((ip_host >> 20) == 0xac1) return true;  // 172.16.0.0/12 RFC1918
+  if ((ip_host >> 16) == 0xc0a8) return true; // 192.168.0.0/16 RFC1918
+  if ((ip_host >> 16) == 0xa9fe) return true; // 169.254.0.0/16 link-local
+  return false;
+}
+
+bool lan_peer(const sockaddr_storage& ss) {
+  if (loopback(ss)) return true;
+  if (ss.ss_family == AF_INET)
+    return is_lan_ipv4(ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr));
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+      uint32_t v4_be = 0;
+      memcpy(&v4_be, a6.s6_addr + 12, 4);
+      return is_lan_ipv4(ntohl(v4_be));
+    }
+    if (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80) return true;  // fe80::/10
+    if ((a6.s6_addr[0] & 0xfe) == 0xfc) return true;                           // fc00::/7 ULA
+    if (ipv6_matches_published_prefix(a6.s6_addr, read_published_ipv6(path::root())))
+      return true;
+    // On shell/local targets without network-v6, also match host interface IPv6 prefixes.
+    ifaddrs* list = nullptr;
+    if (!getifaddrs(&list)) {
+      bool match = false;
+      for (auto* i = list; i && !match; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask) continue;
+        const in6_addr& ha = reinterpret_cast<sockaddr_in6*>(i->ifa_addr)->sin6_addr;
+        const in6_addr& hm = reinterpret_cast<sockaddr_in6*>(i->ifa_netmask)->sin6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(&ha) || IN6_IS_ADDR_UNSPECIFIED(&ha) || IN6_IS_ADDR_V4MAPPED(&ha))
+          continue;
+        if (ha.s6_addr[0] == 0xfe && (ha.s6_addr[1] & 0xc0) == 0x80) continue;
+        // Require at least a /16 prefix so a /0 netmask cannot match the whole Internet.
+        if (hm.s6_addr[0] != 0xff || hm.s6_addr[1] != 0xff) continue;
+        bool same = true;
+        for (size_t b = 0; b < 16; ++b) {
+          if ((a6.s6_addr[b] & hm.s6_addr[b]) != (ha.s6_addr[b] & hm.s6_addr[b])) {
+            same = false;
+            break;
+          }
+        }
+        if (same) match = true;
+      }
+      freeifaddrs(list);
+      if (match) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 // Except for a session-bound AirPlay callback, take only local connections. The firmware's launchd
 // listens for lockdownd (62078) and remote pairing on every interface; on the Android device
 // that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
@@ -3791,6 +3853,7 @@ Sys listen_socket(int fd, int backlog) {
       if (carplay_callback(fd, link, local.storage, nullptr)) return host(listen(fd, backlog));
     }
   }
+  if (is_macos_remote_pairing_daemon(g_exe_path)) return host(listen(fd, backlog));
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
@@ -3822,7 +3885,12 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   auto meta = socket_meta(fd, false);
   auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   if (accepted) accepted->connect_attempted.store(true, std::memory_order_release);
-  if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
+  const bool allow_macos_pairing =
+      !(meta && meta->carplay_callback.load()) &&
+      is_macos_remote_pairing_daemon(g_exe_path) &&
+      lan_peer(peer.storage);
+  if ((meta && meta->carplay_callback.load()) ||
+      (!local && !loopback(peer.storage) && !allow_macos_pairing)) {
     Address here;
     const auto link = wifi::carplay_link();
     if (!accepted || getsockname(conn, here.ptr(), &here.len) ||
@@ -6161,7 +6229,8 @@ void necp_route_event() {
   for (ssize_t pos = 0; pos < n;) {
     const auto* e = reinterpret_cast<const inotify_event*>(buf + pos);
     if ((e->mask & IN_Q_OVERFLOW) ||
-        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns")))) {
+        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns") ||
+                    !strcmp(e->name, "network-v6")))) {
       refresh_route();
       break;
     }

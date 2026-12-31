@@ -593,6 +593,32 @@ public final class NetworkVpnTransitionReplay {
         check(cm.lpQueries == 0, "unexpected sync getLinkProperties on uncached VPN promotion");
         check(Files.readAllBytes(v4).length == 0, "expected empty network-v4 for uncached VPN");
 
+        // 7. IPv6 link addresses are published as 20-byte records (loopback/multicast skipped)
+        //    and cleared when the network is lost.
+        Path v6 = home.resolve("network-v6");
+        LinkProperties v6Props = vpnProps("192.168.128.108", "192.168.128.254", "192.168.128.254");
+        v6Props.setLinkAddresses(java.util.Arrays.asList(
+                new LinkAddress(InetAddress.getByName("192.168.128.108"), 24),
+                new LinkAddress(InetAddress.getByName("::1"), 128),
+                new LinkAddress(InetAddress.getByName("ff02::1"), 128),
+                new LinkAddress(InetAddress.getByName("fe80::72a2:ffa1:e146:6ded"), 64),
+                new LinkAddress(InetAddress.getByName("240b:11:b960:3d10::1"), 64)));
+        Network wifi = new Network(44);
+        link.onAvailable(wifi);
+        link.onLinkPropertiesChanged(wifi, v6Props);
+        byte[] rawV6 = Files.readAllBytes(v6);
+        check(rawV6.length == 40, "expected 2 packed IPv6 records (40 bytes), got " + rawV6.length);
+        check(Arrays.equals(Arrays.copyOfRange(rawV6, 0, 16),
+                InetAddress.getByName("fe80::72a2:ffa1:e146:6ded").getAddress())
+                && (rawV6[16] & 0xff) == 64 && rawV6[17] == 0 && rawV6[18] == 0 && rawV6[19] == 0,
+                "unexpected first network-v6 record");
+        check(Arrays.equals(Arrays.copyOfRange(rawV6, 20, 36),
+                InetAddress.getByName("240b:11:b960:3d10::1").getAddress())
+                && (rawV6[36] & 0xff) == 64 && rawV6[37] == 0 && rawV6[38] == 0 && rawV6[39] == 0,
+                "unexpected second network-v6 record");
+        link.onLost(wifi);
+        check(Files.readAllBytes(v6).length == 0, "expected empty network-v6 after network lost");
+
         System.out.println("NetworkVpnTransitionReplay: ok");
     }
 }

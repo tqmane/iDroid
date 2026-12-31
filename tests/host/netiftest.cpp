@@ -9,10 +9,13 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <string>
 #include <unistd.h>
 #include <vector>
 #include "../../kernel/network_route.h"
+#include "../../kernel/network_v6.h"
 #include "../../kernel/wifi.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
@@ -59,7 +62,11 @@ bool associated() { return false; }
 bool control_plane() { return false; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
-namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
+namespace idroid::path {
+static std::string g_test_root = "/";
+const char* root() { return g_test_root.c_str(); }
+size_t root_len() { return g_test_root.size(); }
+}
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
@@ -288,5 +295,57 @@ int main() {
   if (dump() != 0 || g_netlink_attempts != 0) return 14;
   g_mock_ifaddrs = false;
   g_fail_netlink = false;
+  // Published network-v6 fallback when host ifindex lookup is unavailable (Android SELinux).
+  {
+    char tmp_dir[] = "/tmp/netiftest-v6-XXXXXX";
+    if (!mkdtemp(tmp_dir)) return 18;
+    const std::string home = tmp_dir;
+    const std::string root_dir = home + "/root";
+    if (mkdir(root_dir.c_str(), 0700) != 0) return 19;
+    const std::string v6_path = home + "/network-v6";
+    uint8_t recs[40] = {};
+    in6_addr ll{}, gl{}, peer_same{}, peer_other{};
+    inet_pton(AF_INET6, "fe80::72a2:ffa1:e146:6ded", &ll);
+    inet_pton(AF_INET6, "240b:11:b960:3d10::1", &gl);
+    inet_pton(AF_INET6, "240b:11:b960:3d10::42", &peer_same);
+    inet_pton(AF_INET6, "2001:db8::99", &peer_other);
+    memcpy(recs + 0, ll.s6_addr, 16);
+    recs[16] = 64;
+    memcpy(recs + 20, gl.s6_addr, 16);
+    recs[36] = 64;
+    FILE* f = fopen(v6_path.c_str(), "wb");
+    if (!f || fwrite(recs, 1, sizeof recs, f) != sizeof recs) {
+      if (f) fclose(f);
+      return 20;
+    }
+    fclose(f);
+
+    idroid::path::g_test_root = root_dir;
+    const auto parsed = read_published_ipv6(idroid::path::root());
+    const bool prefix_ok = parsed.size() == 2 &&
+                           ipv6_matches_published_prefix(peer_same.s6_addr, parsed) &&
+                           !ipv6_matches_published_prefix(peer_other.s6_addr, parsed);
+    int list_v6[] = {4, 17, 0, 2, 3 /* NET_RT_IFLIST */, 4};
+    uint8_t buf_v6[512] = {};
+    uint64_t sz_v6 = sizeof buf_v6;
+    // Filter AF_INET6 only: list_v6[3] = 30 (Darwin AF_INET6)
+    list_v6[3] = 30;
+    auto r_v6 = net_mib(list_v6, 6, reinterpret_cast<uint64_t>(buf_v6), reinterpret_cast<uint64_t>(&sz_v6));
+    idroid::path::g_test_root = "/";
+    unlink(v6_path.c_str());
+    rmdir(root_dir.c_str());
+    rmdir(home.c_str());
+    // Expected: RTM_IFINFO (112) + sockaddr_dl (24) + 2 * RTM_NEWADDR (20 + 2 * 28 = 76) = 288
+    constexpr size_t kIfHdr = 112 + 24;
+    constexpr size_t kAddrMsg = 20 + 2 * 28;
+    uint32_t ll_scope = 0, gl_scope = 0;
+    memcpy(&ll_scope, buf_v6 + kIfHdr + 48 + 24, 4);
+    memcpy(&gl_scope, buf_v6 + kIfHdr + kAddrMsg + 48 + 24, 4);
+    if (!prefix_ok || r_v6.err || sz_v6 != kIfHdr + 2 * kAddrMsg ||
+        memcmp(buf_v6 + kIfHdr + 48 + 8, ll.s6_addr, 16) != 0 || ll_scope != 4 ||
+        memcmp(buf_v6 + kIfHdr + kAddrMsg + 48 + 8, gl.s6_addr, 16) != 0 || gl_scope != 0) {
+      return 21;
+    }
+  }
   puts("route interface replay: default and scoped addresses ok");
 }

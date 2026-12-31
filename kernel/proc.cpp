@@ -2796,11 +2796,14 @@ bool is_protected_daemon(const char* path) {
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
       "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
       "amfid",                "pboard",              "xpcproxy",
+      "com.apple.appkit.xpc.openAndSavePanelService",
+      "ScopedBookmarkAgent",  "com.apple.hiservices-xpcservice",
       // CoreSimulator & Device Hub host/runtime processes.
       "launchd_sim",          "SimRenderServer",     "SimMetalHost",
       "CoreSimulatorService", "SimLaunchHost-arm64", "dtdeviceinfod",
       "dtuhidd",              "simdiskimaged",       "CoreDeviceService",
-      "DeviceHub",            "DevicesTrampoline",
+      "DeviceHub",            "DevicesTrampoline",   "remoted",
+      "remotepairingd",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
