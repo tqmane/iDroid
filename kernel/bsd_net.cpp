@@ -77,6 +77,7 @@ bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 bool local_dgram(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
+void net_note_peer(const sockaddr_storage& ss, uint32_t guest_ifindex = 0) __attribute__((weak));
 
 // NetworkLink writes Inet6Address.getHostAddress(), whose zone can be a
 // decimal host interface index or an interface name.
@@ -3926,6 +3927,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       peer.len = sizeof up;
     } else {
       peer.len = msg.msg_namelen;
+      if (net_note_peer && (peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6)) {
+        net_note_peer(peer.storage, 0);
+      }
     }
     if (!peer.write(h.name, &h.name_len)) {
       close_raw_rights();
@@ -4218,6 +4222,10 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   set_inert_ctl(conn, false);
   set_local_dgram(conn, false);
   tcp_endpoints::connected(conn);
+  if (net_note_peer && !local &&
+      (peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6)) {
+    net_note_peer(peer.storage, 0);
+  }
   // Darwin's new socket inherits the listener's O_NONBLOCK and SO_NOSIGPIPE (O_NOATIME);
   // Linux's starts without either. Linux has no per-queued-socket SO_NOSIGPIPE bit to
   // snapshot at handshake time (XNU sonewconn), so accept() inherits the listener's current
@@ -4349,6 +4357,8 @@ Sys connect_socket(int fd, Address& dst) {
     if (auto meta = socket_meta(fd, inet))
       meta->connect_attempted.store(true, std::memory_order_release);
     tcp_endpoints::connected(fd);
+    if (!result.err && inet && !lo_routed(dst) && net_note_peer)
+      net_note_peer(dst.storage, 0);
     kevent::socket_connecting(fd);
   } else {
     // Only errors where a TCP connection was actually initiated/refused/reset enter
@@ -4391,7 +4401,17 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  if (!value) tcp_endpoints::connected(fd);
+  if (!value) {
+    tcp_endpoints::connected(fd);
+    if (net_note_peer) {
+      sockaddr_storage peer{};
+      socklen_t plen = sizeof peer;
+      if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0 &&
+          (peer.ss_family == AF_INET || peer.ss_family == AF_INET6)) {
+        net_note_peer(peer, 0);
+      }
+    }
+  }
   return option_result(a, value ? d::err(value) : 0, n);
 }
 
@@ -7431,6 +7451,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
             utun_virtual_meta(fd, nullptr, nullptr, nullptr, &up);
             memcpy(&addr.storage, &up, sizeof up);
             addr.len = sizeof up;
+          } else if (r >= 0 && !utun_udp && dst && net_note_peer &&
+                     (addr.storage.ss_family == AF_INET || addr.storage.ss_family == AF_INET6)) {
+            net_note_peer(addr.storage, 0);
           }
           if (r >= 8 && a[2] >= 8 && icmp6_rx) {
             uint8_t hdr8[8];
@@ -7460,6 +7483,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
             tcp_endpoints::connected(fd);
           }
           if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
+          if (r >= 0 && n == B_getpeername && net_note_peer &&
+              (addr.storage.ss_family == AF_INET || addr.storage.ss_family == AF_INET6)) {
+            net_note_peer(addr.storage, 0);
+          }
         }
       }
       if (r >= 0 && dst && !addr.write_guest(dst, len)) {

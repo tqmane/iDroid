@@ -163,6 +163,10 @@ void probe_start_boost() {
 
 }  // namespace
 
+namespace idroid::trap {
+void net_neighbors_init();
+}  // namespace idroid::trap
+
 int main(int argc, char** argv) {
   close_inherited_trace_markers();
   {
@@ -476,6 +480,7 @@ int main(int argc, char** argv) {
   if (identity::mac()) sep::init();  // persistent software virtual SEP keys before first fork (macOS only)
   wifi::init();
   utun::init(shm::make<utun::Table>());
+  trap::net_neighbors_init();
   torch::init();  // before the first fork: shared torch state and requests
   if (wifi_socket) wifi::enable();
   // Start host link listeners before the rest of kernel setup so Android providers

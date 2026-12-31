@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -79,6 +80,8 @@ bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
 Sys net_route_write(int, uint64_t, size_t);
 Sys net_route_write_buf(int, const void*, size_t);
+void net_note_peer(const sockaddr_storage&, uint32_t guest_ifindex = 0);
+bool net_ioctl(int, uint32_t, uint64_t, Sys*);
 }
 int main() {
   using namespace idroid::trap;
@@ -347,6 +350,67 @@ int main() {
         memcmp(buf_v6 + kIfHdr + kAddrMsg + 48 + 8, gl.s6_addr, 16) != 0 || gl_scope != 0) {
       return 21;
     }
+  }
+  // LAN neighbor table: net_note_peer populates NET_RT_FLAGS(RTF_LLINFO) and SIOCGNBRINFO_IN6
+  // while NET_RT_FLAGS(RTF_GATEWAY) omits neighbor entries.
+  {
+    sockaddr_storage ss{};
+    auto* s6 = reinterpret_cast<sockaddr_in6*>(&ss);
+    s6->sin6_family = AF_INET6;
+    if (inet_pton(AF_INET6, "fe80::34:a823:30e:91b", &s6->sin6_addr) != 1) return 22;
+    net_note_peer(ss);
+
+    const int ll_oid[] = {4, 17, 0, 30, 2 /* NET_RT_FLAGS */, 0x400 /* RTF_LLINFO */};
+    uint8_t ll_buf[512] = {};
+    uint64_t ll_sz = sizeof ll_buf;
+    auto ll_res = net_mib(ll_oid, 6, reinterpret_cast<uint64_t>(ll_buf), reinterpret_cast<uint64_t>(&ll_sz));
+    int32_t rtm_flags = 0, rmx_expire = 0;
+    memcpy(&rtm_flags, ll_buf + 8, 4);
+    memcpy(&rmx_expire, ll_buf + 48, 4);
+    uint8_t expected_wire[16] = {};
+    memcpy(expected_wire, s6->sin6_addr.s6_addr, 16);
+    expected_wire[2] = 0;
+    expected_wire[3] = 4;
+    const uint8_t* sdl = ll_buf + 92 + 28;
+    if (ll_res.err || ll_sz != 140 || ll_buf[2] != 5 || ll_buf[3] != 4 ||
+        (rtm_flags & 0x400) == 0 || rmx_expire <= static_cast<int32_t>(time(nullptr)) ||
+        memcmp(ll_buf + 92 + 8, expected_wire, 16) != 0 ||
+        sdl[1] != 18 /* AF_LINK */ || sdl[6] != 6 /* sdl_alen */) {
+      return 23;
+    }
+
+    const int gw6_oid[] = {4, 17, 0, 30, 2 /* NET_RT_FLAGS */, 2 /* RTF_GATEWAY */};
+    uint64_t gw6_sz = sizeof ll_buf;
+    if (net_mib(gw6_oid, 6, reinterpret_cast<uint64_t>(ll_buf), reinterpret_cast<uint64_t>(&gw6_sz)).err ||
+        gw6_sz != 0) {
+      return 24;
+    }
+
+    int sfd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (sfd < 0) return 25;
+    uint8_t nbr[56] = {};
+    memcpy(nbr, "en0", 3);
+    memcpy(nbr + 16, expected_wire, 16);
+    Sys io_res{};
+    bool handled = net_ioctl(sfd, 0xc038694eu /* SIOCGNBRINFO_IN6 */,
+                             reinterpret_cast<uint64_t>(nbr), &io_res);
+    int32_t state = 0, expire = 0;
+    memcpy(&state, nbr + 44, 4);
+    memcpy(&expire, nbr + 48, 4);
+    if (!handled || io_res.err || state != 2 /* ND6_LLINFO_REACHABLE */ ||
+        expire <= static_cast<int32_t>(time(nullptr))) {
+      close(sfd);
+      return 26;
+    }
+
+    uint8_t miss[56] = {};
+    memcpy(miss, "en0", 3);
+    inet_pton(AF_INET6, "fe80::dead:beef", miss + 16);
+    Sys miss_res{};
+    bool miss_handled = net_ioctl(sfd, 0xc038694eu /* SIOCGNBRINFO_IN6 */,
+                                  reinterpret_cast<uint64_t>(miss), &miss_res);
+    close(sfd);
+    if (!miss_handled || miss_res.err != 22 /* EINVAL */) return 27;
   }
   puts("route interface replay: default and scoped addresses ok");
 }

@@ -6,13 +6,16 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <ifaddrs.h>
+#include <linux/futex.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -28,12 +31,133 @@
 #include "utun.h"
 #include "wifi.h"
 
+namespace idroid {
+extern char g_exe_path[1024] __attribute__((weak));
+void logf(const char* fmt, ...) __attribute__((weak, format(printf, 1, 2)));
+namespace shm {
+void* alloc(size_t size) __attribute__((weak));
+}
+}  // namespace idroid
+
 namespace idroid::trap {
 bool net_utun_socket_info(int fd, uint32_t* ifindex, sockaddr_in6* local, sockaddr_in6* peer)
     __attribute__((weak));
 void put_sdl(uint8_t* dst, uint16_t index);
+void net_neighbors_init();
+void net_note_peer(const sockaddr_storage& ss, uint32_t guest_ifindex = 0);
 namespace {
 namespace d = idroid::darwin;
+
+constexpr size_t kMaxNeighbors = 64;
+constexpr int64_t kNeighborTtlSec = 300;
+constexpr int32_t kLlinfoFlags = 0x1 | 0x4 | 0x40 | 0x400 | 0x20000;  // UP|HOST|DONE|LLINFO|WASCLONED
+
+struct NeighborEntry {
+  uint8_t family;
+  uint32_t ifindex;
+  uint8_t addr[16];
+  uint8_t mac[6];
+  int64_t last_seen_s;
+};
+
+struct NeighborTable {
+  std::atomic<uint32_t> lock{0};
+  NeighborEntry entries[kMaxNeighbors]{};
+};
+
+NeighborTable* g_neighbors = nullptr;
+
+NeighborTable* neighbor_table() {
+  if (g_neighbors) return g_neighbors;
+  static NeighborTable local{};
+  return &local;
+}
+
+struct NeighborLock {
+  explicit NeighborLock(NeighborTable* t) : t_(t) {
+    for (int spin = 0; spin < 64; ++spin) {
+      uint32_t expected = 0;
+      if (t_->lock.compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
+#if defined(__aarch64__)
+      asm volatile("yield");
+#elif defined(__x86_64__)
+      asm volatile("pause");
+#endif
+    }
+    int attempts = 0;
+    while (true) {
+      uint32_t expected = 0;
+      if (t_->lock.compare_exchange_strong(expected, 2, std::memory_order_acquire)) return;
+      if (expected == 1) {
+        if (!t_->lock.compare_exchange_strong(expected, 2, std::memory_order_acquire)) continue;
+      }
+      timespec ts{0, 10'000'000L};
+      syscall(SYS_futex, &t_->lock, FUTEX_WAIT, 2, &ts, nullptr, 0);
+      if (++attempts >= 100) {
+        t_->lock.store(2, std::memory_order_release);
+        return;
+      }
+    }
+  }
+  ~NeighborLock() {
+    if (t_->lock.exchange(0, std::memory_order_release) == 2) {
+      syscall(SYS_futex, &t_->lock, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    }
+  }
+  NeighborLock(const NeighborLock&) = delete;
+  NeighborLock& operator=(const NeighborLock&) = delete;
+  NeighborTable* t_;
+};
+
+int64_t monotonic_sec() {
+  timespec now{};
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+  return static_cast<int64_t>(now.tv_sec);
+}
+
+bool is_remote_pairing_proc() {
+  const char* exe = reinterpret_cast<uintptr_t>(idroid::g_exe_path) ? idroid::g_exe_path : nullptr;
+  return exe && strstr(exe, "remotepairingd") != nullptr;
+}
+
+void put_sdl_lladdr(uint8_t* dst, uint16_t index, const uint8_t mac[6]) {
+  memset(dst, 0, 20);
+  dst[0] = 20;
+  dst[1] = 18;  // AF_LINK
+  memcpy(dst + 2, &index, 2);
+  dst[4] = 6;   // IFT_ETHER
+  dst[5] = 3;   // sdl_nlen ("en0")
+  dst[6] = 6;   // sdl_alen
+  memcpy(dst + 8, "en0", 3);
+  memcpy(dst + 11, mac, 6);
+}
+
+void synth_neighbor_mac(uint8_t family, const uint8_t addr[16], uint8_t mac[6]) {
+  uint32_t h = 2166136261u;
+  auto mix = [&](uint8_t b) { h ^= b; h *= 16777619u; };
+  mix(family);
+  for (size_t i = 0; i < 16; ++i) mix(addr[i]);
+  mac[0] = 0x02;
+  mac[1] = 0x69;
+  mac[2] = static_cast<uint8_t>(h >> 24);
+  mac[3] = static_cast<uint8_t>(h >> 16);
+  mac[4] = static_cast<uint8_t>(h >> 8);
+  mac[5] = static_cast<uint8_t>(h);
+}
+
+bool lookup_neighbor(uint8_t family, const uint8_t addr[16], NeighborEntry* out, int64_t* rem_ttl) {
+  const int64_t now = monotonic_sec();
+  NeighborTable* t = neighbor_table();
+  NeighborLock hold(t);
+  for (const auto& e : t->entries) {
+    if (e.family != family || now - e.last_seen_s > kNeighborTtlSec) continue;
+    if (memcmp(e.addr, addr, 16) != 0) continue;
+    if (out) *out = e;
+    if (rem_ttl) *rem_ttl = std::max<int64_t>(1, kNeighborTtlSec - (now - e.last_seen_s));
+    return true;
+  }
+  return false;
+}
 
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
@@ -587,6 +711,68 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       }
     }
   }
+  const bool want_llinfo = (op != 2 && op != 10) || (kLlinfoFlags & flags_arg) != 0;
+  size_t ll_count = 0;
+  if (want_llinfo) {
+    const int64_t now = monotonic_sec();
+    const int64_t wall_now = static_cast<int64_t>(time(nullptr));
+    std::vector<NeighborEntry> snap;
+    {
+      NeighborTable* t = neighbor_table();
+      NeighborLock hold(t);
+      for (const auto& e : t->entries) {
+        if (e.family == 0 || now - e.last_seen_s > kNeighborTtlSec) continue;
+        if (af != 0 && af != e.family) continue;
+        snap.push_back(e);
+      }
+    }
+    const bool v2 = (op == 7);
+    constexpr size_t kHdrLen = 92;
+    constexpr size_t kGwLen = 20;
+    for (const auto& e : snap) {
+      const size_t dst_len = (e.family == 2) ? 16 : 28;
+      const size_t msg_len = kHdrLen + dst_len + kGwLen;
+      const size_t base = out.size();
+      out.resize(base + msg_len, 0);
+      uint8_t* m = out.data() + base;
+      uint16_t msglen16 = static_cast<uint16_t>(msg_len);
+      memcpy(m + 0, &msglen16, 2);
+      m[2] = 5;  // RTM_VERSION
+      m[3] = v2 ? 0x14 : 0x04;
+      uint16_t idx = kEn0Index;
+      memcpy(m + 4, &idx, 2);
+      memcpy(m + 8, &kLlinfoFlags, 4);
+      int32_t addrs = 0x1 | 0x2;  // RTA_DST | RTA_GATEWAY
+      memcpy(m + 12, &addrs, 4);
+      if (v2) {
+        int32_t refcnt = 1;
+        memcpy(m + 16, &refcnt, 4);
+      }
+      uint32_t mtu = 1500;
+      memcpy(m + 40, &mtu, 4);
+      int64_t rem = std::max<int64_t>(1, kNeighborTtlSec - (now - e.last_seen_s));
+      int32_t expire = static_cast<int32_t>(wall_now + rem);
+      memcpy(m + 48, &expire, 4);
+      if (e.family == 2) {
+        uint32_t ip4 = 0;
+        memcpy(&ip4, e.addr, 4);
+        put_sin(m + kHdrLen, ip4);
+      } else {
+        uint8_t wire[16];
+        memcpy(wire, e.addr, 16);
+        if (wire[0] == 0xfe && (wire[1] & 0xc0) == 0x80) {
+          wire[2] = 0;
+          wire[3] = static_cast<uint8_t>(kEn0Index);
+        }
+        put_sin6(m + kHdrLen, wire, 0);
+      }
+      put_sdl_lladdr(m + kHdrLen + dst_len, idx, e.mac);
+      ++ll_count;
+    }
+    if ((op == 2 || op == 10) && (flags_arg & 0x400) && is_remote_pairing_proc() && idroid::logf) {
+      idroid::logf("net_rt_dump llinfo af=%d op=%d count=%zu", af, op, ll_count);
+    }
+  }
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
@@ -663,6 +849,85 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
 bool net_ipv6_routed() { return ipv6_routed(); }
 
+void net_neighbors_init() {
+  if (!g_neighbors && idroid::shm::alloc) {
+    g_neighbors = static_cast<NeighborTable*>(idroid::shm::alloc(sizeof(NeighborTable)));
+  }
+}
+
+void net_note_peer(const sockaddr_storage& ss, uint32_t guest_ifindex) {
+  if (guest_ifindex != 0 && guest_ifindex != kEn0Index) return;
+  uint8_t family = 0;
+  uint8_t addr[16] = {};
+  if (ss.ss_family == AF_INET6) {
+    const auto& s6 = reinterpret_cast<const sockaddr_in6&>(ss);
+    memcpy(addr, &s6.sin6_addr, 16);
+    if (IN6_IS_ADDR_UNSPECIFIED(&s6.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6.sin6_addr) ||
+        IN6_IS_ADDR_V4MAPPED(&s6.sin6_addr) || addr[0] == 0xff) {
+      return;
+    }
+    const bool is_ll = (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80);
+    if (is_ll) {
+      addr[2] = 0;
+      addr[3] = 0;
+    }
+    utun::IfInfo uinfo;
+    if (utun::match_ipv6(addr, 0, &uinfo)) return;
+    bool match = is_ll;
+    if (!match) {
+      for (const auto& v6 : en0_ipv6()) {
+        if (memcmp(addr, v6.addr, 8) == 0) {
+          match = true;
+          break;
+        }
+      }
+    }
+    if (!match) return;
+    family = 30;
+  } else if (ss.ss_family == AF_INET) {
+    const auto& s4 = reinterpret_cast<const sockaddr_in&>(ss);
+    const uint32_t ip4 = s4.sin_addr.s_addr;
+    const uint32_t h = ntohl(ip4);
+    if (h == 0 || (h >> 24) == 127 || (h >> 24) >= 224) return;
+    const NetIfInfo info = net_if_info();
+    if (!info.addr || !info.mask || (ip4 & info.mask) != (info.addr & info.mask) ||
+        ip4 == info.addr || ip4 == (info.addr | ~info.mask)) {
+      return;
+    }
+    memcpy(addr, &ip4, 4);
+    family = 2;
+  } else {
+    return;
+  }
+
+  const int64_t now = monotonic_sec();
+  NeighborTable* t = neighbor_table();
+  NeighborLock hold(t);
+  size_t slot = 0;
+  int64_t oldest = INT64_MAX;
+  bool found_free = false;
+  for (size_t i = 0; i < kMaxNeighbors; ++i) {
+    auto& e = t->entries[i];
+    if (e.family == family && memcmp(e.addr, addr, 16) == 0) {
+      e.last_seen_s = now;
+      return;
+    }
+    if (!found_free && (e.family == 0 || now - e.last_seen_s > kNeighborTtlSec)) {
+      slot = i;
+      found_free = true;
+    } else if (!found_free && e.last_seen_s < oldest) {
+      oldest = e.last_seen_s;
+      slot = i;
+    }
+  }
+  auto& dst = t->entries[slot];
+  dst.family = family;
+  dst.ifindex = kEn0Index;
+  memcpy(dst.addr, addr, 16);
+  synth_neighbor_mac(family, addr, dst.mac);
+  dst.last_seen_s = now;
+}
+
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
     int af = name[3], op = name[4], arg = name[5];
@@ -670,6 +935,12 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     if (op == 1 || op == 2 || op == 7 || op == 10) return net_rt_dump(af, op, arg, oldp, oldlenp);
   }
   if (n >= 5 && name[1] == 18) return net_if_mib(name, n, oldp, oldlenp);
+  if (is_remote_pairing_proc() && idroid::logf) {
+    idroid::logf("net_mib ENOENT: n=%u [%d,%d,%d,%d,%d,%d] for %s", n,
+                 n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n > 2 ? name[2] : -1,
+                 n > 3 ? name[3] : -1, n > 4 ? name[4] : -1, n > 5 ? name[5] : -1,
+                 idroid::g_exe_path);
+  }
   return Sys::fail(d::ENOENT_);
 }
 
@@ -722,6 +993,41 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
       uint32_t dst_ip = 0;
       memcpy(&dst_ip, packet.data() + 96, 4);
       const bool is_lo = (packet[96] == 127);
+      if (rtm_type == 0x04 && !is_lo && (!scoped || rtm_index == kEn0Index)) {
+        uint8_t key[16] = {};
+        memcpy(key, &dst_ip, 4);
+        NeighborEntry ne{};
+        int64_t rem = 0;
+        if (lookup_neighbor(2, key, &ne, &rem)) {
+          const bool want_ifa = (rtm_addrs & 0x20) != 0;
+          const size_t ifa_sz = want_ifa ? 16 : 0;
+          std::vector<uint8_t> reply(92 + 16 + 20 + 20 + ifa_sz, 0);
+          uint8_t* m = reply.data();
+          const uint16_t msglen = static_cast<uint16_t>(reply.size());
+          const uint16_t idx = kEn0Index;
+          const int32_t out_flags = kLlinfoFlags | (scoped ? 0x01000000 : 0);
+          const int32_t out_addrs = 0x1 | 0x2 | 0x10 | (want_ifa ? 0x20 : 0);
+          const int32_t pid = proc::self_pid();
+          const uint32_t mtu = 1500;
+          const int32_t expire = static_cast<int32_t>(time(nullptr) + rem);
+          memcpy(m + 0, &msglen, 2);
+          m[2] = 5;
+          m[3] = 0x04;
+          memcpy(m + 4, &idx, 2);
+          memcpy(m + 8, &out_flags, 4);
+          memcpy(m + 12, &out_addrs, 4);
+          memcpy(m + 16, &pid, 4);
+          memcpy(m + 20, &rtm_seq, 4);
+          memcpy(m + 40, &mtu, 4);
+          memcpy(m + 48, &expire, 4);
+          put_sin(m + 92, dst_ip);
+          put_sdl_lladdr(m + 92 + 16, idx, ne.mac);
+          put_sdl(m + 92 + 16 + 20, idx);
+          if (want_ifa) put_sin(m + 92 + 16 + 20 + 20, info.addr);
+          ssize_t n = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+          return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
+        }
+      }
       if (scoped) {
         if (rtm_index == 1) out_idx = 1;
         else if (rtm_index == kEn0Index && info.addr != 0) out_idx = kEn0Index;
@@ -746,6 +1052,61 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
       const bool is_lo6 = (memcmp(dst6, kLo6, 16) == 0);
       const bool is_ll6 = (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80);
       auto is_v6_ll = [](const uint8_t a[16]) { return a[0] == 0xfe && (a[1] & 0xc0) == 0x80; };
+      if (rtm_type == 0x04 && !is_lo6 && (!scoped || rtm_index == kEn0Index)) {
+        NeighborEntry ne{};
+        int64_t rem = 0;
+        if (lookup_neighbor(30, dst6, &ne, &rem)) {
+          const bool want_ifa = (rtm_addrs & 0x20) != 0;
+          const size_t ifa_sz = want_ifa ? 28 : 0;
+          std::vector<uint8_t> reply(92 + 28 + 20 + 20 + ifa_sz, 0);
+          uint8_t* m = reply.data();
+          const uint16_t msglen = static_cast<uint16_t>(reply.size());
+          const uint16_t idx = kEn0Index;
+          const int32_t out_flags = kLlinfoFlags | (scoped ? 0x01000000 : 0);
+          const int32_t out_addrs = 0x1 | 0x2 | 0x10 | (want_ifa ? 0x20 : 0);
+          const int32_t pid = proc::self_pid();
+          const uint32_t mtu = 1500;
+          const int32_t expire = static_cast<int32_t>(time(nullptr) + rem);
+          memcpy(m + 0, &msglen, 2);
+          m[2] = 5;
+          m[3] = 0x04;
+          memcpy(m + 4, &idx, 2);
+          memcpy(m + 8, &out_flags, 4);
+          memcpy(m + 12, &out_addrs, 4);
+          memcpy(m + 16, &pid, 4);
+          memcpy(m + 20, &rtm_seq, 4);
+          memcpy(m + 40, &mtu, 4);
+          memcpy(m + 48, &expire, 4);
+          uint8_t wire[16];
+          memcpy(wire, dst6, 16);
+          if (is_ll6) {
+            wire[2] = 0;
+            wire[3] = static_cast<uint8_t>(kEn0Index);
+          }
+          put_sin6(m + 92, wire, 0);
+          put_sdl_lladdr(m + 92 + 28, idx, ne.mac);
+          put_sdl(m + 92 + 28 + 20, idx);
+          if (want_ifa) {
+            uint8_t ifa_v6[16] = {};
+            const auto v6s = en0_ipv6();
+            const In6Addr* pick = nullptr;
+            for (const auto& a : v6s) {
+              if (is_ll6) {
+                if (is_v6_ll(a.addr)) { pick = &a; break; }
+                if (!pick) pick = &a;
+              } else if (!is_v6_ll(a.addr)) {
+                pick = &a;
+                break;
+              }
+            }
+            if (pick) memcpy(ifa_v6, pick->addr, 16);
+            const uint32_t scope = (pick && is_v6_ll(ifa_v6)) ? kEn0Index : 0;
+            put_sin6(m + 92 + 28 + 20 + 20, ifa_v6, scope);
+          }
+          ssize_t n = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+          return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
+        }
+      }
       utun::IfInfo uinfo;
       if (scoped) {
         if (rtm_index == 1) {
@@ -1222,6 +1583,30 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     // SIOCGIFAFLAG_IN6 (in6_ifreq): the addresses listed for en0 are the host's usable
     // ones, none tentative, duplicated or detached.
     case 0xc1206949u: return answer(int32_t{0});
+    case 0xc038694eu: {  // SIOCGNBRINFO_IN6 (struct in6_nbrinfo, 56 bytes on Darwin arm64)
+      if (lo) return false;
+      uint8_t nbr[56] = {};
+      if (!copy_in(nbr, arg, sizeof nbr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      uint8_t addr[16];
+      memcpy(addr, nbr + 16, 16);
+      if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80) { addr[2] = 0; addr[3] = 0; }
+      NeighborEntry ne{};
+      int64_t rem = 0;
+      if (!lookup_neighbor(30, addr, &ne, &rem)) {
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
+      int64_t asked = 0;
+      int32_t isrouter = 0;
+      int32_t state = 2;  // ND6_LLINFO_REACHABLE
+      int32_t expire = static_cast<int32_t>(time(nullptr) + rem);
+      memcpy(nbr + 32, &asked, 8);
+      memcpy(nbr + 40, &isrouter, 4);
+      memcpy(nbr + 44, &state, 4);
+      memcpy(nbr + 48, &expire, 4);
+      *out = copy_out(arg, nbr, sizeof nbr) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return true;
+    }
     // The host already owns protocol attachment and autoconfiguration.
     // Acknowledge configd's setup requests only for these two interfaces.
     case 0xc0206950u:  // SIOCPROTOATTACH
