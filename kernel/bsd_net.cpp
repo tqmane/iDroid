@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -293,6 +294,8 @@ struct SocketMeta {
   std::atomic<int32_t> connection_timeout{0};
   // The host's TCP_SYNCNT from before the first such limit (0: none was set).
   std::atomic<int32_t> host_syn_retries{0};
+  // Set once the guest explicitly writes TCP_MAXSEG so tunnel MSS clamping preserves it.
+  std::atomic<bool> user_maxseg{false};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -3863,6 +3866,66 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
+bool has_p2p_ipv6_tunnel() {
+  static std::atomic<int64_t> cached_at_sec{-100};
+  static std::atomic<bool> cached_result{false};
+  timespec ts{};
+  int64_t now_sec = 0;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) now_sec = ts.tv_sec;
+  const int64_t prev = cached_at_sec.load(std::memory_order_acquire);
+  if (now_sec >= prev && now_sec - prev < 5) {
+    return cached_result.load(std::memory_order_acquire);
+  }
+  bool found = false;
+  ifaddrs* ifas = nullptr;
+  if (getifaddrs(&ifas) == 0 && ifas) {
+    int probe = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    for (const ifaddrs* ifa = ifas; ifa && !found; ifa = ifa->ifa_next) {
+      if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
+      if ((ifa->ifa_flags & (IFF_UP | IFF_POINTOPOINT)) != (IFF_UP | IFF_POINTOPOINT)) continue;
+      const auto& a6 = reinterpret_cast<const sockaddr_in6*>(ifa->ifa_addr)->sin6_addr;
+      if (IN6_IS_ADDR_LOOPBACK(&a6) || IN6_IS_ADDR_UNSPECIFIED(&a6) || IN6_IS_ADDR_V4MAPPED(&a6))
+        continue;
+      if (a6.s6_addr[0] == 0xff) continue;                                     // multicast
+      if (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80) continue;   // link-local
+      if (probe >= 0) {
+        ifreq ifr{};
+        snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", ifa->ifa_name);
+        if (ioctl(probe, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu > 0 && ifr.ifr_mtu <= 1280) {
+          continue;
+        }
+      }
+      found = true;
+    }
+    if (probe >= 0) close(probe);
+    freeifaddrs(ifas);
+  }
+  cached_result.store(found, std::memory_order_release);
+  cached_at_sec.store(now_sec, std::memory_order_release);
+  return found;
+}
+
+void clamp_ipv6_tunnel_mss(int fd, const sockaddr* sa) {
+  if (fd < 0 || !sa || sa->sa_family != AF_INET6) return;
+  const auto& a6 = reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr;
+  if (IN6_IS_ADDR_LOOPBACK(&a6) || IN6_IS_ADDR_UNSPECIFIED(&a6) || IN6_IS_ADDR_V4MAPPED(&a6))
+    return;
+  if (a6.s6_addr[0] == 0xff) return;                                     // multicast ff00::/8
+  if (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80) return;   // link-local fe80::/10
+  int dom = 0, type = 0;
+  socklen_t len = sizeof dom;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &len) != 0 || dom != AF_INET6) return;
+  len = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM) return;
+  if (auto meta = socket_meta(fd, false); meta && meta->user_maxseg.load(std::memory_order_acquire))
+    return;
+  if (!has_p2p_ipv6_tunnel()) return;
+  // RFC 8200 minimum IPv6 MTU (1280) minus IPv6 (40) and TCP (20) headers prevents
+  // silent drops on point-to-point IPv6 tunnels with inflated MTU and blackholed PMTUD.
+  int mss = 1220;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss);
+}
+
 Sys connect_socket(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
@@ -3872,6 +3935,7 @@ Sys connect_socket(int fd, Address& dst) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
+  if (!lo_routed(dst)) clamp_ipv6_tunnel_mss(fd, dst.ptr());
   Sys result;
   int connect_err = 0;
   {
@@ -4684,7 +4748,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   } else if (level == IPPROTO_TCP) {
     switch (opt) {
       case 1: opt = TCP_NODELAY; break;
-      case 2: opt = TCP_MAXSEG; break;
+      case 2:
+        opt = TCP_MAXSEG;
+        if (!get) {
+          if (auto m = socket_meta(fd, true)) m->user_maxseg.store(true, std::memory_order_release);
+        }
+        break;
       case 0x10: opt = TCP_KEEPIDLE; break;  // TCP_KEEPALIVE: idle seconds before probes
       case 0x101: opt = TCP_KEEPINTVL; break;
       case 0x102: opt = TCP_KEEPCNT; break;

@@ -275,6 +275,12 @@ public final class TouchpadGesturesTest {
         g.onRawTwoFingerDown(7_010_000_000L, 480f, 500f, 520f, 500f, rawSink);
         check(!g.isPendingTap(), "raw 2-finger gesture clears pending tap");
 
+        // 8. Button-held drags must never be hijacked by multi-finger gestures.
+        check(TouchpadGestures.allowsMultiFingerGesture(0, 0), "no buttons held allows multi-finger gestures");
+        check(!TouchpadGestures.allowsMultiFingerGesture(1, 0), "held primary button blocks multi-finger hijack");
+        check(!TouchpadGestures.allowsMultiFingerGesture(0, 1), "event primary button blocks multi-finger hijack");
+        check(!TouchpadGestures.allowsMultiFingerGesture(1, 1), "both held and event button block multi-finger hijack");
+
         System.out.println("TouchpadGesturesTest: ok");
     }
 }

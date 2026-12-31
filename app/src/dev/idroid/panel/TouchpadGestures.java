@@ -107,6 +107,14 @@ final class TouchpadGestures {
                 || pointerCount >= 2;
     }
 
+    /**
+     * Multi-finger touchpad gestures (2-finger swipe, pinch, ambiguous) must not hijack
+     * an active button-held drag (e.g. click-and-drag with a second finger on a touchpad).
+     */
+    static boolean allowsMultiFingerGesture(int heldButtons, int eventButtons) {
+        return heldButtons == 0 && eventButtons == 0;
+    }
+
     static boolean shouldSynthesizePrimaryButton(int action, int classification, int pointerCount, int buttons) {
         return shouldSynthesizePrimaryButton(action, classification, pointerCount, buttons, false);
     }

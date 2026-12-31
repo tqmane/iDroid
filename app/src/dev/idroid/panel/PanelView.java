@@ -3208,7 +3208,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // immediately before every TouchpadInputMapper 2-finger swipe or pinch stream, while
             // resetting mouseRawHasLast avoids a relative delta jump when 1-finger hover resumes.
             mouseRawHasLast = false;
-            if (mouseButtons != 0) {
+            if (mouseButtons != 0 && mouseButtonMask(e) == 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
             }
@@ -3216,6 +3216,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         // Route Android TouchpadInputMapper multi-finger gestures (2-finger swipe -> phased
         // scroll, 2-finger pinch -> phased scale) before button synthesis or pointer movement.
+        final boolean allowMultiFinger = TouchpadGestures.allowsMultiFingerGesture(mouseButtons, mouseButtonMask(e));
         if ((classification != TouchpadGestures.CLASSIFICATION_NONE || e.getPointerCount() >= 2)
                 && ptrLogBudget > 0) {
             ptrLogBudget--;
@@ -3224,11 +3225,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     + " cls=" + classification + " ptrs=" + e.getPointerCount()
                     + " btn=" + mouseButtonMask(e));
         }
-        if (classification == TouchpadGestures.CLASSIFICATION_TWO_FINGER_SWIPE
-                || (touchpadGestures.isSwipeActive()
-                    && (action == MotionEvent.ACTION_MOVE
-                        || action == MotionEvent.ACTION_UP
-                        || action == MotionEvent.ACTION_CANCEL))) {
+        if (allowMultiFinger
+                && (classification == TouchpadGestures.CLASSIFICATION_TWO_FINGER_SWIPE
+                    || (touchpadGestures.isSwipeActive()
+                        && (action == MotionEvent.ACTION_MOVE
+                            || action == MotionEvent.ACTION_UP
+                            || action == MotionEvent.ACTION_CANCEL)))) {
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -3255,13 +3257,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     return true;
             }
         }
-        if (classification == TouchpadGestures.CLASSIFICATION_PINCH
-                || (touchpadGestures.isPinchActive()
-                    && (action == MotionEvent.ACTION_POINTER_DOWN
-                        || action == MotionEvent.ACTION_MOVE
-                        || action == MotionEvent.ACTION_POINTER_UP
-                        || action == MotionEvent.ACTION_UP
-                        || action == MotionEvent.ACTION_CANCEL))) {
+        if (allowMultiFinger
+                && (classification == TouchpadGestures.CLASSIFICATION_PINCH
+                    || (touchpadGestures.isPinchActive()
+                        && (action == MotionEvent.ACTION_POINTER_DOWN
+                            || action == MotionEvent.ACTION_MOVE
+                            || action == MotionEvent.ACTION_POINTER_UP
+                            || action == MotionEvent.ACTION_UP
+                            || action == MotionEvent.ACTION_CANCEL)))) {
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -3307,7 +3310,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // 2-finger streams with CLASSIFICATION_NONE or CLASSIFICATION_AMBIGUOUS_GESTURE instead of
         // Android's TWO_FINGER_SWIPE / PINCH classifications.
         if (isTouchpadDevice
-                && mouseButtons == 0 && mouseButtonMask(e) == 0
+                && allowMultiFinger
                 && (classification == TouchpadGestures.CLASSIFICATION_NONE
                     || classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE)
                 && (e.getPointerCount() >= 2 || touchpadGestures.isRawTwoFingerActive())) {
@@ -3348,8 +3351,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     return true;
             }
         }
-        if (classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE
-                || classification == TouchpadGestures.CLASSIFICATION_MULTI_FINGER_SWIPE) {
+        if (allowMultiFinger
+                && (classification == TouchpadGestures.CLASSIFICATION_AMBIGUOUS_GESTURE
+                    || classification == TouchpadGestures.CLASSIFICATION_MULTI_FINGER_SWIPE)) {
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
