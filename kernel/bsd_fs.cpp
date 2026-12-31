@@ -1386,8 +1386,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x10000000: case 0x20000000: o.put64(0); break;  // QUOTA_SIZE, RESERVED_SIZE
         case 0x40000000: {
           // ATTRIBUTES: valid then native attribute sets (common, vol, dir, file, fork)
-          uint32_t sets[10] = {kCmnKnown, vol_known, kDirKnown, kFileKnown, 0,
-                               kCmnKnown, vol_known, kDirKnown, kFileKnown, 0};
+          // The fork sets name the ATTR_CMNEXT attributes the volume answers: the extended
+          // common attributes live in the fork group. Without them CoreServicesInternal never
+          // asks for ATTR_CMNEXT_REALDEVID, gives every item of the joined System/Data tree the
+          // System volume's device, and Finder refuses to change any.
+          uint32_t sets[10] = {kCmnKnown, vol_known, kDirKnown, kFileKnown, kCmnExtKnown,
+                               kCmnKnown, vol_known, kDirKnown, kFileKnown, kCmnExtKnown};
           o.put(sets, 40);
           break;
         }
