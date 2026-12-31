@@ -954,6 +954,11 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
 	"com.apple.itunescloudd":                                 true,
+	// bird (iCloud Drive) aborts with ENODEV without VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+	// launchd's exponential throttle (600+ s) then stalls openAndSavePanelService's
+	// synchronous XPC lookup, freezing NSOpenPanel (e.g. Antigravity "Add Folder").
+	// Apple ID sign-in and CloudKit (apsd, akd, accountsd, cloudd) stay enabled.
+	"com.apple.bird":                                         true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
 	"com.apple.icloud.findmydeviced.findmydevice-user-agent": true,
