@@ -41,6 +41,7 @@
 #include "isa_compat.h"
 #include "start_boost.h"
 #include "torch.h"
+#include "utun.h"
 #include "wifi.h"
 #include "commpage.h"
 #include "loader.h"
@@ -474,6 +475,7 @@ int main(int argc, char** argv) {
   sensors::init();  // the same for location fixes
   if (identity::mac()) sep::init();  // persistent software virtual SEP keys before first fork (macOS only)
   wifi::init();
+  utun::init(shm::make<utun::Table>());
   torch::init();  // before the first fork: shared torch state and requests
   if (wifi_socket) wifi::enable();
   // Start host link listeners before the rest of kernel setup so Android providers

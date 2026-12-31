@@ -2803,7 +2803,8 @@ bool is_protected_daemon(const char* path) {
       "CoreSimulatorService", "SimLaunchHost-arm64", "dtdeviceinfod",
       "dtuhidd",              "simdiskimaged",       "CoreDeviceService",
       "DeviceHub",            "DevicesTrampoline",   "remoted",
-      "remotepairingd",
+      "remotepairingd",       "nehelper",            "neagent",
+      "nesessionmanager",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;

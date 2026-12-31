@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Userspace virtual utun interfaces and IPv6/TCP/UDP/ICMPv6 bridge for non-root hosts.
+// Lets macOS CoreDevice (remotepairingd, CoreDeviceService, remoted) bring up CDTunnel
+// over AF_SYSTEM/SYSPROTO_CONTROL ("com.apple.net.utun_control") without /dev/net/tun
+// or Android VpnService.
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace idroid::utun {
+
+constexpr uint32_t kCtlId = 3;
+constexpr uint32_t kMaxUnits = 8;
+constexpr uint32_t kBaseIfIndex = 10;
+constexpr size_t kMaxAddrs = 8;
+constexpr size_t kMaxRoutes = 8;
+constexpr uint32_t kDefaultMtu = 1500;
+constexpr uint32_t kDefaultFlags = 0x8051;  // IFF_UP | IFF_POINTOPOINT | IFF_RUNNING | IFF_MULTICAST
+constexpr uint32_t kBridgeMagic = 0x5554554eu;  // 'UTUN'
+
+struct Addr6 {
+  uint8_t addr[16];
+  uint8_t dst[16];
+  uint8_t mask[16];
+  bool has_dst;
+  bool valid;
+};
+
+struct Route6 {
+  uint8_t dst[16];
+  uint8_t mask[16];
+  bool valid;
+};
+
+struct Slot {
+  bool active;
+  uint32_t unit;
+  uint32_t ifindex;
+  uint32_t generation;
+  uint32_t mtu;
+  uint32_t flags;
+  int32_t owner_host_pid;
+  char tcp_sock_path[108];
+  char udp_sock_path[108];
+  Addr6 addrs[kMaxAddrs];
+  Route6 routes[kMaxRoutes];
+  std::atomic<uint64_t> rx_packets;
+  std::atomic<uint64_t> tx_packets;
+  std::atomic<uint64_t> rx_bytes;
+  std::atomic<uint64_t> tx_bytes;
+};
+
+struct Table {
+  std::atomic<uint32_t> lock;
+  std::atomic<uint32_t> next_gen;
+  Slot slots[kMaxUnits];
+};
+
+struct IfInfo {
+  uint32_t unit = 0;
+  uint32_t ifindex = 0;
+  uint32_t generation = 0;
+  uint32_t mtu = kDefaultMtu;
+  uint32_t flags = kDefaultFlags;
+  char name[16] = {};
+  char tcp_sock_path[108] = {};
+  char udp_sock_path[108] = {};
+  Addr6 addrs[kMaxAddrs] = {};
+  Route6 routes[kMaxRoutes] = {};
+  uint64_t rx_packets = 0;
+  uint64_t tx_packets = 0;
+  uint64_t rx_bytes = 0;
+  uint64_t tx_bytes = 0;
+};
+
+struct BridgeReq {
+  uint32_t magic;
+  uint8_t proto;       // IPPROTO_TCP (6) or IPPROTO_UDP (17)
+  uint8_t flags;       // bit 0: nonblock_no_reply (TCP)
+  uint16_t src_port;   // host byte order; 0 = auto-allocate ephemeral
+  uint16_t dst_port;   // host byte order
+  uint16_t pad;
+  uint8_t src_ip[16];
+  uint8_t dst_ip[16];
+};
+static_assert(sizeof(BridgeReq) == 44);
+
+void init(Table* table);
+
+// Attaches a new virtual utun unit backed by peer_fd (AF_UNIX SOCK_SEQPACKET).
+// Ownership of peer_fd transfers to the engine thread on success; on failure,
+// the caller retains ownership of peer_fd. Returns 0 or a negative Linux errno.
+int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
+           uint32_t* out_unit, uint32_t* out_ifindex);
+
+bool is_internal_fd(int fd);
+void after_fork_child();
+
+std::vector<IfInfo> list();
+bool find_by_name(const char* name, IfInfo* out);
+bool find_by_ifindex(uint32_t ifindex, IfInfo* out);
+bool has_ifindex(uint32_t ifindex);
+uint32_t max_ifindex();
+bool match_ipv6(const uint8_t dst[16], uint32_t scope_ifindex, IfInfo* out,
+                uint8_t out_src[16] = nullptr);
+bool is_local_ipv6(const uint8_t addr[16], IfInfo* out = nullptr);
+
+bool set_flags(const char* name, uint32_t flags);
+bool set_mtu(const char* name, uint32_t mtu);
+bool add_addr6(const char* name, const uint8_t addr[16], const uint8_t dst[16],
+               bool has_dst, const uint8_t mask[16]);
+bool del_addr6(const char* name, const uint8_t addr[16]);
+bool add_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
+bool del_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
+
+uint16_t ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
+                             uint8_t next_hdr, const uint8_t* payload, size_t len);
+
+}  // namespace idroid::utun

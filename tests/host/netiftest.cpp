@@ -72,6 +72,7 @@ static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
 uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
+void necp_route_event() {}
 bool net_loopback(const sockaddr_storage&) { return false; }
 bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }
 bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }

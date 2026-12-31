@@ -54,6 +54,7 @@
 #include "pthread_cancel.h"
 #include "threads.h"
 #include "torch.h"
+#include "utun.h"
 #include "waiting_call.h"
 #include "wifi.h"
 #include "memobj.h"
@@ -300,6 +301,13 @@ struct SocketMeta {
   std::atomic<int32_t> host_syn_retries{0};
   // Set once the guest explicitly writes TCP_MAXSEG so tunnel MSS clamping preserves it.
   std::atomic<bool> user_maxseg{false};
+  // Virtual utun socket state; non-atomic fields guarded by g_meta_lock.
+  std::atomic<bool> utun_virtual{false};
+  std::atomic<bool> utun_bound_only{false};
+  uint32_t utun_ifindex = 0;
+  uint8_t utun_proto = 0;
+  sockaddr_in6 utun_local{};
+  sockaddr_in6 utun_peer{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -1095,7 +1103,15 @@ uint32_t default_host_ifindex() {
     freeifaddrs(list);
   }
   if (best > 1) return best;
-  return fallback_p2p > 1 ? fallback_p2p : 0;
+  if (fallback_p2p > 1) return fallback_p2p;
+  if (!link) {
+    const auto route = network_route();
+    if (route.published) {
+      const uint32_t pub_idx = route.flags >> 8;
+      if (pub_idx > 1) return pub_idx;
+    }
+  }
+  return 0;
 }
 
 // Bijection swapping guest en0 (4) and the active host interface so en0 resolves to a real
@@ -1152,6 +1168,10 @@ struct CtlSocket {
   int fd = -1;
   int peer = -1;
   uint32_t ctl_id = 0;
+  bool is_utun = false;
+  uint32_t utun_unit = 0;
+  uint32_t utun_ifindex = 0;
+  uint32_t utun_flags = 0;
   std::vector<NstatWatch> watches;
   std::vector<uint64_t> announced;
   std::vector<uint64_t> removed;
@@ -1178,11 +1198,253 @@ void ctl_register(int fd, int peer) {
   for (auto& s : g_ctl_sockets) {
     if (s.fd == fd) {
       if (s.peer >= 0 && s.peer != peer) close(s.peer);
-      s = CtlSocket{fd, peer, 0, {}, {}, {}};
+      s = CtlSocket{fd, peer, 0, false, 0, 0, 0, {}, {}, {}};
       return;
     }
   }
-  g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
+  g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, false, 0, 0, 0, {}, {}, {}});
+}
+
+Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
+  int seq_pair[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, seq_pair) != 0)
+    return Sys::fail(d::err(errno));
+  int peer_hi = fcntl(seq_pair[1], F_DUPFD_CLOEXEC, 900);
+  close(seq_pair[1]);
+  if (peer_hi < 0) {
+    int e = errno;
+    close(seq_pair[0]);
+    return Sys::fail(d::err(e));
+  }
+  uint32_t unit = 0, ifindex = 0;
+  int rc = utun::attach(seq_pair[0], peer_hi, sc_unit, path::shm_dir(), &unit, &ifindex);
+  if (rc != 0) {
+    close(peer_hi);
+    close(seq_pair[0]);
+    return Sys::fail(d::err(-rc));
+  }
+  // Preserve descriptor status and swap seq_pair[0] onto fd (and dup aliases) for reliable POLLHUP.
+  int status = fcntl(fd, F_GETFL);
+  const int carry = status >= 0 ? (status & (O_NONBLOCK | O_NOATIME)) : 0;
+  if (carry) fcntl(seq_pair[0], F_SETFL, carry);
+  std::vector<int> aliases;
+  struct stat old{};
+  if (fstat(fd, &old) == 0) {
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      while (dirent* e = readdir(dir)) {
+        int other = atoi(e->d_name);
+        struct stat st{};
+        if (e->d_name[0] == '.' || other == fd || other == dirfd(dir) || other == seq_pair[0]) continue;
+        if (fstat(other, &st) == 0 && st.st_ino == old.st_ino && st.st_dev == old.st_dev)
+          aliases.push_back(other);
+      }
+      closedir(dir);
+    }
+  }
+  aliases.insert(aliases.begin(), fd);
+  for (int alias : aliases) {
+    int fl = fcntl(alias, F_GETFD);
+    dup2(seq_pair[0], alias);
+    if (fl >= 0) fcntl(alias, F_SETFD, fl);
+  }
+  close(seq_pair[0]);
+
+  {
+    std::lock_guard<std::mutex> lock(g_ctl_lock);
+    for (auto& s : g_ctl_sockets) {
+      if (s.fd == fd) {
+        if (s.peer >= 0) close(s.peer);
+        s.peer = -1;  // ownership transferred to utun engine thread
+        s.ctl_id = utun::kCtlId;
+        s.is_utun = true;
+        s.utun_unit = unit;
+        s.utun_ifindex = ifindex;
+        s.utun_flags = 0;
+        break;
+      }
+    }
+  }
+  set_inert_ctl(fd, false);
+  set_local_dgram(fd, true);
+  kevent::socket_ready(fd);
+  logf("utun: attached utun%u (ifindex=%u) for %s", unit, ifindex, g_exe_path);
+  return Sys::ok();
+}
+
+bool utun_virtual_meta(int fd, uint32_t* ifindex, uint8_t* proto,
+                       sockaddr_in6* local, sockaddr_in6* peer, bool* bound_only = nullptr) {
+  auto m = socket_meta(fd, false);
+  if (!m) return false;
+  const bool virt = m->utun_virtual.load(std::memory_order_acquire);
+  const bool bnd = m->utun_bound_only.load(std::memory_order_acquire);
+  if (!virt && !bnd) return false;
+  std::lock_guard<std::mutex> hold(g_meta_lock);
+  if (ifindex) *ifindex = m->utun_ifindex;
+  if (proto) *proto = m->utun_proto;
+  if (local) *local = m->utun_local;
+  if (peer) *peer = m->utun_peer;
+  if (bound_only) *bound_only = bnd && !virt;
+  return true;
+}
+
+bool utun_is_virtual_udp(int fd) {
+  uint8_t proto = 0;
+  bool bound_only = false;
+  return utun_virtual_meta(fd, nullptr, &proto, nullptr, nullptr, &bound_only) &&
+         !bound_only && proto == IPPROTO_UDP;
+}
+
+bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* out) {
+  *handled = false;
+  utun::IfInfo uinfo;
+  uint8_t chosen_src[16] = {};
+  uint8_t dst_ip[16];
+  memcpy(dst_ip, &dst6.sin6_addr, 16);
+  if (dst_ip[0] == 0xfe && (dst_ip[1] & 0xc0) == 0x80) { dst_ip[2] = 0; dst_ip[3] = 0; }
+  if (!utun::match_ipv6(dst_ip, dst6.sin6_scope_id, &uinfo, chosen_src)) return false;
+
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 ||
+      (stype != SOCK_STREAM && stype != SOCK_DGRAM)) {
+    return false;
+  }
+  *handled = true;
+  const bool is_tcp = (stype == SOCK_STREAM);
+  int orig_fl = fcntl(fd, F_GETFL);
+  const bool is_nonblock = orig_fl >= 0 && (orig_fl & O_NONBLOCK) != 0;
+
+  sockaddr_in6 local6{};
+  local6.sin6_family = AF_INET6;
+  memcpy(&local6.sin6_addr, chosen_src, 16);
+  if (auto m = socket_meta(fd, false)) {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    if (m->utun_bound_only.load(std::memory_order_acquire) ||
+        m->utun_virtual.load(std::memory_order_acquire)) {
+      local6 = m->utun_local;
+    }
+  }
+  if (local6.sin6_port == 0) {
+    sockaddr_storage ss{};
+    socklen_t sslen = sizeof ss;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &sslen) == 0 &&
+        ss.ss_family == AF_INET6) {
+      local6.sin6_port = reinterpret_cast<const sockaddr_in6&>(ss).sin6_port;
+    }
+  }
+
+  const char* sock_path = is_tcp ? uinfo.tcp_sock_path : uinfo.udp_sock_path;
+  if (!sock_path[0] || strlen(sock_path) >= sizeof(sockaddr_un::sun_path)) {
+    *out = Sys::fail(d::err(ENETUNREACH));
+    return true;
+  }
+  int ufd = socket(AF_UNIX, (is_tcp ? SOCK_STREAM : SOCK_SEQPACKET) | SOCK_CLOEXEC, 0);
+  if (ufd < 0) {
+    *out = Sys::fail(d::err(errno));
+    return true;
+  }
+  sockaddr_un un{};
+  un.sun_family = AF_UNIX;
+  memcpy(un.sun_path, sock_path, strlen(sock_path) + 1);
+  const socklen_t ulen =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + strlen(sock_path) + 1);
+  if (connect(ufd, reinterpret_cast<sockaddr*>(&un), ulen) < 0) {
+    int e = errno;
+    close(ufd);
+    *out = Sys::fail(d::err(e == ENOENT ? EHOSTUNREACH : e));
+    return true;
+  }
+
+  utun::BridgeReq req{};
+  req.magic = utun::kBridgeMagic;
+  req.proto = static_cast<uint8_t>(is_tcp ? IPPROTO_TCP : IPPROTO_UDP);
+  req.flags = (is_tcp && is_nonblock) ? 1u : 0u;
+  req.src_port = ntohs(local6.sin6_port);
+  req.dst_port = ntohs(dst6.sin6_port);
+  memcpy(req.src_ip, &local6.sin6_addr, 16);
+  memcpy(req.dst_ip, dst_ip, 16);
+  if (send(ufd, &req, sizeof req, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof req)) {
+    int e = errno ? errno : ECONNREFUSED;
+    close(ufd);
+    *out = Sys::fail(d::err(e));
+    return true;
+  }
+
+  if (is_tcp && !is_nonblock) {
+    int32_t status = ECONNREFUSED;
+    size_t got = 0;
+    while (got < sizeof status) {
+      ssize_t r = recv(ufd, reinterpret_cast<uint8_t*>(&status) + got, sizeof status - got, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) {
+        status = ECONNREFUSED;
+        break;
+      }
+      got += static_cast<size_t>(r);
+    }
+    if (status != 0) {
+      close(ufd);
+      *out = Sys::fail(d::err(status));
+      return true;
+    }
+  }
+
+  for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+    timeval limit{};
+    socklen_t n = sizeof limit;
+    if (getsockopt(fd, SOL_SOCKET, opt, &limit, &n) == 0)
+      setsockopt(ufd, SOL_SOCKET, opt, &limit, n);
+  }
+  const int carry = orig_fl >= 0 ? (orig_fl & (O_NONBLOCK | O_NOATIME)) : 0;
+  if (carry) fcntl(ufd, F_SETFL, carry);
+
+  std::vector<int> aliases;
+  struct stat old{};
+  if (fstat(fd, &old) == 0) {
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      while (dirent* e = readdir(dir)) {
+        int other = atoi(e->d_name);
+        struct stat st{};
+        if (e->d_name[0] == '.' || other == fd || other == dirfd(dir) || other == ufd) continue;
+        if (fstat(other, &st) == 0 && st.st_ino == old.st_ino && st.st_dev == old.st_dev)
+          aliases.push_back(other);
+      }
+      closedir(dir);
+    }
+  }
+  aliases.insert(aliases.begin(), fd);
+  for (int alias : aliases) {
+    int fl = fcntl(alias, F_GETFD);
+    dup2(ufd, alias);
+    if (fl >= 0) fcntl(alias, F_SETFD, fl);
+  }
+  close(ufd);
+
+  sockaddr_in6 peer6 = dst6;
+  memcpy(&peer6.sin6_addr, dst_ip, 16);
+  auto meta = socket_meta(fd, true);
+  if (meta) {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    meta->utun_ifindex = uinfo.ifindex;
+    meta->utun_proto = req.proto;
+    meta->utun_local = local6;
+    meta->utun_peer = peer6;
+    meta->utun_bound_only.store(false, std::memory_order_release);
+    meta->utun_virtual.store(true, std::memory_order_release);
+    meta->connect_attempted.store(true, std::memory_order_release);
+  }
+  for (size_t i = 1; i < aliases.size(); ++i) meta_duplicate(fd, aliases[i]);
+  set_inert_ctl(fd, false);
+  set_local_dgram(fd, !is_tcp);
+  set_tcp_unconnected(fd, false);
+  if (is_tcp && is_nonblock) {
+    kevent::socket_connecting(fd);
+    *out = Sys::fail(d::EINPROGRESS_);
+  } else {
+    kevent::socket_ready(fd);
+    *out = Sys::ok();
+  }
+  return true;
 }
 
 void ctl_connect(int fd, uint32_t ctl_id) {
@@ -3288,6 +3550,23 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 }
 
 Sys bind_guest(int fd, Address& addr) {
+  if (addr.storage.ss_family == AF_INET6) {
+    auto& a6 = reinterpret_cast<sockaddr_in6&>(addr.storage);
+    uint8_t ip6[16];
+    memcpy(ip6, &a6.sin6_addr, 16);
+    if (ip6[0] == 0xfe && (ip6[1] & 0xc0) == 0x80) { ip6[2] = 0; ip6[3] = 0; }
+    utun::IfInfo uinfo;
+    if (utun::is_local_ipv6(ip6, &uinfo)) {
+      if (auto meta = socket_meta(fd, true)) {
+        std::lock_guard<std::mutex> hold(g_meta_lock);
+        meta->utun_ifindex = uinfo.ifindex;
+        meta->utun_local = a6;
+        memcpy(&meta->utun_local.sin6_addr, ip6, 16);
+        meta->utun_bound_only.store(true, std::memory_order_release);
+      }
+      return Sys::ok();
+    }
+  }
   const auto link = wifi::carplay_link();
   auto ordinary = [&] {
     Sys res = host(addr.bind_host(fd));
@@ -3406,6 +3685,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   msg.msg_iov = iovs.empty() ? nullptr : iovs.data();
   msg.msg_iovlen = h.count;
   Address peer;
+  const bool utun_udp_rx = receive && utun_is_virtual_udp(fd);
   if (h.name) {
     if (receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
@@ -3415,11 +3695,30 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
     }
-    msg.msg_name = peer.ptr();
-    msg.msg_namelen = peer.len;
+    if (!utun_udp_rx) {
+      msg.msg_name = peer.ptr();
+      msg.msg_namelen = peer.len;
+    }
   }
   std::vector<uint8_t> control;
   if (!receive) {
+    if (utun_is_virtual_udp(fd)) {
+      msg.msg_name = nullptr;
+      msg.msg_namelen = 0;
+    } else if (h.name && peer.storage.ss_family == AF_INET6) {
+      int stype = 0;
+      socklen_t slen = sizeof stype;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+        bool handled = false;
+        Sys ures;
+        if (utun_connect_socket(fd, reinterpret_cast<const sockaddr_in6&>(peer.storage),
+                                &handled, &ures) && handled) {
+          if (ures.err) return ures;
+          msg.msg_name = nullptr;
+          msg.msg_namelen = 0;
+        }
+      }
+    }
     const bool route_fd = net_route_fd(fd);
     if (route_fd || net_ctl_fd(fd)) {
       std::vector<uint8_t> flat;
@@ -3475,7 +3774,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
     // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
     // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
-    if (h.control && h.control_len && !lo_udp) {
+    if (h.control && h.control_len && !lo_udp && !utun_is_virtual_udp(fd)) {
       if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
     }
     const SocketSendMode send_mode = prepare_socket_send(fd, flags, dgram);
@@ -3619,7 +3918,14 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
   };
   if (h.name) {
-    peer.len = msg.msg_namelen;
+    if (utun_udp_rx) {
+      sockaddr_in6 up{};
+      utun_virtual_meta(fd, nullptr, nullptr, nullptr, &up);
+      memcpy(&peer.storage, &up, sizeof up);
+      peer.len = sizeof up;
+    } else {
+      peer.len = msg.msg_namelen;
+    }
     if (!peer.write(h.name, &h.name_len)) {
       close_raw_rights();
       return Sys::fail(d::EFAULT_);
@@ -4008,6 +4314,14 @@ void clamp_ipv6_tunnel_mss(int fd, const sockaddr* sa) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  if (dst.storage.ss_family == AF_INET6) {
+    bool handled = false;
+    Sys ures;
+    if (utun_connect_socket(fd, reinterpret_cast<const sockaddr_in6&>(dst.storage),
+                            &handled, &ures) && handled) {
+      return ures;
+    }
+  }
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
     return Sys::fail(e);
@@ -4557,6 +4871,128 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   // Local (AF_UNIX) peer identity options: Darwin SOL_LOCAL (0) LOCAL_PEERCRED (1),
   // LOCAL_PEERPID (2), LOCAL_PEEREPID (3), LOCAL_PEERTOKEN (6). Exclude emulated
   // AF_ROUTE and lo_convert loopback sockets, which share AF_UNIX on the host.
+  if (domain == AF_UNIX && level == 2) {  // SYSPROTO_CONTROL (utun control socket options)
+    bool found_utun = false;
+    bool attached = false;
+    uint32_t utun_unit = 0;
+    uint32_t utun_flags = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_ctl_lock);
+      for (auto& s : g_ctl_sockets) {
+        if (s.fd != fd) continue;
+        if (s.is_utun) {
+          found_utun = true;
+          attached = true;
+          utun_unit = s.utun_unit;
+          utun_flags = s.utun_flags;
+          if (!get && opt == 1 && a[3] && a[4] >= 4) {  // UTUN_OPT_FLAGS
+            uint32_t v = 0;
+            if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
+            s.utun_flags = v;
+            return Sys::ok();
+          }
+        }
+        break;
+      }
+    }
+    const bool known_utun_opt = (opt == 1 || opt == 2 || opt == 3 || opt == 4 || opt == 5 ||
+                                 (opt >= 16 && opt <= 22));
+    if (found_utun || (is_inert_ctl(fd) && known_utun_opt)) {
+      if (opt == 2) {  // UTUN_OPT_IFNAME
+        if (!get || !attached) return Sys::fail(d::EINVAL_);
+        char ifname[16];
+        int n = snprintf(ifname, sizeof ifname, "utun%u", utun_unit);
+        if (n < 0) return Sys::fail(d::EINVAL_);
+        socklen_t cap = 0;
+        if (!a[4] || !copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
+        socklen_t need = static_cast<socklen_t>(n + 1);
+        if (cap < need) return Sys::fail(d::EINVAL_);
+        if (!copy_out(a[3], ifname, need) || !copy_out(a[4], &need, sizeof need))
+          return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      if (opt == 1) {  // UTUN_OPT_FLAGS
+        if (!get) return Sys::ok();
+        return option_result(a, utun_flags);
+      }
+      if (opt >= 17 && opt <= 22) {
+        // Skywalk utun channel/netif options: refuse so NEVirtualInterface uses BSD read/write.
+        if (!get) return Sys::fail(d::ENOTSUP_);
+        return option_result(a, uint32_t{0});
+      }
+      if (opt == 3 || opt == 4 || opt == 5 || opt == 16) {
+        if (!get) return Sys::ok();
+        return option_result(a, uint32_t{0});
+      }
+      if (get && a[3] && a[4]) {
+        uint32_t n = 0;
+        if (!copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+        n = std::min(n, 4096u);
+        if (n && !zero_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+      }
+      return Sys::ok();
+    }
+  }
+  if (domain == AF_UNIX && level == 0xffff && opt == 0x1008) {  // SO_TYPE
+    bool is_utun_ctl = false;
+    {
+      std::lock_guard<std::mutex> lock(g_ctl_lock);
+      for (const auto& s : g_ctl_sockets) {
+        if (s.fd == fd && s.is_utun) { is_utun_ctl = true; break; }
+      }
+    }
+    if (is_utun_ctl && get) return option_result(a, int{SOCK_DGRAM});
+  }
+  if (domain == AF_UNIX) {
+    uint32_t u_idx = 0;
+    uint8_t u_proto = 0;
+    bool u_bound_only = false;
+    if (utun_virtual_meta(fd, &u_idx, &u_proto, nullptr, nullptr, &u_bound_only) && !u_bound_only) {
+      if (level == 0xffff) {  // SOL_SOCKET
+        if (opt == 0x1008 && get)  // SO_TYPE
+          return option_result(a, int{u_proto == IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM});
+        if (opt == 0x1007 && get)  // SO_ERROR
+          return option_result(a, int{0});
+        if (opt == 0x1001 || opt == 0x1002) {
+          const int lopt = opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF;
+          if (get) {
+            int value = 0;
+            socklen_t size = sizeof value;
+            if (getsockopt(fd, SOL_SOCKET, lopt, &value, &size) < 0) return Sys::fail(d::err(errno));
+            return option_result(a, value);
+          }
+          int value = 0;
+          if (!a[3] || a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+          if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+          return host(setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value));
+        }
+        if (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 ||
+            (get && opt == 0x1020)) {
+          // Fall through to standard local_io conversion below.
+        } else if (opt == 0x1024 && get) {  // SO_NWRITE
+          return option_result(a, int{0});
+        } else {
+          if (get && a[3] && a[4]) return option_result(a, int{0});
+          return Sys::ok();
+        }
+      } else if (level == IPPROTO_TCP) {
+        if (opt == 0x02 && get) return option_result(a, int{1280});  // TCP_MAXSEG
+        if (opt == 0x106 && get) {  // TCP_CONNECTION_INFO
+          TcpInfo info{};
+          info.state = 4;  // ESTABLISHED
+          info.send_mss = 1220;
+          info.receive_mss = 1220;
+          info.last_interface = u_idx;
+          return option_result(a, info);
+        }
+        if (get && a[3] && a[4]) return option_result(a, int{0});
+        return Sys::ok();
+      } else if (level == IPPROTO_IPV6) {
+        if (get && a[3] && a[4]) return option_result(a, int{0});
+        return Sys::ok();
+      }
+    }
+  }
   if (domain == AF_UNIX && level == 0 &&
       (opt == kLocalPeerCred || opt == kLocalPeerPid || opt == kLocalPeerEpid ||
        opt == kLocalPeerToken) &&
@@ -5520,7 +5956,13 @@ size_t format_dns_agent_plist(char* out, size_t cap) {
 
 // What a client's parameters say about its route. A loopback address at either end, or lo0
 // asked for by name, goes through lo0; a listener needs no route.
-struct NecpDestination { bool loopback, listener; };
+struct NecpDestination {
+  bool loopback = false;
+  bool listener = false;
+  uint32_t utun_ifindex = 0;
+  uint32_t utun_mtu = utun::kDefaultMtu;
+  uint32_t utun_gen = 1;
+};
 NecpDestination necp_destination(const uint8_t* params, size_t size) {
   // NECP_CLIENT_PARAMETER_* (bsd/net/necp.h): a name with its NUL; an address after its prefix length.
   constexpr uint8_t kBoundInterface = 9, kLocalAddress = 12, kRemoteAddress = 13, kFlags = 250;
@@ -5537,6 +5979,14 @@ NecpDestination necp_destination(const uint8_t* params, size_t size) {
       to.listener = flags & kFlagListener;
     } else if (type == kBoundInterface) {
       to.loopback |= length >= 4 && !memcmp(value, "lo0", 4);
+      if (length >= 5 && length <= 16 && value[length - 1] == '\0') {
+        utun::IfInfo uinfo;
+        if (utun::find_by_name(reinterpret_cast<const char*>(value), &uinfo)) {
+          to.utun_ifindex = uinfo.ifindex;
+          to.utun_mtu = uinfo.mtu;
+          to.utun_gen = uinfo.generation;
+        }
+      }
     } else if ((type == kLocalAddress || type == kRemoteAddress) && length >= 1 + 28) {
       // Darwin's sockaddr_in or sockaddr_in6, always in room for the larger one: length, family,
       // port, then sin_addr at 4 or sin6_addr at 8.
@@ -5544,8 +5994,22 @@ NecpDestination necp_destination(const uint8_t* params, size_t size) {
       constexpr uint8_t kMapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
       const uint8_t* sa = value + 1;
       if (sa[1] == 2 /*AF_INET*/) to.loopback |= sa[4] == 127;
-      else if (sa[1] == 30 /*AF_INET6*/)
+      else if (sa[1] == 30 /*AF_INET6*/) {
         to.loopback |= !memcmp(sa + 8, kLoopback6, 16) || !memcmp(sa + 8, kMapped, 16);
+        if (!to.loopback && !to.utun_ifindex) {
+          uint32_t scope = 0;
+          memcpy(&scope, sa + 24, 4);
+          uint8_t ip6[16];
+          memcpy(ip6, sa + 8, 16);
+          if (ip6[0] == 0xfe && (ip6[1] & 0xc0) == 0x80) { ip6[2] = 0; ip6[3] = 0; }
+          utun::IfInfo uinfo;
+          if (utun::match_ipv6(ip6, scope, &uinfo)) {
+            to.utun_ifindex = uinfo.ifindex;
+            to.utun_mtu = uinfo.mtu;
+            to.utun_gen = uinfo.generation;
+          }
+        }
+      }
     }
   }
   return to;
@@ -5567,12 +6031,17 @@ size_t necp_result(const NecpClient& c, bool up, bool has_ipv6, uint32_t generat
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
   // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | [HAS_IPV6] | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
   const uint32_t up_flags = 0x100024u | (has_ipv6 ? 0x8u : 0u);
-  put32(7, to.loopback ? 0x23u : up ? up_flags : to.listener ? 0x20u : 0u);
+  put32(7, to.loopback ? 0x23u : to.utun_ifindex ? 0x2bu : up ? up_flags : to.listener ? 0x20u : 0u);
   put(1, c.id, 16);           // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (to.loopback) {          // whatever Android's network does
     put32(5, 1);                        // INTERFACE_INDEX: lo0
     const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
+    put(8, iface, sizeof iface);
+  } else if (to.utun_ifindex) {
+    put32(5, to.utun_ifindex);          // INTERFACE_INDEX: utunN
+    put32(10, to.utun_mtu);             // EFFECTIVE_MTU
+    const uint32_t iface[2] = {to.utun_gen, to.utun_ifindex};
     put(8, iface, sizeof iface);
   } else if (up) {
     put32(5, kInterfaceIndex);  // INTERFACE_INDEX
@@ -5729,7 +6198,17 @@ Sys necp_action(const uint64_t* a) {
       iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
-    else return Sys::fail(d::ENOENT_);
+    else {
+      utun::IfInfo uinfo;
+      if (!utun::find_by_ifindex(req_index, &uinfo)) return Sys::fail(d::ENOENT_);
+      strncpy(iface.name, uinfo.name, sizeof(iface.name) - 1);
+      iface.index = uinfo.ifindex;
+      iface.generation = uinfo.generation;
+      iface.type = 0;
+      iface.delegate = 0;
+      iface.flags = 0x1400u;
+      iface.mtu = uinfo.mtu;
+    }
     if (!copy_out(buf_addr, &iface, sizeof iface) ||
         (size > sizeof iface && !zero_guest(buf_addr + sizeof iface, size - sizeof iface)))
       return Sys::fail(d::EFAULT_);
@@ -6261,6 +6740,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 
 bool net_is_internal_fd(int fd) {
   if (fd < 0) return false;
+  if (utun::is_internal_fd(fd)) return true;
   {
     std::lock_guard<std::mutex> lock(g_necp_lock);
     if (fd == g_route_source) return true;
@@ -6269,6 +6749,11 @@ bool net_is_internal_fd(int fd) {
   for (const auto& s : g_ctl_sockets)
     if (s.peer == fd) return true;
   return false;
+}
+
+bool net_utun_socket_info(int fd, uint32_t* ifindex, sockaddr_in6* local, sockaddr_in6* peer) {
+  bool bound_only = false;
+  return utun_virtual_meta(fd, ifindex, nullptr, local, peer, &bound_only) && !bound_only;
 }
 
 bool icmp_poll_err_is_readable(int fd) { return is_icmp_v4_fd(fd); }
@@ -6346,6 +6831,7 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
   if (how != NecpReset::Exec) {
+    utun::after_fork_child();
     // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
     // count without that thread; force-close the inherited auxiliary fd immediately.
     reset_carplay_mdns(/*force_close=*/true);
@@ -6768,7 +7254,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!copy_in(&ep, a[1], sizeof ep)) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
-      if ((ep.srcif && ep.srcif != kInterfaceIndex && ep.srcif != 1) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && ep.srcif != kInterfaceIndex && ep.srcif != 1 &&
+           !utun::has_ifindex(ep.srcif)) || a[5]) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
@@ -6793,6 +7283,23 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
+        if (!e && !done && src.storage.ss_family == AF_INET6) {
+          auto& s6 = reinterpret_cast<sockaddr_in6&>(src.storage);
+          uint8_t ip6[16];
+          memcpy(ip6, &s6.sin6_addr, 16);
+          if (ip6[0] == 0xfe && (ip6[1] & 0xc0) == 0x80) { ip6[2] = 0; ip6[3] = 0; }
+          utun::IfInfo uinfo;
+          if (utun::is_local_ipv6(ip6, &uinfo)) {
+            if (auto meta = socket_meta(fd, true)) {
+              std::lock_guard<std::mutex> hold(g_meta_lock);
+              meta->utun_ifindex = uinfo.ifindex;
+              meta->utun_local = s6;
+              memcpy(&meta->utun_local.sin6_addr, ip6, 16);
+              meta->utun_bound_only.store(true, std::memory_order_release);
+            }
+            done = true;
+          }
+        }
         if (!e && !done && src.bind_host(fd) < 0) e = d::err(errno);
       }
       bool done;
@@ -6813,8 +7320,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       uint8_t fam = 0;
       if (e == d::EAFNOSUPPORT_ && n != B_bind && a[2] >= 2 && copy_in(&fam, a[1] + 1, 1) && fam == 32) {
         if (a[2] >= 8) {
-          uint32_t ctl_id = 0;
+          uint32_t ctl_id = 0, sc_unit = 0;
           if (!copy_in(&ctl_id, a[1] + 4, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+          if (a[2] >= 12 && !copy_in(&sc_unit, a[1] + 8, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+          if (ctl_id == utun::kCtlId) {
+            *out = ctl_connect_utun(fd, sc_unit);
+            return true;
+          }
           ctl_connect(fd, ctl_id);
         }
         kevent::socket_connecting(fd);
@@ -6881,11 +7393,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
             addr.len = icmp_peer_len;
           }
         } else {
-          const bool icmp6_rx = is_icmp_v6_fd(fd);
+          const bool utun_udp = utun_is_virtual_udp(fd);
+          const bool icmp6_rx = !utun_udp && is_icmp_v6_fd(fd);
           const int rflags = message_flags(a[3]);
           auto receive = [&] {
-            sockaddr* sa = (dst || icmp6_rx) ? addr.ptr() : nullptr;
-            socklen_t* salen = (dst || icmp6_rx) ? &addr.len : nullptr;
+            sockaddr* sa = (!utun_udp && (dst || icmp6_rx)) ? addr.ptr() : nullptr;
+            socklen_t* salen = (!utun_udp && (dst || icmp6_rx)) ? &addr.len : nullptr;
             return pthread_cancel::use_cancel_syscall()
                        ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                              SYS_recvfrom, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),
@@ -6905,6 +7418,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
               if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
             } while (call.again(r));
           }
+          if (r >= 0 && utun_udp && dst) {
+            sockaddr_in6 up{};
+            utun_virtual_meta(fd, nullptr, nullptr, nullptr, &up);
+            memcpy(&addr.storage, &up, sizeof up);
+            addr.len = sizeof up;
+          }
           if (r >= 8 && a[2] >= 8 && icmp6_rx) {
             uint8_t hdr8[8];
             if (copy_in(hdr8, a[1], 8)) {
@@ -6914,16 +7433,26 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           }
         }
       } else {
-        r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
-                              : getsockname(fd, addr.ptr(), &addr.len);
-        if (r >= 0 && n == B_getpeername) {
-          set_tcp_unconnected(fd, false);
-          const bool inet = addr.storage.ss_family == AF_INET || addr.storage.ss_family == AF_INET6;
-          if (auto m = socket_meta(fd, inet))
-            m->connect_attempted.store(true, std::memory_order_release);
-          tcp_endpoints::connected(fd);
+        sockaddr_in6 uloc{}, upeer{};
+        bool ubound = false;
+        if (utun_virtual_meta(fd, nullptr, nullptr, &uloc, &upeer, &ubound) &&
+            (n == B_getsockname || !ubound)) {
+          const sockaddr_in6& chosen = (n == B_getpeername) ? upeer : uloc;
+          memcpy(&addr.storage, &chosen, sizeof chosen);
+          addr.len = sizeof chosen;
+          r = 0;
+        } else {
+          r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
+                                : getsockname(fd, addr.ptr(), &addr.len);
+          if (r >= 0 && n == B_getpeername) {
+            set_tcp_unconnected(fd, false);
+            const bool inet = addr.storage.ss_family == AF_INET || addr.storage.ss_family == AF_INET6;
+            if (auto m = socket_meta(fd, inet))
+              m->connect_attempted.store(true, std::memory_order_release);
+            tcp_endpoints::connected(fd);
+          }
+          if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
         }
-        if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst && !addr.write_guest(dst, len)) {
         *out = Sys::fail(d::EFAULT_);
@@ -6953,6 +7482,20 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
+      }
+      bool send_utun_udp = utun_is_virtual_udp(fd);
+      if (!e && !send_utun_udp && a[4] && addr.storage.ss_family == AF_INET6) {
+        int stype = 0;
+        socklen_t slen = sizeof stype;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+          bool handled = false;
+          Sys ures;
+          if (utun_connect_socket(fd, reinterpret_cast<const sockaddr_in6&>(addr.storage),
+                                  &handled, &ures) && handled) {
+            if (ures.err) { *out = ures; return true; }
+            send_utun_udp = true;
+          }
+        }
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -7015,8 +7558,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                            SYS_sendmsg, fd, reinterpret_cast<long>(&msg), send_mode.host_flags))
                      : sendmsg(fd, &msg, send_mode.host_flags);
         }
-        sockaddr* sa = a[4] ? addr.ptr() : nullptr;
-        socklen_t salen = a[4] ? addr.len : 0;
+        sockaddr* sa = (a[4] && !send_utun_udp) ? addr.ptr() : nullptr;
+        socklen_t salen = (a[4] && !send_utun_udp) ? addr.len : 0;
         return pthread_cancel::use_cancel_syscall()
                    ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                          SYS_sendto, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),

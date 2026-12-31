@@ -25,9 +25,12 @@
 #include "network_v6.h"
 #include "proc.h"
 #include "trap.h"
+#include "utun.h"
 #include "wifi.h"
 
 namespace idroid::trap {
+bool net_utun_socket_info(int fd, uint32_t* ifindex, sockaddr_in6* local, sockaddr_in6* peer)
+    __attribute__((weak));
 namespace {
 namespace d = idroid::darwin;
 
@@ -388,6 +391,81 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
 
+  for (const auto& u : utun::list()) {
+    if (idx_filter && idx_filter != static_cast<int>(u.ifindex)) continue;
+    const bool v2 = (op == 6);
+    const size_t hdr_len = v2 ? 160 : 112;
+    const size_t sdl_len = 24;
+    const size_t msg_len = hdr_len + sdl_len;
+    size_t base = out.size();
+    out.resize(base + msg_len, 0);
+    uint8_t* m = out.data() + base;
+    uint16_t msglen16 = static_cast<uint16_t>(msg_len);
+    memcpy(m + 0, &msglen16, 2);
+    m[2] = 5;
+    m[3] = v2 ? 0x12 : 0x0e;
+    int32_t addrs = 0x10;
+    memcpy(m + 4, &addrs, 4);
+    int32_t uflags = static_cast<int32_t>(u.flags);
+    memcpy(m + 8, &uflags, 4);
+    uint16_t uidx = static_cast<uint16_t>(u.ifindex);
+    memcpy(m + 12, &uidx, 2);
+    uint8_t* id = m + (v2 ? 32 : 16);
+    id[0] = 0x01;  // IFT_OTHER
+    id[3] = 0;
+    id[4] = 0;
+    memcpy(id + 8, &u.mtu, 4);
+    if (v2) {
+      memcpy(id + 24, &u.rx_packets, 8);
+      memcpy(id + 40, &u.tx_packets, 8);
+      memcpy(id + 64, &u.rx_bytes, 8);
+      memcpy(id + 72, &u.tx_bytes, 8);
+    } else {
+      uint32_t ip32 = static_cast<uint32_t>(u.rx_packets);
+      uint32_t op32 = static_cast<uint32_t>(u.tx_packets);
+      uint32_t ib32 = static_cast<uint32_t>(u.rx_bytes);
+      uint32_t ob32 = static_cast<uint32_t>(u.tx_bytes);
+      memcpy(id + 20, &ip32, 4);
+      memcpy(id + 28, &op32, 4);
+      memcpy(id + 40, &ib32, 4);
+      memcpy(id + 44, &ob32, 4);
+    }
+    uint8_t* sdl = m + hdr_len;
+    size_t nlen = std::min<size_t>(strlen(u.name), 15u);
+    sdl[0] = static_cast<uint8_t>(sdl_len);
+    sdl[1] = 18;
+    memcpy(sdl + 2, &uidx, 2);
+    sdl[4] = 0x01;
+    sdl[5] = static_cast<uint8_t>(nlen);
+    memcpy(sdl + 8, u.name, nlen);
+
+    if (af == 0 || af == 30) {
+      for (const auto& a : u.addrs) {
+        if (!a.valid) continue;
+        const size_t amsg_len = 20 + (a.has_dst ? 3 : 2) * 28;
+        size_t abase = out.size();
+        out.resize(abase + amsg_len, 0);
+        uint8_t* am = out.data() + abase;
+        uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+        memcpy(am + 0, &alen16, 2);
+        am[2] = 5;
+        am[3] = 0x0c;  // RTM_NEWADDR
+        int32_t aaddrs = 0x04 | 0x20 | (a.has_dst ? 0x80 : 0);
+        memcpy(am + 4, &aaddrs, 4);
+        memcpy(am + 12, &uidx, 2);
+        put_sin6(am + 20, a.mask, 0);
+        const uint32_t scope =
+            (a.addr[0] == 0xfe && (a.addr[1] & 0xc0) == 0x80) ? u.ifindex : 0;
+        put_sin6(am + 48, a.addr, scope);
+        if (a.has_dst) {
+          const uint32_t dscope =
+              (a.dst[0] == 0xfe && (a.dst[1] & 0xc0) == 0x80) ? u.ifindex : 0;
+          put_sin6(am + 76, a.dst, dscope);
+        }
+      }
+    }
+  }
+
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
@@ -465,6 +543,49 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
     gw[4] = 6;  // IFT_ETHER
     put_sin6(gw + kGwLen, kZero6, 0);  // NETMASK: ::
   }
+  if (want_flags6 && (af == 0 || af == 30)) {
+    const bool v2 = (op == 7);
+    auto append_utun_route6 = [&](uint16_t idx, const uint8_t dst[16], const uint8_t mask[16]) {
+      constexpr size_t kHdrLen = 92;
+      constexpr size_t kGwLen = 20;
+      const size_t msg_len = kHdrLen + 28 + kGwLen + 28;
+      const size_t base = out.size();
+      out.resize(base + msg_len, 0);
+      uint8_t* m = out.data() + base;
+      uint16_t msglen16 = static_cast<uint16_t>(msg_len);
+      memcpy(m + 0, &msglen16, 2);
+      m[2] = 5;
+      m[3] = v2 ? 0x14 : 0x04;
+      memcpy(m + 4, &idx, 2);
+      memcpy(m + 8, &flags6, 4);
+      int32_t addrs = 0x1 | 0x2 | 0x4;
+      memcpy(m + 12, &addrs, 4);
+      if (v2) {
+        int32_t refcnt = 1;
+        memcpy(m + 16, &refcnt, 4);
+      }
+      put_sin6(m + kHdrLen, dst, 0);
+      put_sdl(m + kHdrLen + 28, idx);
+      put_sin6(m + kHdrLen + 28 + kGwLen, mask, 0);
+    };
+    auto nonzero16 = [](const uint8_t a[16]) {
+      uint8_t x = 0;
+      for (int i = 0; i < 16; ++i) x |= a[i];
+      return x != 0;
+    };
+    for (const auto& u : utun::list()) {
+      for (const auto& a : u.addrs) {
+        if (!a.valid || !nonzero16(a.mask)) continue;
+        uint8_t net[16];
+        for (int i = 0; i < 16; ++i) net[i] = a.addr[i] & a.mask[i];
+        append_utun_route6(static_cast<uint16_t>(u.ifindex), net, a.mask);
+      }
+      for (const auto& r : u.routes) {
+        if (!r.valid || !nonzero16(r.mask)) continue;
+        append_utun_route6(static_cast<uint16_t>(u.ifindex), r.dst, r.mask);
+      }
+    }
+  }
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
@@ -475,7 +596,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
   // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
   if (n == 5 && name[3] == 1 && name[4] == 1) {
-    int32_t ifcount = 4;
+    int32_t ifcount = std::max<int32_t>(4, static_cast<int32_t>(utun::max_ifindex()));
     return read_blob(&ifcount, sizeof ifcount, oldp, oldlenp);
   }
   const NetIfInfo info = net_if_info();
@@ -497,16 +618,40 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
+  auto append_utun_mib = [&](std::vector<uint8_t>& dst, const utun::IfInfo& u) {
+    constexpr size_t kSize = 180;
+    size_t base = dst.size();
+    dst.resize(base + kSize, 0);
+    uint8_t* p = dst.data() + base;
+    memcpy(p, u.name, std::min<size_t>(strlen(u.name), 15u));
+    memcpy(p + 20, &u.flags, 4);
+    uint8_t* d = p + 52;
+    d[0] = 0x01;  // IFT_OTHER
+    memcpy(d + 8, &u.mtu, 4);
+    memcpy(d + 24, &u.rx_packets, 8);
+    memcpy(d + 40, &u.tx_packets, 8);
+    memcpy(d + 64, &u.rx_bytes, 8);
+    memcpy(d + 72, &u.tx_bytes, 8);
+  };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
-    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
-    std::vector<uint8_t> out;
-    append_mib(out, name[4]);
-    return read_blob(out.data(), out.size(), oldp, oldlenp);
+    if (name[4] == 1 || name[4] == 4) {
+      std::vector<uint8_t> out;
+      append_mib(out, name[4]);
+      return read_blob(out.data(), out.size(), oldp, oldlenp);
+    }
+    utun::IfInfo uinfo;
+    if (name[4] > 0 && utun::find_by_ifindex(static_cast<uint32_t>(name[4]), &uinfo)) {
+      std::vector<uint8_t> out;
+      append_utun_mib(out, uinfo);
+      return read_blob(out.data(), out.size(), oldp, oldlenp);
+    }
+    return Sys::fail(d::ENOENT_);
   }
   if (n == 6 && name[3] == 3 && name[4] == 0 && name[5] == 1) {  // IFMIB_IFALLDATA, 0, IFDATA_GENERAL
     std::vector<uint8_t> out;
     append_mib(out, 1);
     append_mib(out, 4);
+    for (const auto& u : utun::list()) append_utun_mib(out, u);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   return Sys::fail(d::ENOENT_);
@@ -527,16 +672,19 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   return Sys::fail(d::ENOENT_);
 }
 
-// Darwin sockaddr_dl (20 bytes, 4-byte aligned) for lo0 or en0.
+// Darwin sockaddr_dl (20 bytes, 4-byte aligned) for lo0, en0, or utunN.
 void put_sdl(uint8_t* dst, uint16_t index) {
   memset(dst, 0, 20);
-  const char* name = (index == 1) ? "lo0" : "en0";
+  utun::IfInfo uinfo;
+  const bool is_utun = utun::find_by_ifindex(index, &uinfo);
+  const char* name = is_utun ? uinfo.name : (index == 1 ? "lo0" : "en0");
+  const size_t nlen = std::min<size_t>(strlen(name), 11u);
   dst[0] = 20;
   dst[1] = 18;  // AF_LINK
   memcpy(dst + 2, &index, 2);
-  dst[4] = (index == 1) ? 0x18 : 0x06;  // IFT_LOOP / IFT_ETHER
-  dst[5] = 3;
-  memcpy(dst + 8, name, 3);
+  dst[4] = is_utun ? 0x01 : (index == 1 ? 0x18 : 0x06);  // IFT_OTHER / IFT_LOOP / IFT_ETHER
+  dst[5] = static_cast<uint8_t>(nlen);
+  memcpy(dst + 8, name, nlen);
 }
 
 // configd listens for its own route acknowledgements, while Simulator's Network.framework
@@ -588,13 +736,22 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
       }
     } else if (sa_family == 30) {  // AF_INET6
       if (sa_len < 24 || 92u + 24u > len) return Sys::fail(d::EINVAL_);
-      const uint8_t* dst6 = packet.data() + 100;
+      uint8_t dst6[16];
+      memcpy(dst6, packet.data() + 100, 16);
+      if (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80) {
+        dst6[2] = 0;
+        dst6[3] = 0;
+      }
       const bool is_lo6 = (memcmp(dst6, kLo6, 16) == 0);
       const bool is_ll6 = (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80);
       auto is_v6_ll = [](const uint8_t a[16]) { return a[0] == 0xfe && (a[1] & 0xc0) == 0x80; };
+      utun::IfInfo uinfo;
       if (scoped) {
         if (rtm_index == 1) {
           out_idx = 1;
+        } else if (utun::match_ipv6(dst6, rtm_index, &uinfo, chosen_v6) &&
+                   uinfo.ifindex == rtm_index) {
+          out_idx = static_cast<uint16_t>(uinfo.ifindex);
         } else if (rtm_index == kEn0Index) {
           const auto v6s = en0_ipv6();
           if (v6s.empty()) return Sys::fail(d::ESRCH_);
@@ -609,6 +766,8 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
         }
       } else if (is_lo6) {
         out_idx = 1;
+      } else if (utun::match_ipv6(dst6, 0, &uinfo, chosen_v6)) {
+        out_idx = static_cast<uint16_t>(uinfo.ifindex);
       } else {
         const auto v6s = en0_ipv6();
         const In6Addr* pick = nullptr;
@@ -684,8 +843,8 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
         put_sin(m + cursor, out_idx == 1 ? htonl(0x7f000001u) : info.addr);
       } else {
         const uint32_t scope =
-            (out_idx == kEn0Index && chosen_v6[0] == 0xfe && (chosen_v6[1] & 0xc0) == 0x80)
-                ? kEn0Index
+            (out_idx != 1 && chosen_v6[0] == 0xfe && (chosen_v6[1] & 0xc0) == 0x80)
+                ? out_idx
                 : 0;
         put_sin6(m + cursor, out_idx == 1 ? kLo6 : chosen_v6, scope);
       }
@@ -693,6 +852,56 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
 
     ssize_t n = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
+  }
+
+  if (rtm_type == 0x01 || rtm_type == 0x02) {  // RTM_ADD / RTM_DELETE
+    uint16_t rtm_index = 0;
+    int32_t rtm_addrs = 0;
+    memcpy(&rtm_index, packet.data() + 4, 2);
+    memcpy(&rtm_addrs, packet.data() + 12, 4);
+    size_t cursor = 92;
+    uint32_t target_idx = rtm_index;
+    bool has_dst6 = false, has_mask6 = false;
+    uint8_t dst6[16] = {}, mask6[16] = {};
+    auto take_sa = [&](int bit) -> const uint8_t* {
+      if (!(rtm_addrs & bit) || cursor + 2 > len) return nullptr;
+      uint8_t slen = packet[cursor];
+      size_t step = slen == 0 ? 4 : ((static_cast<size_t>(slen) + 3u) & ~3u);
+      if (cursor + step > len) return nullptr;
+      const uint8_t* p = packet.data() + cursor;
+      cursor += step;
+      return p;
+    };
+    if (const uint8_t* sa = take_sa(0x1)) {  // RTA_DST
+      if (sa[1] == 30 && sa[0] >= 24) {
+        memcpy(dst6, sa + 8, 16);
+        if (dst6[0] == 0xfe && (dst6[1] & 0xc0) == 0x80) { dst6[2] = 0; dst6[3] = 0; }
+        has_dst6 = true;
+      }
+    }
+    if (const uint8_t* gw = take_sa(0x2)) {  // RTA_GATEWAY
+      if (gw[1] == 18 && gw[0] >= 4) {
+        uint16_t gw_idx = 0;
+        memcpy(&gw_idx, gw + 2, 2);
+        if (gw_idx != 0) target_idx = gw_idx;
+      }
+    }
+    if (const uint8_t* nm = take_sa(0x4)) {  // RTA_NETMASK
+      if (nm[1] == 30 && nm[0] >= 24) {
+        memcpy(mask6, nm + 8, 16);
+        has_mask6 = true;
+      } else if (nm[0] >= 8) {
+        size_t copy_n = std::min<size_t>(16u, nm[0] > 8 ? nm[0] - 8 : 0);
+        if (copy_n) memcpy(mask6, nm + 8, copy_n);
+        has_mask6 = true;
+      }
+    }
+    if (has_dst6 && utun::has_ifindex(target_idx)) {
+      if (!has_mask6) memset(mask6, 0xff, 16);
+      if (rtm_type == 0x01) utun::add_route6(target_idx, dst6, mask6);
+      else utun::del_route6(target_idx, dst6, mask6);
+      necp_route_event();
+    }
   }
 
   packet[8] |= 0x40;  // RTF_DONE
@@ -774,6 +983,29 @@ Sys connection_info(int fd, uint64_t arg) {
   } req;
   static_assert(sizeof req == 64);
   if (!copy_in(&req, arg, sizeof req)) return Sys::fail(d::EFAULT_);
+  uint32_t u_idx = 0;
+  sockaddr_in6 u_src{}, u_dst{};
+  if (net_utun_socket_info && net_utun_socket_info(fd, &u_idx, &u_src, &u_dst)) {
+    req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
+    req.index = u_idx;
+    req.error = 0;
+    req.aux_type = req.aux_len = 0;
+    auto put_u6 = [](const sockaddr_in6& a, uint64_t ptr, uint32_t& len) {
+      uint8_t raw[28] = {};
+      raw[0] = 28;
+      raw[1] = 30;  // Darwin AF_INET6
+      memcpy(raw + 2, &a.sin6_port, 2);
+      memcpy(raw + 4, &a.sin6_flowinfo, 4);
+      memcpy(raw + 8, &a.sin6_addr, 16);
+      memcpy(raw + 24, &a.sin6_scope_id, 4);
+      if (ptr && len && !copy_out(ptr, raw, std::min<uint32_t>(28u, len))) return false;
+      len = 28u;
+      return true;
+    };
+    if (!put_u6(u_src, req.src, req.src_len) || !put_u6(u_dst, req.dst, req.dst_len) ||
+        !copy_out(arg, &req, sizeof req)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   sockaddr_storage src{}, dst{};
   socklen_t slen = sizeof src, dlen = sizeof dst;
   if (getsockname(fd, reinterpret_cast<sockaddr*>(&src), &slen)) return Sys::fail(d::err(errno));
@@ -831,11 +1063,141 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   char name[17] = {};
   if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
   bool lo = !strcmp(name, "lo0");
-  if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
+  bool en = !strcmp(name, "en0");
+  utun::IfInfo uinfo;
+  bool is_utun = !lo && !en && utun::find_by_name(name, &uinfo);
+  if (!lo && !en && !is_utun) { *out = Sys::fail(d::ENXIO_); return true; }
   auto answer = [&](const auto& v) {
     *out = copy_out(arg + 16, &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
     return true;
   };
+  if (is_utun) {
+    int32_t umtu = static_cast<int32_t>(uinfo.mtu);
+    auto first_addr = [&]() -> const utun::Addr6* {
+      for (const auto& a : uinfo.addrs) {
+        if (a.valid) return &a;
+      }
+      return nullptr;
+    };
+    switch (cmd) {
+      case 0xc0206911u:  // SIOCGIFFLAGS
+        return answer(static_cast<int16_t>(uinfo.flags));
+      case 0x80206910u: {  // SIOCSIFFLAGS
+        int16_t flags = 0;
+        if (!copy_in(&flags, arg + 16, sizeof flags)) { *out = Sys::fail(d::EFAULT_); return true; }
+        utun::set_flags(name, static_cast<uint16_t>(flags));
+        *out = Sys::ok();
+        return true;
+      }
+      case 0xc0206933u: return answer(umtu);  // SIOCGIFMTU
+      case 0x80206934u: {  // SIOCSIFMTU
+        int32_t new_mtu = 0;
+        if (!copy_in(&new_mtu, arg + 16, sizeof new_mtu)) { *out = Sys::fail(d::EFAULT_); return true; }
+        *out = (new_mtu >= 1280 && new_mtu <= 65535 &&
+                utun::set_mtu(name, static_cast<uint32_t>(new_mtu)))
+                   ? Sys::ok()
+                   : Sys::fail(d::EINVAL_);
+        return true;
+      }
+      case 0xc0206944u: {  // SIOCGIFDEVMTU
+        int32_t devmtu[] = {umtu, 1280, umtu};
+        return answer(devmtu);
+      }
+      case 0x8080691au: {  // SIOCAIFADDR_IN6 (struct in6_aliasreq, 128 bytes)
+        uint8_t req[128] = {};
+        if (!copy_in(req, arg, sizeof req)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (req[17] != 30) { *out = Sys::fail(d::EINVAL_); return true; }
+        uint8_t addr[16], dst[16] = {}, mask[16] = {};
+        memcpy(addr, req + 16 + 8, 16);
+        if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80) { addr[2] = 0; addr[3] = 0; }
+        bool has_dst = req[45] == 30;
+        if (has_dst) {
+          memcpy(dst, req + 44 + 8, 16);
+          if (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80) { dst[2] = 0; dst[3] = 0; }
+        }
+        if (req[73] == 30) {
+          memcpy(mask, req + 72 + 8, 16);
+        } else if (req[72] >= 8) {
+          size_t copy_n = std::min<size_t>(16u, req[72] > 8 ? req[72] - 8 : 0);
+          if (copy_n) memcpy(mask, req + 72 + 8, copy_n);
+        }
+        *out = utun::add_addr6(name, addr, dst, has_dst, mask) ? Sys::ok() : Sys::fail(d::ENOMEM_);
+        if (!out->err) necp_route_event();
+        return true;
+      }
+      case 0x81206919u: {  // SIOCDIFADDR_IN6 (struct in6_ifreq)
+        uint8_t sa[28] = {};
+        if (!copy_in(sa, arg + 16, sizeof sa)) { *out = Sys::fail(d::EFAULT_); return true; }
+        uint8_t addr[16];
+        memcpy(addr, sa + 8, 16);
+        if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80) { addr[2] = 0; addr[3] = 0; }
+        utun::del_addr6(name, addr);
+        necp_route_event();
+        *out = Sys::ok();
+        return true;
+      }
+      case 0xc1206921u: {  // SIOCGIFADDR_IN6
+        const auto* a = first_addr();
+        if (!a) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+        uint8_t sa[28];
+        const uint32_t scope = (a->addr[0] == 0xfe && (a->addr[1] & 0xc0) == 0x80) ? uinfo.ifindex : 0;
+        put_sin6(sa, a->addr, scope);
+        return answer(sa);
+      }
+      case 0xc1206922u: {  // SIOCGIFDSTADDR_IN6
+        const auto* a = first_addr();
+        if (!a || !a->has_dst) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+        uint8_t sa[28];
+        const uint32_t scope = (a->dst[0] == 0xfe && (a->dst[1] & 0xc0) == 0x80) ? uinfo.ifindex : 0;
+        put_sin6(sa, a->dst, scope);
+        return answer(sa);
+      }
+      case 0xc1206925u: {  // SIOCGIFNETMASK_IN6
+        const auto* a = first_addr();
+        if (!a) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+        uint8_t sa[28];
+        put_sin6(sa, a->mask, 0);
+        return answer(sa);
+      }
+      case 0xc1206949u: return answer(int32_t{0});  // SIOCGIFAFLAG_IN6
+      case 0xc030694cu: {  // SIOCGIFINFO_IN6
+        struct NdInfo {
+          uint32_t link_mtu, max_mtu, base_reachable, reachable, retrans, flags;
+          int32_t recalc;
+          uint8_t hop_limit, received_ra, collisions, pad;
+        };
+        uint32_t link = static_cast<uint32_t>(umtu);
+        return answer(NdInfo{link, link, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0});
+      }
+      case 0xc0206950u:  // SIOCPROTOATTACH
+      case 0xc0206926u:  // SIOCAUTOADDR
+      case 0xc080696eu:  // SIOCPROTOATTACH_IN6_64
+      case 0xc0806982u: {  // SIOCLL_START_64
+        uint8_t request[128];
+        *out = copy_in(request, arg, (cmd >> 16) & 0x1fff) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        return true;
+      }
+      case 0xc020695bu:  // SIOCGIFCAP
+      case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
+      case 0xc02069a0u:  // SIOCGIFEXPENSIVE
+      case 0xc02069adu: return answer(uint32_t{0});  // SIOCGIFFUNCTIONALTYPE
+      case 0xc020698au: return answer(int32_t{100});  // SIOCGIFLINKQUALITYMETRIC
+      case 0xc02069d9u: return answer(static_cast<uint64_t>(uinfo.generation));  // SIOCGIFGENERATIONID
+      case 0xc020699fu: {  // SIOCGIFTYPE: IFT_OTHER
+        uint32_t kind[] = {1u, 0u, 0u};
+        return answer(kind);
+      }
+      case 0xc02c6938u:  // SIOCGIFMEDIA
+      case 0xc02c6948u:  // SIOCGIFXMEDIA
+      case 0xc0206921u:  // SIOCGIFADDR
+      case 0xc0206923u:  // SIOCGIFBRDADDR
+      case 0xc0206925u:  // SIOCGIFNETMASK
+      case 0xc0206922u:  // SIOCGIFDSTADDR
+        *out = Sys::fail(cmd == 0xc02c6938u || cmd == 0xc02c6948u ? d::ENXIO_ : d::EADDRNOTAVAIL_);
+        return true;
+      default: return false;
+    }
+  }
   int32_t mtu = lo ? 16384 : 1500;
   switch (cmd) {
     case 0xc0206911u:  // SIOCGIFFLAGS

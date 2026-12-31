@@ -57,6 +57,7 @@ Transfers& transfers() { static Transfers value{}; return value; }
 namespace trap {
 NetworkRoute network_route() { return {}; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
+void necp_route_event() {}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!src) return false;
   memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src)), n);

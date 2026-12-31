@@ -84,6 +84,7 @@
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "threads.h"
+#include "utun.h"
 #include "ipc.h"
 #include "kcdata.h"
 #include "isa_compat.h"
@@ -5424,7 +5425,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           char name[96];
           if (!a[2] || a[2] > UINT64_MAX - 100 || !copy_in(name, a[2] + 4, sizeof name))
             return Sys::fail(d::EFAULT_);
-          uint32_t id = !strncmp(name, "com.apple.network.statistics", sizeof name) ? 2u : 1u;
+          uint32_t id = 1u;
+          if (!strncmp(name, "com.apple.network.statistics", sizeof name)) id = 2u;
+          else if (!strncmp(name, "com.apple.net.utun_control", sizeof name)) id = utun::kCtlId;
           return copy_out(a[2], &id, sizeof id) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
         case fsevents::kClone: case fsevents::kWantCompact: case fsevents::kWantExtended:

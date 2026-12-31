@@ -88,6 +88,7 @@ HOST_TESTS="
   socktest
   netiftest
   bsdifmibtest
+  utuntest
   stattest
   specialporttest
   bsdproctest
@@ -292,7 +293,7 @@ if [ -x "$CXX" ]; then
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net bsd_proc cellular commpage counter cred darwin device_id diskimage fairplay fileport fsevents hostlink \
            identity iokit iosurface ipc kcdata kevent log memobj mig path proc rlimit sandbox scaler sem sensors sep shm signals start_order \
-           sysv_msg sysv_sem sysv_shm torch vm wifi \
+           sysv_msg sysv_sem sysv_shm torch utun vm wifi \
            avc battery bluetooth bluetooth_audio bsd bsd_if bsd_misc bsd_sysctl codesign gpu isa_compat loader mach \
            pacga threads trap; do
     # shellcheck disable=SC2086
@@ -338,9 +339,10 @@ if [ -x "$CXX" ]; then
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
-  link_test netiftest      -Wl,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=socket tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
-  link_test bsdifmibtest   tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
+  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/utun.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test netiftest      -Wl,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=socket tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/utun.o" "$OBJ/device_id.o" "$OBJ/darwin.o"
+  link_test bsdifmibtest   tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp "$OBJ/utun.o" "$OBJ/device_id.o" "$OBJ/darwin.o"
+  link_test utuntest       tests/host/utuntest.cpp "$OBJ/utun.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test pkgspawntest  tests/host/pkgspawntest.cpp
@@ -428,7 +430,7 @@ if [ -x "$CXX" ]; then
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test vmforktest     tests/host/vmforktest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test forklocktest   -Wl,--wrap=_ZN6idroid4wifi12on_fd_closedEi,--wrap=_ZN6idroid8fileport11before_forkEv tests/host/forklocktest.cpp "$OBJ/fileport.o" "$OBJ/wifi.o" "$OBJ/bsd_net.o" "$OBJ/hostlink.o" "$OBJ/ipc.o" \
+  link_test forklocktest   -Wl,--wrap=_ZN6idroid4wifi12on_fd_closedEi,--wrap=_ZN6idroid8fileport11before_forkEv tests/host/forklocktest.cpp "$OBJ/fileport.o" "$OBJ/wifi.o" "$OBJ/bsd_net.o" "$OBJ/utun.o" "$OBJ/hostlink.o" "$OBJ/ipc.o" \
     "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o" "$OBJ/darwin.o" "$OBJ/commpage.o"
   link_test vmfixedclaimtest tests/host/vmfixedclaimtest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_syscall_test mmapfixedtest -Wl,--wrap=_ZN6idroid8identity3macEv
@@ -509,8 +511,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/rlimittest ]; then
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp kernel/bsd_net.cpp kernel/utun.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/utuntest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/utuntest.cpp kernel/utun.cpp -o build/host/utuntest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -522,12 +528,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/netiftest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wl,--wrap=getifaddrs,--wrap=freeifaddrs,--wrap=socket \
-    tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/netiftest
+    tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/utun.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/netiftest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bsdifmibtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/bsdifmibtest
+    tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp kernel/utun.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/bsdifmibtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -831,7 +837,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/forklocktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wl,--wrap=_ZN6idroid4wifi12on_fd_closedEi,--wrap=_ZN6idroid8fileport11before_forkEv \
-    tests/host/forklocktest.cpp kernel/fileport.cpp kernel/wifi.cpp kernel/bsd_net.cpp \
+    tests/host/forklocktest.cpp kernel/fileport.cpp kernel/wifi.cpp kernel/bsd_net.cpp kernel/utun.cpp \
     kernel/hostlink.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
     kernel/darwin.cpp kernel/commpage.cpp -o build/host/forklocktest
 fi

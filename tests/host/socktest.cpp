@@ -72,6 +72,7 @@ static std::atomic<int> last_aux_unicast_ttl{-1};
 static std::atomic<int> last_aux_pktinfo_ifindex{0};
 static std::atomic<uint32_t> last_aux_pktinfo_src{0};
 static std::atomic<uint32_t> hidden_ifaddr_ip{0};
+static std::atomic<bool> fail_getifaddrs{false};
 
 extern "C" ssize_t __real_sendmsg(int, const struct msghdr*, int);
 extern "C" ssize_t __wrap_sendmsg(int fd, const struct msghdr* msg, int flags) {
@@ -157,6 +158,10 @@ extern "C" ssize_t __wrap_sendmsg(int fd, const struct msghdr* msg, int flags) {
 
 extern "C" int __real_getifaddrs(struct ifaddrs**);
 extern "C" int __wrap_getifaddrs(struct ifaddrs** ifap) {
+  if (fail_getifaddrs.load(std::memory_order_acquire)) {
+    errno = EACCES;
+    return -1;
+  }
   int r = __real_getifaddrs(ifap);
   const uint32_t hide = hidden_ifaddr_ip.load(std::memory_order_acquire);
   if (r == 0 && ifap && *ifap && hide != 0) {
@@ -5257,6 +5262,65 @@ int main() {
     close(sp[0]); close(sp[1]);
     close(dp[0]); close(dp[1]);
     close(unconn_s); close(unconn_d);
+  }
+
+  // Fallback to network-v4's published host ifindex when getifaddrs() fails (Android 17 SELinux).
+  {
+    const char* tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s/idroid-ifidx-XXXXXX", tmp);
+    if (mkdtemp(dir)) {
+      std::string saved_root = test_root;
+      uint32_t saved_addr = route_addr;
+      test_root = std::string(dir) + "/root";
+      mkdir(test_root.c_str(), 0700);
+      int ready[2], stop[2];
+      if (!pipe(ready) && !pipe(stop)) {
+        pid_t pub = fork();
+        if (pub == 0) {
+          close(ready[0]);
+          close(stop[1]);
+          int lfd = open((std::string(dir) + "/network-dns.lock").c_str(), O_CREAT | O_RDWR, 0600);
+          struct flock lk{};
+          lk.l_type = F_WRLCK;
+          lk.l_whence = SEEK_SET;
+          char ok = lfd >= 0 && fcntl(lfd, F_SETLK, &lk) == 0;
+          if (write(ready[1], &ok, 1) != 1) _exit(1);
+          close(ready[1]);
+          char done;
+          (void)read(stop[0], &done, 1);
+          _exit(0);
+        }
+        close(ready[1]);
+        close(stop[0]);
+        char ok = 0;
+        (void)read(ready[0], &ok, 1);
+        close(ready[0]);
+        const std::string v4 = std::string(dir) + "/network-v4";
+        int fd = open(v4.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        const uint32_t ip = 0xc0a8806cu;
+        const uint32_t entry[] = {htonl(ip), htonl(0xffffff00u), htonl(0xc0a880feu),
+                                  htonl((19u << 8) | 0x27u)};
+        bool wrote = fd >= 0 && write(fd, entry, sizeof entry) == sizeof entry;
+        if (fd >= 0) close(fd);
+        route_addr = htonl(ip);
+        fail_getifaddrs.store(true, std::memory_order_release);
+        check("default_host_ifindex falls back to network-v4 when getifaddrs fails",
+              ok == 1 && wrote && trap::net_guest_ifindex_to_host(4) == 19 &&
+              trap::net_host_ifindex_to_guest(19) == 4);
+        fail_getifaddrs.store(false, std::memory_order_release);
+        (void)write(stop[1], "x", 1);
+        close(stop[1]);
+        if (pub > 0) waitpid(pub, nullptr, 0);
+        unlink(v4.c_str());
+        unlink((std::string(dir) + "/network-dns.lock").c_str());
+      }
+      rmdir(test_root.c_str());
+      rmdir(dir);
+      test_root = saved_root;
+      route_addr = saved_addr;
+    }
   }
 
   if (failures) {
