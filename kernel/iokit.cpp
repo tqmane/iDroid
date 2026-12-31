@@ -8570,7 +8570,8 @@ bool accepting(const std::string& cls) {
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
          cls == "IOHIDSystem" || cls == "com_apple_filesystems_lifs" ||
          (identity::mac() && (cls == "com_apple_driver_FairPlayIOKit" ||
-                              cls == "AvpFairPlay" || cls == "AvpFairPlayDriver"));
+                              cls == "AvpFairPlay" || cls == "AvpFairPlayDriver" ||
+                              cls == "AppleMultitouchDevice"));
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -9306,8 +9307,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      if (c.home_button || c.car_touch || c.car_buttons) {
-        // An input-only user device never receives get/set-report requests.
+      if (c.home_button || c.car_touch || c.car_buttons ||
+          (identity::mac() && conforms(n, "AppleMultitouchDevice"))) {
+        // An input-only user device (or macOS AppleMultitouchDevice exposed for
+        // System Settings trackpad discovery) never receives queued frames, but
+        // MultitouchSupport maps memory type 0 as an IODataQueueMemory.
         if (!c.report_queue) {
           if (vm::map_anon(&c.report_queue, kHidQueueBytes, 0, 1, PROT_READ | PROT_WRITE) != 0) {
             out.ret = kIOReturnNoMemory;
@@ -9405,10 +9409,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
+      if (rq.id == 2816 && conn &&
+          (g_nodes[conn->node].cls == "IOHIDResource" ||
+           (identity::mac() && conforms(g_nodes[conn->node], "AppleMultitouchDevice")))) {
         if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
         conn->report_queue = 0;
-        close_user_device(*conn);
+        if (g_nodes[conn->node].cls == "IOHIDResource") close_user_device(*conn);
       }
       if (rq.id == 2816 && conn) {
         auto& cn = *conn;
