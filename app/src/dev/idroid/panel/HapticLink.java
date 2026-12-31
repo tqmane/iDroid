@@ -142,7 +142,7 @@ final class HapticLink implements Closeable {
      *  Home Screen from pinning this thread on the connection. */
     private void play(FileDescriptor fd) throws ErrnoException {
         HapticDetector detector = null;
-        long deadline = System.currentTimeMillis() + 30_000;
+        long deadline = SystemClock.uptimeMillis() + 30_000;
         byte[] record = new byte[1 << 14];  // an IO cycle is 256 samples, 4096 at most
         StructPollfd poll = new StructPollfd();
         poll.fd = fd;
@@ -152,7 +152,7 @@ final class HapticLink implements Closeable {
                 if (detector == null) {
                     if (canPlay())
                         detector = new HapticDetector(RATE, sink);
-                    else if (!HomeReady.isSince(app, 0) && System.currentTimeMillis() > deadline)
+                    else if (!HomeReady.isSince(app, 0) && SystemClock.uptimeMillis() > deadline)
                         return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;

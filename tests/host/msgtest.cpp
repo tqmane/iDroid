@@ -25,6 +25,7 @@
 #include <ctime>
 #include <vector>
 
+#include "../../kernel/calendar.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
@@ -2678,6 +2679,56 @@ static void receive_rights_in_circles() {
   check(dead(wi) && dead(wr) && dead(ws) && dead(wh), "circle: the task's end reaches the innermost");
   check(dead(wp) && dead(wq), "circle: two ports, each the other's port-destroyed port, end with their task");
   for (uint32_t n : {wp, wq, wr, ws, wh, wi}) ipc::port_deallocate(n);
+}
+
+// host_request_notification (kernel/calendar.h): one message each time asked, of the type asked for.
+static void calendar_notifications() {
+  int kr = 0;
+  const uint32_t a = ipc::port_construct(0, 0, &kr), b = ipc::port_construct(0, 0, &kr);
+  uint32_t size = 0;
+  auto id_of = [](uint32_t port) -> int32_t {
+    uint8_t msg[128] = {};
+    uint32_t got = 0;
+    int32_t id = 0;
+    if (ipc::receive_into(port, 0x100 /*MACH_RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(msg), sizeof msg, &got)) return -1;
+    memcpy(&id, msg + 20, 4);
+    return got == 24 ? id : -2;
+  };
+  check(ipc::host_request_notification(1, a, 21 /*MAKE_SEND_ONCE*/) == 0 &&
+            ipc::host_request_notification(0, b, 21) == 0 && !ipc::peek(a, &size) && !ipc::peek(b, &size),
+        "calendar: nothing is sent before the clock is set");
+  ipc::host_notify(1);
+  check(id_of(a) == 951 && !ipc::peek(b, &size), "calendar: HOST_CALENDAR_SET to who asked for it");
+  ipc::host_notify(0);
+  check(id_of(b) == 950 && !ipc::peek(a, &size), "calendar: HOST_CALENDAR_CHANGED to who asked for it");
+  ipc::host_notify(0);
+  ipc::host_notify(1);
+  check(!ipc::peek(a, &size) && !ipc::peek(b, &size), "calendar: told once for each request");
+  check(ipc::host_request_notification(1, 0, 21) == 20 && ipc::host_request_notification(1, a, 20 /*MAKE_SEND*/) == 20,
+        "calendar: no send-once right is KERN_INVALID_CAPABILITY");
+  // Ports that died leave their places: more of them than there are.
+  bool all = true;
+  for (int i = 0; i < 3 * ipc::kMaxTasks; ++i) {
+    const uint32_t p = ipc::port_construct(0, 0, &kr);
+    all &= p && ipc::host_request_notification(1, p, 21) == 0;
+    ipc::port_destroy(ipc::current_task(), p);
+  }
+  check(all && ipc::host_request_notification(1, a, 21) == 0, "calendar: a dead port's place is used again");
+  ipc::host_notify(1);
+  check(id_of(a) == 951, "calendar: heard among dead ports");
+  ipc::port_destroy(ipc::current_task(), a);
+  ipc::port_destroy(ipc::current_task(), b);
+  // Clocks 1 us a read, and a pause of 300 ms before the read `late`, of a clock nobody set.
+  auto boot_time = [](int late) {
+    int64_t up = 0;
+    int reads = 0;
+    return calendar::boot_time([&](clockid_t clock) {
+      up += reads++ == late ? 300'000'000 : 1000;
+      return clock == CLOCK_BOOTTIME ? up : 1'000'000'000'000 + up;
+    });
+  };
+  check(boot_time(-1) == 1'000'000'000'000 && boot_time(1) == boot_time(-1) && boot_time(2) == boot_time(-1),
+        "calendar: a pause between the reads is no step");
 }
 
 int main(int argc, char** argv) {
@@ -5993,6 +6044,9 @@ int main(int argc, char** argv) {
     ipc::port_destroy(me, svc);
     ipc::port_destroy(me, pd);
   }
+
+  calendar_notifications();
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

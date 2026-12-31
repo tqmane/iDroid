@@ -69,6 +69,7 @@ bool is_pacga_branch(uint64_t, uint32_t) { return false; }
 void patch_cssc(uint64_t, uint32_t) {}
 bool rewrite_corecrypto_page(uint64_t, plain_forms::Lacks) { return false; }
 bool corecrypto_rewritten_meanwhile(uint64_t, plain_forms::Lacks) { return false; }
+void corecrypto_trap(uint64_t) {}
 }  // namespace loader
 
 namespace trap {

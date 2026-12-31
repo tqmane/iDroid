@@ -878,6 +878,16 @@ final class Gpu {
         // Otherwise the press highlight turns a light button and its glyph white together.
         if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
+        // iOS/iPadOS boots present SDR (ADATASPACE_SRGB) directly to Android with no Apple DCP
+        // hardware display-pipeline compensation LUT: pin EDR headroom to 1.0 (LCD panels like
+        // iPad14,1 lack DeviceTree EDRPotentialHeadroom/EDRReferenceHeadroom keys and otherwise
+        // climb above 1.0 during HDR media, dimming SDR UI by 1/headroom) and disable HDR
+        // display-pipeline pre-compensation so HDRProcessing does not burn an uninverted shadow
+        // lift into SDR tone-mapped frames.
+        if (device.ios()) {
+            Collections.addAll(o, "--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0",
+                    "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
+        }
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
@@ -951,7 +961,8 @@ final class Gpu {
                         defaultDisplayShortSide(c), DeviceTier.isMidLowCpu())
                 : capsAutoRefreshTo60(device, a, Setup.totalMemory(c), 0, false);
         float allowed = device == Device.VISION ? 60 : allowedRate(c, device, cap60);
-        int limit = device == Device.VISION ? 60 : RefreshMode.current(c).hz;
+        boolean externalTv = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+        int limit = device == Device.VISION ? 60 : RefreshMode.current(c, device, externalTv).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
@@ -981,15 +992,25 @@ final class Gpu {
             this.hz = hz;
         }
 
-        static RefreshMode current(Context c) {
-            String saved = WatchSettings.string(c, PREF, null);
+        static RefreshMode resolve(String saved, boolean legacyCap60, Device device, boolean external) {
             if (saved == null) {
-                if (WatchSettings.flag(c, LEGACY_CAP_60, false)) return HZ60;
-                Device d = Device.current(c);
-                return (d.ipad() || (d == Device.PHONE && isMidRangeSoC())) ? HZ60 : AUTO;
+                if (legacyCap60) return HZ60;
+                return (device.ipad() || (device == Device.PHONE && isMidRangeSoC())
+                        || (device == Device.TV && !external)) ? HZ60 : AUTO;
             }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        static RefreshMode current(Context c) {
+            Device device = Device.current(c);
+            boolean external = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+            return current(c, device, external);
+        }
+
+        static RefreshMode current(Context c, Device device, boolean external) {
+            return resolve(WatchSettings.string(c, PREF, null),
+                    WatchSettings.flag(c, LEGACY_CAP_60, false), device, external);
         }
 
         void save(Context c) {
@@ -1147,6 +1168,9 @@ final class Gpu {
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
     }
 
+    private static final int CONVERTER_TIMEOUT_SECONDS = 30;
+    private static final int CONVERTER_REAP_SECONDS = 5;
+
     /** Convert a pristine copy of our Metal client outside the guest's Extensions directory. */
     private static boolean installConvertedBundle(Context c, Device device, File dir, File to)
             throws IOException, InterruptedException {
@@ -1162,8 +1186,10 @@ final class Gpu {
                 .redirectErrorStream(true)
                 .redirectOutput(output)
                 .start();
-        if (BootWait.exited(p, 30) && p.exitValue() == 0) return true;
-        p.destroy();
+        if (BootWait.awaitProcess(p, CONVERTER_TIMEOUT_SECONDS, CONVERTER_REAP_SECONDS,
+                () -> Log.w(TAG, "fwprep Metal bundle converter did not exit after forced termination"))) {
+            return true;
+        }
         Log.w(TAG, "cannot make the " + device.system + " Metal bundle (see " + output + ")");
         return false;
     }

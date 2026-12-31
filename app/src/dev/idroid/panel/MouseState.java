@@ -31,18 +31,13 @@ final class MouseState {
      * external mouse/keyboard interfaces without SOURCE_STYLUS and must not claim pointer capture
      * or virtual keyboard slots. */
     static boolean isStylusName(String name) {
-        if (name == null) return false;
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil");
+        return PenState.isStylusName(name);
     }
 
     /** True for OEM system uinput/virtual composite devices (e.g. ColorOS "Oplus Virtual Input Device")
      * that Android reports as external alphabetic keyboards/mice even when no hardware accessory is attached. */
     static boolean isVirtualInputDeviceName(String name) {
-        if (name == null) return false;
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.contains("virtual input") || lower.contains("virtual keyboard")
-                || lower.contains("virtual mouse") || lower.contains("uinput");
+        return PenState.isVirtualInputDeviceName(name);
     }
 
     /** Whether an Android InputDevice belongs in the panel's mouse inventory.

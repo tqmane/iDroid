@@ -15,6 +15,7 @@
 #include <vector>
 #include <ctime>
 
+#include "calendar.h"
 #include "commpage.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -317,6 +318,8 @@ struct Ipc {
   uint32_t host_port, host_priv_port, clock_port, calendar_clock_port, io_main_port;
   uint64_t host_special[64];  // host special ports set by launchd (port keys, a send right each)
   ExcAction host_exc[kExcSlots];  // host exception handlers (indexed by exception type bit)
+  // Who hears next that the time of day was set, by host_request_notification's type.
+  NotifyRef host_notify[calendar::kTypes][kMaxTasks];
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   SetLink* setlink_free;            // pooled under g->lock to avoid nested shm::Lock on CFRunLoop member churn
@@ -2951,9 +2954,11 @@ void set_task_comm(int task, const char* path_or_comm) {
 }
 
 uint32_t task_port_name(int t, int32_t pid) {
-  // A send right to task t's task port in this task's space.
+  // A send right to task t's task port in this task's space, for the process the caller
+  // named: a task slot is used again by the next process, so a port for another process is
+  // no port at all.
   IpcHold h;
-  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || (pid >= 0 && g->tasks[t].pid != pid)) return 0;
+  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || pid < 0 || g->tasks[t].pid != pid) return 0;
   uint32_t id = g->tasks[t].task_port;
   g->ports[id].srights++;
   return insert_live(id, R_SEND);
@@ -3038,6 +3043,43 @@ int host_special_set(int which, uint32_t name) {
   drop_send(port_for_key(g->host_special[which]));
   g->host_special[which] = id ? port_key(id) : 0;
   return 0;
+}
+
+int host_request_notification(int type, uint32_t name, uint32_t disposition) {
+  IpcHold h;
+  uint32_t id = 0;
+  uint32_t gen = 0;
+  uint8_t right = R_NONE;
+  if (!name || name == kDead || result_type(disposition) != R_SEND_ONCE ||
+      !copyin(name, disposition, &id, &gen, &right) || !port_alive(id, gen))
+    return 20;  // KERN_INVALID_CAPABILITY
+  int kr = 4;   // KERN_INVALID_ARGUMENT
+  if (type >= 0 && type < calendar::kTypes) {
+    kr = 6;  // KERN_RESOURCE_SHORTAGE
+    for (NotifyRef& r : g->host_notify[type]) {
+      if (notify_alive(r)) continue;  // a port that died leaves its place
+      r = {id, gen};
+      return 0;
+    }
+  }
+  notify_send_once(id);
+  return kr;
+}
+
+void host_notify(int type) {
+  IpcHold h;
+  for (NotifyRef& r : g->host_notify[type]) {
+    const NotifyRef to = r;
+    r = {};  // told once: who wants the next asks again
+    if (!notify_alive(to)) continue;
+    Msg* m = shm::make<Msg>();
+    m->id = calendar::kReplyId + static_cast<uint32_t>(type);
+    m->from_kernel = true;
+    m->dest_right = R_SEND_ONCE;
+    m->body_len = 0;
+    m->body = nullptr;
+    enqueue(to.port, m);
+  }
 }
 
 int registered_get(int t, int which, uint32_t* name) {

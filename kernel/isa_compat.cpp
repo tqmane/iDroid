@@ -178,7 +178,8 @@ bool rewrite_page(uint64_t pc) {
     for (size_t k = 0; k < count; ++k)
       if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
     if (!changed) continue;
-    if (!vm::write_code(lo, words, count * 4)) continue;
+    // A plain form does for the next program too: the cache is kept across its exec.
+    if (!vm::write_code(lo, words, count * 4, /*cache_kept=*/true)) continue;
     if (pc >= lo && pc < hi) done = true;
   }
   return done;
@@ -689,6 +690,21 @@ void note_image(uint64_t header, uint64_t len) {
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
+void rewrite_image(uint64_t header, uint64_t len) {
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return;
+  plain_forms::each_code_section(header, len, [&](uint64_t lo, uint64_t hi) {
+    auto* w = reinterpret_cast<uint32_t*>((lo + 3) & ~3ull);
+    for (const auto* end = reinterpret_cast<uint32_t*>(hi & ~3ull); w < end; ++w)
+      if (const uint32_t p = plain_forms::plain_form(*w, l)) *w = p;
+  });
+}
+
+void note_code(uint64_t lo, uint64_t hi) {
+  Hold hold(g_ranges_lock);
+  g_ranges.add(lo, hi);
+}
+
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
@@ -770,6 +786,7 @@ bool emulate(ucontext_t* uc) {
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512 &&
       !g_pauth_lr && !g_cpa && !g_cssc && !g_mte)
     return false;
+  if (g_address_pac) loader::corecrypto_trap(m.pc);
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (plain_forms::plain_form(insn, lacks()) && loader::rewrite_corecrypto_page(m.pc, lacks())) return true;
   if (g_pauth_lr && pauth_lr(m, insn)) return true;

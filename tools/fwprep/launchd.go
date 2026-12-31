@@ -20,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v44\n"
+const launchdPruneVersion = "p1-2-v45\n"
 
 const callServicesLabel = "com.apple.telephonyutilities.callservicesd"
 
@@ -189,7 +189,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.sosd",
 	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
-	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
@@ -404,8 +403,14 @@ var accountServiceLabels = []string{
 //	/var/mobile/Library/Logs/CrashReporter. With it disabled, crash reports generated for
 //	EXC_CORPSE_NOTIFY are dropped. Its LaunchEvents is preserved because libxpc asserts on
 //	its declared XPC activities when stripped.
+//	com.apple.StatusKitAgent: Messages looks up com.apple.StatusKit.subscribe when opening a
+//	conversation. With StatusKitAgent disabled, StatusSubscriptionDaemonConnection and
+//	SubscriptionService retry immediately in a tight loop (~3,500 lookups/s in MobileSMS),
+//	saturating MobileSMS and launchd until FrontBoard kills Messages at the 10 s scene-update
+//	watchdog. Starts strictly on demand (no RunAtLoad, KeepAlive, or LaunchEvents).
 var launchdReenabledLabels = append([]string{
 	callServicesLabel,
+	"com.apple.StatusKitAgent",
 	"com.apple.osanalytics.osanalyticshelper",
 	"com.apple.fitcore",
 	"com.apple.passd",
@@ -776,6 +781,7 @@ var watchDisabledLabels = []string{
 	"com.apple.passd",
 	"com.apple.fitcore",
 	"com.apple.osanalytics.osanalyticshelper",
+	"com.apple.StatusKitAgent",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -1194,6 +1200,9 @@ func jobCmd(args []string) (result error) {
 			return err
 		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := ensureTVNoAutoSleep(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV auto-sleep: %v\n", err)
+		}
 		if err := disableTVEnhanceDialogue(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
 		}
@@ -1310,6 +1319,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := syncSpringBoardManagedPrefs(*root, *lockscreen != "", *lockscreen == "yes", fill, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set SpringBoard preferences: %v\n", err)
+		}
+		if err := preparePadSpeakerAudio(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare iPad speaker audio: %v\n", err)
 		}
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has

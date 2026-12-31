@@ -32,10 +32,43 @@ final class PenState {
     /** A mouse's buttons, as PanelLink.pointer takes them. */
     static final int LEFT = 1, RIGHT = 2;
 
+    private static final class ButtonPress {
+        long downAt = -1;
+        boolean touched;
+
+        boolean active() {
+            return downAt >= 0;
+        }
+
+        void noteTouch() {
+            if (downAt >= 0) touched = true;
+        }
+
+        void cancel() {
+            downAt = -1;
+            touched = false;
+        }
+
+        boolean sample(long timeMs, boolean down, boolean touching) {
+            if (down && downAt < 0) {
+                downAt = timeMs;
+                touched = touching;
+            } else if (down) {
+                touched |= touching;
+            } else if (downAt >= 0) {
+                boolean click = !touched && !touching && timeMs - downAt <= CLICK_MS;
+                cancel();
+                return click;
+            }
+            return false;
+        }
+    }
+
     final Target target;
-    /** When the button went down (ms), or -1 while it is up; whether the tip touched since. */
-    private long buttonDownAt = -1;
-    private boolean buttonTouched;
+    /** Independent button presses for MotionEvent, KeyEvent, and OPLUS broadcast sources. */
+    private final ButtonPress motionButton = new ButtonPress();
+    private final ButtonPress keyButton = new ButtonPress();
+    private final ButtonPress broadcastButton = new ButtonPress();
     /** When the last Apple Pencil double-tap was emitted (ms), or -1 before any. */
     private long lastTapAt = -1;
     /** The pointer id of a right-click stroke (strokeBegins), or -1. */
@@ -58,23 +91,62 @@ final class PenState {
         return target == Target.MOUSE;
     }
 
+    /** Marks all in-progress button presses across input paths as having overlapped tip contact. */
+    void noteTipContact() {
+        motionButton.noteTouch();
+        keyButton.noteTouch();
+        broadcastButton.noteTouch();
+    }
+
     /**
      * A sample of the pen's button (`down`) at `timeMs`, the tip `touching` or not; true when it
      * completes a click: down and up within CLICK_MS, the tip not touching meanwhile.
      */
     boolean button(long timeMs, boolean down, boolean touching) {
         if (target == Target.NONE) return false;
-        if (down && buttonDownAt < 0) {
-            buttonDownAt = timeMs;
-            buttonTouched = touching;
-        } else if (down) {
-            buttonTouched |= touching;
-        } else if (buttonDownAt >= 0) {
-            boolean click = !buttonTouched && !touching && timeMs - buttonDownAt <= CLICK_MS;
-            buttonDownAt = -1;
-            return click;
+        if (touching) {
+            keyButton.noteTouch();
+            broadcastButton.noteTouch();
         }
-        return false;
+        return motionButton.sample(timeMs, down, touching);
+    }
+
+    /** Tracks a stylus side-button KeyEvent independently of MotionEvent hover button flags. */
+    boolean keyButton(long timeMs, boolean down, boolean touching) {
+        if (target != Target.PENCIL) return false;
+        if (touching) {
+            motionButton.noteTouch();
+            broadcastButton.noteTouch();
+        }
+        return keyButton.sample(timeMs, down, touching);
+    }
+
+    /** Discards an in-progress KeyEvent button press without affecting other input paths. */
+    void cancelKeyButton() {
+        keyButton.cancel();
+    }
+
+    /**
+     * Evaluates an OPLUS IPeManager side-button broadcast while enforcing the no-contact rule.
+     * PENCIL_DOUBLE_CLICK is a completed gesture rejected during active contact; PENCIL_SINGLE_CLICK
+     * tracks down/up pairs when present and rejects presses that overlap writing or exceed CLICK_MS.
+     */
+    boolean broadcastClick(long timeMs, boolean doubleClick, String actionExtra, boolean touching) {
+        if (target != Target.PENCIL) return false;
+        if (touching) noteTipContact();
+        if (doubleClick) {
+            return !touching;
+        }
+        if ("down".equalsIgnoreCase(actionExtra)) {
+            return broadcastButton.sample(timeMs, true, touching);
+        }
+        if ("up".equalsIgnoreCase(actionExtra)) {
+            if (broadcastButton.active()) {
+                return broadcastButton.sample(timeMs, false, touching);
+            }
+            return !touching;
+        }
+        return actionExtra == null && !touching;
     }
 
     /** What a click of the button (button) does here. */
@@ -135,11 +207,15 @@ final class PenState {
 
     /**
      * Guards Apple Pencil double-tap emission against duplicate triggers across broadcast,
-     * KeyEvent, and MotionEvent paths within TAP_DEBOUNCE_MS.
+     * KeyEvent, and MotionEvent paths within TAP_DEBOUNCE_MS. Rejects out-of-order stale
+     * timestamps without rewinding lastTapAt.
      */
     boolean allowTap(long timeMs) {
         if (target != Target.PENCIL) return false;
-        if (lastTapAt >= 0 && timeMs >= lastTapAt && timeMs - lastTapAt < TAP_DEBOUNCE_MS) return false;
+        if (lastTapAt >= 0) {
+            long delta = timeMs - lastTapAt;
+            if (delta < 0 || delta < TAP_DEBOUNCE_MS) return false;
+        }
         lastTapAt = timeMs;
         return true;
     }
@@ -147,6 +223,24 @@ final class PenState {
     /** Returns true when an OPLUS PENCIL_SINGLE_CLICK extra represents a completed click (no extra or "up"). */
     static boolean isOplusSingleClickTrigger(String actionExtra) {
         return actionExtra == null || "up".equalsIgnoreCase(actionExtra);
+    }
+
+    /** True for stylus companion HID devices (e.g. OnePlus Stylo 2 Mouse) that advertise
+     * external mouse/keyboard interfaces without SOURCE_STYLUS and must not claim pointer capture
+     * or virtual keyboard slots. */
+    static boolean isStylusName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("stylus") || lower.contains("stylo") || lower.contains("pencil");
+    }
+
+    /** True for OEM system uinput/virtual composite devices (e.g. ColorOS "Oplus Virtual Input Device")
+     * that Android reports as external alphabetic keyboards/mice even when no hardware accessory is attached. */
+    static boolean isVirtualInputDeviceName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("virtual input") || lower.contains("virtual keyboard")
+                || lower.contains("virtual mouse") || lower.contains("uinput");
     }
 
     /**
@@ -157,8 +251,8 @@ final class PenState {
     static boolean isExternalStylusDevice(boolean virtual, boolean enabled, boolean external,
             boolean stylusSource, String name) {
         if (virtual || !enabled || !external) return false;
-        if (MouseState.isVirtualInputDeviceName(name)) return false;
-        return stylusSource || MouseState.isStylusName(name);
+        if (isVirtualInputDeviceName(name)) return false;
+        return stylusSource || isStylusName(name);
     }
 
     /**
@@ -198,10 +292,9 @@ final class PenState {
         return stylusBattery;
     }
 
-    /** Discards an in-progress button press without producing a click. */
+    /** Discards an in-progress MotionEvent button press without producing a click. */
     void cancelButton() {
-        buttonDownAt = -1;
-        buttonTouched = false;
+        motionButton.cancel();
     }
 
     /** Ends an orphaned right-click tip stroke without discarding an active button press. */
@@ -214,7 +307,9 @@ final class PenState {
     /** Everything let go (the touches cancelled); true when a right click was held. */
     boolean reset() {
         boolean held = cancelStroke();
-        cancelButton();
+        motionButton.cancel();
+        keyButton.cancel();
+        broadcastButton.cancel();
         return held;
     }
 }
