@@ -1524,7 +1524,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       case 0x8080691au: {  // SIOCAIFADDR_IN6 (struct in6_aliasreq, 128 bytes)
         uint8_t req[128] = {};
         if (!copy_in(req, arg, sizeof req)) { *out = Sys::fail(d::EFAULT_); return true; }
-        if (req[17] != 30) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (req[17] != 30) {
+          if (idroid::logf) {
+            idroid::logf("utun: SIOCAIFADDR_IN6 bad family %u on %s", req[17], name);
+          }
+          *out = Sys::fail(d::EINVAL_);
+          return true;
+        }
         uint8_t addr[16], dst[16] = {}, mask[16] = {};
         memcpy(addr, req + 16 + 8, 16);
         if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80) { addr[2] = 0; addr[3] = 0; }
@@ -1541,7 +1547,12 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         }
         *out = utun::add_addr6(name, addr, dst, has_dst, mask) ? Sys::ok() : Sys::fail(d::ENOMEM_);
         if (!out->err) {
-          if (idroid::logf) idroid::logf("utun: add_addr6 %s (has_dst=%d)", name, has_dst ? 1 : 0);
+          if (idroid::logf) {
+            char addr_str[INET6_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET6, addr, addr_str, sizeof addr_str);
+            idroid::logf("utun: add_addr6 %s addr=%s (has_dst=%d)", name, addr_str,
+                         has_dst ? 1 : 0);
+          }
           necp_route_event();
         }
         return true;
@@ -1608,6 +1619,14 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         uint32_t kind[] = {1u, 0u, 0u};
         return answer(kind);
       }
+      case 0xc02869aeu: {  // SIOCSIFNETSIGNATURE (_IOWR('i', 174, struct if_nsreq))
+        uint8_t req[40];
+        *out = copy_in(req, arg, sizeof req) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        return true;
+      }
+      case 0xc02869afu:  // SIOCGIFNETSIGNATURE (_IOWR('i', 175, struct if_nsreq))
+        *out = Sys::fail(d::ENOENT_);
+        return true;
       case 0xc02069dau:  // SIOCSIFDIRECTLINK (_IOWR('i', 218, struct ifreq))
       case 0xc02069ddu: {  // SIOCSIFDIRECTLINK on macOS 27 (_IOWR('i', 221, struct ifreq))
         int32_t val = 0;

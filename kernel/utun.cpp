@@ -1267,12 +1267,22 @@ uint16_t ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
   return static_cast<uint16_t>(~sum & 0xffff);
 }
 
+uint16_t alloc_ephemeral_port() {
+  static std::atomic<uint32_t> s_local_next{49152u};
+  std::atomic<uint32_t>& counter = g_table ? g_table->next_ephemeral : s_local_next;
+  uint32_t v = counter.fetch_add(1, std::memory_order_relaxed);
+  return static_cast<uint16_t>(49152u + (v % 16384u));
+}
+
 void init(Table* table) {
   g_table = table;
   if (g_table) {
     g_table->lock.store(0, std::memory_order_relaxed);
     if (g_table->next_gen.load(std::memory_order_relaxed) == 0) {
       g_table->next_gen.store(1, std::memory_order_relaxed);
+    }
+    if (g_table->next_ephemeral.load(std::memory_order_relaxed) == 0) {
+      g_table->next_ephemeral.store(49152u, std::memory_order_relaxed);
     }
   }
 }

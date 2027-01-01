@@ -75,6 +75,7 @@ struct BoundCtl {
 struct Table {
   std::atomic<uint32_t> lock;
   std::atomic<uint32_t> next_gen;
+  std::atomic<uint32_t> next_ephemeral;
   Slot slots[kMaxUnits];
   BoundCtl bound[kMaxBound];
 };
@@ -151,6 +152,8 @@ bool add_addr6(const char* name, const uint8_t addr[16], const uint8_t dst[16],
 bool del_addr6(const char* name, const uint8_t addr[16]);
 bool add_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
 bool del_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
+
+uint16_t alloc_ephemeral_port();
 
 uint16_t ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
                              uint8_t next_hdr, const uint8_t* payload, size_t len);

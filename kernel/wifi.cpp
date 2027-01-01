@@ -34,6 +34,7 @@
 #include "network_route.h"
 #include "shm.h"
 #include "signals.h"
+#include "utun.h"
 #include "vm.h"
 
 namespace idroid {
@@ -1736,9 +1737,14 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
   switch (cmd) {
     case 0x80206910u:  // SIOCSIFFLAGS
     case 0x8040691au:  // SIOCAIFADDR
-    case 0x8080691au:  // SIOCAIFADDR_IN6
+    case 0x8080691au: {  // SIOCAIFADDR_IN6
+      char ifname[17] = {};
+      if (trap::copy_in(ifname, arg, 16) && utun::find_by_name(ifname, nullptr)) {
+        return false;
+      }
       *out = Sys::ok();
       return true;
+    }
     default:
       return false;
   }

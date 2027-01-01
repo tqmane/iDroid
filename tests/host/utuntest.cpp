@@ -186,6 +186,12 @@ int main() {
         "match_ipv6 finds peer address on utun0");
   check(utun::is_local_ipv6(local_ip, &info) && info.ifindex == 10, "is_local_ipv6 matches");
   check(!utun::match_ipv6(other_ip, 0, &info, nullptr), "match_ipv6 ignores unrelated address");
+  check(utun::match_ipv6(other_ip, 10, &info, chosen) && info.ifindex == 10 &&
+            memcmp(chosen, local_ip, 16) == 0,
+        "match_ipv6 matches explicit ifindex 10 with local_ip");
+  uint16_t p1 = utun::alloc_ephemeral_port();
+  uint16_t p2 = utun::alloc_ephemeral_port();
+  check(p1 >= 49152 && p2 >= 49152 && p1 != p2, "alloc_ephemeral_port advances in [49152, 65535]");
 
   check(utun::add_route6(11, rnet, mask64), "add_route6 utun1");
   uint8_t rtarget[16]{};

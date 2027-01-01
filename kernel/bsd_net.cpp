@@ -310,6 +310,7 @@ struct SocketMeta {
   std::atomic<int32_t> host_syn_retries{0};
   // Set once the guest explicitly writes TCP_MAXSEG so tunnel MSS clamping preserves it.
   std::atomic<bool> user_maxseg{false};
+  std::atomic<uint32_t> bound_ifindex{0};
   // Virtual utun socket state; non-atomic fields guarded by g_meta_lock.
   std::atomic<bool> utun_virtual{false};
   std::atomic<bool> utun_bound_only{false};
@@ -1351,14 +1352,21 @@ bool utun_is_virtual_udp(int fd) {
          !bound_only && proto == IPPROTO_UDP;
 }
 
-bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* out) {
+bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* out,
+                         uint32_t bound_if = 0) {
   *handled = false;
   utun::IfInfo uinfo;
   uint8_t chosen_src[16] = {};
   uint8_t dst_ip[16];
   memcpy(dst_ip, &dst6.sin6_addr, 16);
   if (dst_ip[0] == 0xfe && (dst_ip[1] & 0xc0) == 0x80) { dst_ip[2] = 0; dst_ip[3] = 0; }
-  if (!utun::match_ipv6(dst_ip, dst6.sin6_scope_id, &uinfo, chosen_src)) return false;
+  uint32_t effective_if = dst6.sin6_scope_id;
+  if (!effective_if) effective_if = bound_if;
+  if (!effective_if) {
+    if (auto m = socket_meta(fd, false))
+      effective_if = m->bound_ifindex.load(std::memory_order_acquire);
+  }
+  if (!utun::match_ipv6(dst_ip, effective_if, &uinfo, chosen_src)) return false;
 
   int stype = 0;
   socklen_t slen = sizeof stype;
@@ -1388,6 +1396,9 @@ bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* o
         ss.ss_family == AF_INET6) {
       local6.sin6_port = reinterpret_cast<const sockaddr_in6&>(ss).sin6_port;
     }
+  }
+  if (local6.sin6_port == 0) {
+    local6.sin6_port = htons(utun::alloc_ephemeral_port());
   }
 
   const char* sock_path = is_tcp ? uinfo.tcp_sock_path : uinfo.udp_sock_path;
@@ -1425,6 +1436,15 @@ bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* o
     close(ufd);
     *out = Sys::fail(d::err(e));
     return true;
+  }
+  {
+    char src_str[INET6_ADDRSTRLEN] = {};
+    char dst_str[INET6_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET6, &local6.sin6_addr, src_str, sizeof src_str);
+    inet_ntop(AF_INET6, dst_ip, dst_str, sizeof dst_str);
+    logf("utun: connect %s %s:%u -> [%s]:%u via %s (if=%u, nb=%d) for %s",
+         is_tcp ? "tcp" : "udp", src_str, ntohs(local6.sin6_port), dst_str,
+         ntohs(dst6.sin6_port), uinfo.name, uinfo.ifindex, is_nonblock ? 1 : 0, g_exe_path);
   }
 
   if (is_tcp && !is_nonblock) {
@@ -4377,12 +4397,12 @@ void clamp_ipv6_tunnel_mss(int fd, const sockaddr* sa) {
   (void)setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss);
 }
 
-Sys connect_socket(int fd, Address& dst) {
+Sys connect_socket(int fd, Address& dst, uint32_t bound_if = 0) {
   if (dst.storage.ss_family == AF_INET6) {
     bool handled = false;
     Sys ures;
     if (utun_connect_socket(fd, reinterpret_cast<const sockaddr_in6&>(dst.storage),
-                            &handled, &ures) && handled) {
+                            &handled, &ures, bound_if) && handled) {
       return ures;
     }
   }
@@ -5006,10 +5026,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
               if (s.fd == fd) { s.utun_flags = v; break; }
             }
           }
-          logf("utun: setsockopt opt=1 val=%u -> 0 for %s", v, g_exe_path);
+          if (found_utun) logf("utun: setsockopt opt=1 val=%u -> 0 for %s", v, g_exe_path);
           return Sys::ok();
         }
-        logf("utun: getsockopt opt=1 val=%u -> 0 for %s", utun_flags, g_exe_path);
+        if (found_utun) logf("utun: getsockopt opt=1 val=%u -> 0 for %s", utun_flags, g_exe_path);
         return option_result(a, utun_flags);
       }
       if (opt == 16) {  // UTUN_OPT_MAX_PENDING_PACKETS
@@ -5018,19 +5038,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
           uint32_t v = 0;
           if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
           if (v == 0) {
-            logf("utun: setsockopt opt=16 val=0 -> EINVAL for %s", g_exe_path);
+            if (found_utun) logf("utun: setsockopt opt=16 val=0 -> EINVAL for %s", g_exe_path);
             return Sys::fail(d::EINVAL_);
           }
           if (attached) utun::set_max_pending_packets(utun_unit, v);
           else if (is_bound_utun) utun::set_bound_max_pending_by_fd(fd, v);
-          logf("utun: setsockopt opt=16 val=%u -> 0 for %s", v, g_exe_path);
+          if (found_utun) logf("utun: setsockopt opt=16 val=%u -> 0 for %s", v, g_exe_path);
           return Sys::ok();
         }
-        logf("utun: getsockopt opt=16 val=%u -> 0 for %s", utun_max_pending, g_exe_path);
+        if (found_utun)
+          logf("utun: getsockopt opt=16 val=%u -> 0 for %s", utun_max_pending, g_exe_path);
         return option_result(a, utun_max_pending);
       }
       if (opt == 18 && get) {  // UTUN_OPT_GET_CHANNEL_UUID
-        logf("utun: getsockopt opt=18 -> ENOTSUP for %s", g_exe_path);
+        if (found_utun) logf("utun: getsockopt opt=18 -> ENOTSUP for %s", g_exe_path);
         return Sys::fail(d::ENOTSUP_);
       }
       if (opt >= 17 && opt <= 22) {
@@ -5040,21 +5061,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
           uint32_t v = 0;
           if (a[3] && a[4] >= 4 && !copy_in(&v, a[3], sizeof v)) return Sys::fail(d::EFAULT_);
           if (v == 0) {
-            logf("utun: setsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
+            if (found_utun) logf("utun: setsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
             return Sys::ok();
           }
-          logf("utun: refusing skywalk opt=%u val=%u for %s", opt, v, g_exe_path);
+          if (found_utun) logf("utun: refusing skywalk opt=%u val=%u for %s", opt, v, g_exe_path);
           return Sys::fail(d::ENOTSUP_);
         }
-        logf("utun: getsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
+        if (found_utun) logf("utun: getsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
         return option_result(a, uint32_t{0});
       }
       if (opt == 3 || opt == 4 || opt == 5 || opt == 15) {
-        if (opt == 15) logf("utun: %ssockopt opt=15 -> 0 for %s", get ? "get" : "set", g_exe_path);
+        if (opt == 15 && found_utun)
+          logf("utun: %ssockopt opt=15 -> 0 for %s", get ? "get" : "set", g_exe_path);
         if (!get) return Sys::ok();
         return option_result(a, uint32_t{0});
       }
-      logf("utun: %ssockopt opt=%u for %s", get ? "get" : "set", opt, g_exe_path);
+      if (found_utun) logf("utun: %ssockopt opt=%u for %s", get ? "get" : "set", opt, g_exe_path);
       if (get && a[3] && a[4]) {
         uint32_t n = 0;
         if (!copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
@@ -5107,18 +5129,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
           return Sys::ok();
         }
       } else if (level == IPPROTO_TCP) {
-        if (opt == 0x02 && get) return option_result(a, int{1280});  // TCP_MAXSEG
+        if (opt == 0x02 && get) return option_result(a, int{1220});  // TCP_MAXSEG
         if (opt == 0x106 && get) {  // TCP_CONNECTION_INFO
+          ConnectionInfo info{};
+          info.state = 4;  // ESTABLISHED
+          info.mss = 1220;
+          info.send_window = 65535;
+          info.receive_window = 65535;
+          return option_result(a, info);
+        }
+        if (opt == 0x200 && get) {  // TCP_INFO
           TcpInfo info{};
           info.state = 4;  // ESTABLISHED
           info.send_mss = 1220;
           info.receive_mss = 1220;
+          info.send_window = 65535;
+          info.receive_window = 65535;
           info.last_interface = u_idx;
           return option_result(a, info);
         }
         if (get && a[3] && a[4]) return option_result(a, int{0});
         return Sys::ok();
       } else if (level == IPPROTO_IPV6) {
+        if (opt == 125 && get) return option_result(a, u_idx);  // IPV6_BOUND_IF
         if (get && a[3] && a[4]) return option_result(a, int{0});
         return Sys::ok();
       }
@@ -5370,8 +5403,21 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return recv_cmsg_option(fd, a, get, IPPROTO_IP, kLinuxIpPktInfo, bit,
                                 kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       }
+      case 25: {  // Darwin IP_BOUND_IF (one interface)
+        if (!get) {
+          if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
+          uint32_t ifidx = 0;
+          if (!copy_in(&ifidx, a[3], sizeof ifidx)) return Sys::fail(d::EFAULT_);
+          if (auto m = socket_meta(fd, true))
+            m->bound_ifindex.store(ifidx, std::memory_order_release);
+          return Sys::ok();
+        }
+        uint32_t ifidx = 0;
+        if (auto m = socket_meta(fd, false))
+          ifidx = m->bound_ifindex.load(std::memory_order_acquire);
+        return option_result(a, ifidx);
+      }
       case 23:  // Darwin IP_STRIPHDR
-      case 25:  // Darwin IP_BOUND_IF (one interface)
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
@@ -5507,9 +5553,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 35: opt = kLinuxIpv6RecvTclass; break;  // Darwin IPV6_RECVTCLASS (35, XNU bsd/netinet6/in6.h)
       case kDarwinIpv6Tclass: opt = IPV6_TCLASS; break;
       case kDarwinIpv6HopLimit: opt = kLinuxIpv6HopLimit; break;
+      case 125: {  // Darwin IPV6_BOUND_IF
+        if (!get) {
+          if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
+          uint32_t ifidx = 0;
+          if (!copy_in(&ifidx, a[3], sizeof ifidx)) return Sys::fail(d::EFAULT_);
+          if (auto m = socket_meta(fd, true))
+            m->bound_ifindex.store(ifidx, std::memory_order_release);
+          return Sys::ok();
+        }
+        uint32_t ifidx = 0;
+        if (auto m = socket_meta(fd, false))
+          ifidx = m->bound_ifindex.load(std::memory_order_acquire);
+        return option_result(a, ifidx);
+      }
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
-      case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -7435,7 +7494,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
-      *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
+      *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst, ep.srcif));
       if (!out->err || out->err == d::EINPROGRESS_) {
         size_t sent = 0;
         uint32_t cid = 1;
