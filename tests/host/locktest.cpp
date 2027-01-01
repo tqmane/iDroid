@@ -969,6 +969,14 @@ int main() {
     const char* app = "/Applications/MobileSafari.app/MobileSafari";
     const char* dynamic = "/System/Library/ExtensionKit/Extensions/WallpaperDynamicExtension.appex/Contents/MacOS/WallpaperDynamicExtension";
     const char* neptune = "/System/Library/ExtensionKit/Extensions/NeptuneOneWallpaper.appex/Contents/MacOS/NeptuneOneWallpaper";
+    const char* wallpaper_agent = "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent";
+    const char* jp_im_appex = "/System/Library/Input Methods/JapaneseIM-RomajiTyping.app/Contents/PlugIns/JapaneseIM-RomajiTyping.appex/Contents/MacOS/JapaneseIM-RomajiTyping";
+    const char* jp_im_app = "/System/Library/Input Methods/JapaneseIM-RomajiTyping.app/Contents/MacOS/JapaneseIM-RomajiTyping";
+    const char* custom_im = "/Library/Input Methods/CustomIM.app/Contents/MacOS/CustomIM";
+    const char* imk = "/System/Library/Frameworks/InputMethodKit.framework/Versions/A/Resources/imklaunchagent";
+    const char* text_menu = "/System/Library/CoreServices/TextInputMenuAgent.app/Contents/MacOS/TextInputMenuAgent";
+    const char* text_switch = "/System/Library/CoreServices/TextInputSwitcher.app/Contents/MacOS/TextInputSwitcher";
+    const char* cursor_ui = "/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService";
     struct {
       const char* path;
       long pct;
@@ -988,14 +996,16 @@ int main() {
         failures++;
       }
     }
-    // macOS desktop wallpaper providers are never shed, even at severe/critical pressure (level 5).
-    for (const char* wp : {aerial, image, dynamic, neptune}) {
+    // macOS desktop wallpaper providers and input method services are never shed, even at
+    // severe/critical pressure (level 5).
+    for (const char* wp : {aerial, image, dynamic, neptune, wallpaper_agent,
+                           jp_im_appex, imk, text_menu, text_switch, cursor_ui}) {
       for (const proc::ShedLevels& lv : {big, small}) {
         for (long pct : {15L, 11L, 5L, 1L}) {
           for (bool busy : {false, true}) {
             int got = proc::shed_tier(wp, pct, lv, busy);
             if (got != -1) {
-              printf("shed_tier(mac wallpaper %s, %ld%%, busy=%d): FAILED (got %d, expected -1)\n",
+              printf("shed_tier(mac wallpaper/IME %s, %ld%%, busy=%d): FAILED (got %d, expected -1)\n",
                      wp, pct, busy ? 1 : 0, got);
               failures++;
             }
@@ -1027,7 +1037,19 @@ int main() {
                    proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", false) == order[1] &&
                    proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", true) == order[1] &&
                    proc::oom_score_adj(ids_app, false) == order[2] &&
-                   proc::oom_score_adj(ids_app, true) == order[2];
+                   proc::oom_score_adj(ids_app, true) == order[2] &&
+                   proc::oom_score_adj(aerial, false) == 0 &&
+                   proc::oom_score_adj(image, false) == 0 &&
+                   proc::oom_score_adj(dynamic, false) == 0 &&
+                   proc::oom_score_adj(neptune, false) == 0 &&
+                   proc::oom_score_adj(wallpaper_agent, false) == 0 &&
+                   proc::oom_score_adj(jp_im_appex, false) == 0 &&
+                   proc::oom_score_adj(jp_im_app, false) == 0 &&
+                   proc::oom_score_adj(custom_im, false) == 0 &&
+                   proc::oom_score_adj(imk, false) == 0 &&
+                   proc::oom_score_adj(text_menu, false) == 0 &&
+                   proc::oom_score_adj(text_switch, false) == 0 &&
+                   proc::oom_score_adj(cursor_ui, false) == 0;
     for (size_t i = 1; i < sizeof order / sizeof *order; ++i) ordered &= order[i - 1] < order[i];
     if (!ordered) {
       printf("oom_score_adj: FAILED\n");
@@ -1211,6 +1233,8 @@ int main() {
             proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", recent, now) ||
             proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", dirty_d, now) ||
             proc::is_early_shed_idle_daemon("/usr/libexec/idroid-location", idle_d, now) ||
+            proc::is_early_shed_idle_daemon("/System/Library/Frameworks/InputMethodKit.framework/Versions/A/Resources/imklaunchagent", idle_d, now) ||
+            proc::is_early_shed_idle_daemon("/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService", idle_d, now) ||
             proc::is_early_shed_idle_daemon("/Applications/Photos.app/Photos", idle_d, now) ||
             !proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", idle_d, now)) {
           printf("is_early_shed_idle_daemon: FAILED\n");

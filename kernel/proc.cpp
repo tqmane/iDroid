@@ -2798,6 +2798,9 @@ bool is_protected_daemon(const char* path) {
       "amfid",                "pboard",              "xpcproxy",
       "com.apple.appkit.xpc.openAndSavePanelService",
       "ScopedBookmarkAgent",  "com.apple.hiservices-xpcservice",
+      // macOS wallpaper and input method session services.
+      "WallpaperAgent",       "imklaunchagent",      "TextInputMenuAgent",
+      "TextInputSwitcher",    "CursorUIViewService",
       // CoreSimulator & Device Hub host/runtime processes.
       "launchd_sim",          "SimRenderServer",     "SimMetalHost",
       "CoreSimulatorService", "SimLaunchHost-arm64", "dtdeviceinfod",
@@ -2826,8 +2829,16 @@ bool is_macos_wallpaper_provider(std::string_view gp) {
   const size_t appex = rest.find(".appex/");
   if (appex == std::string_view::npos) return false;
   const std::string_view bundle = rest.substr(0, appex);
-  if (bundle == "NeptuneOneWallpaper") return true;
+  if (bundle == "NeptuneOneWallpaper" ||
+      bundle == "DynamicBackgroundPosterExtension" ||
+      bundle == "GradientBackgroundPosterExtension")
+    return true;
   return bundle.starts_with("Wallpaper") && bundle.ends_with("Extension");
+}
+
+bool is_macos_input_method(std::string_view gp) {
+  return gp.starts_with("/System/Library/Input Methods/") ||
+         gp.starts_with("/Library/Input Methods/");
 }
 
 bool is_protected_suspended_app_base(std::string_view base) {
@@ -2852,7 +2863,8 @@ bool is_early_shed_appex(const char* path) {
   // PhotosPosterProvider.appex serves interactive photo-wallpaper selection and
   // editing as well as active custom photo wallpapers. Give them the interactive
   // extension threshold even during a burst of widget launches.
-  if (gp.starts_with("/System/Library/ExtensionKit/Extensions/Wallpaper.appex/") ||
+  if (is_macos_wallpaper_provider(gp) || is_macos_input_method(gp) ||
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/Wallpaper.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/") ||
       gp.starts_with("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/"))
@@ -2887,6 +2899,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
     // macOS WallpaperAgent does not re-request a killed desktop wallpaper provider, leaving a
     // solid gray desktop until reboot/restart. Exempt desktop wallpaper providers from jetsam.
     if (is_macos_wallpaper_provider(gp)) return -1;
+    // macOS Input Method extensions (e.g. JapaneseIM-RomajiTyping.appex) stop respawning
+    // after repeated kills, breaking typing for the rest of the session.
+    if (is_macos_input_method(gp)) return -1;
     // PosterBoard renders live Lock/Home wallpapers via iOS Poster/Wallpaper .appex extensions
     // (CollectionsPoster, MercuryPosterExtension, PhotosPosterProvider, WidgetFaceExtension,
     // no /Contents/MacOS/); killing them above severe pressure turns the wallpaper black on
@@ -2915,6 +2930,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
 int oom_score_adj(const char* path, bool suspended) {
   if (!path || !*path || is_protected_daemon(path)) return 0;
   const std::string_view gp(path);
+  if (is_macos_wallpaper_provider(gp) || is_macos_input_method(gp)) return 0;
   if (is_webkit_helper(gp)) return 200;  // on macOS in an .xpc, not an extension
   if (gp.find(".appex/") != std::string_view::npos) return 500;
   if (gp.find(".app/") != std::string_view::npos) {
@@ -3209,6 +3225,7 @@ bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
   if (now_ns < idle_at_ns || (now_ns - idle_at_ns) < need_idle) return false;
   if (is_protected_daemon(path)) return false;
   const std::string_view gp(path);
+  if (is_macos_wallpaper_provider(gp) || is_macos_input_method(gp)) return false;
   if (gp.find(".appex/") == std::string_view::npos || is_webkit_helper(gp)) return false;
   return true;
 }
@@ -4092,6 +4109,9 @@ static bool poll_children_impl(bool* exiting) {
     int32_t dead_pid = -1;
     bool newly_exited = false, posted = false;
     bool notify_sb = false, was_tweak_injected = false;
+    bool recover_mac_provider = false;
+    char recover_path[1024] = {};
+    int recover_sig = 0;
     int exit_status = 0;
     Wakes w;
     {
@@ -4113,6 +4133,13 @@ static bool poll_children_impl(bool* exiting) {
           } else if (!(signaled && p.killed_by == kKilledByJetsam)) {
             logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
                  signaled ? "host signal" : "exit status", si.si_status);
+          }
+          if (identity::mac() && self_pid() == 1 && signaled && p.killed_by == 0 &&
+              si.si_status == SIGKILL &&
+              (is_macos_wallpaper_provider(p.path) || is_macos_input_method(p.path))) {
+            recover_mac_provider = true;
+            recover_sig = si.si_status;
+            snprintf(recover_path, sizeof recover_path, "%s", p.path);
           }
         }
         // A guest abort reports SIGABRT before the host calls _exit(134).
@@ -4151,6 +4178,7 @@ static bool poll_children_impl(bool* exiting) {
       }
     }
     if (notify_sb) note_springboard_termination(was_tweak_injected, exit_status);
+    if (recover_mac_provider) recover_macos_host_killed_provider(recover_path, recover_sig);
     if (task >= 0) finish_cleanup(kids[i].slot, task, dead_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (newly_exited) {
@@ -4161,6 +4189,52 @@ static bool poll_children_impl(bool* exiting) {
   }
   if (self().pid == 1) shed_under_pressure();
   return running;
+}
+
+static void recover_macos_host_killed_provider(const char* dead_path, int sig) {
+  const std::string_view gp(dead_path);
+  const char* target_base = nullptr;
+  static int64_t last_wallpaper_ns = 0;
+  static int64_t last_imk_ns = 0;
+  int64_t* last_ns = nullptr;
+  if (is_macos_wallpaper_provider(gp)) {
+    target_base = "WallpaperAgent";
+    last_ns = &last_wallpaper_ns;
+  } else if (is_macos_input_method(gp)) {
+    target_base = "imklaunchagent";
+    last_ns = &last_imk_ns;
+  } else {
+    return;
+  }
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  constexpr int64_t kCooldownNs = 30LL * 1000000000LL;
+  if (*last_ns > 0 && now_ns >= *last_ns && (now_ns - *last_ns) < kCooldownNs) return;
+  *last_ns = now_ns;
+
+  int32_t target_pid = -1;
+  pid_t target_host = -1;
+  {
+    shm::Hold h(g->lock);
+    for (int i = 0; i < kMaxProcs; ++i) {
+      const Proc& p = g->procs[i];
+      if (!p.used || p.exited || p.spawn_pending || p.pid <= 1 || p.host_pid <= 0) continue;
+      const std::string_view path(p.path);
+      const size_t slash = path.rfind('/');
+      const std::string_view base = slash == std::string_view::npos ? path : path.substr(slash + 1);
+      if (base == target_base) {
+        target_pid = p.pid;
+        target_host = p.host_pid;
+        break;
+      }
+    }
+  }
+  if (target_pid > 0 && target_host > 0) {
+    logf("ikernel: %s ended by host signal %d; restarting %s (pid %d, host %d) to recover",
+         dead_path, sig, target_base, target_pid, target_host);
+    (void)sigkill_from(target_pid, target_host, 1);
+  }
 }
 
 bool poll_children() { return poll_children_impl(nullptr); }
