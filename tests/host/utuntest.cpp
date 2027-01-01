@@ -468,6 +468,156 @@ int main() {
     close(ufd);
   }
 
+  // Test framed bound UDP (kBridgeUdpFramed) bidirectional datagrams with UdpFrameHdr.
+  {
+    utun::BridgeReq req{};
+    req.magic = utun::kBridgeMagic;
+    req.proto = IPPROTO_UDP;
+    req.flags = utun::kBridgeUdpFramed;
+    req.src_port = 52000;
+    memcpy(req.src_ip, local_ip, 16);
+    int ufd = connect_bridge(udp_path.c_str(), SOCK_SEQPACKET, req, false);
+    check(ufd >= 0, "framed UDP bridge connect");
+
+    // Remote -> guest delivers UdpFrameHdr + payload.
+    const char* in_msg = "framed-in";
+    size_t in_len = strlen(in_msg);
+    std::vector<uint8_t> rudp(8 + in_len, 0);
+    wbe16(rudp.data() + 0, 44444);
+    wbe16(rudp.data() + 2, 52000);
+    wbe16(rudp.data() + 4, static_cast<uint16_t>(rudp.size()));
+    memcpy(rudp.data() + 8, in_msg, in_len);
+    uint16_t csum = utun::ipv6_upper_checksum(peer_ip, local_ip, IPPROTO_UDP, rudp.data(), rudp.size());
+    wbe16(rudp.data() + 6, csum ? csum : 0xffff);
+    auto rfrm = build_ip6_frame(peer_ip, local_ip, IPPROTO_UDP, rudp.data(), rudp.size());
+    check(send(pair0[0], rfrm.data(), rfrm.size(), 0) > 0, "framed UDP send incoming IPv6 packet");
+
+    uint8_t fbuf[128] = {};
+    ssize_t rn = recv(ufd, fbuf, sizeof fbuf, 0);
+    utun::UdpFrameHdr in_hdr{};
+    if (rn >= static_cast<ssize_t>(sizeof in_hdr)) memcpy(&in_hdr, fbuf, sizeof in_hdr);
+    check(rn == static_cast<ssize_t>(sizeof in_hdr + in_len) &&
+              memcmp(in_hdr.ip, peer_ip, 16) == 0 && ntohs(in_hdr.port_be) == 44444 &&
+              memcmp(fbuf + sizeof in_hdr, in_msg, in_len) == 0,
+          "framed UDP receive includes UdpFrameHdr and intact payload");
+
+    // Guest -> remote with UdpFrameHdr emits valid IPv6 UDP packet to that destination.
+    const char* out_msg = "framed-out";
+    size_t out_len = strlen(out_msg);
+    utun::UdpFrameHdr out_hdr{};
+    memcpy(out_hdr.ip, peer_ip, 16);
+    out_hdr.port_be = htons(55555);
+    std::vector<uint8_t> opkt(sizeof out_hdr + out_len);
+    memcpy(opkt.data(), &out_hdr, sizeof out_hdr);
+    memcpy(opkt.data() + sizeof out_hdr, out_msg, out_len);
+    check(send(ufd, opkt.data(), opkt.size(), 0) == static_cast<ssize_t>(opkt.size()),
+          "framed UDP send with UdpFrameHdr");
+    std::vector<uint8_t> ufrm;
+    check(recv_frame(pair0[0], &ufrm) && ufrm.size() == 4 + 40 + 8 + out_len &&
+              ufrm[4 + 6] == IPPROTO_UDP &&
+              rbe16(ufrm.data() + 44) == 52000 && rbe16(ufrm.data() + 46) == 55555 &&
+              utun::ipv6_upper_checksum(local_ip, peer_ip, IPPROTO_UDP, ufrm.data() + 44,
+                                        ufrm.size() - 44) == 0 &&
+              memcmp(ufrm.data() + 52, out_msg, out_len) == 0,
+          "framed UDP outgoing IPv6 packet and checksum valid");
+    close(ufd);
+  }
+
+  // Test virtual TCP listener (kBridgeTcpListen) SYN -> SYN-ACK -> ACK -> TcpAcceptHdr + data.
+  {
+    char lpath[108] = {};
+    snprintf(lpath, sizeof lpath, "%s/utun-test-listen.sock", tmpdir);
+    unlink(lpath);
+    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un lun{};
+    lun.sun_family = AF_UNIX;
+    memcpy(lun.sun_path, lpath, strlen(lpath) + 1);
+    const socklen_t lun_len =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + strlen(lpath) + 1);
+    check(lfd >= 0 && bind(lfd, reinterpret_cast<sockaddr*>(&lun), lun_len) == 0 &&
+              listen(lfd, 4) == 0,
+          "virtual TCP listener Unix socket ready");
+
+    int cfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un cun{};
+    cun.sun_family = AF_UNIX;
+    memcpy(cun.sun_path, tcp_path.c_str(), tcp_path.size() + 1);
+    const socklen_t cun_len =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + tcp_path.size() + 1);
+    uint8_t init_buf[sizeof(utun::BridgeReq) + 108] = {};
+    utun::BridgeReq req{};
+    req.magic = utun::kBridgeMagic;
+    req.proto = IPPROTO_TCP;
+    req.flags = utun::kBridgeTcpListen;
+    req.src_port = 53000;
+    memcpy(req.src_ip, local_ip, 16);
+    memcpy(init_buf, &req, sizeof req);
+    memcpy(init_buf + sizeof req, lpath, strlen(lpath) + 1);
+    check(cfd >= 0 && connect(cfd, reinterpret_cast<sockaddr*>(&cun), cun_len) == 0 &&
+              send(cfd, init_buf, sizeof init_buf, 0) == static_cast<ssize_t>(sizeof init_buf),
+          "virtual TCP listener registered");
+    usleep(50000);
+
+    const uint32_t peer_isn = 0x20003000u;
+    uint8_t syn_opts[8] = {2, 4, 0x04, 0xc4, 3, 3, 4, 1};
+    auto syn = build_tcp_seg(peer_ip, 60000, local_ip, 53000, peer_isn, 0,
+                             0x02 /*SYN*/, 4096, syn_opts, sizeof syn_opts, nullptr, 0);
+    auto syn_frm = build_ip6_frame(peer_ip, local_ip, IPPROTO_TCP, syn.data(), syn.size());
+    check(send(pair0[0], syn_frm.data(), syn_frm.size(), 0) > 0, "send incoming SYN");
+
+    std::vector<uint8_t> synack;
+    check(recv_frame(pair0[0], &synack) && synack.size() >= 64 && synack[4 + 6] == IPPROTO_TCP &&
+              (synack[4 + 40 + 13] & 0x12) == 0x12 &&
+              rbe32(synack.data() + 4 + 40 + 8) == peer_isn + 1,
+          "virtual TCP listener replied SYN-ACK");
+    const uint32_t srv_isn = rbe32(synack.data() + 4 + 40 + 4);
+    auto ack = build_tcp_seg(peer_ip, 60000, local_ip, 53000, peer_isn + 1, srv_isn + 1,
+                             0x10 /*ACK*/, 4096, nullptr, 0, nullptr, 0);
+    auto ack_frm = build_ip6_frame(peer_ip, local_ip, IPPROTO_TCP, ack.data(), ack.size());
+    check(send(pair0[0], ack_frm.data(), ack_frm.size(), 0) > 0, "send handshake ACK");
+
+    pollfd lp{lfd, POLLIN, 0};
+    check(poll(&lp, 1, 2000) > 0, "virtual TCP listener accepted connection");
+    int afd = accept(lfd, nullptr, nullptr);
+    utun::TcpAcceptHdr ah{};
+    check(afd >= 0 && recv(afd, &ah, sizeof ah, MSG_WAITALL) == static_cast<ssize_t>(sizeof ah) &&
+              memcmp(ah.local_ip, local_ip, 16) == 0 && memcmp(ah.peer_ip, peer_ip, 16) == 0 &&
+              ntohs(ah.local_port_be) == 53000 && ntohs(ah.peer_port_be) == 60000 &&
+              ah.ifindex == 10,
+          "accepted socket delivered valid TcpAcceptHdr");
+
+    const char* p2s = "hello-listener";
+    auto pdata = build_tcp_seg(peer_ip, 60000, local_ip, 53000, peer_isn + 1, srv_isn + 1,
+                               0x18 /*PSH|ACK*/, 4096, nullptr, 0,
+                               reinterpret_cast<const uint8_t*>(p2s), strlen(p2s));
+    auto pfrm = build_ip6_frame(peer_ip, local_ip, IPPROTO_TCP, pdata.data(), pdata.size());
+    check(send(pair0[0], pfrm.data(), pfrm.size(), 0) > 0, "send peer->listener data");
+    char rbuf[64] = {};
+    ssize_t got = recv(afd, rbuf, sizeof rbuf, 0);
+    check(got == static_cast<ssize_t>(strlen(p2s)) && memcmp(rbuf, p2s, strlen(p2s)) == 0,
+          "listener received peer payload");
+
+    const char* s2p = "hello-peer";
+    check(send(afd, s2p, strlen(s2p), 0) == static_cast<ssize_t>(strlen(s2p)),
+          "listener sent reply payload");
+    bool got_s2p = false;
+    for (int i = 0; i < 10 && !got_s2p; ++i) {
+      std::vector<uint8_t> frm;
+      if (!recv_frame(pair0[0], &frm)) break;
+      if (frm.size() > 4 + 40 + 20 && frm[4 + 6] == IPPROTO_TCP) {
+        size_t hdr_len = static_cast<size_t>((frm[4 + 40 + 12] >> 4) & 0x0f) * 4;
+        size_t pay_len = frm.size() - 4 - 40 - hdr_len;
+        if (pay_len == strlen(s2p) && memcmp(frm.data() + 4 + 40 + hdr_len, s2p, pay_len) == 0)
+          got_s2p = true;
+      }
+    }
+    check(got_s2p, "peer received listener reply payload");
+    close(afd);
+    close(cfd);
+    close(lfd);
+    unlink(lpath);
+  }
+
   // Test clean teardown when guest_fd closes.
   close(pair0[0]);
   check(wait_file_gone(tcp_path.c_str()), "utun0 TCP socket unlinked on close");

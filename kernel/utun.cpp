@@ -341,14 +341,23 @@ int create_unix_listener(const char* path, int type) {
 struct PendingBridge {
   int fd = -1;
   bool is_tcp = false;
-  uint8_t buf[sizeof(BridgeReq)] = {};
+  uint8_t buf[sizeof(BridgeReq) + 108] = {};
   size_t got = 0;
+  size_t need = sizeof(BridgeReq);
   int64_t deadline_ms = 0;
+};
+
+struct TcpListener {
+  int ctrl_fd = -1;
+  uint8_t local_ip[16] = {};
+  uint16_t local_port = 0;
+  char unix_path[108] = {};
 };
 
 struct TcpConn {
   enum class State {
     kSynSent,
+    kSynRcvd,
     kEstablished,
     kFinWait1,
     kFinWait2,
@@ -373,6 +382,7 @@ struct TcpConn {
   uint8_t remote_ip[16] = {};
   uint16_t local_port = 0;
   uint16_t remote_port = 0;
+  char listener_unix_path[108] = {};
 
   State state = State::kSynSent;
   uint32_t snd_una = 0;
@@ -397,6 +407,7 @@ struct TcpConn {
 
 struct UdpConn {
   int fd = -1;
+  bool framed = false;
   uint8_t local_ip[16] = {};
   uint8_t remote_ip[16] = {};
   uint16_t local_port = 0;
@@ -415,6 +426,7 @@ struct Engine {
   bool peer_dead = false;
 
   std::vector<PendingBridge> pending;
+  std::vector<TcpListener> tcp_listeners;
   std::vector<TcpConn> tcp_conns;
   std::vector<UdpConn> udp_conns;
 
@@ -431,6 +443,9 @@ struct Engine {
   }
 
   bool port_in_use(uint16_t port) const {
+    for (const auto& l : tcp_listeners) {
+      if (l.ctrl_fd >= 0 && l.local_port == port) return true;
+    }
     for (const auto& c : tcp_conns) {
       if (c.local_port == port) return true;
     }
@@ -516,6 +531,19 @@ struct Engine {
     const uint16_t win = static_cast<uint16_t>(std::min<size_t>(avail, 65535u));
     send_tcp_seg(c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.snd_una, 0, kTcpSyn,
                  win, opts, sizeof opts, nullptr, 0);
+  }
+
+  void send_tcp_synack(TcpConn& c) {
+    uint8_t opts[8] = {
+        2, 4, static_cast<uint8_t>((our_mss() >> 8) & 0xff),
+        static_cast<uint8_t>(our_mss() & 0xff),
+        3, 3, c.rcv_wscale,
+        1,  // NOP padding to 8 bytes
+    };
+    const size_t avail = c.rx_buf.size() < kTcpBufCap ? (kTcpBufCap - c.rx_buf.size()) : 0;
+    const uint16_t win = static_cast<uint16_t>(std::min<size_t>(avail, 65535u));
+    send_tcp_seg(c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.snd_una, c.rcv_nxt,
+                 kTcpSyn | kTcpAck, win, opts, sizeof opts, nullptr, 0);
   }
 
   void send_tcp_ack(TcpConn& c) {
@@ -693,6 +721,39 @@ struct Engine {
       }
     }
     if (!match) {
+      if ((flags & kTcpSyn) && !(flags & kTcpAck)) {
+        const TcpListener* listener = nullptr;
+        for (const auto& l : tcp_listeners) {
+          if (l.ctrl_fd < 0 || l.local_port != dst_port) continue;
+          if (memcmp(l.local_ip, dst_ip, 16) == 0) {
+            listener = &l;
+            break;
+          }
+          if (!listener && is_zero_16(l.local_ip)) listener = &l;
+        }
+        if (listener && listener->unix_path[0]) {
+          TcpConn c;
+          c.fd = -1;
+          c.need_status_reply = false;
+          memcpy(c.local_ip, dst_ip, 16);
+          memcpy(c.remote_ip, src_ip, 16);
+          c.local_port = dst_port;
+          c.remote_port = src_port;
+          memcpy(c.listener_unix_path, listener->unix_path, sizeof c.listener_unix_path);
+          c.peer_mss = our_mss();
+          handle_tcp_options(c, seg + 20, hdr_len - 20);
+          c.rcv_nxt = seq + 1;
+          c.snd_una = random_u32();
+          c.snd_nxt = c.snd_una + 1;
+          c.snd_wnd = win;
+          c.rto_ms = kInitialRtoMs;
+          c.rto_deadline_ms = now + c.rto_ms;
+          c.state = TcpConn::State::kSynRcvd;
+          send_tcp_synack(c);
+          tcp_conns.push_back(std::move(c));
+          return;
+        }
+      }
       if (!(flags & kTcpRst)) {
         if (flags & kTcpAck) {
           send_tcp_seg(dst_ip, dst_port, src_ip, src_port, ack, 0, kTcpRst, 0, nullptr, 0,
@@ -732,6 +793,71 @@ struct Engine {
       return;
     }
 
+    bool skip_ack = false;
+    if (c.state == TcpConn::State::kSynRcvd) {
+      if (flags & kTcpRst) {
+        close_tcp_conn(c);
+        return;
+      }
+      if ((flags & kTcpSyn) && !(flags & kTcpAck)) {
+        send_tcp_synack(c);
+        return;
+      }
+      if ((flags & kTcpAck) && ack == c.snd_nxt) {
+        int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (sfd < 0) {
+          send_tcp_rst(c);
+          close_tcp_conn(c);
+          return;
+        }
+        sockaddr_un un{};
+        un.sun_family = AF_UNIX;
+        const size_t ulen_str = strnlen(c.listener_unix_path, sizeof(c.listener_unix_path) - 1);
+        memcpy(un.sun_path, c.listener_unix_path, ulen_str + 1);
+        const socklen_t ulen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + ulen_str + 1);
+        if (connect(sfd, reinterpret_cast<sockaddr*>(&un), ulen) < 0) {
+          close(sfd);
+          send_tcp_rst(c);
+          close_tcp_conn(c);
+          return;
+        }
+        int hi = dup_to_internal(sfd);
+        if (hi < 0) {
+          close(sfd);
+          send_tcp_rst(c);
+          close_tcp_conn(c);
+          return;
+        }
+        int buf = kBridgeBufSize;
+        setsockopt(hi, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+        setsockopt(hi, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+        TcpAcceptHdr ah{};
+        memcpy(ah.local_ip, c.local_ip, 16);
+        memcpy(ah.peer_ip, c.remote_ip, 16);
+        ah.local_port_be = htons(c.local_port);
+        ah.peer_port_be = htons(c.remote_port);
+        ah.ifindex = kBaseIfIndex + unit;
+        if (send(hi, &ah, sizeof ah, MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof ah)) {
+          close_internal_fd(hi);
+          send_tcp_rst(c);
+          close_tcp_conn(c);
+          return;
+        }
+        c.fd = hi;
+        c.need_status_reply = false;
+        c.snd_una = ack;
+        c.snd_wnd = static_cast<uint32_t>(win) << (c.wscale_enabled ? c.snd_wscale : 0);
+        c.rto_ms = kInitialRtoMs;
+        c.retries = 0;
+        c.rto_deadline_ms = 0;
+        c.state = TcpConn::State::kEstablished;
+        if (payload_len == 0 && !(flags & kTcpFin)) return;
+        skip_ack = true;
+      } else {
+        return;
+      }
+    }
+
     if (flags & kTcpRst) {
       close_tcp_conn(c);
       return;
@@ -743,7 +869,7 @@ struct Engine {
     }
 
     bool need_ack = false;
-    if (flags & kTcpAck) {
+    if (!skip_ack && (flags & kTcpAck)) {
       c.snd_wnd = static_cast<uint32_t>(win) << (c.wscale_enabled ? c.snd_wscale : 0);
       if (seq_gt(ack, c.snd_una) && seq_le(ack, c.snd_nxt)) {
         const uint32_t acked = ack - c.snd_una;
@@ -858,22 +984,43 @@ struct Engine {
   void handle_incoming_udp(const uint8_t src_ip[16], const uint8_t dst_ip[16],
                            const uint8_t* seg, size_t seg_len) {
     if (seg_len < 8) return;
+    const uint16_t src_port = read_be16(seg + 0);
     const uint16_t dst_port = read_be16(seg + 2);
     const uint16_t udp_len = read_be16(seg + 4);
     if (udp_len < 8 || udp_len > seg_len) return;
     const uint8_t* payload = seg + 8;
     const size_t payload_len = udp_len - 8;
 
+    UdpConn* matched = nullptr;
     for (auto& u : udp_conns) {
       if (u.fd < 0 || u.local_port != dst_port) continue;
-      if (!is_zero_16(u.local_ip) && memcmp(u.local_ip, dst_ip, 16) != 0) continue;
-      (void)src_ip;
-      ssize_t w = send(u.fd, payload, payload_len, MSG_DONTWAIT | MSG_NOSIGNAL);
-      if (w < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ECONNREFUSED)) {
-        close_internal_fd(u.fd);
-        u.fd = -1;
+      if (memcmp(u.local_ip, dst_ip, 16) == 0) {
+        matched = &u;
+        break;
       }
-      return;
+      if (!matched && is_zero_16(u.local_ip)) matched = &u;
+    }
+    if (!matched) return;
+    UdpConn& u = *matched;
+    ssize_t w = -1;
+    if (u.framed) {
+      UdpFrameHdr hdr{};
+      memcpy(hdr.ip, src_ip, 16);
+      hdr.port_be = htons(src_port);
+      iovec iov[2] = {
+          {&hdr, sizeof hdr},
+          {const_cast<uint8_t*>(payload), payload_len},
+      };
+      msghdr msg{};
+      msg.msg_iov = iov;
+      msg.msg_iovlen = payload_len > 0 ? 2 : 1;
+      w = sendmsg(u.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } else {
+      w = send(u.fd, payload, payload_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+    if (w < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ECONNREFUSED)) {
+      close_internal_fd(u.fd);
+      u.fd = -1;
     }
   }
 
@@ -959,6 +1106,7 @@ struct Engine {
     } else {
       UdpConn u;
       u.fd = fd;
+      u.framed = (req.flags & kBridgeUdpFramed) != 0;
       memcpy(u.local_ip, req.src_ip, 16);
       memcpy(u.remote_ip, req.dst_ip, 16);
       u.local_port = alloc_port(req.src_port);
@@ -1005,6 +1153,8 @@ struct Engine {
         c.rto_deadline_ms = now + c.rto_ms;
         if (c.state == TcpConn::State::kSynSent) {
           send_tcp_syn(c);
+        } else if (c.state == TcpConn::State::kSynRcvd) {
+          send_tcp_synack(c);
         } else if (!c.tx_buf.empty()) {
           const size_t chunk = std::min<size_t>(std::max<uint16_t>(c.peer_mss, 536), c.tx_buf.size());
           const bool with_fin = c.fin_sent && (chunk == c.tx_buf.size());
@@ -1070,6 +1220,11 @@ struct Engine {
         pfds.push_back({udp_conns[i].fd, POLLIN, 0});
         index_map.push_back({5, i});
       }
+      for (size_t i = 0; i < tcp_listeners.size(); ++i) {
+        if (tcp_listeners[i].ctrl_fd < 0) continue;
+        pfds.push_back({tcp_listeners[i].ctrl_fd, POLLIN, 0});
+        index_map.push_back({6, i});
+      }
 
       int pr = poll(pfds.data(), pfds.size(), timeout_ms);
       if (pr < 0) {
@@ -1109,15 +1264,41 @@ struct Engine {
             auto& pb = pending[idx];
             if (pb.fd < 0) continue;
             if (pb.is_tcp) {
-              ssize_t r = recv(pb.fd, pb.buf + pb.got, sizeof(pb.buf) - pb.got, MSG_DONTWAIT);
+              ssize_t r = recv(pb.fd, pb.buf + pb.got, pb.need - pb.got, MSG_DONTWAIT);
               if (r > 0) {
                 pb.got += static_cast<size_t>(r);
-                if (pb.got == sizeof(BridgeReq)) {
+                if (pb.got == sizeof(BridgeReq) && pb.need == sizeof(BridgeReq)) {
+                  BridgeReq req{};
+                  memcpy(&req, pb.buf, sizeof req);
+                  if (req.magic == kBridgeMagic && req.proto == IPPROTO_TCP &&
+                      (req.flags & kBridgeTcpListen) != 0) {
+                    pb.need = sizeof(BridgeReq) + 108;
+                  } else {
+                    int bfd = pb.fd;
+                    pb.fd = -1;
+                    start_bridge(bfd, true, req, now);
+                  }
+                } else if (pb.got == pb.need && pb.need == sizeof(BridgeReq) + 108) {
                   BridgeReq req{};
                   memcpy(&req, pb.buf, sizeof req);
                   int bfd = pb.fd;
                   pb.fd = -1;
-                  start_bridge(bfd, true, req, now);
+                  if (req.magic != kBridgeMagic || req.proto != IPPROTO_TCP ||
+                      !(req.flags & kBridgeTcpListen)) {
+                    close_internal_fd(bfd);
+                  } else {
+                    TcpListener l;
+                    l.ctrl_fd = bfd;
+                    memcpy(l.local_ip, req.src_ip, 16);
+                    l.local_port = alloc_port(req.src_port);
+                    memcpy(l.unix_path, pb.buf + sizeof(BridgeReq), sizeof(l.unix_path) - 1);
+                    l.unix_path[sizeof(l.unix_path) - 1] = '\0';
+                    if (l.unix_path[0]) {
+                      tcp_listeners.push_back(std::move(l));
+                    } else {
+                      close_internal_fd(bfd);
+                    }
+                  }
                 }
               } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 close_internal_fd(pb.fd);
@@ -1168,20 +1349,44 @@ struct Engine {
             if (u.fd < 0) continue;
             if (rev & POLLIN) {
               while (!peer_dead) {
-                uint8_t dgram[65500];
+                uint8_t dgram[65536];
                 ssize_t r = recv(u.fd, dgram, sizeof dgram, MSG_DONTWAIT);
                 if (r >= 0) {
-                  std::vector<uint8_t> udp(8 + static_cast<size_t>(r));
+                  uint8_t src_ip[16]{}, dst_ip[16]{};
+                  uint16_t dst_port = 0;
+                  const uint8_t* pay = dgram;
+                  size_t pay_len = static_cast<size_t>(r);
+                  if (u.framed) {
+                    if (r < static_cast<ssize_t>(sizeof(UdpFrameHdr))) continue;
+                    UdpFrameHdr hdr{};
+                    memcpy(&hdr, dgram, sizeof hdr);
+                    if (hdr.port_be == 0) continue;
+                    memcpy(dst_ip, hdr.ip, 16);
+                    dst_port = ntohs(hdr.port_be);
+                    memcpy(src_ip, u.local_ip, 16);
+                    if (is_zero_16(src_ip) && g_table) {
+                      TableLock hold(g_table);
+                      pick_src_addr(g_table->slots[unit], dst_ip, src_ip);
+                    }
+                    if (is_zero_16(src_ip)) continue;
+                    pay = dgram + sizeof hdr;
+                    pay_len = static_cast<size_t>(r) - sizeof hdr;
+                  } else {
+                    memcpy(src_ip, u.local_ip, 16);
+                    memcpy(dst_ip, u.remote_ip, 16);
+                    dst_port = u.remote_port;
+                  }
+                  std::vector<uint8_t> udp(8 + pay_len);
                   write_be16(udp.data() + 0, u.local_port);
-                  write_be16(udp.data() + 2, u.remote_port);
+                  write_be16(udp.data() + 2, dst_port);
                   write_be16(udp.data() + 4, static_cast<uint16_t>(udp.size()));
                   write_be16(udp.data() + 6, 0);
-                  if (r > 0) memcpy(udp.data() + 8, dgram, static_cast<size_t>(r));
-                  uint16_t csum = ipv6_upper_checksum(u.local_ip, u.remote_ip, IPPROTO_UDP,
+                  if (pay_len > 0) memcpy(udp.data() + 8, pay, pay_len);
+                  uint16_t csum = ipv6_upper_checksum(src_ip, dst_ip, IPPROTO_UDP,
                                                       udp.data(), udp.size());
                   if (csum == 0) csum = 0xffff;
                   write_be16(udp.data() + 6, csum);
-                  send_ipv6_to_guest(u.local_ip, u.remote_ip, IPPROTO_UDP, udp.data(), udp.size());
+                  send_ipv6_to_guest(src_ip, dst_ip, IPPROTO_UDP, udp.data(), udp.size());
                   continue;
                 }
                 if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -1193,6 +1398,17 @@ struct Engine {
             } else if (rev & (POLLHUP | POLLERR)) {
               close_internal_fd(u.fd);
               u.fd = -1;
+            }
+          } else if (kind == 6) {
+            if (idx >= tcp_listeners.size()) continue;
+            auto& l = tcp_listeners[idx];
+            if (l.ctrl_fd < 0) continue;
+            uint8_t tmp[16];
+            ssize_t r = recv(l.ctrl_fd, tmp, sizeof tmp, MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                (rev & (POLLHUP | POLLERR))) {
+              close_internal_fd(l.ctrl_fd);
+              l.ctrl_fd = -1;
             }
           }
         }
@@ -1211,9 +1427,11 @@ struct Engine {
         return c.fd < 0 && c.state == TcpConn::State::kClosed;
       });
       std::erase_if(udp_conns, [](const UdpConn& u) { return u.fd < 0; });
+      std::erase_if(tcp_listeners, [](const TcpListener& l) { return l.ctrl_fd < 0; });
     }
 
     for (auto& pb : pending) close_internal_fd(pb.fd);
+    for (auto& l : tcp_listeners) close_internal_fd(l.ctrl_fd);
     for (auto& c : tcp_conns) close_tcp_conn(c);
     for (auto& u : udp_conns) close_internal_fd(u.fd);
     close_internal_fd(tcp_listen_fd);
@@ -1269,7 +1487,8 @@ uint16_t ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
 
 bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
                            const uint8_t local_ip[16], uint16_t local_port_be, uint32_t local_scope,
-                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope) {
+                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope,
+                           uint8_t flags) {
   if (!g_table || fd < 0) return false;
   struct stat st{};
   if (fstat(fd, &st) != 0) return false;
@@ -1300,6 +1519,7 @@ bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
   dst.proto = proto;
   dst.local_port = local_port_be;
   dst.peer_port = peer_port_be;
+  dst.flags = flags;
   dst.ifindex = ifindex;
   dst.local_scope = local_scope;
   dst.peer_scope = peer_scope;
@@ -1313,7 +1533,8 @@ bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
 
 bool lookup_virtual_sock(int fd, uint32_t* ifindex, uint8_t* proto,
                          uint8_t local_ip[16], uint16_t* local_port_be, uint32_t* local_scope,
-                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope) {
+                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope,
+                         uint8_t* flags) {
   if (!g_table || fd < 0) return false;
   struct stat st{};
   if (fstat(fd, &st) != 0) return false;
@@ -1332,6 +1553,7 @@ bool lookup_virtual_sock(int fd, uint32_t* ifindex, uint8_t* proto,
     if (peer_ip) memcpy(peer_ip, v.peer_ip, 16);
     if (peer_port_be) *peer_port_be = v.peer_port;
     if (peer_scope) *peer_scope = v.peer_scope;
+    if (flags) *flags = v.flags;
     return true;
   }
   return false;

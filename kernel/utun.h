@@ -78,7 +78,8 @@ struct VirtualSock {
   uint8_t proto;
   uint16_t local_port;  // network byte order
   uint16_t peer_port;   // network byte order
-  uint16_t pad;
+  uint8_t flags;
+  uint8_t pad;
   uint32_t ifindex;
   uint32_t local_scope;
   uint32_t peer_scope;
@@ -118,10 +119,17 @@ struct IfInfo {
   uint64_t tx_bytes = 0;
 };
 
+constexpr uint8_t kBridgeNonBlock = 1u << 0;
+constexpr uint8_t kBridgeUdpFramed = 1u << 1;
+constexpr uint8_t kBridgeTcpListen = 1u << 2;
+
+constexpr uint8_t kVsockUdpFramed = 1u << 0;
+constexpr uint8_t kVsockConnected = 1u << 1;
+
 struct BridgeReq {
   uint32_t magic;
   uint8_t proto;       // IPPROTO_TCP (6) or IPPROTO_UDP (17)
-  uint8_t flags;       // bit 0: nonblock_no_reply (TCP)
+  uint8_t flags;       // kBridgeNonBlock | kBridgeUdpFramed | kBridgeTcpListen
   uint16_t src_port;   // host byte order; 0 = auto-allocate ephemeral
   uint16_t dst_port;   // host byte order
   uint16_t pad;
@@ -129,6 +137,22 @@ struct BridgeReq {
   uint8_t dst_ip[16];
 };
 static_assert(sizeof(BridgeReq) == 44);
+
+struct UdpFrameHdr {
+  uint8_t ip[16];
+  uint16_t port_be;
+  uint16_t pad;
+};
+static_assert(sizeof(UdpFrameHdr) == 20);
+
+struct TcpAcceptHdr {
+  uint8_t local_ip[16];
+  uint8_t peer_ip[16];
+  uint16_t local_port_be;
+  uint16_t peer_port_be;
+  uint32_t ifindex;
+};
+static_assert(sizeof(TcpAcceptHdr) == 40);
 
 void init(Table* table);
 
@@ -173,10 +197,12 @@ bool del_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16])
 
 bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
                            const uint8_t local_ip[16], uint16_t local_port_be, uint32_t local_scope,
-                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope);
+                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope,
+                           uint8_t flags = 0);
 bool lookup_virtual_sock(int fd, uint32_t* ifindex, uint8_t* proto,
                          uint8_t local_ip[16], uint16_t* local_port_be, uint32_t* local_scope,
-                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope);
+                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope,
+                         uint8_t* flags = nullptr);
 
 uint16_t alloc_ephemeral_port();
 
