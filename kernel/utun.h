@@ -15,6 +15,7 @@ namespace idroid::utun {
 
 constexpr uint32_t kCtlId = 3;
 constexpr uint32_t kMaxUnits = 8;
+constexpr size_t kMaxBound = 16;
 constexpr uint32_t kBaseIfIndex = 10;
 constexpr size_t kMaxAddrs = 8;
 constexpr size_t kMaxRoutes = 8;
@@ -44,6 +45,9 @@ struct Slot {
   uint32_t mtu;
   uint32_t flags;
   int32_t owner_host_pid;
+  uint64_t guest_dev;
+  uint64_t guest_ino;
+  std::atomic<uint32_t> utun_flags;
   char tcp_sock_path[108];
   char udp_sock_path[108];
   Addr6 addrs[kMaxAddrs];
@@ -54,10 +58,22 @@ struct Slot {
   std::atomic<uint64_t> tx_bytes;
 };
 
+struct BoundCtl {
+  bool active;
+  uint64_t dev;
+  uint64_t ino;
+  uint32_t req_unit;
+  uint32_t assigned_unit;
+  uint32_t utun_flags;
+  int32_t binder_host_pid;
+  int64_t created_ms;
+};
+
 struct Table {
   std::atomic<uint32_t> lock;
   std::atomic<uint32_t> next_gen;
   Slot slots[kMaxUnits];
+  BoundCtl bound[kMaxBound];
 };
 
 struct IfInfo {
@@ -66,6 +82,7 @@ struct IfInfo {
   uint32_t generation = 0;
   uint32_t mtu = kDefaultMtu;
   uint32_t flags = kDefaultFlags;
+  uint32_t utun_flags = 0;
   char name[16] = {};
   char tcp_sock_path[108] = {};
   char udp_sock_path[108] = {};
@@ -95,7 +112,16 @@ void init(Table* table);
 // Ownership of peer_fd transfers to the engine thread on success; on failure,
 // the caller retains ownership of peer_fd. Returns 0 or a negative Linux errno.
 int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
-           uint32_t* out_unit, uint32_t* out_ifindex);
+           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags = 0);
+
+int bind_ctl_fd(int fd, uint32_t req_unit, uint32_t* out_sc_unit = nullptr);
+bool find_bound_by_fd(int fd, uint32_t* out_sc_unit = nullptr, uint32_t* out_req_unit = nullptr,
+                      uint32_t* out_flags = nullptr);
+bool set_bound_flags_by_fd(int fd, uint32_t flags);
+bool consume_bound_by_fd(int fd, uint32_t* out_sc_unit = nullptr, uint32_t* out_req_unit = nullptr,
+                         uint32_t* out_flags = nullptr);
+bool find_by_guest_fd(int fd, IfInfo* out = nullptr);
+bool set_ctl_flags(uint32_t unit, uint32_t flags);
 
 bool is_internal_fd(int fd);
 void after_fork_child();

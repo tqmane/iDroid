@@ -212,9 +212,17 @@ std::atomic<uint64_t> g_local_dgram_state[kInertBits / 32];
 bool local_dgram_probe(int fd) {
   int v = 0;
   socklen_t n = sizeof v;
-  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
-  n = sizeof v;
-  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0) return false;
+  if (v == SOCK_DGRAM) {
+    n = sizeof v;
+    return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
+  }
+  if (v == SOCK_SEQPACKET) {
+    n = sizeof v;
+    return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX &&
+           utun::find_by_guest_fd(fd, nullptr);
+  }
+  return false;
 }
 
 void set_local_dgram_state(int fd, uint64_t state) {
@@ -1206,7 +1214,46 @@ void ctl_register(int fd, int peer) {
   g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, false, 0, 0, 0, {}, {}, {}});
 }
 
+Sys ctl_bind_utun(int fd, uint32_t sc_unit) {
+  uint32_t assigned = 0;
+  int rc = utun::bind_ctl_fd(fd, sc_unit, &assigned);
+  if (rc != 0) {
+    logf("utun: bind failed sc_unit=%u rc=%d for %s", sc_unit, rc, g_exe_path);
+    return Sys::fail(d::err(-rc));
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_ctl_lock);
+    bool found = false;
+    for (auto& s : g_ctl_sockets) {
+      if (s.fd == fd) {
+        s.ctl_id = utun::kCtlId;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      g_ctl_sockets.push_back(CtlSocket{fd, -1, utun::kCtlId, false, 0, 0, 0, {}, {}, {}});
+    }
+  }
+  logf("utun: bound ctl sc_unit=%u -> assigned=%u for %s", sc_unit, assigned, g_exe_path);
+  return Sys::ok();
+}
+
 Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
+  if (utun::find_by_guest_fd(fd, nullptr)) return Sys::fail(d::err(EISCONN));
+  uint32_t bound_sc_unit = 0, bound_req_unit = 0, bound_flags = 0;
+  const bool was_bound =
+      utun::consume_bound_by_fd(fd, &bound_sc_unit, &bound_req_unit, &bound_flags);
+  uint32_t eff_unit = 0;
+  if (sc_unit != 0) {
+    eff_unit = sc_unit;
+  } else if (bound_req_unit != 0) {
+    eff_unit = bound_req_unit;
+  } else if (bound_sc_unit != 0 &&
+             !utun::find_by_ifindex(utun::kBaseIfIndex + bound_sc_unit - 1, nullptr)) {
+    eff_unit = bound_sc_unit;
+  }
+
   int seq_pair[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, seq_pair) != 0)
     return Sys::fail(d::err(errno));
@@ -1218,9 +1265,10 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
     return Sys::fail(d::err(e));
   }
   uint32_t unit = 0, ifindex = 0;
-  int rc = utun::attach(seq_pair[0], peer_hi, sc_unit, path::shm_dir(), &unit, &ifindex);
+  int rc = utun::attach(seq_pair[0], peer_hi, eff_unit, path::shm_dir(), &unit, &ifindex,
+                        bound_flags);
   if (rc != 0) {
-    logf("utun: attach failed sc_unit=%u rc=%d for %s", sc_unit, rc, g_exe_path);
+    logf("utun: attach failed sc_unit=%u rc=%d for %s", eff_unit, rc, g_exe_path);
     close(peer_hi);
     close(seq_pair[0]);
     return Sys::fail(d::err(-rc));
@@ -1253,6 +1301,7 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
 
   {
     std::lock_guard<std::mutex> lock(g_ctl_lock);
+    bool found = false;
     for (auto& s : g_ctl_sockets) {
       if (s.fd == fd) {
         if (s.peer >= 0) close(s.peer);
@@ -1261,15 +1310,21 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
         s.is_utun = true;
         s.utun_unit = unit;
         s.utun_ifindex = ifindex;
-        s.utun_flags = 0;
+        s.utun_flags = bound_flags;
+        found = true;
         break;
       }
+    }
+    if (!found) {
+      g_ctl_sockets.push_back(
+          CtlSocket{fd, -1, utun::kCtlId, true, unit, ifindex, bound_flags, {}, {}, {}});
     }
   }
   set_inert_ctl(fd, false);
   set_local_dgram(fd, true);
   kevent::socket_ready(fd);
-  logf("utun: attached utun%u (ifindex=%u) for %s", unit, ifindex, g_exe_path);
+  logf("utun: attached utun%u (ifindex=%u, was_bound=%d, sc_unit=%u) for %s", unit, ifindex,
+       was_bound ? 1 : 0, sc_unit, g_exe_path);
   return Sys::ok();
 }
 
@@ -4895,29 +4950,34 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   if (domain == AF_UNIX && level == 2) {  // SYSPROTO_CONTROL (utun control socket options)
     bool found_utun = false;
     bool attached = false;
+    bool is_bound_utun = false;
     uint32_t utun_unit = 0;
     uint32_t utun_flags = 0;
-    {
+    utun::IfInfo uinfo;
+    if (utun::find_by_guest_fd(fd, &uinfo)) {
+      found_utun = true;
+      attached = true;
+      utun_unit = uinfo.unit;
+      utun_flags = uinfo.utun_flags;
+    } else if (utun::find_bound_by_fd(fd, nullptr, nullptr, &utun_flags)) {
+      found_utun = true;
+      attached = false;
+      is_bound_utun = true;
+    } else {
       std::lock_guard<std::mutex> lock(g_ctl_lock);
-      for (auto& s : g_ctl_sockets) {
+      for (const auto& s : g_ctl_sockets) {
         if (s.fd != fd) continue;
         if (s.is_utun) {
           found_utun = true;
           attached = true;
           utun_unit = s.utun_unit;
           utun_flags = s.utun_flags;
-          if (!get && opt == 1 && a[3] && a[4] >= 4) {  // UTUN_OPT_FLAGS
-            uint32_t v = 0;
-            if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
-            s.utun_flags = v;
-            return Sys::ok();
-          }
         }
         break;
       }
     }
     const bool known_utun_opt = (opt == 1 || opt == 2 || opt == 3 || opt == 4 || opt == 5 ||
-                                 (opt >= 16 && opt <= 22));
+                                 opt == 15 || (opt >= 16 && opt <= 22));
     if (found_utun || (is_inert_ctl(fd) && known_utun_opt)) {
       if (opt == 2) {  // UTUN_OPT_IFNAME
         if (!get || !attached) return Sys::fail(d::EINVAL_);
@@ -4933,8 +4993,23 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return Sys::ok();
       }
       if (opt == 1) {  // UTUN_OPT_FLAGS
-        if (!get) return Sys::ok();
+        if (!get) {
+          if (a[3] && a[4] >= 4) {
+            uint32_t v = 0;
+            if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
+            if (attached) utun::set_ctl_flags(utun_unit, v);
+            else if (is_bound_utun) utun::set_bound_flags_by_fd(fd, v);
+            std::lock_guard<std::mutex> lock(g_ctl_lock);
+            for (auto& s : g_ctl_sockets) {
+              if (s.fd == fd) { s.utun_flags = v; break; }
+            }
+          }
+          return Sys::ok();
+        }
         return option_result(a, utun_flags);
+      }
+      if (opt == 18 && get) {  // UTUN_OPT_GET_CHANNEL_UUID
+        return Sys::fail(d::ENOTSUP_);
       }
       if (opt >= 17 && opt <= 22) {
         // Skywalk utun channel/netif options: accept zero (disable) and refuse non-zero
@@ -4948,10 +5023,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         }
         return option_result(a, uint32_t{0});
       }
-      if (opt == 3 || opt == 4 || opt == 5 || opt == 16) {
+      if (opt == 3 || opt == 4 || opt == 5 || opt == 15 || opt == 16) {
         if (!get) return Sys::ok();
         return option_result(a, uint32_t{0});
       }
+      logf("utun: %ssockopt opt=%u for %s", get ? "get" : "set", opt, g_exe_path);
       if (get && a[3] && a[4]) {
         uint32_t n = 0;
         if (!copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
@@ -4962,8 +5038,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   }
   if (domain == AF_UNIX && level == 0xffff && opt == 0x1008) {  // SO_TYPE
-    bool is_utun_ctl = false;
-    {
+    bool is_utun_ctl = utun::find_by_guest_fd(fd, nullptr);
+    if (!is_utun_ctl) {
       std::lock_guard<std::mutex> lock(g_ctl_lock);
       for (const auto& s : g_ctl_sockets) {
         if (s.fd == fd && s.is_utun) { is_utun_ctl = true; break; }
@@ -6799,7 +6875,7 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
 
 void net_fd_received(int fd) {
   set_inert_ctl(fd, false);
-  set_local_dgram(fd, local_dgram_probe(fd));
+  set_local_dgram(fd, utun::find_by_guest_fd(fd, nullptr) || local_dgram_probe(fd));
   const bool tcp_unconn = tcp_never_connected(fd);
   meta_install_fresh(fd, tcp_unconn);
   set_tcp_unconnected(fd, tcp_unconn);
@@ -7346,17 +7422,34 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
       uint8_t fam = 0;
-      if (e == d::EAFNOSUPPORT_ && n != B_bind && a[2] >= 2 && copy_in(&fam, a[1] + 1, 1) && fam == 32) {
-        if (a[2] >= 8) {
-          uint32_t ctl_id = 0, sc_unit = 0;
-          if (!copy_in(&ctl_id, a[1] + 4, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
-          if (a[2] >= 12 && !copy_in(&sc_unit, a[1] + 8, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (e == d::EAFNOSUPPORT_ && a[2] >= 2 && copy_in(&fam, a[1] + 1, 1) && fam == 32) {
+        if (a[2] < 8) { *out = Sys::fail(d::EINVAL_); return true; }
+        uint32_t ctl_id = 0, sc_unit = 0;
+        if (!copy_in(&ctl_id, a[1] + 4, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (a[2] >= 12 && !copy_in(&sc_unit, a[1] + 8, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (n == B_bind) {
           if (ctl_id == utun::kCtlId) {
-            *out = ctl_connect_utun(fd, sc_unit);
+            *out = ctl_bind_utun(fd, sc_unit);
             return true;
           }
-          ctl_connect(fd, ctl_id);
+          {
+            std::lock_guard<std::mutex> lock(g_ctl_lock);
+            bool found = false;
+            for (auto& s : g_ctl_sockets) {
+              if (s.fd == fd) { s.ctl_id = ctl_id; found = true; break; }
+            }
+            if (!found) {
+              g_ctl_sockets.push_back(CtlSocket{fd, -1, ctl_id, false, 0, 0, 0, {}, {}, {}});
+            }
+          }
+          *out = Sys::ok();
+          return true;
         }
+        if (ctl_id == utun::kCtlId || (ctl_id == 0 && utun::find_bound_by_fd(fd))) {
+          *out = ctl_connect_utun(fd, sc_unit);
+          return true;
+        }
+        ctl_connect(fd, ctl_id);
         kevent::socket_connecting(fd);
         *out = Sys::ok();  // PF_SYSTEM control socket
       } else if (e) *out = Sys::fail(e);
@@ -7464,6 +7557,34 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           }
         }
       } else {
+        utun::IfInfo uctl;
+        uint32_t sc_unit = 0;
+        bool is_utun_ctl = utun::find_by_guest_fd(fd, &uctl);
+        if (is_utun_ctl) {
+          sc_unit = uctl.unit + 1;
+        } else if (n == B_getsockname && utun::find_bound_by_fd(fd, &sc_unit)) {
+          is_utun_ctl = true;
+        }
+        if (is_utun_ctl) {
+          uint8_t sc[32] = {};
+          sc[0] = 32;  // sc_len
+          sc[1] = 32;  // AF_SYSTEM
+          uint16_t sysaddr = 2;  // AF_SYS_CONTROL
+          uint32_t ctl_id = utun::kCtlId;
+          memcpy(sc + 2, &sysaddr, sizeof sysaddr);
+          memcpy(sc + 4, &ctl_id, sizeof ctl_id);
+          memcpy(sc + 8, &sc_unit, sizeof sc_unit);
+          uint32_t cap = 0;
+          uint32_t out_len = 32;
+          if (!copy_in(&cap, len, sizeof cap) ||
+              !copy_out(dst, sc, std::min<uint32_t>(cap, sizeof sc)) ||
+              !copy_out(len, &out_len, sizeof out_len)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+          *out = Sys::ok();
+          return true;
+        }
         sockaddr_in6 uloc{}, upeer{};
         bool ubound = false;
         if (utun_virtual_meta(fd, nullptr, nullptr, &uloc, &upeer, &ubound) &&

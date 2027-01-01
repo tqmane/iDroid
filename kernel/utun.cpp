@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
@@ -226,6 +227,7 @@ void snapshot_slot(const Slot& s, IfInfo* out) {
   out->generation = s.generation;
   out->mtu = s.mtu;
   out->flags = s.flags;
+  out->utun_flags = s.utun_flags.load(std::memory_order_acquire);
   snprintf(out->name, sizeof out->name, "utun%u", s.unit);
   memcpy(out->tcp_sock_path, s.tcp_sock_path, sizeof out->tcp_sock_path);
   memcpy(out->udp_sock_path, s.udp_sock_path, sizeof out->udp_sock_path);
@@ -247,10 +249,30 @@ void reap_dead_slots_locked() {
       if (s.udp_sock_path[0]) unlink(s.udp_sock_path);
       s.active = false;
       s.owner_host_pid = 0;
+      s.guest_dev = 0;
+      s.guest_ino = 0;
+      s.utun_flags.store(0, std::memory_order_relaxed);
       s.tcp_sock_path[0] = '\0';
       s.udp_sock_path[0] = '\0';
       memset(s.addrs, 0, sizeof s.addrs);
       memset(s.routes, 0, sizeof s.routes);
+    }
+  }
+}
+
+void reap_stale_bounds_locked(int64_t now) {
+  if (!g_table) return;
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    BoundCtl& b = g_table->bound[i];
+    if (!b.active) continue;
+    const int64_t age = now - b.created_ms;
+    const bool expired = age > 60'000;
+    const bool dead_binder = b.binder_host_pid > 0 && age > 5'000 &&
+                             kill(b.binder_host_pid, 0) < 0 && errno == ESRCH;
+    const bool unit_taken = b.assigned_unit > 0 && b.assigned_unit <= kMaxUnits &&
+                            g_table->slots[b.assigned_unit - 1].active;
+    if (expired || dead_binder || unit_taken) {
+      b = BoundCtl{};
     }
   }
 }
@@ -1201,6 +1223,9 @@ struct Engine {
       if (s.active && s.generation == generation) {
         s.active = false;
         s.owner_host_pid = 0;
+        s.guest_dev = 0;
+        s.guest_ino = 0;
+        s.utun_flags.store(0, std::memory_order_relaxed);
         s.tcp_sock_path[0] = '\0';
         s.udp_sock_path[0] = '\0';
         memset(s.addrs, 0, sizeof s.addrs);
@@ -1246,8 +1271,11 @@ void init(Table* table) {
 }
 
 int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
-           uint32_t* out_unit, uint32_t* out_ifindex) {
+           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags) {
   if (!g_table || peer_fd < 0 || !shm_dir || !shm_dir[0]) return -ENOTSUP;
+
+  struct stat gst{};
+  const bool has_guest_stat = guest_fd >= 0 && fstat(guest_fd, &gst) == 0;
 
   uint32_t unit = kMaxUnits;
   uint32_t gen = 0;
@@ -1287,6 +1315,9 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
     s.mtu = kDefaultMtu;
     s.flags = kDefaultFlags;
     s.owner_host_pid = static_cast<int32_t>(getpid());
+    s.guest_dev = has_guest_stat ? static_cast<uint64_t>(gst.st_dev) : 0;
+    s.guest_ino = has_guest_stat ? static_cast<uint64_t>(gst.st_ino) : 0;
+    s.utun_flags.store(initial_flags, std::memory_order_release);
     memcpy(s.tcp_sock_path, tcp_path, sizeof s.tcp_sock_path);
     memcpy(s.udp_sock_path, udp_path, sizeof s.udp_sock_path);
     memset(s.addrs, 0, sizeof s.addrs);
@@ -1305,6 +1336,9 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
     if (s.active && s.generation == gen) {
       s.active = false;
       s.owner_host_pid = 0;
+      s.guest_dev = 0;
+      s.guest_ino = 0;
+      s.utun_flags.store(0, std::memory_order_relaxed);
       s.tcp_sock_path[0] = '\0';
       s.udp_sock_path[0] = '\0';
     }
@@ -1360,6 +1394,188 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
   if (out_unit) *out_unit = unit;
   if (out_ifindex) *out_ifindex = kBaseIfIndex + unit;
   return 0;
+}
+
+int bind_ctl_fd(int fd, uint32_t req_unit, uint32_t* out_sc_unit) {
+  if (!g_table) return -ENOTSUP;
+  struct stat st{};
+  if (fd < 0 || fstat(fd, &st) != 0) return -errno;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  reap_stale_bounds_locked(now);
+
+  for (uint32_t i = 0; i < kMaxUnits; ++i) {
+    const Slot& s = g_table->slots[i];
+    if (s.active && s.guest_dev == dev && s.guest_ino == ino) return -EINVAL;
+  }
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    const BoundCtl& b = g_table->bound[i];
+    if (b.active && b.dev == dev && b.ino == ino) return -EINVAL;
+  }
+
+  uint32_t assigned = 0;
+  if (req_unit > 0) {
+    if (req_unit > kMaxUnits) return -EINVAL;
+    if (g_table->slots[req_unit - 1].active) return -EBUSY;
+    for (size_t i = 0; i < kMaxBound; ++i) {
+      if (g_table->bound[i].active && g_table->bound[i].assigned_unit == req_unit) return -EBUSY;
+    }
+    assigned = req_unit;
+  } else {
+    for (uint32_t u = 0; u < kMaxUnits; ++u) {
+      if (g_table->slots[u].active) continue;
+      bool reserved = false;
+      for (size_t i = 0; i < kMaxBound; ++i) {
+        if (g_table->bound[i].active && g_table->bound[i].assigned_unit == u + 1) {
+          reserved = true;
+          break;
+        }
+      }
+      if (!reserved) {
+        assigned = u + 1;
+        break;
+      }
+    }
+    if (assigned == 0) {
+      for (uint32_t u = 0; u < kMaxUnits; ++u) {
+        if (!g_table->slots[u].active) {
+          assigned = u + 1;
+          break;
+        }
+      }
+    }
+    if (assigned == 0) return -ENOMEM;
+  }
+
+  size_t slot_idx = 0;
+  bool found_free = false;
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    if (!g_table->bound[i].active) {
+      slot_idx = i;
+      found_free = true;
+      break;
+    }
+  }
+  if (!found_free) {
+    int64_t oldest = g_table->bound[0].created_ms;
+    for (size_t i = 1; i < kMaxBound; ++i) {
+      if (g_table->bound[i].created_ms < oldest) {
+        oldest = g_table->bound[i].created_ms;
+        slot_idx = i;
+      }
+    }
+  }
+
+  BoundCtl& dst = g_table->bound[slot_idx];
+  dst.active = true;
+  dst.dev = dev;
+  dst.ino = ino;
+  dst.req_unit = req_unit;
+  dst.assigned_unit = assigned;
+  dst.utun_flags = 0;
+  dst.binder_host_pid = static_cast<int32_t>(getpid());
+  dst.created_ms = now;
+  if (out_sc_unit) *out_sc_unit = assigned;
+  return 0;
+}
+
+bool find_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
+                      uint32_t* out_flags) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  reap_stale_bounds_locked(now);
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    const BoundCtl& b = g_table->bound[i];
+    if (!b.active || b.dev != dev || b.ino != ino) continue;
+    if (out_sc_unit) *out_sc_unit = b.assigned_unit;
+    if (out_req_unit) *out_req_unit = b.req_unit;
+    if (out_flags) *out_flags = b.utun_flags;
+    return true;
+  }
+  return false;
+}
+
+bool set_bound_flags_by_fd(int fd, uint32_t flags) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  reap_stale_bounds_locked(now);
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    BoundCtl& b = g_table->bound[i];
+    if (!b.active || b.dev != dev || b.ino != ino) continue;
+    b.utun_flags = flags;
+    return true;
+  }
+  return false;
+}
+
+bool consume_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
+                         uint32_t* out_flags) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  reap_stale_bounds_locked(now);
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    BoundCtl& b = g_table->bound[i];
+    if (!b.active || b.dev != dev || b.ino != ino) continue;
+    if (out_sc_unit) *out_sc_unit = b.assigned_unit;
+    if (out_req_unit) *out_req_unit = b.req_unit;
+    if (out_flags) *out_flags = b.utun_flags;
+    b = BoundCtl{};
+    return true;
+  }
+  return false;
+}
+
+bool find_by_guest_fd(int fd, IfInfo* out) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  if (dev == 0 && ino == 0) return false;
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  for (uint32_t i = 0; i < kMaxUnits; ++i) {
+    const Slot& s = g_table->slots[i];
+    if (!s.active || s.guest_dev != dev || s.guest_ino != ino) continue;
+    if (out) snapshot_slot(s, out);
+    return true;
+  }
+  return false;
+}
+
+bool set_ctl_flags(uint32_t unit, uint32_t flags) {
+  if (!g_table || unit >= kMaxUnits) return false;
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  if (!g_table->slots[unit].active) return false;
+  g_table->slots[unit].utun_flags.store(flags, std::memory_order_release);
+  return true;
 }
 
 bool is_internal_fd(int fd) {

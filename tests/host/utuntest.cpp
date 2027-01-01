@@ -442,6 +442,69 @@ int main() {
   for (int i = 0; i < 100 && utun::find_by_name("utun1", &info1); ++i) usleep(20000);
   check(!utun::find_by_name("utun1", &info1), "utun1 slot marked inactive on close");
 
+  // Test bind_ctl_fd dynamic allocation, collision, double-bind, cross-fd flags, and consume.
+  {
+    int bpair1[2] = {-1, -1}, bpair2[2] = {-1, -1}, bpair3[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, bpair1) == 0 &&
+              socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, bpair2) == 0 &&
+              socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, bpair3) == 0,
+          "bind test socketpairs");
+
+    uint32_t sc1 = 0, sc2 = 0;
+    check(utun::bind_ctl_fd(bpair1[0], 0, &sc1) == 0 && sc1 == 1,
+          "bind_ctl_fd dynamic allocates sc_unit 1");
+    check(utun::bind_ctl_fd(bpair2[0], 0, &sc2) == 0 && sc2 == 2,
+          "bind_ctl_fd dynamic allocates sc_unit 2");
+    check(utun::bind_ctl_fd(bpair3[0], 1, nullptr) == -EBUSY,
+          "bind_ctl_fd explicit reserved unit returns -EBUSY");
+    check(utun::bind_ctl_fd(bpair1[0], 0, nullptr) == -EINVAL,
+          "bind_ctl_fd double bind returns -EINVAL");
+
+    int dup1 = dup(bpair1[0]);
+    check(dup1 >= 0, "dup bound ctl fd");
+    uint32_t got_sc = 0, got_req = 99, got_flags = 0;
+    check(utun::find_bound_by_fd(dup1, &got_sc, &got_req, &got_flags) && got_sc == 1 &&
+              got_req == 0 && got_flags == 0,
+          "find_bound_by_fd matches dup fd");
+    check(utun::set_bound_flags_by_fd(dup1, 0x3u), "set_bound_flags_by_fd via dup fd");
+    check(utun::consume_bound_by_fd(bpair1[0], &got_sc, &got_req, &got_flags) && got_sc == 1 &&
+              got_req == 0 && got_flags == 0x3u,
+          "consume_bound_by_fd returns persisted flags");
+    check(!utun::find_bound_by_fd(dup1), "consumed bound entry removed");
+
+    int apair[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, apair) == 0, "attach test pair");
+    int adup = dup(apair[0]);
+    check(adup >= 0, "dup attached guest fd");
+    uint32_t au = 0, aidx = 0;
+    check(utun::attach(apair[0], apair[1], got_sc, tmpdir, &au, &aidx, got_flags) == 0 &&
+              au == 0 && aidx == 10,
+          "attach with consumed unit and initial flags");
+    utun::IfInfo ainfo;
+    check(utun::find_by_guest_fd(apair[0], &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u,
+          "find_by_guest_fd matches original fd and flags");
+    check(utun::find_by_guest_fd(adup, &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u,
+          "find_by_guest_fd matches dup fd and flags");
+    check(utun::set_ctl_flags(0, 0x5u), "set_ctl_flags updates active slot");
+    check(utun::find_by_guest_fd(adup, &ainfo) && ainfo.utun_flags == 0x5u,
+          "find_by_guest_fd sees updated ctl flags");
+
+    uint32_t c_sc = 0;
+    check(utun::consume_bound_by_fd(bpair2[0], &c_sc, nullptr, nullptr) && c_sc == 2,
+          "cleanup bound entry 2");
+    close(adup);
+    close(apair[0]);
+    for (int i = 0; i < 100 && utun::find_by_name("utun0", &ainfo); ++i) usleep(20000);
+    check(!utun::find_by_name("utun0", &ainfo), "bound-attached utun0 inactive on close");
+
+    close(bpair1[0]);
+    close(bpair1[1]);
+    close(bpair2[0]);
+    close(bpair2[1]);
+    close(bpair3[0]);
+    close(bpair3[1]);
+  }
+
   rmdir(tmpdir);
 
   if (g_failures) {
