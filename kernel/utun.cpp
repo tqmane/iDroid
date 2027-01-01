@@ -227,6 +227,7 @@ void snapshot_slot(const Slot& s, IfInfo* out) {
   out->generation = s.generation;
   out->mtu = s.mtu;
   out->flags = s.flags;
+  out->directlink = s.directlink;
   out->utun_flags = s.utun_flags.load(std::memory_order_acquire);
   snprintf(out->name, sizeof out->name, "utun%u", s.unit);
   memcpy(out->tcp_sock_path, s.tcp_sock_path, sizeof out->tcp_sock_path);
@@ -248,6 +249,7 @@ void reap_dead_slots_locked() {
       if (s.tcp_sock_path[0]) unlink(s.tcp_sock_path);
       if (s.udp_sock_path[0]) unlink(s.udp_sock_path);
       s.active = false;
+      s.directlink = 0;
       s.owner_host_pid = 0;
       s.guest_dev = 0;
       s.guest_ino = 0;
@@ -1222,6 +1224,7 @@ struct Engine {
       Slot& s = g_table->slots[unit];
       if (s.active && s.generation == generation) {
         s.active = false;
+        s.directlink = 0;
         s.owner_host_pid = 0;
         s.guest_dev = 0;
         s.guest_ino = 0;
@@ -1314,6 +1317,7 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
     s.generation = gen;
     s.mtu = kDefaultMtu;
     s.flags = kDefaultFlags;
+    s.directlink = 0;
     s.owner_host_pid = static_cast<int32_t>(getpid());
     s.guest_dev = has_guest_stat ? static_cast<uint64_t>(gst.st_dev) : 0;
     s.guest_ino = has_guest_stat ? static_cast<uint64_t>(gst.st_ino) : 0;
@@ -1335,6 +1339,7 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
     Slot& s = g_table->slots[unit];
     if (s.active && s.generation == gen) {
       s.active = false;
+      s.directlink = 0;
       s.owner_host_pid = 0;
       s.guest_dev = 0;
       s.guest_ino = 0;
@@ -1741,6 +1746,16 @@ bool set_flags(const char* name, uint32_t flags) {
   reap_dead_slots_locked();
   if (!g_table->slots[unit].active) return false;
   g_table->slots[unit].flags = flags | 0x40u;  // keep IFF_RUNNING semantics
+  return true;
+}
+
+bool set_directlink(const char* name, uint32_t val) {
+  uint32_t unit = 0;
+  if (!g_table || !parse_unit_name(name, &unit)) return false;
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  if (!g_table->slots[unit].active) return false;
+  g_table->slots[unit].directlink = val ? 1u : 0u;
   return true;
 }
 

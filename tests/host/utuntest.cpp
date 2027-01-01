@@ -196,7 +196,11 @@ int main() {
   check(!utun::match_ipv6(rtarget, 0, &info, nullptr), "deleted route no longer matches");
 
   utun::IfInfo info0;
-  check(utun::find_by_name("utun0", &info0), "find_by_name utun0");
+  check(utun::find_by_name("utun0", &info0) && info0.directlink == 0,
+        "find_by_name utun0 with initial directlink=0");
+  check(utun::set_directlink("utun0", 1), "set_directlink utun0 to 1");
+  check(utun::find_by_name("utun0", &info0) && info0.directlink == 1,
+        "find_by_name utun0 sees directlink=1");
   const std::string tcp_path = info0.tcp_sock_path;
   const std::string udp_path = info0.udp_sock_path;
 

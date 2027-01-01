@@ -44,6 +44,7 @@ struct Slot {
   uint32_t generation;
   uint32_t mtu;
   uint32_t flags;
+  uint32_t directlink;
   int32_t owner_host_pid;
   uint64_t guest_dev;
   uint64_t guest_ino;
@@ -82,6 +83,7 @@ struct IfInfo {
   uint32_t generation = 0;
   uint32_t mtu = kDefaultMtu;
   uint32_t flags = kDefaultFlags;
+  uint32_t directlink = 0;
   uint32_t utun_flags = 0;
   char name[16] = {};
   char tcp_sock_path[108] = {};
@@ -136,6 +138,7 @@ bool match_ipv6(const uint8_t dst[16], uint32_t scope_ifindex, IfInfo* out,
 bool is_local_ipv6(const uint8_t addr[16], IfInfo* out = nullptr);
 
 bool set_flags(const char* name, uint32_t flags);
+bool set_directlink(const char* name, uint32_t val);
 bool set_mtu(const char* name, uint32_t mtu);
 bool add_addr6(const char* name, const uint8_t addr[16], const uint8_t dst[16],
                bool has_dst, const uint8_t mask[16]);

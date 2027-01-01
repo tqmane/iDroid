@@ -1572,6 +1572,32 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         uint32_t kind[] = {1u, 0u, 0u};
         return answer(kind);
       }
+      case 0xc02069dau: {  // SIOCSIFDIRECTLINK (_IOWR('i', 218, struct ifreq))
+        int32_t val = 0;
+        if (!copy_in(&val, arg + 16, sizeof val)) { *out = Sys::fail(d::EFAULT_); return true; }
+        utun::set_directlink(name, val ? 1u : 0u);
+        *out = Sys::ok();
+        return true;
+      }
+      case 0xc02069dbu:  // SIOCGIFDIRECTLINK (_IOWR('i', 219, struct ifreq))
+        return answer(static_cast<int32_t>(uinfo.directlink));
+      case 0xc020695cu:  // SIOCSIFMANAGEMENT
+      case 0xc02069a1u:  // SIOCSIFEXPENSIVE
+      case 0xc02069a2u:  // SIOCSIF2KCL
+      case 0xc02069a9u:  // SIOCSIFINTERFACESTATE
+      case 0xc02069bbu:  // SIOCSIFDISABLEOUTPUT
+      case 0xc02069cdu:  // SIOCSIFCONSTRAINED
+      case 0xc02069d0u:  // SIOCSIFNOACKPRIO
+      case 0xc02069d3u: {  // SIOCSIFMARKWAKEPKT
+        uint8_t req[16];
+        *out = copy_in(req, arg + 16, sizeof req) ? Sys::ok() : Sys::fail(d::EFAULT_);
+        return true;
+      }
+      case 0xc020699du:  // SIOCGIFDELEGATE
+      case 0xc02069a3u:  // SIOCGIF2KCL
+      case 0xc02069ccu:  // SIOCGIFCONSTRAINED
+      case 0xc02069ceu:  // SIOCGIFXFLAGS
+        return answer(uint32_t{0});
       case 0xc02c6938u:  // SIOCGIFMEDIA
       case 0xc02c6948u:  // SIOCGIFXMEDIA
       case 0xc0206921u:  // SIOCGIFADDR
@@ -1580,7 +1606,12 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       case 0xc0206922u:  // SIOCGIFDSTADDR
         *out = Sys::fail(cmd == 0xc02c6938u || cmd == 0xc02c6948u ? d::ENXIO_ : d::EADDRNOTAVAIL_);
         return true;
-      default: return false;
+      default:
+        if (idroid::logf) {
+          const char* exe = reinterpret_cast<uintptr_t>(idroid::g_exe_path) ? idroid::g_exe_path : "";
+          idroid::logf("utun: unhandled ioctl 0x%x on %s for %s", cmd, name, exe);
+        }
+        return false;
     }
   }
   int32_t mtu = lo ? 16384 : 1500;
@@ -1667,6 +1698,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698au: return answer(lo || net_if_info().addr || wifi::carplay_link() ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{!lo && !wifi::carplay_link() && network_route().expensive()});  // SIOCGIFEXPENSIVE
+    case 0xc02069dbu: return answer(int32_t{0});  // SIOCGIFDIRECTLINK
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
       uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
