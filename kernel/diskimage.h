@@ -83,15 +83,19 @@ inline bool in_hidden_folder(const char* guest) {
     return strncmp(guest + 9, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
            strncmp(guest + 9, kDetachPrefix, sizeof kDetachPrefix - 1) == 0;
   }
-  if (strncmp(guest, "/Library/Developer/CoreSimulator/", 33) == 0) {
-    const char* rest = guest + 33;
-    for (const char* p = rest; *p;) {
-      if (strncmp(p, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
-          strncmp(p, kDetachPrefix, sizeof kDetachPrefix - 1) == 0)
-        return true;
-      const char* slash = strchr(p, '/');
-      if (!slash) break;
-      p = slash + 1;
+  for (const char* prefix : {"/Library/Developer/CoreSimulator/", "/private/tmp/",
+                             "/private/var/folders/", "/Library/Developer/CoreDevice/"}) {
+    size_t n = strlen(prefix);
+    if (strncmp(guest, prefix, n) == 0) {
+      for (const char* p = guest + n; *p;) {
+        if (strncmp(p, kAttachPrefix, sizeof kAttachPrefix - 1) == 0 ||
+            strncmp(p, kDetachPrefix, sizeof kDetachPrefix - 1) == 0)
+          return true;
+        const char* slash = strchr(p, '/');
+        if (!slash) break;
+        p = slash + 1;
+      }
+      return false;
     }
   }
   return false;

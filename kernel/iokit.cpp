@@ -721,6 +721,7 @@ struct DiskNotifyHeader {
 struct DiskSlot {
   bool allocated;
   bool active;
+  bool auto_mount;
   uint32_t generation;
   int32_t daemon_pid;
   int32_t daemon_host_pid;
@@ -1187,6 +1188,7 @@ void add_disk_images() {
                       {"IOProviderClass", str("AppleDiskImagesController")},
                       {"IOUserClientClass", str("DIDeviceIOUserClient")},
                       {"IOMediaIcon", media_icon()},
+                      {"autodiskmount", bl(false)},
                       {"Device Characteristics", std::move(dev_chars)},
                       {"Protocol Characteristics", std::move(proto_chars)}};
     int dev_idx = make_node(
@@ -3602,6 +3604,10 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
       if (s.shadow_url[0]) set_str("ShadowURL", s.shadow_url);
       if (s.instance_id[0]) set_str("InstanceID", s.instance_id);
       set_prop(snapshot, "DaemonPID", make_num(static_cast<uint64_t>(s.daemon_pid), 32));
+      Value am;
+      am.t = Value::kBool;
+      am.b = s.auto_mount;
+      set_prop(snapshot, "autodiskmount", std::move(am));
     } else if (role == 3 || role == 4) {
       set_prop(snapshot, "Size", make_num(bytes, 64));
     } else if (role == 6) {
@@ -9536,6 +9542,40 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (dirty) nvram_save(g_nodes[n]);
             }
           }
+        } else if (n >= 0 && g_nodes[n].disk_image_slot >= 0 && g_nodes[n].disk_image_role == 1 &&
+                   g_disk_images) {
+          const int slot = g_nodes[n].disk_image_slot;
+          uint32_t count = 0;
+          if ((rq.bits & 0x80000000u) && rq.size >= 24 + 4 + 16) memcpy(&count, rq.body, 4);
+          if (count && rq.body[4 + 11] == 1) {
+            uint64_t addr = 0;
+            uint32_t size = 0;
+            memcpy(&addr, rq.body + 4, 8);
+            memcpy(&size, rq.body + 4 + 12, 4);
+            if (size && size <= (1u << 20) && vm::range_in_guest(addr, size)) {
+              std::string raw(size, '\0');
+              Value v;
+              if (trap::copy_in(raw.data(), addr, size) && parse_matching(raw, &v, true) &&
+                  v.t == Value::kDict) {
+                std::string keys;
+                bool have_am = false, am_val = false;
+                for (const auto& kv : v.dict) {
+                  if (!keys.empty()) keys += ',';
+                  keys += kv.first;
+                  if (kv.first == "autodiskmount") {
+                    if (kv.second.t == Value::kBool) { have_am = true; am_val = kv.second.b; }
+                    else if (kv.second.t == Value::kNumber) { have_am = true; am_val = kv.second.num != 0; }
+                  }
+                }
+                if (have_am) {
+                  shm::Hold dhold(g_disk_images->lock);
+                  g_disk_images->slots[slot].auto_mount = am_val;
+                }
+                logf("ikernel: DiskImages2 set_properties slot=%d keys=[%s] auto_mount=%d",
+                     slot, keys.c_str(), have_am ? int(am_val) : -1);
+              }
+            }
+          }
         }
         out.u32(0);  // result
       }
@@ -10183,8 +10223,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(obytes.data(), &reg_id, sizeof reg_id);
           obytes[8] = is_new;
           inband_out = 12;
-          logf("ikernel: DiskImages2 create slot=%d reg=%#llx new=%u %s", chosen,
-               (unsigned long long)reg_id, is_new, guest_path.c_str());
+          auto u32_at = [&](size_t off) {
+            uint32_t v = 0;
+            memcpy(&v, inband.data() + off, sizeof v);
+            return v;
+          };
+          logf("ikernel: DiskImages2 create slot=%d reg=%#llx new=%u in=%zu "
+               "hdr=[%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x] %s",
+               chosen, (unsigned long long)reg_id, is_new, inband.size(),
+               u32_at(0x00), u32_at(0x04), u32_at(0x14), u32_at(0x18), u32_at(0x1c),
+               u32_at(0x20), u32_at(0x24), u32_at(0x38), u32_at(0x3c),
+               guest_path.c_str());
         } else if (selector == 1) {
           inband_out = 0;
         } else {
