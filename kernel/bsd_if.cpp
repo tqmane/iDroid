@@ -1610,6 +1610,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       case 0xc020695bu:  // SIOCGIFCAP
+      case 0xc020695fu:  // SIOCGIFWAKEFLAGS (_IOWR('i', 95, struct ifreq))
       case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
       case 0xc02069a0u:  // SIOCGIFEXPENSIVE
       case 0xc02069adu: return answer(uint32_t{0});  // SIOCGIFFUNCTIONALTYPE

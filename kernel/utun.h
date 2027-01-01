@@ -16,6 +16,7 @@ namespace idroid::utun {
 constexpr uint32_t kCtlId = 3;
 constexpr uint32_t kMaxUnits = 8;
 constexpr size_t kMaxBound = 16;
+constexpr size_t kMaxVirtualSocks = 128;
 constexpr uint32_t kBaseIfIndex = 10;
 constexpr size_t kMaxAddrs = 8;
 constexpr size_t kMaxRoutes = 8;
@@ -72,12 +73,29 @@ struct BoundCtl {
   int64_t created_ms;
 };
 
+struct VirtualSock {
+  bool active;
+  uint8_t proto;
+  uint16_t local_port;  // network byte order
+  uint16_t peer_port;   // network byte order
+  uint16_t pad;
+  uint32_t ifindex;
+  uint32_t local_scope;
+  uint32_t peer_scope;
+  uint64_t dev;
+  uint64_t ino;
+  uint8_t local_ip[16];
+  uint8_t peer_ip[16];
+  int64_t created_ms;
+};
+
 struct Table {
   std::atomic<uint32_t> lock;
   std::atomic<uint32_t> next_gen;
   std::atomic<uint32_t> next_ephemeral;
   Slot slots[kMaxUnits];
   BoundCtl bound[kMaxBound];
+  VirtualSock vsocks[kMaxVirtualSocks];
 };
 
 struct IfInfo {
@@ -152,6 +170,13 @@ bool add_addr6(const char* name, const uint8_t addr[16], const uint8_t dst[16],
 bool del_addr6(const char* name, const uint8_t addr[16]);
 bool add_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
 bool del_route6(uint32_t ifindex, const uint8_t dst[16], const uint8_t mask[16]);
+
+bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
+                           const uint8_t local_ip[16], uint16_t local_port_be, uint32_t local_scope,
+                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope);
+bool lookup_virtual_sock(int fd, uint32_t* ifindex, uint8_t* proto,
+                         uint8_t local_ip[16], uint16_t* local_port_be, uint32_t* local_scope,
+                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope);
 
 uint16_t alloc_ephemeral_port();
 

@@ -193,6 +193,29 @@ int main() {
   uint16_t p2 = utun::alloc_ephemeral_port();
   check(p1 >= 49152 && p2 >= 49152 && p1 != p2, "alloc_ephemeral_port advances in [49152, 65535]");
 
+  // Test shared virtual socket registration and lookup across dup'd fd sharing inode.
+  {
+    int sp[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0, "vsock socketpair");
+    int dup_fd = dup(sp[0]);
+    check(dup_fd >= 0, "vsock dup");
+    const uint16_t lport = htons(51234), pport = htons(61175);
+    check(utun::register_virtual_sock(sp[0], 10, IPPROTO_TCP, local_ip, lport, 0, peer_ip, pport, 0),
+          "register_virtual_sock");
+    uint32_t out_if = 0, out_ls = 99, out_ps = 99;
+    uint8_t out_proto = 0, out_lip[16]{}, out_pip[16]{};
+    uint16_t out_lp = 0, out_pp = 0;
+    check(utun::lookup_virtual_sock(dup_fd, &out_if, &out_proto, out_lip, &out_lp, &out_ls,
+                                    out_pip, &out_pp, &out_ps) &&
+              out_if == 10 && out_proto == IPPROTO_TCP && out_lp == lport && out_pp == pport &&
+              out_ls == 0 && out_ps == 0 && memcmp(out_lip, local_ip, 16) == 0 &&
+              memcmp(out_pip, peer_ip, 16) == 0,
+          "lookup_virtual_sock matches dup fd inode");
+    close(dup_fd);
+    close(sp[0]);
+    close(sp[1]);
+  }
+
   check(utun::add_route6(11, rnet, mask64), "add_route6 utun1");
   uint8_t rtarget[16]{};
   inet_pton(AF_INET6, "fd41:5678::42", rtarget);

@@ -700,8 +700,8 @@ struct Node {
   bool trackpad = false;
   bool car_touch = false;
   bool car_controls = false;
-  int8_t disk_image_slot = -1;  // virtual DiskImages2 slot (0..7 -> disk16..disk23)
-  uint8_t disk_image_role = 0;  // 1=device, 2=driver, 3=whole, 4=slice, 5=container, 6=volume
+  int8_t disk_image_slot = -1;  // virtual DiskImages2 slot (0..7 -> disk16..disk31)
+  uint8_t disk_image_role = 0;  // 1=device, 2=driver, 3=whole, 4=slice, 5=scheme, 6=synth, 7=container, 8=volume
   bool user_pointer = false;
   bool hotplug() const {
     return car_touch || car_controls || user_pointer || keyboard >= 0 || mouse >= 0 || gamepad >= 0 || trackpad;
@@ -713,7 +713,7 @@ struct Node {
 // Virtual DiskImages2 devices shared across guest processes (diskimagescontroller,
 // diskimagesiod, diskarbitrationd, simdiskimaged).
 constexpr int kMaxDiskImages = 8;
-constexpr int kDiskImageBase = 16;  // disk16..disk23 (keeps disk0..3 and hdiutil disk4..15 free)
+constexpr int kDiskImageBase = 16;  // disk16..disk31 (2 units per slot: physical + synthesized APFS)
 struct DiskNotifyHeader {
   uint32_t size, type;
   uint64_t refs[8];
@@ -756,7 +756,7 @@ struct ShmDiskImages {
   DiskSlot slots[kMaxDiskImages];
 };
 ShmDiskImages* g_disk_images = nullptr;
-int g_disk_image_nodes[kMaxDiskImages][6] = {};
+int g_disk_image_nodes[kMaxDiskImages][8] = {};
 int g_disk_image_controller = -1;
 
 bool disk_image_published(const Node& n) {
@@ -1165,11 +1165,13 @@ void add_disk_images() {
   const std::vector<std::string> media_chain = {
       "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"};
   for (int s = 0; s < kMaxDiskImages; ++s) {
-    const int dnum = kDiskImageBase + s;
-    char bsd_whole[32], bsd_slice[32], bsd_vol[32];
+    const int dnum = kDiskImageBase + s * 2;
+    const int snum = dnum + 1;
+    char bsd_whole[32], bsd_slice[32], bsd_synth[32], bsd_vol[32];
     snprintf(bsd_whole, sizeof bsd_whole, "disk%d", dnum);
     snprintf(bsd_slice, sizeof bsd_slice, "disk%ds1", dnum);
-    snprintf(bsd_vol, sizeof bsd_vol, "disk%ds1s1", dnum);
+    snprintf(bsd_synth, sizeof bsd_synth, "disk%d", snum);
+    snprintf(bsd_vol, sizeof bsd_vol, "disk%ds1", snum);
     const uint64_t minor_base = static_cast<uint64_t>(160 + s * 8);
 
     Value dev_props;
@@ -1227,7 +1229,9 @@ void add_disk_images() {
                         {"Whole", bl(false)},
                         {"Leaf", bl(false)},
                         {"Content", str("7C3457EF-0000-11AA-AA11-00306543ECAC")},
-                        {"Content Hint", str("Apple_APFS")},
+                        {"Content Hint", str("7C3457EF-0000-11AA-AA11-00306543ECAC")},
+                        {"Base", num(24576)},
+                        {"Partition ID", num(1)},
                         {"Ejectable", bl(true)},
                         {"Removable", bl(true)},
                         {"Writable", bl(false)},
@@ -1240,16 +1244,43 @@ void add_disk_images() {
     int slice_idx = make_node(whole_idx, "Apple_APFS", "IOMedia", media_chain,
                               std::move(slice_props), static_cast<int8_t>(s), 4);
 
+    Value scheme_props;
+    scheme_props.t = Value::kDict;
+    int scheme_idx = make_node(
+        slice_idx, "AppleAPFSContainerScheme", "AppleAPFSContainerScheme",
+        {"AppleAPFSContainerScheme", "IOPartitionScheme", "IOStorage", "IOService",
+         "IORegistryEntry", "OSObject"},
+        std::move(scheme_props), static_cast<int8_t>(s), 5);
+
+    Value synth_props;
+    synth_props.t = Value::kDict;
+    synth_props.dict = {{"BSD Name", str(bsd_synth)},
+                        {"Whole", bl(true)},
+                        {"Leaf", bl(false)},
+                        {"Content", str("EF57347C-0000-11AA-AA11-00306543ECAC")},
+                        {"Content Hint", str("EF57347C-0000-11AA-AA11-00306543ECAC")},
+                        {"Ejectable", bl(true)},
+                        {"Removable", bl(true)},
+                        {"Writable", bl(false)},
+                        {"Open", bl(true)},
+                        {"Preferred Block Size", num(4096)},
+                        {"BSD Major", num(1)},
+                        {"BSD Minor", num(minor_base + 2)},
+                        {"BSD Unit", num(static_cast<uint64_t>(snum))},
+                        {"Size", num(0)}};
+    int synth_idx = make_node(
+        scheme_idx, "AppleAPFSMedia", "AppleAPFSMedia",
+        {"AppleAPFSMedia", "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+        std::move(synth_props), static_cast<int8_t>(s), 6);
+
     Value cont_props;
     cont_props.t = Value::kDict;
-    cont_props.dict = {{"BSD Name", str(bsd_slice)},
-                       {"Content", str("EF57347C-0000-11AA-AA11-00306543ECAC")},
+    cont_props.dict = {{"Content", str("EF57347C-0000-11AA-AA11-00306543ECAC")},
                        {"UUID", str("")}};
     int cont_idx = make_node(
-        slice_idx, "AppleAPFSContainer", "AppleAPFSContainer",
-        {"AppleAPFSContainer", "AppleAPFSContainerScheme", "IOPartitionScheme", "IOStorage",
-         "IOService", "IORegistryEntry", "OSObject"},
-        std::move(cont_props), static_cast<int8_t>(s), 5);
+        synth_idx, "AppleAPFSContainer", "AppleAPFSContainer",
+        {"AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+        std::move(cont_props), static_cast<int8_t>(s), 7);
 
     Value vol_props;
     vol_props.t = Value::kDict;
@@ -1267,8 +1298,8 @@ void add_disk_images() {
                       {"Status", str("Online")},
                       {"Preferred Block Size", num(4096)},
                       {"BSD Major", num(1)},
-                      {"BSD Minor", num(minor_base + 2)},
-                      {"BSD Unit", num(static_cast<uint64_t>(dnum))},
+                      {"BSD Minor", num(minor_base + 3)},
+                      {"BSD Unit", num(static_cast<uint64_t>(snum))},
                       {"Role", strs("None")},
                       {"RoleValue", num(0)},
                       {"Size", num(0)},
@@ -1277,14 +1308,16 @@ void add_disk_images() {
     int vol_idx = make_node(
         cont_idx, "Disk Image", "AppleAPFSVolume",
         {"AppleAPFSVolume", "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
-        std::move(vol_props), static_cast<int8_t>(s), 6);
+        std::move(vol_props), static_cast<int8_t>(s), 8);
 
     g_disk_image_nodes[s][0] = dev_idx;
     g_disk_image_nodes[s][1] = drv_idx;
     g_disk_image_nodes[s][2] = whole_idx;
     g_disk_image_nodes[s][3] = slice_idx;
-    g_disk_image_nodes[s][4] = cont_idx;
-    g_disk_image_nodes[s][5] = vol_idx;
+    g_disk_image_nodes[s][4] = scheme_idx;
+    g_disk_image_nodes[s][5] = synth_idx;
+    g_disk_image_nodes[s][6] = cont_idx;
+    g_disk_image_nodes[s][7] = vol_idx;
   }
 }
 
@@ -1356,29 +1389,35 @@ void collect_and_prune_disk_matchers_locked(
 }
 
 void disk_image_dev_paths(int slot, char* dir, size_t dir_cap, char* whole, size_t whole_cap,
-                          char* slice, size_t slice_cap, char* vol, size_t vol_cap) {
-  int dnum = kDiskImageBase + slot;
+                          char* slice, size_t slice_cap, char* synth, size_t synth_cap,
+                          char* vol, size_t vol_cap) {
+  int dnum = kDiskImageBase + slot * 2;
+  int snum = dnum + 1;
   snprintf(dir, dir_cap, "%s/../disks", path::root());
   snprintf(whole, whole_cap, "%s/disk%d", dir, dnum);
   snprintf(slice, slice_cap, "%s/disk%ds1", dir, dnum);
-  snprintf(vol, vol_cap, "%s/disk%ds1s1", dir, dnum);
+  snprintf(synth, synth_cap, "%s/disk%d", dir, snum);
+  snprintf(vol, vol_cap, "%s/disk%ds1", dir, snum);
 }
 
 void create_disk_image_files(int slot) {
-  char dir[path::kMax], whole[path::kMax], slice[path::kMax], vol[path::kMax];
-  disk_image_dev_paths(slot, dir, sizeof dir, whole, sizeof whole, slice, sizeof slice, vol, sizeof vol);
+  char dir[path::kMax], whole[path::kMax], slice[path::kMax], synth[path::kMax], vol[path::kMax];
+  disk_image_dev_paths(slot, dir, sizeof dir, whole, sizeof whole, slice, sizeof slice,
+                       synth, sizeof synth, vol, sizeof vol);
   mkdir(dir, 0755);
-  for (const char* p : {whole, slice, vol}) {
+  for (const char* p : {whole, slice, synth, vol}) {
     int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
     if (fd >= 0) close(fd);
   }
 }
 
 void remove_disk_image_files(int slot) {
-  char dir[path::kMax], whole[path::kMax], slice[path::kMax], vol[path::kMax];
-  disk_image_dev_paths(slot, dir, sizeof dir, whole, sizeof whole, slice, sizeof slice, vol, sizeof vol);
+  char dir[path::kMax], whole[path::kMax], slice[path::kMax], synth[path::kMax], vol[path::kMax];
+  disk_image_dev_paths(slot, dir, sizeof dir, whole, sizeof whole, slice, sizeof slice,
+                       synth, sizeof synth, vol, sizeof vol);
   unlink(whole);
   unlink(slice);
+  unlink(synth);
   unlink(vol);
 }
 
@@ -1389,10 +1428,10 @@ int parse_disk_image_slot(const char* bsd) {
   int dnum = -1;
   int consumed = 0;
   if (sscanf(bsd, "disk%d%n", &dnum, &consumed) != 1) return -1;
-  if (dnum < kDiskImageBase || dnum >= kDiskImageBase + kMaxDiskImages) return -1;
+  if (dnum < kDiskImageBase || dnum >= kDiskImageBase + kMaxDiskImages * 2) return -1;
   const char* tail = bsd + consumed;
   if (tail[0] != 0 && strcmp(tail, "s1") != 0 && strcmp(tail, "s1s1") != 0) return -1;
-  return dnum - kDiskImageBase;
+  return (dnum - kDiskImageBase) / 2;
 }
 
 bool eject_disk_image_slot(int slot) {
@@ -1411,6 +1450,7 @@ bool eject_disk_image_slot(int slot) {
     s.daemon_pid = 0;
     s.daemon_host_pid = 0;
     if (was_active) {
+      push_disk_event_locked(static_cast<int8_t>(slot), 8, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 6, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 4, false);
       push_disk_event_locked(static_cast<int8_t>(slot), 3, false);
@@ -1445,9 +1485,10 @@ bool disk_image_filter_relevant(const Value& m) {
   if (!identity::mac()) return false;
   auto ok_cls = [](const std::string& cls) {
     return cls == "IOStorage" || cls == "IOMedia" || cls == "AppleAPFSVolume" ||
-           cls == "AppleAPFSContainer" || cls == "AppleAPFSContainerScheme" ||
-           cls == "IOPartitionScheme" || cls == "AppleDiskImageDevice" ||
-           cls == "IOBlockStorageDevice" || cls == "IOBlockStorageDriver";
+           cls == "AppleAPFSMedia" || cls == "AppleAPFSContainer" ||
+           cls == "AppleAPFSContainerScheme" || cls == "IOPartitionScheme" ||
+           cls == "AppleDiskImageDevice" || cls == "IOBlockStorageDevice" ||
+           cls == "IOBlockStorageDriver";
   };
   bool has_cls = false;
   if (const Value* p = m.get("IOProviderClass")) {
@@ -3518,7 +3559,7 @@ std::string user_label() {
 }
 
 std::string volume_label(const Node& n) {
-  if (n.disk_image_slot >= 0 && n.disk_image_role == 6 && g_disk_images) {
+  if (n.disk_image_slot >= 0 && n.disk_image_role == 8 && g_disk_images) {
     shm::Hold hold(g_disk_images->lock);
     const DiskSlot& s = g_disk_images->slots[n.disk_image_slot];
     if (s.active && s.volume_name[0]) return s.volume_name;
@@ -3553,11 +3594,11 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
       if (s.shadow_url[0]) set_str("ShadowURL", s.shadow_url);
       if (s.instance_id[0]) set_str("InstanceID", s.instance_id);
       set_prop(snapshot, "DaemonPID", make_num(static_cast<uint64_t>(s.daemon_pid), 32));
-    } else if (role == 3 || role == 4) {
+    } else if (role == 3 || role == 4 || role == 6) {
       set_prop(snapshot, "Size", make_num(bytes, 64));
-    } else if (role == 5) {
+    } else if (role == 7) {
       if (s.container_uuid[0]) set_str("UUID", s.container_uuid);
-    } else if (role == 6) {
+    } else if (role == 8) {
       set_prop(snapshot, "Size", make_num(bytes, 64));
       if (s.volume_uuid[0]) set_str("UUID", s.volume_uuid);
       if (s.volume_name[0]) set_str("FullName", s.volume_name);
@@ -8881,7 +8922,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             it.disk_cursor = end;
           }
           for (const DiskEvent& ev : pending) {
-            if (ev.slot < 0 || ev.slot >= kMaxDiskImages || ev.role < 1 || ev.role > 6) continue;
+            if (ev.slot < 0 || ev.slot >= kMaxDiskImages || ev.role < 1 || ev.role > 8) continue;
             if ((it.disk_type == 102) == ev.attached) continue;
             int idx = g_disk_image_nodes[ev.slot][ev.role - 1];
             if (idx <= 0 || idx >= static_cast<int>(g_nodes.size())) continue;
@@ -10153,11 +10194,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 push_disk_event_locked(static_cast<int8_t>(slot), 3, true);
                 push_disk_event_locked(static_cast<int8_t>(slot), 4, true);
                 push_disk_event_locked(static_cast<int8_t>(slot), 6, true);
+                push_disk_event_locked(static_cast<int8_t>(slot), 8, true);
                 collect_and_prune_disk_matchers_locked(to_notify, false);
               }
             }
             notify_disk_matchers(to_notify);
-            logf("ikernel: DiskImages2 active slot=%d (disk%d)", slot, kDiskImageBase + slot);
+            logf("ikernel: DiskImages2 active slot=%d (disk%d/disk%d)", slot,
+                 kDiskImageBase + slot * 2, kDiskImageBase + slot * 2 + 1);
             inband_out = 0;
             break;
           }

@@ -402,8 +402,18 @@ bool core_simulator_mount_point(const char* guest) {
          guest[33] != '.' && !strstr(guest, "/../") && !strstr(guest, "/.idroid-");
 }
 
+bool temp_mount_point(const char* guest) {
+  auto under = [&](const char* prefix) {
+    size_t n = strlen(prefix);
+    return strncmp(guest, prefix, n) == 0 && guest[n] && guest[n] != '.' &&
+           !strstr(guest, "/../") && !strstr(guest, "/.idroid-");
+  };
+  return under("/private/tmp/") || under("/private/var/folders/") ||
+         under("/Library/Developer/CoreDevice/");
+}
+
 bool allowed_mount_point(const char* guest) {
-  return volumes_child(guest) || core_simulator_mount_point(guest);
+  return volumes_child(guest) || core_simulator_mount_point(guest) || temp_mount_point(guest);
 }
 
 constexpr char kCacheDirGuest[] = "/Library/Developer/CoreSimulator/.idroid-cache";
@@ -1203,6 +1213,8 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
     int e = attach(img_guest.c_str(), mount_point, browse, on, sizeof on, msg, sizeof msg,
                    dev_path, &vol_name);
     if (e) {
+      logf("ikernel: mount_apfs %s -> %s failed: %s",
+           dev_path ? dev_path : target, mount_point ? mount_point : "(null)", msg);
       return answer("", std::string("mount_apfs: volume could not be mounted: ") + msg + "\n", 1,
                     nullptr);
     }

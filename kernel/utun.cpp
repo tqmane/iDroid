@@ -1267,6 +1267,76 @@ uint16_t ipv6_upper_checksum(const uint8_t src[16], const uint8_t dst[16],
   return static_cast<uint16_t>(~sum & 0xffff);
 }
 
+bool register_virtual_sock(int fd, uint32_t ifindex, uint8_t proto,
+                           const uint8_t local_ip[16], uint16_t local_port_be, uint32_t local_scope,
+                           const uint8_t peer_ip[16], uint16_t peer_port_be, uint32_t peer_scope) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  size_t chosen = kMaxVirtualSocks;
+  size_t oldest_idx = 0;
+  int64_t oldest_ms = INT64_MAX;
+  for (size_t i = 0; i < kMaxVirtualSocks; ++i) {
+    VirtualSock& v = g_table->vsocks[i];
+    if (v.active && v.dev == dev && v.ino == ino) {
+      chosen = i;
+      break;
+    }
+    if (!v.active && chosen == kMaxVirtualSocks) chosen = i;
+    if (v.active && v.created_ms < oldest_ms) {
+      oldest_ms = v.created_ms;
+      oldest_idx = i;
+    }
+  }
+  if (chosen == kMaxVirtualSocks) chosen = oldest_idx;
+  VirtualSock& dst = g_table->vsocks[chosen];
+  dst = VirtualSock{};
+  dst.active = true;
+  dst.proto = proto;
+  dst.local_port = local_port_be;
+  dst.peer_port = peer_port_be;
+  dst.ifindex = ifindex;
+  dst.local_scope = local_scope;
+  dst.peer_scope = peer_scope;
+  dst.dev = dev;
+  dst.ino = ino;
+  if (local_ip) memcpy(dst.local_ip, local_ip, 16);
+  if (peer_ip) memcpy(dst.peer_ip, peer_ip, 16);
+  dst.created_ms = now;
+  return true;
+}
+
+bool lookup_virtual_sock(int fd, uint32_t* ifindex, uint8_t* proto,
+                         uint8_t local_ip[16], uint16_t* local_port_be, uint32_t* local_scope,
+                         uint8_t peer_ip[16], uint16_t* peer_port_be, uint32_t* peer_scope) {
+  if (!g_table || fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+
+  TableLock hold(g_table);
+  for (size_t i = 0; i < kMaxVirtualSocks; ++i) {
+    const VirtualSock& v = g_table->vsocks[i];
+    if (!v.active || v.dev != dev || v.ino != ino) continue;
+    if (ifindex) *ifindex = v.ifindex;
+    if (proto) *proto = v.proto;
+    if (local_ip) memcpy(local_ip, v.local_ip, 16);
+    if (local_port_be) *local_port_be = v.local_port;
+    if (local_scope) *local_scope = v.local_scope;
+    if (peer_ip) memcpy(peer_ip, v.peer_ip, 16);
+    if (peer_port_be) *peer_port_be = v.peer_port;
+    if (peer_scope) *peer_scope = v.peer_scope;
+    return true;
+  }
+  return false;
+}
+
 uint16_t alloc_ephemeral_port() {
   static std::atomic<uint32_t> s_local_next{49152u};
   std::atomic<uint32_t>& counter = g_table ? g_table->next_ephemeral : s_local_next;

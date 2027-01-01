@@ -1332,10 +1332,44 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
 bool utun_virtual_meta(int fd, uint32_t* ifindex, uint8_t* proto,
                        sockaddr_in6* local, sockaddr_in6* peer, bool* bound_only = nullptr) {
   auto m = socket_meta(fd, false);
-  if (!m) return false;
-  const bool virt = m->utun_virtual.load(std::memory_order_acquire);
-  const bool bnd = m->utun_bound_only.load(std::memory_order_acquire);
-  if (!virt && !bnd) return false;
+  bool virt = m && m->utun_virtual.load(std::memory_order_acquire);
+  bool bnd = m && m->utun_bound_only.load(std::memory_order_acquire);
+  if (!virt && !bnd) {
+    uint32_t u_idx = 0, lscope = 0, pscope = 0;
+    uint8_t u_proto = 0, lip[16] = {}, pip[16] = {};
+    uint16_t lport = 0, pport = 0;
+    if (!utun::lookup_virtual_sock(fd, &u_idx, &u_proto, lip, &lport, &lscope,
+                                   pip, &pport, &pscope)) {
+      return false;
+    }
+    sockaddr_in6 l6{}, p6{};
+    l6.sin6_family = AF_INET6;
+    l6.sin6_port = lport;
+    l6.sin6_scope_id = lscope;
+    memcpy(&l6.sin6_addr, lip, 16);
+    p6.sin6_family = AF_INET6;
+    p6.sin6_port = pport;
+    p6.sin6_scope_id = pscope;
+    memcpy(&p6.sin6_addr, pip, 16);
+    m = socket_meta(fd, true);
+    if (m) {
+      std::lock_guard<std::mutex> hold(g_meta_lock);
+      m->utun_ifindex = u_idx;
+      m->utun_proto = u_proto;
+      m->utun_local = l6;
+      m->utun_peer = p6;
+      m->utun_bound_only.store(false, std::memory_order_release);
+      m->utun_virtual.store(true, std::memory_order_release);
+      m->connect_attempted.store(true, std::memory_order_release);
+    }
+    set_local_dgram(fd, u_proto == IPPROTO_UDP);
+    if (ifindex) *ifindex = u_idx;
+    if (proto) *proto = u_proto;
+    if (local) *local = l6;
+    if (peer) *peer = p6;
+    if (bound_only) *bound_only = false;
+    return true;
+  }
   std::lock_guard<std::mutex> hold(g_meta_lock);
   if (ifindex) *ifindex = m->utun_ifindex;
   if (proto) *proto = m->utun_proto;
@@ -1499,6 +1533,11 @@ bool utun_connect_socket(int fd, const sockaddr_in6& dst6, bool* handled, Sys* o
 
   sockaddr_in6 peer6 = dst6;
   memcpy(&peer6.sin6_addr, dst_ip, 16);
+  utun::register_virtual_sock(fd, uinfo.ifindex, req.proto,
+                              reinterpret_cast<const uint8_t*>(&local6.sin6_addr),
+                              local6.sin6_port, local6.sin6_scope_id,
+                              reinterpret_cast<const uint8_t*>(&peer6.sin6_addr),
+                              peer6.sin6_port, peer6.sin6_scope_id);
   auto meta = socket_meta(fd, true);
   if (meta) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
@@ -6965,6 +7004,7 @@ void net_fd_received(int fd) {
   const bool tcp_unconn = tcp_never_connected(fd);
   meta_install_fresh(fd, tcp_unconn);
   set_tcp_unconnected(fd, tcp_unconn);
+  (void)utun_virtual_meta(fd, nullptr, nullptr, nullptr, nullptr);
 }
 
 void net_fd_closed(int fd) {
