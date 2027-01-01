@@ -229,6 +229,8 @@ void snapshot_slot(const Slot& s, IfInfo* out) {
   out->flags = s.flags;
   out->directlink = s.directlink;
   out->utun_flags = s.utun_flags.load(std::memory_order_acquire);
+  const uint32_t mp = s.max_pending_packets.load(std::memory_order_acquire);
+  out->max_pending_packets = mp ? mp : 1u;
   snprintf(out->name, sizeof out->name, "utun%u", s.unit);
   memcpy(out->tcp_sock_path, s.tcp_sock_path, sizeof out->tcp_sock_path);
   memcpy(out->udp_sock_path, s.udp_sock_path, sizeof out->udp_sock_path);
@@ -254,6 +256,7 @@ void reap_dead_slots_locked() {
       s.guest_dev = 0;
       s.guest_ino = 0;
       s.utun_flags.store(0, std::memory_order_relaxed);
+      s.max_pending_packets.store(0, std::memory_order_relaxed);
       s.tcp_sock_path[0] = '\0';
       s.udp_sock_path[0] = '\0';
       memset(s.addrs, 0, sizeof s.addrs);
@@ -1229,6 +1232,7 @@ struct Engine {
         s.guest_dev = 0;
         s.guest_ino = 0;
         s.utun_flags.store(0, std::memory_order_relaxed);
+        s.max_pending_packets.store(0, std::memory_order_relaxed);
         s.tcp_sock_path[0] = '\0';
         s.udp_sock_path[0] = '\0';
         memset(s.addrs, 0, sizeof s.addrs);
@@ -1274,7 +1278,8 @@ void init(Table* table) {
 }
 
 int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
-           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags) {
+           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags,
+           uint32_t initial_max_pending) {
   if (!g_table || peer_fd < 0 || !shm_dir || !shm_dir[0]) return -ENOTSUP;
 
   struct stat gst{};
@@ -1322,6 +1327,8 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
     s.guest_dev = has_guest_stat ? static_cast<uint64_t>(gst.st_dev) : 0;
     s.guest_ino = has_guest_stat ? static_cast<uint64_t>(gst.st_ino) : 0;
     s.utun_flags.store(initial_flags, std::memory_order_release);
+    s.max_pending_packets.store(initial_max_pending ? initial_max_pending : 1u,
+                                std::memory_order_release);
     memcpy(s.tcp_sock_path, tcp_path, sizeof s.tcp_sock_path);
     memcpy(s.udp_sock_path, udp_path, sizeof s.udp_sock_path);
     memset(s.addrs, 0, sizeof s.addrs);
@@ -1344,6 +1351,7 @@ int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
       s.guest_dev = 0;
       s.guest_ino = 0;
       s.utun_flags.store(0, std::memory_order_relaxed);
+      s.max_pending_packets.store(0, std::memory_order_relaxed);
       s.tcp_sock_path[0] = '\0';
       s.udp_sock_path[0] = '\0';
     }
@@ -1482,6 +1490,7 @@ int bind_ctl_fd(int fd, uint32_t req_unit, uint32_t* out_sc_unit) {
   dst.req_unit = req_unit;
   dst.assigned_unit = assigned;
   dst.utun_flags = 0;
+  dst.max_pending_packets = 1u;
   dst.binder_host_pid = static_cast<int32_t>(getpid());
   dst.created_ms = now;
   if (out_sc_unit) *out_sc_unit = assigned;
@@ -1489,7 +1498,7 @@ int bind_ctl_fd(int fd, uint32_t req_unit, uint32_t* out_sc_unit) {
 }
 
 bool find_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
-                      uint32_t* out_flags) {
+                      uint32_t* out_flags, uint32_t* out_max_pending) {
   if (!g_table || fd < 0) return false;
   struct stat st{};
   if (fstat(fd, &st) != 0) return false;
@@ -1506,6 +1515,7 @@ bool find_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
     if (out_sc_unit) *out_sc_unit = b.assigned_unit;
     if (out_req_unit) *out_req_unit = b.req_unit;
     if (out_flags) *out_flags = b.utun_flags;
+    if (out_max_pending) *out_max_pending = b.max_pending_packets ? b.max_pending_packets : 1u;
     return true;
   }
   return false;
@@ -1531,8 +1541,28 @@ bool set_bound_flags_by_fd(int fd, uint32_t flags) {
   return false;
 }
 
+bool set_bound_max_pending_by_fd(int fd, uint32_t val) {
+  if (!g_table || fd < 0 || val == 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  const int64_t now = monotonic_ms();
+
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  reap_stale_bounds_locked(now);
+  for (size_t i = 0; i < kMaxBound; ++i) {
+    BoundCtl& b = g_table->bound[i];
+    if (!b.active || b.dev != dev || b.ino != ino) continue;
+    b.max_pending_packets = val;
+    return true;
+  }
+  return false;
+}
+
 bool consume_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
-                         uint32_t* out_flags) {
+                         uint32_t* out_flags, uint32_t* out_max_pending) {
   if (!g_table || fd < 0) return false;
   struct stat st{};
   if (fstat(fd, &st) != 0) return false;
@@ -1549,6 +1579,7 @@ bool consume_bound_by_fd(int fd, uint32_t* out_sc_unit, uint32_t* out_req_unit,
     if (out_sc_unit) *out_sc_unit = b.assigned_unit;
     if (out_req_unit) *out_req_unit = b.req_unit;
     if (out_flags) *out_flags = b.utun_flags;
+    if (out_max_pending) *out_max_pending = b.max_pending_packets ? b.max_pending_packets : 1u;
     b = BoundCtl{};
     return true;
   }
@@ -1580,6 +1611,15 @@ bool set_ctl_flags(uint32_t unit, uint32_t flags) {
   reap_dead_slots_locked();
   if (!g_table->slots[unit].active) return false;
   g_table->slots[unit].utun_flags.store(flags, std::memory_order_release);
+  return true;
+}
+
+bool set_max_pending_packets(uint32_t unit, uint32_t val) {
+  if (!g_table || unit >= kMaxUnits || val == 0) return false;
+  TableLock hold(g_table);
+  reap_dead_slots_locked();
+  if (!g_table->slots[unit].active) return false;
+  g_table->slots[unit].max_pending_packets.store(val, std::memory_order_release);
   return true;
 }
 

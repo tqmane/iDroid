@@ -196,8 +196,13 @@ int main() {
   check(!utun::match_ipv6(rtarget, 0, &info, nullptr), "deleted route no longer matches");
 
   utun::IfInfo info0;
-  check(utun::find_by_name("utun0", &info0) && info0.directlink == 0,
-        "find_by_name utun0 with initial directlink=0");
+  check(utun::find_by_name("utun0", &info0) && info0.directlink == 0 &&
+            info0.max_pending_packets == 1,
+        "find_by_name utun0 with initial directlink=0 and max_pending_packets=1");
+  check(!utun::set_max_pending_packets(0, 0), "set_max_pending_packets rejects 0");
+  check(utun::set_max_pending_packets(0, 64), "set_max_pending_packets accepts 64");
+  check(utun::find_by_name("utun0", &info0) && info0.max_pending_packets == 64,
+        "find_by_name utun0 sees max_pending_packets=64");
   check(utun::set_directlink("utun0", 1), "set_directlink utun0 to 1");
   check(utun::find_by_name("utun0", &info0) && info0.directlink == 1,
         "find_by_name utun0 sees directlink=1");
@@ -466,14 +471,16 @@ int main() {
 
     int dup1 = dup(bpair1[0]);
     check(dup1 >= 0, "dup bound ctl fd");
-    uint32_t got_sc = 0, got_req = 99, got_flags = 0;
-    check(utun::find_bound_by_fd(dup1, &got_sc, &got_req, &got_flags) && got_sc == 1 &&
-              got_req == 0 && got_flags == 0,
+    uint32_t got_sc = 0, got_req = 99, got_flags = 0, got_mp = 0;
+    check(utun::find_bound_by_fd(dup1, &got_sc, &got_req, &got_flags, &got_mp) && got_sc == 1 &&
+              got_req == 0 && got_flags == 0 && got_mp == 1,
           "find_bound_by_fd matches dup fd");
     check(utun::set_bound_flags_by_fd(dup1, 0x3u), "set_bound_flags_by_fd via dup fd");
-    check(utun::consume_bound_by_fd(bpair1[0], &got_sc, &got_req, &got_flags) && got_sc == 1 &&
-              got_req == 0 && got_flags == 0x3u,
-          "consume_bound_by_fd returns persisted flags");
+    check(!utun::set_bound_max_pending_by_fd(dup1, 0), "set_bound_max_pending_by_fd rejects 0");
+    check(utun::set_bound_max_pending_by_fd(dup1, 32), "set_bound_max_pending_by_fd via dup fd");
+    check(utun::consume_bound_by_fd(bpair1[0], &got_sc, &got_req, &got_flags, &got_mp) &&
+              got_sc == 1 && got_req == 0 && got_flags == 0x3u && got_mp == 32,
+          "consume_bound_by_fd returns persisted flags and max_pending");
     check(!utun::find_bound_by_fd(dup1), "consumed bound entry removed");
 
     int apair[2] = {-1, -1};
@@ -481,14 +488,16 @@ int main() {
     int adup = dup(apair[0]);
     check(adup >= 0, "dup attached guest fd");
     uint32_t au = 0, aidx = 0;
-    check(utun::attach(apair[0], apair[1], got_sc, tmpdir, &au, &aidx, got_flags) == 0 &&
+    check(utun::attach(apair[0], apair[1], got_sc, tmpdir, &au, &aidx, got_flags, got_mp) == 0 &&
               au == 0 && aidx == 10,
           "attach with consumed unit and initial flags");
     utun::IfInfo ainfo;
-    check(utun::find_by_guest_fd(apair[0], &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u,
-          "find_by_guest_fd matches original fd and flags");
-    check(utun::find_by_guest_fd(adup, &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u,
-          "find_by_guest_fd matches dup fd and flags");
+    check(utun::find_by_guest_fd(apair[0], &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u &&
+              ainfo.max_pending_packets == 32,
+          "find_by_guest_fd matches original fd, flags, and max_pending");
+    check(utun::find_by_guest_fd(adup, &ainfo) && ainfo.unit == 0 && ainfo.utun_flags == 0x3u &&
+              ainfo.max_pending_packets == 32,
+          "find_by_guest_fd matches dup fd, flags, and max_pending");
     check(utun::set_ctl_flags(0, 0x5u), "set_ctl_flags updates active slot");
     check(utun::find_by_guest_fd(adup, &ainfo) && ainfo.utun_flags == 0x5u,
           "find_by_guest_fd sees updated ctl flags");

@@ -49,6 +49,7 @@ struct Slot {
   uint64_t guest_dev;
   uint64_t guest_ino;
   std::atomic<uint32_t> utun_flags;
+  std::atomic<uint32_t> max_pending_packets;
   char tcp_sock_path[108];
   char udp_sock_path[108];
   Addr6 addrs[kMaxAddrs];
@@ -66,6 +67,7 @@ struct BoundCtl {
   uint32_t req_unit;
   uint32_t assigned_unit;
   uint32_t utun_flags;
+  uint32_t max_pending_packets;
   int32_t binder_host_pid;
   int64_t created_ms;
 };
@@ -85,6 +87,7 @@ struct IfInfo {
   uint32_t flags = kDefaultFlags;
   uint32_t directlink = 0;
   uint32_t utun_flags = 0;
+  uint32_t max_pending_packets = 1;
   char name[16] = {};
   char tcp_sock_path[108] = {};
   char udp_sock_path[108] = {};
@@ -114,16 +117,19 @@ void init(Table* table);
 // Ownership of peer_fd transfers to the engine thread on success; on failure,
 // the caller retains ownership of peer_fd. Returns 0 or a negative Linux errno.
 int attach(int guest_fd, int peer_fd, uint32_t req_unit, const char* shm_dir,
-           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags = 0);
+           uint32_t* out_unit, uint32_t* out_ifindex, uint32_t initial_flags = 0,
+           uint32_t initial_max_pending = 1);
 
 int bind_ctl_fd(int fd, uint32_t req_unit, uint32_t* out_sc_unit = nullptr);
 bool find_bound_by_fd(int fd, uint32_t* out_sc_unit = nullptr, uint32_t* out_req_unit = nullptr,
-                      uint32_t* out_flags = nullptr);
+                      uint32_t* out_flags = nullptr, uint32_t* out_max_pending = nullptr);
 bool set_bound_flags_by_fd(int fd, uint32_t flags);
+bool set_bound_max_pending_by_fd(int fd, uint32_t val);
 bool consume_bound_by_fd(int fd, uint32_t* out_sc_unit = nullptr, uint32_t* out_req_unit = nullptr,
-                         uint32_t* out_flags = nullptr);
+                         uint32_t* out_flags = nullptr, uint32_t* out_max_pending = nullptr);
 bool find_by_guest_fd(int fd, IfInfo* out = nullptr);
 bool set_ctl_flags(uint32_t unit, uint32_t flags);
+bool set_max_pending_packets(uint32_t unit, uint32_t val);
 
 bool is_internal_fd(int fd);
 void after_fork_child();

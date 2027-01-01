@@ -1241,9 +1241,9 @@ Sys ctl_bind_utun(int fd, uint32_t sc_unit) {
 
 Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
   if (utun::find_by_guest_fd(fd, nullptr)) return Sys::fail(d::err(EISCONN));
-  uint32_t bound_sc_unit = 0, bound_req_unit = 0, bound_flags = 0;
-  const bool was_bound =
-      utun::consume_bound_by_fd(fd, &bound_sc_unit, &bound_req_unit, &bound_flags);
+  uint32_t bound_sc_unit = 0, bound_req_unit = 0, bound_flags = 0, bound_max_pending = 1;
+  const bool was_bound = utun::consume_bound_by_fd(fd, &bound_sc_unit, &bound_req_unit,
+                                                   &bound_flags, &bound_max_pending);
   uint32_t eff_unit = 0;
   if (sc_unit != 0) {
     eff_unit = sc_unit;
@@ -1266,7 +1266,7 @@ Sys ctl_connect_utun(int fd, uint32_t sc_unit) {
   }
   uint32_t unit = 0, ifindex = 0;
   int rc = utun::attach(seq_pair[0], peer_hi, eff_unit, path::shm_dir(), &unit, &ifindex,
-                        bound_flags);
+                        bound_flags, bound_max_pending ? bound_max_pending : 1u);
   if (rc != 0) {
     logf("utun: attach failed sc_unit=%u rc=%d for %s", eff_unit, rc, g_exe_path);
     close(peer_hi);
@@ -4953,13 +4953,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     bool is_bound_utun = false;
     uint32_t utun_unit = 0;
     uint32_t utun_flags = 0;
+    uint32_t utun_max_pending = 1;
     utun::IfInfo uinfo;
     if (utun::find_by_guest_fd(fd, &uinfo)) {
       found_utun = true;
       attached = true;
       utun_unit = uinfo.unit;
       utun_flags = uinfo.utun_flags;
-    } else if (utun::find_bound_by_fd(fd, nullptr, nullptr, &utun_flags)) {
+      utun_max_pending = uinfo.max_pending_packets ? uinfo.max_pending_packets : 1u;
+    } else if (utun::find_bound_by_fd(fd, nullptr, nullptr, &utun_flags, &utun_max_pending)) {
       found_utun = true;
       attached = false;
       is_bound_utun = true;
@@ -4994,8 +4996,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       }
       if (opt == 1) {  // UTUN_OPT_FLAGS
         if (!get) {
+          uint32_t v = 0;
           if (a[3] && a[4] >= 4) {
-            uint32_t v = 0;
             if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
             if (attached) utun::set_ctl_flags(utun_unit, v);
             else if (is_bound_utun) utun::set_bound_flags_by_fd(fd, v);
@@ -5004,11 +5006,31 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
               if (s.fd == fd) { s.utun_flags = v; break; }
             }
           }
+          logf("utun: setsockopt opt=1 val=%u -> 0 for %s", v, g_exe_path);
           return Sys::ok();
         }
+        logf("utun: getsockopt opt=1 val=%u -> 0 for %s", utun_flags, g_exe_path);
         return option_result(a, utun_flags);
       }
+      if (opt == 16) {  // UTUN_OPT_MAX_PENDING_PACKETS
+        if (!get) {
+          if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
+          uint32_t v = 0;
+          if (!copy_in(&v, a[3], 4)) return Sys::fail(d::EFAULT_);
+          if (v == 0) {
+            logf("utun: setsockopt opt=16 val=0 -> EINVAL for %s", g_exe_path);
+            return Sys::fail(d::EINVAL_);
+          }
+          if (attached) utun::set_max_pending_packets(utun_unit, v);
+          else if (is_bound_utun) utun::set_bound_max_pending_by_fd(fd, v);
+          logf("utun: setsockopt opt=16 val=%u -> 0 for %s", v, g_exe_path);
+          return Sys::ok();
+        }
+        logf("utun: getsockopt opt=16 val=%u -> 0 for %s", utun_max_pending, g_exe_path);
+        return option_result(a, utun_max_pending);
+      }
       if (opt == 18 && get) {  // UTUN_OPT_GET_CHANNEL_UUID
+        logf("utun: getsockopt opt=18 -> ENOTSUP for %s", g_exe_path);
         return Sys::fail(d::ENOTSUP_);
       }
       if (opt >= 17 && opt <= 22) {
@@ -5017,13 +5039,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) {
           uint32_t v = 0;
           if (a[3] && a[4] >= 4 && !copy_in(&v, a[3], sizeof v)) return Sys::fail(d::EFAULT_);
-          if (v == 0) return Sys::ok();
+          if (v == 0) {
+            logf("utun: setsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
+            return Sys::ok();
+          }
           logf("utun: refusing skywalk opt=%u val=%u for %s", opt, v, g_exe_path);
           return Sys::fail(d::ENOTSUP_);
         }
+        logf("utun: getsockopt opt=%u val=0 -> 0 for %s", opt, g_exe_path);
         return option_result(a, uint32_t{0});
       }
-      if (opt == 3 || opt == 4 || opt == 5 || opt == 15 || opt == 16) {
+      if (opt == 3 || opt == 4 || opt == 5 || opt == 15) {
+        if (opt == 15) logf("utun: %ssockopt opt=15 -> 0 for %s", get ? "get" : "set", g_exe_path);
         if (!get) return Sys::ok();
         return option_result(a, uint32_t{0});
       }
