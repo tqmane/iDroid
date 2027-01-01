@@ -28,6 +28,55 @@ using Factory = int (*)(unsigned, Ref, Ref*);
 constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
 constexpr bool packet_codec(unsigned codec) { return codec == kVp9 || codec == kAv1; }
 
+void log_line(const char* msg, Size len) {
+#ifdef __aarch64__
+  register long x0 asm("x0") = kLogFd;
+  register long x1 asm("x1") = reinterpret_cast<long>(msg);
+  register long x2 asm("x2") = static_cast<long>(len);
+  register long x8 asm("x8") = 64;  // Linux aarch64 __NR_write
+  asm volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+#else
+  (void)msg;
+  (void)len;
+#endif
+}
+
+void log_diag(const char* tag, long a, long b, long c) {
+  char buf[160];
+  Size pos = 0;
+  auto put_str = [&](const char* s) {
+    while (*s && pos + 1 < sizeof(buf)) buf[pos++] = *s++;
+  };
+  auto put_dec = [&](long v) {
+    char tmp[24];
+    Size n = 0;
+    unsigned long u = static_cast<unsigned long>(v);
+    if (v < 0) {
+      if (pos + 1 < sizeof(buf)) buf[pos++] = '-';
+      u = 0ul - u;
+    }
+    if (!u) {
+      tmp[n++] = '0';
+    } else {
+      while (u && n < sizeof(tmp)) {
+        tmp[n++] = static_cast<char>('0' + (u % 10));
+        u /= 10;
+      }
+    }
+    while (n && pos + 1 < sizeof(buf)) buf[pos++] = tmp[--n];
+  };
+  put_str("ikernel: avc: ");
+  put_str(tag);
+  put_str(" a=");
+  put_dec(a);
+  put_str(" b=");
+  put_dec(b);
+  put_str(" c=");
+  put_dec(c);
+  if (pos < sizeof(buf)) buf[pos++] = '\n';
+  log_line(buf, pos);
+}
+
 template <class F>
 F symbol(const char* name) {
   auto resolve = reinterpret_cast<Ref (*)(Ref, const char*)>(active.resolve);
@@ -77,8 +126,15 @@ struct Api {
   int* (*error)();  // Darwin libSystem __error()
 
   bool load(unsigned codec) {
-#define RESOLVE(fn) \
-  if (!(fn = symbol<decltype(fn)>(#fn))) return false
+    int step = 0;
+#define RESOLVE(fn)                                                \
+  do {                                                             \
+    ++step;                                                        \
+    if (!(fn = symbol<decltype(fn)>(#fn))) {                       \
+      log_diag("load_fail", step, static_cast<long>(codec), 0);    \
+      return false;                                                \
+    }                                                              \
+  } while (0)
     RESOLVE(open);
     RESOLVE(send);
     RESOLVE(read);
@@ -100,10 +156,14 @@ struct Api {
     RESOLVE(CMBaseObjectGetDerivedStorage);
     RESOLVE(CMVideoFormatDescriptionGetDimensions);
     if (!packet_codec(codec)) {
+      ++step;
       getParameterSet =
           symbol<decltype(getParameterSet)>(codec == kHevc ? "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
                                                           : "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
-      if (!getParameterSet) return false;
+      if (!getParameterSet) {
+        log_diag("load_fail", step, static_cast<long>(codec), 0);
+        return false;
+      }
     }
     RESOLVE(CMSampleBufferGetDataBuffer);
     RESOLVE(CMBlockBufferGetDataLength);
@@ -149,9 +209,10 @@ struct Video {
   bool stopped, changingFd, primeIsCra, skipRasl, surfaces;
   unsigned pixelFormat, rowBytes, temporalLimit;
   unsigned width, height, submitted, delivered;
+  int nalLengthSize;
   static constexpr Size kChunkRows = 32;
-  uint8_t *bytes, *scratch, *prime;
-  Size capacity, primingBytes;
+  uint8_t *bytes, *scratch, *prime, *annexBuf;
+  Size capacity, primingBytes, annexCap;
   Pending pending[kCapacity];
 
   bool interrupted() const {
@@ -249,40 +310,67 @@ struct Video {
     return n <= 65535 && put(n) && (!n || (data(record) && writeAll(data(record), n)));
   }
 
-  bool sendParameters() {
+  bool collectParameters(const uint8_t* (&params)[3], Size (&sizes)[3]) {
     bool hevc = codec == kHevc;
     const Size sets = hevc ? 3 : 2;  // VPS (HEVC only), SPS, PPS
-    const uint8_t* params[3]{};
-    Size sizes[3]{}, count = 1;
+    Size count = 1;
+    int expectedLen = 0;
     for (Size i = 0; i < count; i++) {
       const uint8_t* data = nullptr;
       Size size = 0;
       int length = 0;
-      if (api.getParameterSet(format, i, &data, &size, &count, &length) || length != 4 || count < sets ||
-          count > (hevc ? 16 : 2) || size < 2 || size > 65535 || !data)
+      int rc = api.getParameterSet(format, i, &data, &size, &count, &length);
+      if (rc || (length != 1 && length != 2 && length != 4) || count < sets ||
+          count > 16 || size < 2 || size > 65535 || !data) {
+        log_diag("param_fail", rc ? rc : static_cast<long>(i + 1), static_cast<long>(count), length);
         return false;
+      }
+      if (!expectedLen) {
+        expectedLen = length;
+      } else if (length != expectedLen) {
+        log_diag("param_fail", -100, expectedLen, length);
+        return false;
+      }
       Size slot = i;
       if (hevc) {
         // hvcC may include prefix/suffix SEI alongside the decoder parameter sets.
         unsigned type = (data[0] >> 1) & 63;
         if (type == 39 || type == 40) continue;
-        if (type < 32 || type > 34) return false;
+        if (type < 32 || type > 34) {
+          log_diag("param_fail", -101, static_cast<long>(type), static_cast<long>(i));
+          return false;
+        }
         slot = type - 32;
+      } else {
+        unsigned type = data[0] & 31;
+        if (type == 7) slot = 0;
+        else if (type == 8) slot = 1;
+        else continue;
       }
-      if (params[slot]) return false;
+      if (params[slot]) continue;
       params[slot] = data;
       sizes[slot] = size;
     }
-    for (Size i = 0; i < sets; i++)
-      if (!params[i] || !put(sizes[i]) || !writeAll(params[i], sizes[i])) return false;
+    for (Size i = 0; i < sets; i++) {
+      if (!params[i]) {
+        log_diag("param_fail", -102, static_cast<long>(i), static_cast<long>(count));
+        return false;
+      }
+    }
+    nalLengthSize = expectedLen ? expectedLen : 4;
     return true;
   }
 
   bool configure() {
     auto dim = api.CMVideoFormatDescriptionGetDimensions(format);
     if (dim.width <= 0 || dim.height <= 0 || dim.width > 4096 || dim.height > 4096 ||
-        dim.width * dim.height > 4096 * 2304 || ((dim.width | dim.height) & 1))
+        dim.width * dim.height > 4096 * 2304 || ((dim.width | dim.height) & 1)) {
+      log_diag("dim_fail", dim.width, dim.height, static_cast<long>(codec));
       return false;
+    }
+    const uint8_t* params[3]{};
+    Size sizes[3]{};
+    if (!packet_codec(codec) && !collectParameters(params, sizes)) return false;
     unsigned oldWidth = width, oldHeight = height;
     width = dim.width;
     height = dim.height;
@@ -291,11 +379,31 @@ struct Video {
                      : codec == kAv1 ? 0x49414f31 : 0x49415631;
     surfaces = active.mac && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
     if (surfaces) magic |= 0x80000000u;
-    if (!put(magic) || !put(width) || !put(height)) return false;
-    if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
-    if (!(packet_codec(codec) ? sendRecord() : sendParameters())) return false;
-    uint32_t status;
-    if (!get(status) || (status != 0 && !(codec != kAvc && status == 10))) return false;
+    if (!put(magic) || !put(width) || !put(height) ||
+        (aerial && (!put(active.panel_width) || !put(active.panel_height)))) {
+      log_diag("hdr_write_fail", static_cast<long>(codec), width, height);
+      return false;
+    }
+    if (packet_codec(codec)) {
+      if (!sendRecord()) {
+        log_diag("hdr_write_fail", static_cast<long>(codec), -1, 0);
+        return false;
+      }
+    } else {
+      const Size sets = codec == kHevc ? 3 : 2;
+      for (Size i = 0; i < sets; i++) {
+        if (!put(sizes[i]) || !writeAll(params[i], sizes[i])) {
+          log_diag("hdr_write_fail", static_cast<long>(codec), -1, static_cast<long>(i));
+          return false;
+        }
+      }
+    }
+    uint32_t status = 0;
+    bool got = get(status);
+    if (!got || (status != 0 && !(codec != kAvc && status == 10))) {
+      log_diag("status_fail", got ? 1 : 0, got ? static_cast<long>(status) : -1, static_cast<long>(codec));
+      return false;
+    }
     if (aerial) {
       uint32_t limit, w, h;
       if (status != 0 || !get(limit) || !limit || limit > 7 || (temporalLimit && temporalLimit != limit) ||
@@ -475,6 +583,7 @@ void finalize(Ref obj) {
   v.api.free(v.scratch);
   v.api.free(v.bytes);
   v.api.free(v.prime);
+  v.api.free(v.annexBuf);
   if (v.format) v.api.CFRelease(v.format);
 }
 
@@ -485,6 +594,7 @@ int start(Ref obj, Ref session, Ref format) {
   v.format = v.api.CFRetain(format);
   if (!v.configure()) return v.fail(kUnsupported);
   int rc = v.attributes();
+  if (rc) log_diag("attrs_fail", rc, v.width, v.height);
   return rc ? v.fail(rc) : 0;
 }
 
@@ -517,6 +627,56 @@ bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture, unsigned& tempo
     __builtin_memcpy(bytes + pos, &prefix, 4);
     pos += 4 + size;
   }
+  return true;
+}
+
+bool expandAnnexB(Video& v, Size n, bool hevc, Picture& picture, unsigned& temporal, Size* outLen) {
+  const Size lenSize = static_cast<Size>(v.nalLengthSize);
+  if (lenSize != 1 && lenSize != 2) return false;
+  Size total = 0;
+  for (Size pos = 0; pos < n;) {
+    if (n - pos < lenSize) return false;
+    Size size = v.bytes[pos];
+    if (lenSize == 2) size = (size << 8) | v.bytes[pos + 1];
+    if (!size || size > n - pos - lenSize) return false;
+    if (size > kMaxBytes || total > kMaxBytes - 4 - size) return false;
+    total += 4 + size;
+    pos += lenSize + size;
+  }
+  if (!total) return false;
+  if (total > v.annexCap) {
+    auto buf = static_cast<uint8_t*>(v.api.malloc(total));
+    if (!buf) return false;
+    v.api.free(v.annexBuf);
+    v.annexBuf = buf;
+    v.annexCap = total;
+  }
+  bool seenVcl = false;
+  Size out = 0;
+  for (Size pos = 0; pos < n;) {
+    Size size = v.bytes[pos];
+    if (lenSize == 2) size = (size << 8) | v.bytes[pos + 1];
+    const uint8_t* nal = v.bytes + pos + lenSize;
+    if (hevc) {
+      if (size < 2 || (nal[0] & 0x80) || !(nal[1] & 7)) return false;
+      unsigned type = (nal[0] >> 1) & 63;
+      if (type < 32 && !seenVcl) {
+        seenVcl = true;
+        temporal = nal[1] & 7;
+        if (type == 19 || type == 20) picture = Picture::Idr;
+        if (type == 21) picture = Picture::Cra;
+        if (type == 8 || type == 9) picture = Picture::Rasl;
+      }
+    } else if ((nal[0] & 31) == 5) {
+      picture = Picture::Idr;
+    }
+    uint32_t prefix = 0x01000000;
+    __builtin_memcpy(v.annexBuf + out, &prefix, 4);
+    __builtin_memcpy(v.annexBuf + out + 4, nal, size);
+    out += 4 + size;
+    pos += lenSize + size;
+  }
+  *outLen = out;
   return true;
 }
 
@@ -563,9 +723,19 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   }
   Picture picture = Picture::Other;
   unsigned temporal = 0;
-  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) ||
-      (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal)))
-    return kBadData;
+  uint8_t* submitData = v.bytes;
+  Size submitLen = n;
+  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes)) return kBadData;
+  if (!packet_codec(v.codec)) {
+    bool ok = (v.nalLengthSize == 4)
+                  ? annexB(v.bytes, n, v.codec == kHevc, picture, temporal)
+                  : expandAnnexB(v, n, v.codec == kHevc, picture, temporal, &submitLen);
+    if (!ok) {
+      log_diag("annexb_fail", static_cast<long>(n), v.nalLengthSize, static_cast<long>(v.codec));
+      return kBadData;
+    }
+    if (v.nalLengthSize != 4) submitData = v.annexBuf;
+  }
   if (v.temporalLimit && temporal > v.temporalLimit)
     return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
 
@@ -591,12 +761,12 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   v.prime = nullptr;
   if (access) {
     v.primeIsCra = picture == Picture::Cra;
-    v.prime = static_cast<uint8_t*>(v.api.malloc(n));
+    v.prime = static_cast<uint8_t*>(v.api.malloc(submitLen));
     if (!v.prime) return v.fail(kFailed);
-    __builtin_memcpy(v.prime, v.bytes, n);
-    v.primingBytes = n;
+    __builtin_memcpy(v.prime, submitData, submitLen);
+    v.primingBytes = submitLen;
   }
-  return v.submit(frame, flags, v.bytes, n, info);
+  return v.submit(frame, flags, submitData, submitLen, info);
 }
 
 int finish(Ref obj) {
@@ -642,9 +812,14 @@ static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec
   Api api{};
   if (!api.load(codec)) return fallback();
   int fd = api.connect(codec);
-  if (fd < 0) return fallback();
+  if (fd < 0) {
+    int err = (api.error && api.error()) ? *api.error() : -1;
+    log_diag("connect_fail", static_cast<long>(codec), err, 0);
+    return fallback();
+  }
   int rc = api.CMDerivedObjectCreate(allocator, &table, api.VTVideoDecoderGetClassID(), out);
   if (rc) {
+    log_diag("derive_fail", rc, static_cast<long>(codec), 0);
     api.close(fd);
     return rc;
   }
@@ -653,6 +828,7 @@ static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec
   v->api = api;
   v->codec = codec;
   v->fd = fd;
+  v->nalLengthSize = 4;
   return 0;
 }
 
@@ -662,19 +838,6 @@ static int create_vp9(unsigned type, Ref allocator, Ref* out) { return create_de
 static int create_av1(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, kAv1); }
 
 namespace {
-void log_line(const char* msg, Size len) {
-#ifdef __aarch64__
-  register long x0 asm("x0") = kLogFd;
-  register long x1 asm("x1") = reinterpret_cast<long>(msg);
-  register long x2 asm("x2") = static_cast<long>(len);
-  register long x8 asm("x8") = 64;  // Linux aarch64 __NR_write
-  asm volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
-#else
-  (void)msg;
-  (void)len;
-#endif
-}
-
 bool register_rated_decoder(unsigned codec, Factory factory) {
   auto cfStr = symbol<Ref (*)(Ref, const char*, uint32_t)>("CFStringCreateWithCString");
   auto cfNum = symbol<Ref (*)(Ref, long, const void*)>("CFNumberCreate");

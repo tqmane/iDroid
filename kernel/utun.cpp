@@ -933,6 +933,10 @@ struct Engine {
       } else {
         need_ack = true;
       }
+    } else if (!(flags & kTcpFin) && (seq != c.rcv_nxt || (flags & kTcpSyn))) {
+      // RFC 9293 §3.8.4 / §3.10.7.4: ACK 0-byte keepalive probes (seq == rcv_nxt - 1)
+      // and out-of-window / duplicate SYN segments so peers do not time out idle connections.
+      need_ack = true;
     }
 
     if ((flags & kTcpFin) && !c.peer_fin) {

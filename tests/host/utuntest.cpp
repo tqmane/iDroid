@@ -318,6 +318,20 @@ int main() {
               rbe32(ack_frame.data() + 4 + 40 + 8) == peer_isn + 1,
           "TCP handshake ACK received");
 
+    // Verify 0-byte TCP keepalive probe (seq = rcv_nxt - 1) elicits an ACK.
+    auto ka = build_tcp_seg(peer_ip, 58783, local_ip, 50002, peer_isn, client_isn + 1,
+                            0x10 /*ACK*/, 4096, nullptr, 0, nullptr, 0);
+    auto ka_frame = build_ip6_frame(peer_ip, local_ip, IPPROTO_TCP, ka.data(), ka.size());
+    check(send(pair0[0], ka_frame.data(), ka_frame.size(), 0) > 0, "send TCP keepalive probe");
+    std::vector<uint8_t> ka_ack;
+    check(recv_frame(pair0[0], &ka_ack) && ka_ack.size() >= 64 && ka_ack[4 + 6] == IPPROTO_TCP &&
+              (ka_ack[4 + 40 + 13] & 0x10) != 0 &&
+              rbe32(ka_ack.data() + 4 + 40 + 4) == client_isn + 1 &&
+              rbe32(ka_ack.data() + 4 + 40 + 8) == peer_isn + 1 &&
+              utun::ipv6_upper_checksum(local_ip, peer_ip, IPPROTO_TCP, ka_ack.data() + 44,
+                                        ka_ack.size() - 44) == 0,
+          "TCP keepalive probe elicits valid ACK");
+
     // Pump 128 KiB client->peer while verifying checksums and ACKing, and peer->client with OOO!
     size_t c_written = 0;
     size_t peer_got_base = client_isn + 1;

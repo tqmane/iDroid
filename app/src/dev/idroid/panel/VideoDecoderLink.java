@@ -123,6 +123,7 @@ final class VideoDecoderLink implements Closeable {
             listener = new LocalServerSocket(socket.getFileDescriptor());
             final LocalServerSocket server = listener;
             new Thread(() -> serve(server), "video-link").start();
+            Log.i(TAG, "Video link listening: mac=" + mac + " available=0x" + Integer.toHexString(available));
         } catch (IOException | RuntimeException e) {
             if (bound != null) path.delete();
             bound = null;
@@ -178,6 +179,7 @@ final class VideoDecoderLink implements Closeable {
     }
 
     private void servePeer(LocalSocket socket) {
+        boolean sessionStarted = false;
         try {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000); // LocalSocket sets both SO_RCVTIMEO and SO_SNDTIMEO
@@ -192,16 +194,21 @@ final class VideoDecoderLink implements Closeable {
             DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
             int magic = in.readInt();
             if (magic != AvcProtocol.AERIAL_REQUEST) {
+                sessionStarted = true;
                 new Session().run(socket, in, magic, null);
                 return;
             }
             if ((available & AvcProtocol.AERIAL) == 0) throw new IOException("Aerial unavailable");
             try (AerialDecoder aerial = AerialDecoder.open(path.getParentFile(), socket.getPeerCredentials().getPid())) {
                 socket.getOutputStream().write(aerial != null ? 1 : 0);
-                if (aerial != null) new Session().run(socket, in, in.readInt(), aerial);
+                if (aerial != null) {
+                    sessionStarted = true;
+                    new Session().run(socket, in, in.readInt(), aerial);
+                }
             }
         } catch (EOFException ignored) {
             // The guest can abandon a session without draining it, e.g. on a seek.
+            if (!closed) Log.i(TAG, "Video peer closed early (EOF): started=" + sessionStarted);
         } catch (IOException | ErrnoException | RuntimeException e) {
             if (!closed) Log.w(TAG, "Video session ended: " + e);
         } finally {
