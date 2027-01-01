@@ -1267,7 +1267,8 @@ void add_disk_images() {
                         {"BSD Major", num(1)},
                         {"BSD Minor", num(minor_base + 2)},
                         {"BSD Unit", num(static_cast<uint64_t>(snum))},
-                        {"Size", num(0)}};
+                        {"Size", num(0)},
+                        {"UUID", str("")}};
     int synth_idx = make_node(
         scheme_idx, "AppleAPFSMedia", "AppleAPFSMedia",
         {"AppleAPFSMedia", "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
@@ -2612,6 +2613,13 @@ void size_disk() {
   if (identity::mac()) {
     for (auto& cont : g_nodes) {
       if (cont.cls != "AppleAPFSContainer") continue;
+      if (cont.parent >= 0 && static_cast<size_t>(cont.parent) < g_nodes.size() &&
+          g_nodes[cont.parent].cls == "AppleAPFSMedia" &&
+          !g_nodes[cont.parent].props.get("UUID")) {
+        const Value* cuuid = cont.props.get("UUID");
+        if (cuuid && cuuid->t == Value::kString && !cuuid->s.empty())
+          set_prop(g_nodes[cont.parent].props, "UUID", *cuuid);
+      }
       int sys_idx = -1, data_idx = -1;
       for (int c : cont.children) {
         if (c < 0 || static_cast<size_t>(c) >= g_nodes.size()) continue;
@@ -3594,8 +3602,11 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
       if (s.shadow_url[0]) set_str("ShadowURL", s.shadow_url);
       if (s.instance_id[0]) set_str("InstanceID", s.instance_id);
       set_prop(snapshot, "DaemonPID", make_num(static_cast<uint64_t>(s.daemon_pid), 32));
-    } else if (role == 3 || role == 4 || role == 6) {
+    } else if (role == 3 || role == 4) {
       set_prop(snapshot, "Size", make_num(bytes, 64));
+    } else if (role == 6) {
+      set_prop(snapshot, "Size", make_num(bytes, 64));
+      if (s.container_uuid[0]) set_str("UUID", s.container_uuid);
     } else if (role == 7) {
       if (s.container_uuid[0]) set_str("UUID", s.container_uuid);
     } else if (role == 8) {
@@ -9870,14 +9881,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      const Value* disk = g_nodes[n.parent].props.get("BSD Name");
+      Value parent_snap;
+      const Value& parent_props =
+          node_properties(n.parent, parent_snap, nullptr, /*sample_gpu=*/false);
+      const Value* disk = parent_props.get("BSD Name");
       char hp[path::kMax];
       path::resolve("/private/var", true, hp);
       struct statfs hs{};
       statfs(hp, &hs);
       const uint64_t host = uint64_t{hs.f_blocks} * hs.f_bsize;
-      const Value* own = g_nodes[n.parent].props.get("Size");
-      const uint64_t size = own ? own->num : host;
+      const Value* own = parent_props.get("Size");
+      const uint64_t size = (own && own->num > 0) ? own->num : host;
       const uint64_t free = size == host ? uint64_t{hs.f_bavail} * hs.f_bsize : size;
       Value info, cont;
       info.t = cont.t = Value::kDict;
