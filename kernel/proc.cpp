@@ -4178,7 +4178,52 @@ static bool poll_children_impl(bool* exiting) {
       }
     }
     if (notify_sb) note_springboard_termination(was_tweak_injected, exit_status);
-    if (recover_mac_provider) recover_macos_host_killed_provider(recover_path, recover_sig);
+    if (recover_mac_provider) {
+      const std::string_view gp(recover_path);
+      const char* target_base = nullptr;
+      static int64_t last_wallpaper_ns = 0;
+      static int64_t last_imk_ns = 0;
+      int64_t* last_ns = nullptr;
+      if (is_macos_wallpaper_provider(gp)) {
+        target_base = "WallpaperAgent";
+        last_ns = &last_wallpaper_ns;
+      } else if (is_macos_input_method(gp)) {
+        target_base = "imklaunchagent";
+        last_ns = &last_imk_ns;
+      }
+      if (target_base && last_ns) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        constexpr int64_t kCooldownNs = 30LL * 1000000000LL;
+        if (*last_ns <= 0 || now_ns < *last_ns || (now_ns - *last_ns) >= kCooldownNs) {
+          *last_ns = now_ns;
+          int32_t target_pid = -1;
+          pid_t target_host = -1;
+          {
+            shm::Hold h(g->lock);
+            for (int j = 0; j < kMaxProcs; ++j) {
+              const Proc& p = g->procs[j];
+              if (!p.used || p.exited || p.spawn_pending || p.pid <= 1 || p.host_pid <= 0) continue;
+              const std::string_view path(p.path);
+              const size_t slash = path.rfind('/');
+              const std::string_view base =
+                  slash == std::string_view::npos ? path : path.substr(slash + 1);
+              if (base == target_base) {
+                target_pid = p.pid;
+                target_host = p.host_pid;
+                break;
+              }
+            }
+          }
+          if (target_pid > 0 && target_host > 0) {
+            logf("ikernel: %s ended by host signal %d; restarting %s (pid %d, host %d) to recover",
+                 recover_path, recover_sig, target_base, target_pid, target_host);
+            (void)sigkill_from(target_pid, target_host, 1);
+          }
+        }
+      }
+    }
     if (task >= 0) finish_cleanup(kids[i].slot, task, dead_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
     if (newly_exited) {
@@ -4189,52 +4234,6 @@ static bool poll_children_impl(bool* exiting) {
   }
   if (self().pid == 1) shed_under_pressure();
   return running;
-}
-
-static void recover_macos_host_killed_provider(const char* dead_path, int sig) {
-  const std::string_view gp(dead_path);
-  const char* target_base = nullptr;
-  static int64_t last_wallpaper_ns = 0;
-  static int64_t last_imk_ns = 0;
-  int64_t* last_ns = nullptr;
-  if (is_macos_wallpaper_provider(gp)) {
-    target_base = "WallpaperAgent";
-    last_ns = &last_wallpaper_ns;
-  } else if (is_macos_input_method(gp)) {
-    target_base = "imklaunchagent";
-    last_ns = &last_imk_ns;
-  } else {
-    return;
-  }
-  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch())
-                             .count();
-  constexpr int64_t kCooldownNs = 30LL * 1000000000LL;
-  if (*last_ns > 0 && now_ns >= *last_ns && (now_ns - *last_ns) < kCooldownNs) return;
-  *last_ns = now_ns;
-
-  int32_t target_pid = -1;
-  pid_t target_host = -1;
-  {
-    shm::Hold h(g->lock);
-    for (int i = 0; i < kMaxProcs; ++i) {
-      const Proc& p = g->procs[i];
-      if (!p.used || p.exited || p.spawn_pending || p.pid <= 1 || p.host_pid <= 0) continue;
-      const std::string_view path(p.path);
-      const size_t slash = path.rfind('/');
-      const std::string_view base = slash == std::string_view::npos ? path : path.substr(slash + 1);
-      if (base == target_base) {
-        target_pid = p.pid;
-        target_host = p.host_pid;
-        break;
-      }
-    }
-  }
-  if (target_pid > 0 && target_host > 0) {
-    logf("ikernel: %s ended by host signal %d; restarting %s (pid %d, host %d) to recover",
-         dead_path, sig, target_base, target_pid, target_host);
-    (void)sigkill_from(target_pid, target_host, 1);
-  }
 }
 
 bool poll_children() { return poll_children_impl(nullptr); }
