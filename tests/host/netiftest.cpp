@@ -411,6 +411,36 @@ int main() {
                                   reinterpret_cast<uint64_t>(miss), &miss_res);
     close(sfd);
     if (!miss_handled || miss_res.err != 22 /* EINVAL */) return 27;
+
+    // NET_RT_DUMPX_FLAGS (op = 9) emits 136-byte rt_msghdr_ext (RTM_GET_EXT = 0x15)
+    // with rt_reach_info at offset 96.
+    const int ext_oid[] = {4, 17, 0, 30, 9 /* NET_RT_DUMPX_FLAGS */, 0x400 /* RTF_LLINFO */};
+    uint8_t ext_buf[512] = {};
+    uint64_t ext_sz = sizeof ext_buf;
+    auto ext_res = net_mib(ext_oid, 6, reinterpret_cast<uint64_t>(ext_buf),
+                           reinterpret_cast<uint64_t>(&ext_sz));
+    uint16_t ext_len = 0, ext_idx = 0;
+    uint32_t ext_flags = 0, ext_addrs = 0, ri_refcnt = 0, ri_probes = 1;
+    uint64_t ri_snd_exp = 0, ri_rcv_exp = 0;
+    memcpy(&ext_len, ext_buf + 0, 2);
+    memcpy(&ext_idx, ext_buf + 4, 2);
+    memcpy(&ext_flags, ext_buf + 8, 4);
+    memcpy(&ext_addrs, ext_buf + 16, 4);
+    memcpy(&ri_refcnt, ext_buf + 96, 4);
+    memcpy(&ri_probes, ext_buf + 100, 4);
+    memcpy(&ri_snd_exp, ext_buf + 104, 8);
+    memcpy(&ri_rcv_exp, ext_buf + 112, 8);
+    const uint64_t now_s = static_cast<uint64_t>(time(nullptr));
+    const uint8_t* ext_sdl = ext_buf + 136 + 28;
+    if (ext_res.err || ext_sz != 184 || ext_len != 184 ||
+        ext_buf[2] != 5 || ext_buf[3] != 0x15 || ext_idx != 4 ||
+        (ext_flags & 0x400) == 0 || ext_addrs != 3 ||
+        ri_refcnt != 1 || ri_probes != 0 ||
+        ri_snd_exp <= now_s || ri_rcv_exp <= now_s ||
+        memcmp(ext_buf + 136 + 8, expected_wire, 16) != 0 ||
+        ext_sdl[1] != 18 /* AF_LINK */ || ext_sdl[6] != 6 /* sdl_alen */) {
+      return 28;
+    }
   }
   puts("route interface replay: default and scoped addresses ok");
 }

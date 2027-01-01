@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -51,6 +53,39 @@ namespace d = idroid::darwin;
 constexpr size_t kMaxNeighbors = 64;
 constexpr int64_t kNeighborTtlSec = 300;
 constexpr int32_t kLlinfoFlags = 0x1 | 0x4 | 0x40 | 0x400 | 0x20000;  // UP|HOST|DONE|LLINFO|WASCLONED
+
+// Darwin arm64 extended routing message header and reachability info (XNU bsd/net/route.h).
+struct RtReachInfo {
+  uint32_t ri_refcnt;
+  uint32_t ri_probes;
+  uint64_t ri_snd_expire;
+  uint64_t ri_rcv_expire;
+  int32_t ri_rssi;
+  int32_t ri_lqm;
+  int32_t ri_npm;
+};
+static_assert(sizeof(RtReachInfo) == 40);
+
+struct RtMsghdrExt {
+  uint16_t rtm_msglen;
+  uint8_t rtm_version;
+  uint8_t rtm_type;
+  uint32_t rtm_index;
+  uint32_t rtm_flags;
+  uint32_t rtm_reserved;
+  uint32_t rtm_addrs;
+  int32_t rtm_pid;
+  int32_t rtm_seq;
+  int32_t rtm_errno;
+  uint32_t rtm_use;
+  uint32_t rtm_inits;
+  uint32_t rtm_rmx[14];
+  RtReachInfo rtm_ri;
+};
+static_assert(sizeof(RtMsghdrExt) == 136);
+static_assert(offsetof(RtMsghdrExt, rtm_addrs) == 16);
+static_assert(offsetof(RtMsghdrExt, rtm_rmx) == 40);
+static_assert(offsetof(RtMsghdrExt, rtm_ri) == 96);
 
 struct NeighborEntry {
   uint8_t family;
@@ -594,35 +629,63 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
-// NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
-// Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
+// NET_RT_DUMP (1), NET_RT_FLAGS (2), NET_RT_DUMP2 (7), NET_RT_DUMPX (8),
+// NET_RT_DUMPX_FLAGS (9), and NET_RT_FLAGS_PRIV (10): Darwin arm64 routing table dump
+// (XNU bsd/net/route.h rt_msghdr / rt_msghdr2 = 92 B, rt_msghdr_ext = 136 B).
 // Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
 // configd see a default path.
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   std::vector<uint8_t> out;
-  const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
-  const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
-  if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
-    const bool v2 = (op == 7);
-    constexpr size_t kHdrLen = 92;
-    const size_t gwlen = info.gateway ? 16 : 20;  // sockaddr_in or sockaddr_dl
-    out.resize(kHdrLen + 16 + gwlen + 16, 0);
-    uint8_t* m = out.data();
-    uint16_t msglen16 = static_cast<uint16_t>(out.size());
-    memcpy(m + 0, &msglen16, 2);
-    m[2] = 5;                             // RTM_VERSION
-    m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
-    uint16_t idx = 4;                     // en0
+  const bool filtered = (op == 2 || op == 9 || op == 10);
+  const bool v2 = (op == 7);
+  const bool ext = (op == 8 || op == 9);
+  const size_t kHdrLen = ext ? sizeof(RtMsghdrExt) : 92u;
+  auto write_rt_hdr = [&](uint8_t* m, uint16_t msglen, uint16_t idx, int32_t rflags,
+                          int32_t addrs, uint32_t mtu, int32_t expire,
+                          bool has_ri, uint64_t ri_expire) {
+    if (ext) {
+      RtMsghdrExt hdr{};
+      hdr.rtm_msglen = msglen;
+      hdr.rtm_version = 5;
+      hdr.rtm_type = 0x15;  // RTM_GET_EXT
+      hdr.rtm_index = idx;
+      hdr.rtm_flags = static_cast<uint32_t>(rflags);
+      hdr.rtm_addrs = static_cast<uint32_t>(addrs);
+      hdr.rtm_rmx[1] = mtu;
+      hdr.rtm_rmx[3] = static_cast<uint32_t>(expire);
+      hdr.rtm_ri.ri_refcnt = 1;
+      hdr.rtm_ri.ri_probes = 0;
+      hdr.rtm_ri.ri_snd_expire = has_ri ? ri_expire : 0;
+      hdr.rtm_ri.ri_rcv_expire = has_ri ? ri_expire : 0;
+      hdr.rtm_ri.ri_rssi = INT32_MIN;         // IFNET_RSSI_UNKNOWN
+      hdr.rtm_ri.ri_lqm = has_ri ? 100 : -2;  // IFNET_LQM_THRESH_GOOD / OFF
+      hdr.rtm_ri.ri_npm = -1;                 // IFNET_NPM_THRESH_UNKNOWN
+      memcpy(m, &hdr, sizeof hdr);
+      return;
+    }
+    memcpy(m + 0, &msglen, 2);
+    m[2] = 5;                 // RTM_VERSION
+    m[3] = v2 ? 0x14 : 0x04;  // RTM_GET2 / RTM_GET
     memcpy(m + 4, &idx, 2);
-    memcpy(m + 8, &flags, 4);
-    int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
+    memcpy(m + 8, &rflags, 4);
     memcpy(m + 12, &addrs, 4);
     if (v2) {
       int32_t refcnt = 1;
       memcpy(m + 16, &refcnt, 4);
     }
+    if (mtu) memcpy(m + 40, &mtu, 4);
+    if (expire) memcpy(m + 48, &expire, 4);
+  };
+  const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
+  const bool want_flags = !filtered || (flags & flags_arg) != 0;
+  if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
+    const size_t gwlen = info.gateway ? 16 : 20;  // sockaddr_in or sockaddr_dl
+    out.resize(kHdrLen + 16 + gwlen + 16, 0);
+    uint8_t* m = out.data();
+    uint16_t idx = 4;  // en0
+    write_rt_hdr(m, static_cast<uint16_t>(out.size()), idx, flags, 0x1 | 0x2 | 0x4, 0, 0, false, 0);
     put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
     uint8_t* gw = m + kHdrLen + 16;
     if (info.gateway) {
@@ -637,28 +700,15 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
     put_sin(gw + gwlen, 0);              // NETMASK: 0.0.0.0
   }
   const int32_t flags6 = 0x1 | 0x40 | 0x800;  // UP, DONE, STATIC
-  const bool want_flags6 = (op != 2 && op != 10) || (flags6 & flags_arg) != 0;
+  const bool want_flags6 = !filtered || (flags6 & flags_arg) != 0;
   if (want_flags6 && info.has_ipv6 && (af == 0 || af == 30)) {
-    const bool v2 = (op == 7);
-    constexpr size_t kHdrLen = 92;
     constexpr size_t kGwLen = 20;  // sockaddr_dl
     const size_t msg_len = kHdrLen + 28 + kGwLen + 28;
     const size_t base = out.size();
     out.resize(base + msg_len, 0);
     uint8_t* m = out.data() + base;
-    uint16_t msglen16 = static_cast<uint16_t>(msg_len);
-    memcpy(m + 0, &msglen16, 2);
-    m[2] = 5;
-    m[3] = v2 ? 0x14 : 0x04;
     uint16_t idx = 4;  // en0
-    memcpy(m + 4, &idx, 2);
-    memcpy(m + 8, &flags6, 4);
-    int32_t addrs = 0x1 | 0x2 | 0x4;  // RTA_DST | RTA_GATEWAY | RTA_NETMASK
-    memcpy(m + 12, &addrs, 4);
-    if (v2) {
-      int32_t refcnt = 1;
-      memcpy(m + 16, &refcnt, 4);
-    }
+    write_rt_hdr(m, static_cast<uint16_t>(msg_len), idx, flags6, 0x1 | 0x2 | 0x4, 0, 0, false, 0);
     static constexpr uint8_t kZero6[16] = {};
     put_sin6(m + kHdrLen, kZero6, 0);  // DST: ::
     uint8_t* gw = m + kHdrLen + 28;
@@ -669,26 +719,13 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
     put_sin6(gw + kGwLen, kZero6, 0);  // NETMASK: ::
   }
   if (want_flags6 && (af == 0 || af == 30)) {
-    const bool v2 = (op == 7);
     auto append_utun_route6 = [&](uint16_t idx, const uint8_t dst[16], const uint8_t mask[16]) {
-      constexpr size_t kHdrLen = 92;
       constexpr size_t kGwLen = 20;
       const size_t msg_len = kHdrLen + 28 + kGwLen + 28;
       const size_t base = out.size();
       out.resize(base + msg_len, 0);
       uint8_t* m = out.data() + base;
-      uint16_t msglen16 = static_cast<uint16_t>(msg_len);
-      memcpy(m + 0, &msglen16, 2);
-      m[2] = 5;
-      m[3] = v2 ? 0x14 : 0x04;
-      memcpy(m + 4, &idx, 2);
-      memcpy(m + 8, &flags6, 4);
-      int32_t addrs = 0x1 | 0x2 | 0x4;
-      memcpy(m + 12, &addrs, 4);
-      if (v2) {
-        int32_t refcnt = 1;
-        memcpy(m + 16, &refcnt, 4);
-      }
+      write_rt_hdr(m, static_cast<uint16_t>(msg_len), idx, flags6, 0x1 | 0x2 | 0x4, 0, 0, false, 0);
       put_sin6(m + kHdrLen, dst, 0);
       put_sdl(m + kHdrLen + 28, idx);
       put_sin6(m + kHdrLen + 28 + kGwLen, mask, 0);
@@ -711,7 +748,7 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       }
     }
   }
-  const bool want_llinfo = (op != 2 && op != 10) || (kLlinfoFlags & flags_arg) != 0;
+  const bool want_llinfo = !filtered || (kLlinfoFlags & flags_arg) != 0;
   size_t ll_count = 0;
   if (want_llinfo) {
     const int64_t now = monotonic_sec();
@@ -726,8 +763,6 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
         snap.push_back(e);
       }
     }
-    const bool v2 = (op == 7);
-    constexpr size_t kHdrLen = 92;
     constexpr size_t kGwLen = 20;
     for (const auto& e : snap) {
       const size_t dst_len = (e.family == 2) ? 16 : 28;
@@ -735,24 +770,11 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       const size_t base = out.size();
       out.resize(base + msg_len, 0);
       uint8_t* m = out.data() + base;
-      uint16_t msglen16 = static_cast<uint16_t>(msg_len);
-      memcpy(m + 0, &msglen16, 2);
-      m[2] = 5;  // RTM_VERSION
-      m[3] = v2 ? 0x14 : 0x04;
       uint16_t idx = kEn0Index;
-      memcpy(m + 4, &idx, 2);
-      memcpy(m + 8, &kLlinfoFlags, 4);
-      int32_t addrs = 0x1 | 0x2;  // RTA_DST | RTA_GATEWAY
-      memcpy(m + 12, &addrs, 4);
-      if (v2) {
-        int32_t refcnt = 1;
-        memcpy(m + 16, &refcnt, 4);
-      }
-      uint32_t mtu = 1500;
-      memcpy(m + 40, &mtu, 4);
       int64_t rem = std::max<int64_t>(1, kNeighborTtlSec - (now - e.last_seen_s));
       int32_t expire = static_cast<int32_t>(wall_now + rem);
-      memcpy(m + 48, &expire, 4);
+      write_rt_hdr(m, static_cast<uint16_t>(msg_len), idx, kLlinfoFlags, 0x1 | 0x2,
+                   1500, expire, true, static_cast<uint64_t>(wall_now + rem));
       if (e.family == 2) {
         uint32_t ip4 = 0;
         memcpy(&ip4, e.addr, 4);
@@ -769,7 +791,7 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       put_sdl_lladdr(m + kHdrLen + dst_len, idx, e.mac);
       ++ll_count;
     }
-    if ((op == 2 || op == 10) && (flags_arg & 0x400) && is_remote_pairing_proc() && idroid::logf) {
+    if ((op == 2 || op == 9 || op == 10) && (flags_arg & 0x400) && is_remote_pairing_proc() && idroid::logf) {
       idroid::logf("net_rt_dump llinfo af=%d op=%d count=%zu", af, op, ll_count);
     }
   }
@@ -932,7 +954,8 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
     int af = name[3], op = name[4], arg = name[5];
     if (op == 3 || op == 6) return net_rt_iflist(af, op, arg, oldp, oldlenp);
-    if (op == 1 || op == 2 || op == 7 || op == 10) return net_rt_dump(af, op, arg, oldp, oldlenp);
+    if (op == 1 || op == 2 || op == 7 || op == 8 || op == 9 || op == 10)
+      return net_rt_dump(af, op, arg, oldp, oldlenp);
   }
   if (n >= 5 && name[1] == 18) return net_if_mib(name, n, oldp, oldlenp);
   if (is_remote_pairing_proc() && idroid::logf) {
