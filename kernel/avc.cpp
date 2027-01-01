@@ -191,7 +191,14 @@ struct Api {
   }
 
   int connect(unsigned codec) const {
-    const char* path = codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    const char* src = codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    char path[32];
+    Size i = 0;
+    while (src[i] && i + 1 < sizeof(path)) {
+      path[i] = src[i];
+      ++i;
+    }
+    path[i] = '\0';
     return open(path, 2);  // O_RDWR
   }
 };
