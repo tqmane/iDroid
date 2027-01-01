@@ -1264,11 +1264,34 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
         has_dst6 = true;
       }
     }
+    auto dl_ifindex = [&](const uint8_t* sa) -> uint32_t {
+      if (!sa || sa[1] != 18) return 0;
+      if (sa[0] >= 4) {
+        uint16_t idx = 0;
+        memcpy(&idx, sa + 2, 2);
+        if (idx != 0) return idx;
+      }
+      if (sa[0] >= 8 && sa[5] > 0 && sa[5] < 16 && 8 + sa[5] <= sa[0]) {
+        char ifname[16] = {};
+        memcpy(ifname, sa + 8, sa[5]);
+        utun::IfInfo uinfo;
+        if (utun::find_by_name(ifname, &uinfo)) return uinfo.ifindex;
+      }
+      return 0;
+    };
     if (const uint8_t* gw = take_sa(0x2)) {  // RTA_GATEWAY
-      if (gw[1] == 18 && gw[0] >= 4) {
-        uint16_t gw_idx = 0;
-        memcpy(&gw_idx, gw + 2, 2);
-        if (gw_idx != 0) target_idx = gw_idx;
+      if (gw[1] == 18) {
+        if (uint32_t gw_idx = dl_ifindex(gw)) target_idx = gw_idx;
+      } else if (gw[1] == 30 && gw[0] >= 24 && target_idx == 0) {
+        uint8_t gw6[16];
+        memcpy(gw6, gw + 8, 16);
+        if (gw6[0] == 0xfe && (gw6[1] & 0xc0) == 0x80) { gw6[2] = 0; gw6[3] = 0; }
+        uint32_t gw_scope = 0;
+        if (gw[0] >= 28) memcpy(&gw_scope, gw + 24, 4);
+        utun::IfInfo uinfo;
+        if (utun::match_ipv6(gw6, gw_scope, &uinfo) || utun::is_local_ipv6(gw6, &uinfo)) {
+          target_idx = uinfo.ifindex;
+        }
       }
     }
     if (const uint8_t* nm = take_sa(0x4)) {  // RTA_NETMASK
@@ -1281,10 +1304,20 @@ Sys net_route_write_buf(int fd, const void* buf, size_t len) {
         has_mask6 = true;
       }
     }
+    (void)take_sa(0x8);  // RTA_GENMASK
+    if (const uint8_t* ifp = take_sa(0x10)) {  // RTA_IFP
+      if (target_idx == 0 && ifp[1] == 18) {
+        if (uint32_t ifp_idx = dl_ifindex(ifp)) target_idx = ifp_idx;
+      }
+    }
     if (has_dst6 && utun::has_ifindex(target_idx)) {
       if (!has_mask6) memset(mask6, 0xff, 16);
-      if (rtm_type == 0x01) utun::add_route6(target_idx, dst6, mask6);
-      else utun::del_route6(target_idx, dst6, mask6);
+      if (rtm_type == 0x01) {
+        utun::add_route6(target_idx, dst6, mask6);
+        if (idroid::logf) idroid::logf("utun: add_route6 ifindex=%u", target_idx);
+      } else {
+        utun::del_route6(target_idx, dst6, mask6);
+      }
       necp_route_event();
     }
   }
@@ -1507,7 +1540,10 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
           if (copy_n) memcpy(mask, req + 72 + 8, copy_n);
         }
         *out = utun::add_addr6(name, addr, dst, has_dst, mask) ? Sys::ok() : Sys::fail(d::ENOMEM_);
-        if (!out->err) necp_route_event();
+        if (!out->err) {
+          if (idroid::logf) idroid::logf("utun: add_addr6 %s (has_dst=%d)", name, has_dst ? 1 : 0);
+          necp_route_event();
+        }
         return true;
       }
       case 0x81206919u: {  // SIOCDIFADDR_IN6 (struct in6_ifreq)
@@ -1572,7 +1608,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         uint32_t kind[] = {1u, 0u, 0u};
         return answer(kind);
       }
-      case 0xc02069dau: {  // SIOCSIFDIRECTLINK (_IOWR('i', 218, struct ifreq))
+      case 0xc02069dau:  // SIOCSIFDIRECTLINK (_IOWR('i', 218, struct ifreq))
+      case 0xc02069ddu: {  // SIOCSIFDIRECTLINK on macOS 27 (_IOWR('i', 221, struct ifreq))
         int32_t val = 0;
         if (!copy_in(&val, arg + 16, sizeof val)) { *out = Sys::fail(d::EFAULT_); return true; }
         utun::set_directlink(name, val ? 1u : 0u);
@@ -1580,6 +1617,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       case 0xc02069dbu:  // SIOCGIFDIRECTLINK (_IOWR('i', 219, struct ifreq))
+      case 0xc02069deu:  // SIOCGIFDIRECTLINK on macOS 27 (_IOWR('i', 222, struct ifreq))
         return answer(static_cast<int32_t>(uinfo.directlink));
       case 0xc020695cu:  // SIOCSIFMANAGEMENT
       case 0xc02069a1u:  // SIOCSIFEXPENSIVE
@@ -1698,7 +1736,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698au: return answer(lo || net_if_info().addr || wifi::carplay_link() ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{!lo && !wifi::carplay_link() && network_route().expensive()});  // SIOCGIFEXPENSIVE
-    case 0xc02069dbu: return answer(int32_t{0});  // SIOCGIFDIRECTLINK
+    case 0xc02069dbu:  // SIOCGIFDIRECTLINK
+    case 0xc02069deu: return answer(int32_t{0});  // SIOCGIFDIRECTLINK on macOS 27
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
       uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
