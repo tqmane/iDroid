@@ -196,6 +196,10 @@ final class Kernel {
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
         if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
+        if (device == Device.MAC && !safe) {
+            if (!decoders.contains("--avc-decoder")) decoders.add("--avc-decoder");
+            if (!decoders.contains("--hevc-decoder")) decoders.add("--hevc-decoder");
+        }
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);

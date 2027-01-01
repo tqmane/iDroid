@@ -156,7 +156,7 @@ final class VideoDecoderLink implements Closeable {
                     // The macOS wallpaper player prepares the next loop while
                     // the current one is still playing. Never queue a new
                     // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    if (closed || current.size() >= (mac ? 4 : 1)) {
                         peer.close();
                         continue;
                     }

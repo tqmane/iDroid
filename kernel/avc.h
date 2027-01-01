@@ -52,6 +52,7 @@ inline unsigned mac_codecs(const char* exe) {
   // VideoToolbox selects a factory in the client before it creates a
   // remote decoder. Keep the hook out of unrelated system processes.
   if (path.ends_with(kMacWebKitGpuSuffix) ||
+      path == "/usr/libexec/avconferenced" ||
       path == "/System/Applications/QuickTime Player.app/Contents/MacOS/QuickTime Player" ||
       path == "/System/Applications/Photos.app/Contents/MacOS/Photos" ||
       path == "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/"
